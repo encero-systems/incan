@@ -1,0 +1,124 @@
+"""Select Rust-only facet tests when Oven's scheduled sources own the complete Incan module selection."""
+
+from rust::std::rc import Rc
+from std.fs import Path
+from std.toml import TomlValue
+from check_support import io_result
+from oven_test_sources import loaf_tests
+
+
+pub def oven_test_owners(loaves: Path) -> Result[Rc[set[str]], str]:
+    """Retain scheduled source spellings once; facet plans share this immutable set until planning ends."""
+    mut owned: set[str] = set()
+    for source in loaf_tests(io_result(loaves.absolute())?)?:
+        owned.add(source.0)
+    return Ok(Rc.new(owned))
+
+
+pub def rust_facet_arguments(project: Path, manifest: str, owned: Rc[set[str]]) -> Result[list[str], str]:
+    """
+    Keep the Rust harness and omit only Incan tests already scheduled by the Oven gate.
+
+    1. Select the manifest's Incan root, with the same src-or-project fallback as Oven.
+    2. Require every recursively selected module under that root and tests to have a scheduled owner.
+    """
+    # 1. The caller has read the facet manifest; no source-selection step rereads it.
+    absolute = io_result(project.absolute())?
+    root = resolved_source_root(incan_source_root(absolute, manifest)?)?
+    mut arguments = ["test", project.0, "--profile", "release"]
+    # 2. Clone only the shared handle: every facet borrows the same scheduled-source payload.
+    mut sources = FacetTestSources(owned=owned.clone())
+    if sources.covered(root)? and sources.covered(absolute.joinpath("tests"))?:
+        arguments.append("--rust-only")
+    return Ok(arguments)
+
+
+def incan_source_root(project: Path, manifest: str) -> Result[Path, str]:
+    """Read modern or legacy Incan root declarations from the already-read manifest, refusing invalid declarations."""
+    path = project.joinpath("loaf.toml")
+    document = TomlValue.parse(manifest).map_err(
+        (error) => facet_source_refusal(path, error.message(), "correct the test project's manifest"),
+    )?
+    authored = document.get_optional[str]("incan.source.root").map_err(
+        (error) => facet_source_refusal(path, error.message(), "correct the Incan source-root declaration"),
+    )?
+    legacy = document.get_optional[str]("build.source-root").map_err(
+        (error) => facet_source_refusal(path, error.message(), "correct the Incan source-root declaration"),
+    )?
+    if authored is not None and legacy is not None:
+        return Err(facet_source_refusal(path, "two Incan source roots are declared", "keep only [incan.source] root"))
+    match (authored, legacy):
+        (Some(declared), None) => return Ok(project.joinpath(declared))
+        (None, Some(declared)) => return Ok(project.joinpath(declared))
+        _ =>
+            if project.joinpath("src").is_dir():
+                return Ok(project.joinpath("src"))
+            return Ok(project)
+
+
+def resolved_source_root(root: Path) -> Result[Path, str]:
+    """Resolve only the initial Incan root, as Oven does; a missing optional source tree remains empty."""
+    match root.resolve():
+        Ok(physical) => return Ok(physical)
+        Err(error) =>
+            if error.kind == "not_found":
+                return Ok(root)
+            return Err(facet_source_refusal(root, error.message(), "make the Incan source root readable"))
+
+
+class FacetTestSources:
+    """One facet's source spellings and shared Oven owners; each lexical directory is listed at most once."""
+
+    pub owned: Rc[set[str]]
+    visited: set[str] = set()
+
+    pub def covered(mut self, directory: Path, nested: bool = false) -> Result[bool, str]:
+        """Require exact module spellings; an undecided directory link retains the combined project command."""
+        if not directory.is_dir():
+            return Ok(true)
+        if directory.is_symlink():
+            return Ok(false)
+        if directory.0 in self.visited:
+            return Ok(true)
+        self.visited.add(directory.0)
+        entries = io_result(directory.iterdir())?
+        # Admit stored spelling before deciding a child is a nested Loaf, including on insensitive filesystems.
+        for entry in entries:
+            if entry.name().lower() == "loaf.toml" and entry.name() != "loaf.toml":
+                return Err(facet_source_refusal(
+                    entry, "expected the exact name loaf.toml", "rename or remove the misnamed manifest",
+                ))
+        if nested and directory.joinpath("loaf.toml").is_file():
+            return Ok(true)
+        for entry in entries:
+            if skipped_entry(entry):
+                continue
+            if entry.is_dir():
+                if not self.covered(entry, true)?:
+                    return Ok(false)
+            elif is_test_source(entry):
+                if entry.0 not in self.owned.as_ref():
+                    return Ok(false)
+        return Ok(true)
+
+
+def skipped_entry(entry: Path) -> bool:
+    """Match Oven's hidden/vendor skips and its target exclusion only beside a project manifest."""
+    name = entry.name()
+    if name.startswith(".") or name == "node_modules":
+        return true
+    if name != "target":
+        return false
+    parent = entry.parent()
+    return parent.joinpath("loaf.toml").is_file() or parent.joinpath("Cargo.toml").is_file()
+
+
+def is_test_source(source: Path) -> bool:
+    """Match both Incan test-module naming forms accepted by Oven's project selection."""
+    name = source.name()
+    return source.is_file() and name.endswith(".incn") and (name.startswith("test_") or name.endswith("_test.incn"))
+
+
+def facet_source_refusal(path: Path, reason: str, remedy: str) -> str:
+    """Name the selected facet-source place and remedy with the release diagnostic allocated to this boundary."""
+    return f"INCAN-C0007: facet test sources {path.0}: {reason}; {remedy}"

@@ -16,6 +16,8 @@ from check_support import json_result, make_directory, write
 
 pub const RELEASE_TRACE_DIR: str = "INCAN_RELEASE_TRACE_DIR"
 pub const RELEASE_TRACE_PARENT: str = "INCAN_RELEASE_TRACE_PARENT"
+# An optional workflow-owned stream outside the release output, which does not exist until setup finishes.
+pub const RELEASE_PROGRESS: str = "INCAN_RELEASE_PROGRESS"
 
 
 pub model ReleaseSpan:
@@ -35,7 +37,28 @@ model ReleaseTraceState:
     inherited_parent: str
     next_id: int = 1
     active_phase: Option[ReleaseSpan] = None
+    active_phase_name: str = ""
     root: Option[ReleaseSpan] = None
+
+    pub def finish_phase(mut self, outcome: str) -> Result[None, str]:
+        """Close and announce an active phase once; repeated completion emits no duplicate event."""
+        if let Some(active) = self.active_phase:
+            elapsed = (int(self.started.elapsed().as_nanos()) - active.started_ns) // 1000000
+            trace_write_end(self, active, outcome)?
+            name = str(self.active_phase_name)
+            self.active_phase = None
+            self.active_phase_name = ""
+            return self.progress(name, outcome, elapsed)
+        return Ok(None)
+
+    pub def progress(self, name: str, outcome: str, elapsed_ms: int) -> Result[None, str]:
+        """Append one informational phase event without rereading traces or changing qualification evidence."""
+        path = get_or(str(RELEASE_PROGRESS), self.path.parent().joinpath("progress.txt").0)
+        row = f"release phase\t{self.process}\t{name}\t{outcome}\telapsed_ms={elapsed_ms}\n"
+        mut options = OpenOptions.new()
+        options.create(true).append(true)
+        mut output = options.open(path).map_err((error) => progress_refusal(path, str(error)))?
+        return output.write_all(row.encode()).map_err((error) => progress_refusal(path, str(error)))
 
 
 pub model ReleaseTrace:
@@ -83,12 +106,12 @@ pub model ReleaseTrace:
         """Close the preceding release phase and open one root phase span."""
         mut held = self.state.as_ref().borrow_mut()
         mut state = held.deref_mut()
-        if let Some(active) = state.active_phase:
-            trace_write_end(state, active, "passed")?
+        state.finish_phase("passed")?
         parent = root_parent(state)
         span = trace_begin(state, name, parent)?
         state.active_phase = Some(span)
-        return Ok(None)
+        state.active_phase_name = name
+        return state.progress(name, "started", 0)
 
     pub def invocation(self) -> str:
         """Return the unique trace filename for this invocation."""
@@ -128,9 +151,7 @@ pub model ReleaseTrace:
         """Close the final phase and invocation root, leaving an abruptly interrupted span open."""
         mut held = self.state.as_ref().borrow_mut()
         mut state = held.deref_mut()
-        if let Some(active) = state.active_phase:
-            trace_write_end(state, active, outcome)?
-            state.active_phase = None
+        state.finish_phase(outcome)?
         if let Some(root) = state.root:
             trace_write_end(state, root, outcome)?
             state.root = None
@@ -158,6 +179,11 @@ pub def traced_result[T](result: Result[T, str], recorded: Result[None, str]) ->
         (Err(reason), Ok(_)) => return Err(reason)
         (Ok(_), Err(reason)) => return Err(reason)
         (Err(reason), Err(timing)) => return Err(reason + "\nrelease timing: " + timing)
+
+
+def progress_refusal(path: str, reason: str) -> str:
+    """Name the selected progress stream and the remedy for a refused append."""
+    return f"INCAN-C0006: release progress {path}: {reason}; select a writable INCAN_RELEASE_PROGRESS file"
 
 
 def root_parent(state: Borrowed[ReleaseTraceState]) -> str:

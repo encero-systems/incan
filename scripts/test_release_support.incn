@@ -49,6 +49,7 @@ from release_support import (
     verification_program,
 )
 from release_trace import ReleaseTrace
+from release_trace_fixture import assert_trace_progress
 from release_processes import (
     ProcessIdentity, ReleaseMember, ReleaseTermination, exception_status, exit_description,
     parse_process_identities, process_identities,
@@ -819,10 +820,13 @@ def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Resul
     child = ReleaseTrace.linked(directory, installed.id, "scripts/verify_installation.incn")?
     relocation = child.begin("relocation")?
     child.finish(relocation, outcome="refused")?
+    child.phase("nested-gate")?
     incomplete = child.begin("interrupted-worker")?
     child.complete()?
     trace.finish(installed)?
-    trace.complete()?
+    trace.phase("verification")?
+    trace.complete("refused")?
+    assert_trace_progress(directory, trace)?
     paths = io_result(directory.glob("*.jsonl"))?
     assert len(paths) == 2
     mut records: list[JsonValue] = []

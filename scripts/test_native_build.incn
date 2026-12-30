@@ -2,11 +2,12 @@
 
 from host_programs import program_name
 from rust::std::fs import Permissions, set_permissions
+from rust::std::ops import DerefMut
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
 from rust::std::thread import sleep
-from rust::std::time import Duration
+from rust::std::time import Duration, Instant
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -29,10 +30,13 @@ from release_support import (
     TOOLCHAIN_DIRECTORY,
     ReservedStep,
     Step,
+    StepWait,
     described_executable,
+    finish_background_step,
     parse_release_options,
     run_reserved_steps,
     run_step,
+    start_background_step,
 )
 from release_trace import ReleaseTrace
 from check_support import io_result, json_result, make_directory, read, required_text, write
@@ -130,7 +134,15 @@ esac
 
 
 def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[None, str]:
-    """Keep a silent child's deadline distinct from an ordinary failure, in plan order (#3751)."""
+    """Report silent waits at a bounded cadence while keeping deadlines and child outcomes distinct (#3751)."""
+    mut waiting = StepWait(name="support-tool-build", process=42, log=Path("support.log"))
+    mut reports = 0
+    for elapsed in [0u64, 119u64, 120u64, 120u64, 121u64, 239u64, 240u64, 900u64, 900u64, 1019u64]:
+        if let Some(line) = waiting.report(elapsed):
+            assert line == f"waiting for support-tool-build (process 42, elapsed {elapsed}s); log: support.log\n"
+            reports += 1
+    assert reports == 3, f"silent wait emitted {reports} reports"
+    assert waiting.report(1020u64).is_some(), "a delayed poll must restart the reporting interval"
     directory = io_result(TemporaryDirectory.try_new())?
     root = directory.path()
     timeout_log = root.joinpath("timeout.log")
@@ -160,6 +172,15 @@ def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[N
         name="already-admitted", executable="/bin/sh", arguments=["-c", "/bin/sleep 1; printf 'settled\n'"],
         environment={}, remove_environment=[], directory=None, log=root.joinpath("sibling.log"), timeout_seconds=30,
     )
+    # Age the reporting clock, not the child: one real poll reports without a two-minute sleep.
+    aged = Instant.now().checked_sub(Duration.from_secs(120)).ok_or("the monotonic clock has not run two minutes")?
+    mut background = start_background_step(started)?
+    observer = background.progress.clone()
+    background.started = aged
+    code, _ = finish_background_step(background, 0)?
+    assert code == 0 and read(started.log)? == "settled\n"
+    mut shared = observer.borrow_mut()
+    assert shared.deref_mut().report(120u64).is_none(), "background polling lost its shared progress cadence"
     missing = Step(
         name="unstartable", executable=root.joinpath("missing-compiler").0, arguments=[], environment={},
         remove_environment=[], directory=None, log=root.joinpath("startup.log"), timeout_seconds=30,

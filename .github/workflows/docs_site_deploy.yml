@@ -96,6 +96,7 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
           DOCS_VERSION: ${{ github.event.inputs.docs_version }}
         run: |
+          set -euo pipefail
           # A release tag names a version, with or without the monorepo prefix and a `v`: incan-v0.6.0, v0.6.0 and
           # 0.6.0 all give v0.6. A prerelease (a version with a part after `-`, such as 0.6.0-dev.9 or 0.6.0-rc.1)
           # publishes no versioned docs: the dev docs from main cover an unreleased line, and `latest` stays on the
@@ -123,9 +124,21 @@ jobs:
             exit 1
           fi
 
+          # A patch for an older minor still publishes its docs, but latest never moves backward.
+          LATEST="$(mike list --json | jq -r '.[] | select(.aliases | index("latest")) | .version')"
+          if [ -n "${LATEST}" ] && ! [[ "${LATEST}" =~ ^v[0-9]+\.[0-9]+$ ]]; then
+            echo "INCAN-C0004: .github/workflows/docs_site_deploy.yml: latest alias must name vMAJOR.MINOR" >&2
+            echo "Invalid target ${LATEST}; repair its target before deploying." >&2
+            exit 1
+          fi
+
           export INCAN_DOCS_BASE_PREFIX="${MINOR}"
           make docs-build
-          mike deploy --push --update-aliases --alias-type redirect "${MINOR}" latest
+          if [ -z "${LATEST}" ] || [ "$(printf '%s\n' "${LATEST}" "${MINOR}" | sort -V | tail -n 1)" = "${MINOR}" ]; then
+            mike deploy --push --update-aliases --alias-type redirect "${MINOR}" latest
+          else
+            mike deploy --push "${MINOR}"
+          fi
 
   installer:
     name: Deploy the qualified release installer

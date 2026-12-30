@@ -115,6 +115,73 @@ def require_ci_rust_pin() -> Result[None, str]:
     return Ok(None)
 
 
+def test_docs_latest_never_moves_to_an_older_minor() -> Result[None, str]:
+    """
+    Final docs deploy to their minor, while latest advances only to an equal or newer minor (#3711).
+
+    1. Execute the actual workflow block with local publication observers.
+    2. Compare numeric versions, first publication, manual selection and prerelease behavior.
+    3. Refuse an unreadable alias instead of treating it as a first publication.
+    """
+    # 1. Keep tag parsing and deployment arguments under test together.
+    workflow = read(repository_from_working_directory()?.joinpath(".github/workflows/docs_site_deploy.yml"))?
+    step = workflow.split("      - name: Deploy versioned docs from release\n")
+    assert len(step) == 2, "the docs workflow needs one versioned deployment step"
+    body = step[1].split("        run: |\n")[1].split("\n  installer:")[0]
+
+    # 2. Every final minor is deployed, and only the eligible one receives latest.
+    for tag, current, manual, minor, advance in [
+        ("incan-v0.6.0", "v0.5", "", "v0.6", true),
+        ("v0.5.2", "v0.6", "", "v0.5", false),
+        ("0.6.4", "v0.6", "", "v0.6", true),
+        ("v0.10.0", "v0.9", "", "v0.10", true),
+        ("v0.9.4", "v0.10", "", "v0.9", false),
+        ("v1.0.0", "v0.99", "", "v1.0", true),
+        ("v0.6.0", "v1.0", "", "v0.6", false),
+        ("v0.6.0", "", "", "v0.6", true),
+        ("", "v0.6", "v0.5", "v0.5", false),
+    ]:
+        mut expected = f"deploy --push {minor}\n"
+        if advance:
+            expected = f"deploy --push --update-aliases --alias-type redirect {minor} latest\n"
+        observed = docs_deployment(body, tag, current, manual)?
+        assert observed == expected, f"{tag}/{manual} after {current}: {observed}"
+    skipped = docs_deployment(body, "v0.7.0-rc.1", "v0.6")?
+    assert "Skipping versioned docs:" in skipped and "deploy --push" not in skipped, skipped
+
+    # 3. Query failures and malformed current versions must not silently move the alias.
+    match docs_deployment(body, "v0.6.0", "unreadable"):
+        Ok(_) => return Err("an unreadable latest alias was accepted")
+        Err(reason) =>
+            assert "INCAN-C0004" in reason, reason
+            assert ".github/workflows/docs_site_deploy.yml" in reason, reason
+            assert "repair its target before deploying" in reason, reason
+    assert docs_deployment(body, "v0.6.0", "list-fails").is_err()
+    return Ok(None)
+
+
+def docs_deployment(body: str, tag: str, current: str, manual: str = "") -> Result[str, str]:
+    """Run the workflow's shell with mocked build/publication commands and real alias decoding and comparison."""
+    observer = """set -euo pipefail
+export TAG="$1" CURRENT="$2" DOCS_VERSION="$3"
+make() { :; }
+mike() {
+    if [ "$1" = list ]; then
+        [ "$*" = 'list --json' ] || return 2
+        [ "$CURRENT" != list-fails ] || return 7
+        if [ -z "$CURRENT" ]; then
+            printf '[]'
+        else
+            printf '[{"version":"%s","aliases":["latest"]}]' "$CURRENT"
+        fi
+    else
+        printf '%s\\n' "$*"
+    fi
+}
+"""
+    return command_text("bash", ["-c", observer + body, "docs-deployment", tag, current, manual])
+
+
 def test_a_pin_outside_its_canonical_text_or_missing_a_host_is_refused() -> Result[None, str]:
     """
     Only the canonical text reads: a comment, another layout or another field order is refused, and so is a pin

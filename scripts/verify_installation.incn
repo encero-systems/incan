@@ -82,6 +82,7 @@ from verification_options import (
 from rust_std_dispatch import require_rust_std_dispatch
 from release_paths import place_in, placed_path, relative_text
 from rust_facets import owns_rust_facet
+from rust_facet_tests import oven_test_owners, rust_facet_arguments
 
 const GIB: int = 1073741824
 # What one Rust facet's release test build reserves: 2 GiB, or what a facet in LARGE_FACET_RESERVATIONS needs. The
@@ -850,8 +851,8 @@ def run_oven_tests(installation: Installation) -> Result[None, str]:
 
 def run_rust_facets(installation: Installation) -> Result[int, str]:
     """
-    Run each production Rust facet suite and retain one log per project. The Oven inventory already owns the
-    data Loaf's Incan test, so only that Loaf uses Rust-only selection.
+    Run each production Rust facet suite and retain one log per project. A Rust-only invocation omits Incan
+    modules only when the scheduled Oven inventory owns the project's complete Incan test selection.
 
     The rustc-driver facet is not a duplicate of producing the release driver: its test harness runs seven unit tests
     that a release binary build does not execute.
@@ -861,6 +862,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     mut planned: list[ReservedStep] = []
     environment = builder_environment(installation, release_builder_bakery())
     private_dependencies = disposable_verification_views()
+    owned = oven_test_owners(installation.root.joinpath("loaves"))?
     manifests = sorted(
         [path.0 for path in io_result(installation.root.joinpath("loaves").rglob("loaf.toml"))?],
     )
@@ -872,9 +874,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         project = manifest.parent()
         relative = relative_text(project.0, installation.root.0)
         label = relative.replace("/", "-")
-        mut arguments = ["test", project.0, "--profile", "release"]
-        if relative == "loaves/stdlib/data":
-            arguments.append("--rust-only")
+        arguments = rust_facet_arguments(project, text, owned)?
         mut environment_for_project = loaf_test_environment(environment, installation.root, project)
         if private_dependencies:
             environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0

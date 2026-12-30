@@ -5,7 +5,7 @@ from rust::std::env::consts import OS
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from release_trace import ReleaseSpan, ReleaseTrace, finish_traced_result
+from release_trace import RELEASE_PROGRESS, ReleaseSpan, ReleaseTrace, finish_traced_result
 from release_support import begin_step_trace
 from check_support import io_result, make_directory, read, write
 from oven_test_ids import file_lines
@@ -134,7 +134,7 @@ pub model ScriptTests:
                     # its own default from the checkout, and none may plan into or remove the verifier's root.
                     # A test never records into, or reuses from, the release that runs it.
                     remove_environment=[
-                        "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT",
+                        "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT", str(RELEASE_PROGRESS),
                         "INCAN_ENGINE_TRACE", "INCAN_NATIVE_TIMING", "INCAN_RELEASE_ARCHIVE", "RUSTC_BOOTSTRAP",
                         str(OVEN_TEST_STATE_ROOT),
                         str(GATE_OUTPUT), str(GATE_IDENTITY), str(GATE_BUNDLE), str(REUSED_GATES),

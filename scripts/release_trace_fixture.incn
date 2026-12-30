@@ -1,0 +1,40 @@
+"""Assert phase progress ownership and refusal delivery without a clock threshold."""
+
+from std.fs import Path
+from std.json import JsonValue
+from check_support import io_result, json_result, make_directory, read, required_text
+from release_trace import ReleaseTrace
+
+
+pub def assert_trace_progress(directory: Path, trace: ReleaseTrace) -> Result[None, str]:
+    """Require one terminal per scheduled phase, including when its informational sink refuses an append."""
+    trace.complete("refused")?
+    progress = read(directory.joinpath("progress.txt"))?.strip().split("\n")
+    assert len(progress) == 6, "each scheduled phase has one start and one completion"
+    assert "\tcheckout\tstarted\telapsed_ms=0" in progress[0]
+    assert "\tnested-gate\tstarted\telapsed_ms=0" in progress[1]
+    assert "\tnested-gate\tpassed\telapsed_ms=" in progress[2]
+    assert "\tcheckout\tpassed\telapsed_ms=" in progress[3]
+    assert "\tverification\tstarted\telapsed_ms=0" in progress[4]
+    assert "\tverification\trefused\telapsed_ms=" in progress[5]
+    # A failed progress append must not leave the authoritative phase available to close a second time.
+    failed_directory = directory.joinpath("failed-delivery")
+    failed = ReleaseTrace.open(failed_directory)?
+    failed.phase("delivery")?
+    progress_file = failed_directory.joinpath("progress.txt")
+    io_result(progress_file.unlink())?
+    make_directory(progress_file)?
+    match failed.complete():
+        Ok(_) => return Err("a directory accepted a progress append")
+        Err(reason) => assert "INCAN-C0006" in reason and progress_file.0 in reason, reason
+    failed.complete("refused")?
+    failed_paths = io_result(failed_directory.glob("*.jsonl"))?
+    assert len(failed_paths) == 1
+    mut end_count = 0
+    for line in read(failed_paths[0])?.split("\n"):
+        if line != "":
+            record = json_result(JsonValue.parse(line))?
+            if required_text(record, "kind")? == "end":
+                end_count += 1
+    assert end_count == 1, "failed progress delivery duplicated a phase end"
+    return Ok(None)
