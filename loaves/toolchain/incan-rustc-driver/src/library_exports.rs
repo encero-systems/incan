@@ -17,8 +17,8 @@ use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanExport};
 use incan_semantics_core::body_ir::{loaf_crate_name, loaf_item_path};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 
-/// One checked public facade reduced to the native alias the adapter declares at the crate root. It crosses the rustc
-/// handoff, so it serializes.
+/// One checked public facade reduced to the native alias the adapter declares at the crate root. The positioned
+/// handoff carries its two declared facts.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct LibraryFacade {
     name: String,
@@ -26,6 +26,16 @@ pub(crate) struct LibraryFacade {
 }
 
 impl LibraryFacade {
+    /// Move the checked alias facts into the positioned handoff without serializing an opaque facade object.
+    pub(crate) fn into_handoff(self) -> (String, String) {
+        (self.name, self.path)
+    }
+
+    /// Restore a checked alias selected by the preparing compiler; native declarations still resolve its target.
+    pub(crate) fn from_handoff(name: String, path: String) -> Self {
+        Self { name, path }
+    }
+
     /// A facade publishing `name` as the item at `path`.
     #[cfg(test)]
     pub(crate) fn new(name: &str, path: &str) -> Self {

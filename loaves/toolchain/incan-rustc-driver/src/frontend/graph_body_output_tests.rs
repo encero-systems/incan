@@ -388,11 +388,24 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         .join(format!("bodies{}", ranked_executable_suffix()));
     let namespace_suffix = internal_models::compiled_namespace_row_suffix(&output.namespaces[0].module);
     output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
-    let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
-        &output_path,
-        0,
-        &namespace_suffix,
-    ))?;
+    verify_auxiliary_selection(
+        &super::compiled_row_path(&output_path, 0, &namespace_suffix),
+        &body_bytes,
+        &warnings,
+    )?;
+    library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
+    std::fs::remove_dir_all(&scratch)?;
+    Ok(())
+}
+
+/// Select warning and callable facts independently of the executable frame; an invalid unopened body cannot poison
+/// them.
+fn verify_auxiliary_selection(
+    path: &std::path::Path,
+    body_bytes: &[u8],
+    warnings: &[incan_frontend::diagnostics::CompileError],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let selected = internal_models_native::compiled_body_rows::published_namespace_view(path)?;
     let retained = internal_models_native::checker_records::published_namespace_body(&selected)
         .map_err(|error| format!("{error:?}"))?;
     let namespace = internal_models_native::checker_records::decode_graph_namespace_view(&selected)
@@ -417,9 +430,42 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     )?;
     assert!(super::super::namespace_auxiliary::read_callable(&evidence)?.is_empty());
     assert!(super::super::namespace_auxiliary::read_warnings(&evidence).is_err());
-    library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
-    std::fs::remove_dir_all(&scratch)?;
-    assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
+    assert_eq!(retained.0.as_bytes(), body_bytes);
+    verify_unopened_body_selection(&evidence, warnings)?;
+    Ok(())
+}
+
+/// Keep two valid auxiliary records readable beside a body whose unsupported form must fail only when selected.
+fn verify_unopened_body_selection(
+    evidence: &[u8],
+    warnings: &[incan_frontend::diagnostics::CompileError],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let value = internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
+        module: "src/lib.incn".into(),
+        interface: b"unopened interface".to_vec(),
+        body_ir: b"unsupported executable form".to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: evidence.to_vec(),
+        package_paths: Vec::new(),
+    };
+    let warning = super::super::namespace_auxiliary::write_warnings(warnings)?;
+    let encoded = internal_models_native::checker_records::encode_graph_namespace_with_warnings(&value, &warning)
+        .map_err(|error| format!("{error:?}"))?;
+    let namespace = internal_models_native::checker_records::decode_owned_namespace_view(&encoded)
+        .map_err(|error| format!("{error:?}"))?;
+    let warning = namespace.warnings.ok_or("unrelated invalid body hid the warning")?;
+    assert_eq!(
+        super::super::namespace_auxiliary::read_warnings(warning.0.as_bytes())?,
+        warnings
+    );
+    assert!(super::super::namespace_auxiliary::read_callable(&namespace.stored_callable_evidence)?.is_empty());
+    assert!(internal_models::decode_executable_namespace_frame(&namespace.body_ir.0.as_bytes().to_vec()).is_err());
     Ok(())
 }
 

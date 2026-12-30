@@ -78,8 +78,13 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let path = root.path().join("prices.incnlib");
     let sidecar = path.with_extension("incnfacts");
     let open = || LoafIndex::deferred([("pricing".into(), "prices".into(), root.path().to_owned(), false)]);
-    let mut manifest = namespaced("pub model Price:\n    pub cents: int\n")?;
+    let mut manifest = namespaced("pub model Price:\n    \"\"\"The published price.\"\"\"\n    pub cents: int\n")?;
     manifest.write_checked_interface(&path)?;
+    assert_eq!(super::source_metadata_report(&path)?, manifest.source_metadata_json()?);
+    assert!(
+        !path.with_extension("metadata.json").exists(),
+        "source metadata is a report of typed records"
+    );
     let checking = open()?;
     assert!(
         checking.install_record("pricing")?.is_none(),
@@ -137,8 +142,8 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     legacy["path_lookup_digest"] = named_digest.into();
     let before = crate::library_manifest::fact_value::encode(&legacy)?;
     assert_eq!(
-        super::canonical_value(RecordFamily::InstallRecord, &before)?,
-        super::canonical_value(RecordFamily::InstallRecord, &value)?,
+        sha256_hex(&before),
+        super::canonical_digest(RecordFamily::InstallRecord, &value)?,
     );
     assert!(value.len() < before.len());
     println!("Loaf install record logical bytes {} -> {}", before.len(), value.len());
@@ -788,8 +793,8 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
     };
     let prior = crate::library_manifest::fact_value::encode(&expected)?;
     assert_eq!(
-        super::canonical_value(RecordFamily::ContractMetadata, &prior)?,
-        super::canonical_value(RecordFamily::ContractMetadata, &typed.value)?,
+        sha256_hex(&prior),
+        super::canonical_digest(RecordFamily::ContractMetadata, &typed.value)?,
     );
     assert_eq!(
         crate::typechecker::contract_projection::registry(&typed.value)?,
@@ -929,9 +934,9 @@ fn a_decorator_anchor_is_a_source_position() -> Result<(), Box<dyn std::error::E
         "decorators": [{"path": ["probe"], "anchor": {"start": 10, "end": 16, "expansion": null}}],
         "anchor": {"id": "probe::traced", "span": {"start": 0, "end": 40, "expansion": null}},
     });
-    let encoded = crate::library_manifest::fact_value::encode(&value)?;
-    let canonical = super::canonical_value(super::RecordFamily::DeclarationSource, &encoded)?;
-    let normalized: serde_json::Value = crate::library_manifest::fact_value::decode(&canonical)?;
+    let mut fields = internal_models_native::library_fact_values::project(&value)?;
+    assert!(super::super::signature_positions::strip(&mut fields));
+    let normalized: serde_json::Value = internal_models_native::library_fact_values::restore(fields)?;
     assert_eq!(
         normalized,
         serde_json::json!({
@@ -1174,8 +1179,8 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
     // Positions and documentation stay out of its digest, as for every other record.
     let after = records(PRICED_LONGER_DOCUMENTATION)?;
     assert_eq!(
-        super::canonical_value(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
-        super::canonical_value(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
+        super::canonical_digest(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
+        super::canonical_digest(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
         "a namespace's record is digested without documentation or positions"
     );
     Ok(())

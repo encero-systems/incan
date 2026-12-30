@@ -47,7 +47,9 @@ def test_typed_rows_require_the_written_model() -> Result[None, str]:
         refuses(reader.source(0, shape(Some(identity), Some(selector))), CrumbFailure.ModelIdentityMismatch)?
     refuses(reader.source(0, shape(None, None)), CrumbFailure.MissingModelIdentity)?
     mut source = crumb_result(reader.source(0, shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
-    refuses(source.begin_model(shape(Some(OTHER_SCOPE_ID), Some(OTHER_SCOPE_SELECTOR))), CrumbFailure.ModelIdentityMismatch)?
+    refuses(
+        source.begin_model(shape(Some(OTHER_SCOPE_ID), Some(OTHER_SCOPE_SELECTOR))), CrumbFailure.ModelIdentityMismatch,
+    )?
     crumb_result(source.begin_model(shape(Some(ROOT_ID), Some(ROOT_SELECTOR))))?
     crumb_result(source.end_model())?
     return unsupported_field_path()

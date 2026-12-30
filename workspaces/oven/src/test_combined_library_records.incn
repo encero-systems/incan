@@ -6,14 +6,26 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fixture as test_fixture
+from compiler_body_keys import namespace_key
+from compiler_graph_records import reusable_evaluation
 from files import json_text, make_directory, parse_json, read, read_bytes, write
+from home import dependency_artifact_dir
 from json_fields import required_int, required_text
 from error_text import json_result
 from lowering_record_fixtures import command_proof, metadata_native_starts, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from test_native_library_fixtures import native_library_work
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.program_name import named_program
+from pub::internal_models import prepare_namespace_warnings, prepare_namespace_callable_evidence
+from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_namespace_view
+from pub::internal_models.executable_body_wire import (
+    decode_executable_namespace_view, prepare_executable_namespace_reader,
+)
+from pub::internal_models.graph_crumb_fields import graph_read_budget
+from rust_caller_graph import caller_driver_bytes
+from store_path_conversion import snapshot as store_snapshot
+from toolchain import load_toolchain
 
 const PROVIDER: str = """# combined library
 pub def pick[T](items: list[T], index: int = 1) -> T:
@@ -186,6 +198,55 @@ model CombinedLibrary:
             ],
         )
 
+    def inspect_surface(self, store: Path, phase: str) -> Result[None, str]:
+        """Select the admitted generic declaration through the ordinary compiled-facts reader after each edit."""
+        mut command = self.command(store, phase)?
+        output = command.args(["inspect", "facts", "combined_provider", "pick"]).output()
+            .map_err((error) => str(error))?
+        printed = from_utf8(output.stdout).map_err((error) => str(error))?
+        errors = from_utf8(output.stderr).map_err((error) => str(error))?
+        assert output.status.success(), f"{phase}: {printed}{errors}"
+        assert "compiler.library.function/5" in printed and "pick" in printed, printed
+        return Ok(None)
+
+    def inspect_selected_records(self, store: Path, phase: str) -> Result[None, str]:
+        """
+        1. Select the admitted provider's checked generic body through its consumer resolver.
+        2. Authenticate the consumer's retained namespace from the same scenario's store.
+        3. Read its warning and callable facts before selecting the executable directory.
+        """
+        # 1. The already materialized dependency publication supplies this exact body.
+        marker = dependency_artifact_dir(self.consumer().0, "combined_provider", "release")
+            .joinpath("combined_provider.incnlib")
+        output = caller_driver_bytes(load_toolchain()?, ["--library-body-report", marker.0, "pick"])?
+        body = from_utf8(output).map_err((error) => str(error))?.strip().split("\t")
+        assert len(body) == 7 and body[:4] == ["checked-body", "pick", "1", "2"], f"{phase}: {body}"
+        assert len(body[4]) == 64 and body[5] not in ["", "0"] and body[6] not in ["", "0"], f"{phase}: {body}"
+
+        # 2. Library census mode retains owner rows; the consumer owns the complete restorable namespace.
+        selected = store_result(store_snapshot(store))?
+        key = namespace_key("combined_consumer", "main.incn")
+        retained = match reusable_evaluation(selected, key, CHECKER_PROFILE)?:
+            Some(value) => value
+            None => return Err(f"{phase}: the consumer has no retained checked namespace")
+        namespace = decode_owned_namespace_view(retained.value).map_err((error) => f"{phase}: {error:?}")?
+        assert namespace.module == "main.incn", f"{phase}: another namespace was selected"
+        warnings = match namespace.warnings:
+            Some(value) => value
+            None => return Err(f"{phase}: the retained namespace has no warning record")
+        # 3. Auxiliary reads complete before the executable directory is selected.
+        mut budget = graph_read_budget()?
+        reader = prepare_namespace_warnings()?
+        warning = reader.admit_item_view(b"nswarn\x00", warnings, budget)?
+        assert warning.read_record(0, 67108864, 4194304, 512).succeeded(), f"{phase}: invalid retained warnings"
+        if len(namespace.stored_callable_evidence) > 0:
+            mut callable_budget = graph_read_budget()?
+            callable_reader = prepare_namespace_callable_evidence()?
+            callable = callable_reader.admit_item(b"nscall\x00", namespace.stored_callable_evidence, callable_budget)?
+            assert callable.read_record(0, 67108864, 4194304, 512).succeeded(), f"{phase}: invalid retained callables"
+        _ = decode_executable_namespace_view(prepare_executable_namespace_reader()?, namespace.body_ir)?
+        return Ok(None)
+
     def compiler_invocations(self, phase: str) -> Result[int, str]:
         """Count driver invocations as a cold control; a metadata refresh can invoke it without native generation."""
         native = metadata_native_starts(
@@ -212,6 +273,8 @@ model CombinedLibrary:
         self.bake(baked)?
         self.admit(store)?
         initial = self.run(store, "initial", 4, plan=true)?
+        self.inspect_surface(store, "initial-facts")?
+        self.inspect_selected_records(store, "initial-records")?
         self.inspect_mappings(store)?
         assert self.compiler_invocations("initial")? > 0
         assert proof_count(initial, "native_bakes")? > 0
@@ -221,6 +284,8 @@ model CombinedLibrary:
         write(self.source(), moved)?
         self.admit(store, update=true)?
         edited = self.run(store, "moved", 6)?
+        self.inspect_surface(store, "moved-facts")?
+        self.inspect_selected_records(store, "moved-records")?
         moved_work = native_library_work(self.root.joinpath("moved"))?
         assert len(moved_work) == 0, f"moving the library generated native code: {moved_work}"
         assert proof_count(edited, "native_bakes")? == 0
@@ -248,6 +313,8 @@ model CombinedLibrary:
         io_result(self.root.joinpath("native.plan").unlink())?
         fresh_store = self.root.joinpath("fresh-store")
         _ = self.run(fresh_store, "fresh", 6, plan=true)?
+        self.inspect_surface(fresh_store, "fresh-facts")?
+        self.inspect_selected_records(fresh_store, "fresh-records")?
         fresh_work = native_library_work(self.root.joinpath("fresh"))?
         assert len(fresh_work) > 0, "the independent build did not generate its own native code"
         fresh_plan, fresh_executable = self.products()?

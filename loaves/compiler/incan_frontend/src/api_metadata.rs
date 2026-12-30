@@ -40,6 +40,7 @@ mod decorator_metadata;
 mod docstrings;
 pub(crate) use docstrings::parse_docstring;
 mod documentation;
+mod documentation_transport;
 mod export_conversion;
 mod member_metadata;
 mod native_source_docs;

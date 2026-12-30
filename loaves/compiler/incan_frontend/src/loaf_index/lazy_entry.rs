@@ -995,15 +995,7 @@ fn retain(path: &Path, observation: &Observation, summary: &Summary) -> std::io:
         abi_digest: summary.rust_abi_cache_digest.clone(),
         install_digest: summary.install_record_digest.clone(),
     };
-    let payload = internal_models::encode_manifest_inventory(&row).map_err(std::io::Error::other)?;
-    manifest_input::write_cache(
-        &cache,
-        &observation.path,
-        "inventory",
-        guard,
-        &summary.identity.digest,
-        payload,
-    )
+    manifest_input::write_cache(&cache, &observation.path, guard, &summary.identity.digest, Some(&row))
 }
 
 #[cfg(all(test, unix))]

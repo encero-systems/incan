@@ -1,0 +1,32 @@
+"""Exact compiler record admission using only the standard APIs shipped by the release seed."""
+
+from std.primitives.crumb import Budget, CrumbError
+from record_cells import RecordCells
+from std.primitives.reflection import Reconstruct
+from std.primitives.views import MappedFile, MappedView
+
+
+pub def decode_exact[T with Reconstruct](data: bytes, mut budget: Budget) -> Result[T, CrumbError]:
+    """
+    Restore one private record only after its complete current model is admitted.
+
+    1. Retain the immutable input under the caller's ownership allowance.
+    2. Require its exact canonical current schema before typed reconstruction.
+
+    This compiler-local boundary cannot depend on new standard methods: the release seed builds the compiler
+    against its own standard modules. The local reader borrows the same mapping rather than copying the input.
+    """
+    # 1. The request keeps one mapping for comparison and typed reconstruction.
+    budget.charge_bytes(len(data))?
+    owner = MappedFile.owned(data).map_err((_) => CrumbError.invalid_input("compiler record backing"))?
+    view = match owner.view(0, owner.len()):
+        Some(value) => value
+        None => return Err(CrumbError.invalid_input("compiler record has no complete view; rebuild the request"))
+    # 2. One declared dictionary owns exact-schema evidence and typed reconstruction.
+    return decode_exact_view[T](view)
+
+
+pub def decode_exact_view[T with Reconstruct](view: MappedView) -> Result[T, CrumbError]:
+    """Admit the current declaration once, compare its canonical prefix, and reconstruct the sole selected cell."""
+    codec = RecordCells.create[T]().map_err((error) => CrumbError.invalid_input(error))?
+    return codec.decode_envelope_view[T](view)

@@ -11,7 +11,6 @@ use incan_semantics_core::body_ir::NominalLookup;
 use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation, StableIdentityProjection};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::ast::{FunctionDecl, Span, Visibility};
 use crate::library_exports::declaration_exports::checked_function_export;
@@ -22,6 +21,9 @@ use crate::typechecker::TypeChecker;
 mod body_products;
 mod callable_module;
 
+#[cfg(test)]
+pub(crate) use body_products::test_fixtures as callable_test_fixtures;
+
 pub use body_products::{
     CallableBodyInputs, CallableBodyProducts, CallableCheckerRows, CallableProductsError, CallableRowFamily,
     ValidatedCallableBodies,
@@ -30,8 +32,7 @@ pub use callable_module::{CallableLookupWitness, CheckedCallableModule};
 
 /// One checked free-function header, including private visibility and declaration-time mutation contracts.
 /// The canonical identity is a current-compilation locator; `identity` is the existing edit-stable authority.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct CheckedCallableInterface {
     schema: u32,
     identity: StableDeclarationId,
@@ -52,14 +53,6 @@ pub struct CheckedDeclarationFingerprints {
     pub signature: String,
     /// Checked implementation meaning projected through the retained nominal and lexical correspondences.
     pub body: String,
-}
-
-/// Authenticate the complete private payload before decoding it, as the checked-source artifact owner does.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InterfaceRecord {
-    schema: u32,
-    digest: String,
 }
 
 #[cfg(test)]
@@ -193,22 +186,6 @@ impl CheckedCallableInterface {
         &self.mutation
     }
 
-    /// Encode a validated header through the existing manifest transport, without debug-string serialization.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        self.validate()?;
-        let payload = serde_json::to_vec(self).map_err(|error| invalid(&error.to_string()))?;
-        encode_record(&payload)
-    }
-
-    /// Decode and validate all supplemental facts. Unknown, missing or malformed records are ordinary misses to
-    /// the owner of a private product store; this method never turns a damaged cache into a source diagnostic.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        let payload = decode_record(bytes)?;
-        let interface: Self = serde_json::from_slice(payload).map_err(|error| invalid(&error.to_string()))?;
-        interface.validate()?;
-        Ok(interface)
-    }
-
     /// Recover the accepted callable shape. Consumers must separately validate input and resolution witnesses
     /// before installing it into a checker; the canonical locator still belongs to the producer's generation.
     pub fn function(&self) -> Result<CheckedFunctionExport, LibraryManifestError> {
@@ -329,36 +306,9 @@ impl CheckedCallableInterface {
     }
 }
 
-/// Write a length-independent header followed by its exact payload, without normalizing or reinterpreting bytes.
-fn encode_record(payload: &[u8]) -> Result<Vec<u8>, LibraryManifestError> {
-    let record = InterfaceRecord {
-        schema: 1,
-        digest: hex::encode(Sha256::digest(payload)),
-    };
-    let mut bytes = serde_json::to_vec(&record).map_err(|error| invalid(&error.to_string()))?;
-    bytes.push(b'\n');
-    bytes.extend_from_slice(payload);
-    Ok(bytes)
-}
-
-/// Authenticate a private interface payload before any shape or supplemental facts are decoded.
-fn decode_record(bytes: &[u8]) -> Result<&[u8], LibraryManifestError> {
-    let boundary = bytes
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .ok_or_else(|| invalid("missing callable interface payload boundary"))?;
-    let record: InterfaceRecord =
-        serde_json::from_slice(&bytes[..boundary]).map_err(|error| invalid(&error.to_string()))?;
-    let payload = &bytes[boundary + 1..];
-    if record.schema != 1 || record.digest != hex::encode(Sha256::digest(payload)) {
-        return Err(invalid("callable interface payload digest or schema differs"));
-    }
-    Ok(payload)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CallableBodyProducts, CheckedCallableInterface, CheckedCallableModule, encode_record};
+    use super::{CallableBodyProducts, CheckedCallableInterface, CheckedCallableModule, callable_test_fixtures};
     use crate::ast::{Declaration, Program};
     use crate::typechecker::TypeChecker;
 
@@ -404,7 +354,7 @@ mod tests {
         let other = interfaces(source, "other")?;
         assert_eq!(original.len(), 2);
         for ((header, moved), other) in original.iter().zip(&moved).zip(&other) {
-            let restored = CheckedCallableInterface::from_bytes(&header.to_bytes()?)?;
+            let restored = callable_test_fixtures::decode_header(&callable_test_fixtures::encode_header(header)?)?;
             assert_eq!(restored.identity(), header.identity());
             assert_eq!(restored.function()?, header.function()?);
             assert_eq!(restored.mutation_contract(), header.mutation_contract());
@@ -435,18 +385,16 @@ mod tests {
         assert!(original.get(1).ok_or("missing public header")?.is_public());
 
         // ---- Invalid records: reject incompatible fields and damaged transport bytes ----
-        let encoded = private.to_bytes()?;
-        let boundary = encoded.iter().position(|byte| *byte == b'\n').ok_or("missing header")?;
-        let mut malformed: serde_json::Value = serde_json::from_slice(&encoded[boundary + 1..])?;
-        malformed["schema"] = 99.into();
-        assert!(CheckedCallableInterface::from_bytes(&encode_record(&serde_json::to_vec(&malformed)?)?).is_err());
-        malformed["schema"] = 1.into();
-        malformed["mutation"] = serde_json::json!([]);
-        assert!(CheckedCallableInterface::from_bytes(&encode_record(&serde_json::to_vec(&malformed)?)?).is_err());
-        let mut damaged = encoded;
+        let mut malformed = private.clone();
+        malformed.schema = 99;
+        assert!(malformed.validate().is_err());
+        malformed.schema = 1;
+        malformed.mutation.clear();
+        assert!(malformed.validate().is_err());
+        let mut damaged = callable_test_fixtures::encode_header(private)?;
         damaged.push(b' ');
-        assert!(CheckedCallableInterface::from_bytes(&damaged).is_err());
-        assert!(CheckedCallableInterface::from_bytes(b"truncated").is_err());
+        assert!(callable_test_fixtures::decode_header(&damaged).is_err());
+        assert!(callable_test_fixtures::decode_header(b"truncated").is_err());
 
         // ---- Overloads: keep same-named declarations distinct by their checked signatures ----
         let overloads = interfaces(
@@ -475,8 +423,8 @@ mod tests {
             Ok(CheckedCallableModule::from_checked(&program, &checker)?)
         };
         let original = capture(source, "lib")?;
-        let encoded = original.to_bytes()?;
-        let retained = CheckedCallableModule::from_bytes(&encoded)?;
+        let encoded = callable_test_fixtures::encode_module(&original)?;
+        let retained = callable_test_fixtures::decode_module(&encoded)?;
         let read = retained.lookup("read");
         let absent = retained.lookup("absent");
         let moved = capture(&format!("# moved root locators\n\n{source}"), "lib")?;
@@ -529,13 +477,10 @@ mod tests {
         assert!(CheckedCallableModule::from_checked(&model, &checker).is_err());
         let mut damaged = encoded;
         damaged.push(b' ');
-        assert!(CheckedCallableModule::from_bytes(&damaged).is_err());
-        let mut malformed = serde_json::to_value(&retained)?;
-        let entries = malformed["callables"]
-            .as_array_mut()
-            .ok_or("missing callable inventory")?;
-        entries.push(entries[0].clone());
-        assert!(CheckedCallableModule::from_bytes(&encode_record(&serde_json::to_vec(&malformed)?)?).is_err());
+        assert!(callable_test_fixtures::decode_module(&damaged).is_err());
+        let mut malformed = retained.clone();
+        malformed.callables.push(malformed.callables[0].clone());
+        assert!(malformed.validate().is_err());
         Ok(())
     }
 
@@ -647,20 +592,20 @@ mod tests {
             3,
             "fresh fingerprints belong to their immutable bodies"
         );
-        let encoded = products.to_bytes()?;
+        let encoded = callable_test_fixtures::encode(&products)?;
         assert_eq!(
             super::computed_body_fingerprints() - before,
             3,
             "publication must reuse the producer's digests"
         );
-        let products = CallableBodyProducts::from_bytes(&encoded)?;
+        let products = callable_test_fixtures::decode(&encoded)?;
         assert_eq!(
             super::computed_body_fingerprints() - before,
             6,
             "untrusted input must authenticate each body"
         );
         assert_eq!(
-            products.to_bytes()?,
+            callable_test_fixtures::encode(&products)?,
             encoded,
             "admission preserves the exact stored bytes and fingerprints"
         );
@@ -676,8 +621,8 @@ mod tests {
         );
         let forged = products.with_forged_body_fingerprint();
         assert!(
-            CallableBodyProducts::from_bytes(&forged.to_bytes()?).is_err(),
-            "direct serde input must authenticate too"
+            callable_test_fixtures::decode(&callable_test_fixtures::encode(&forged)?).is_err(),
+            "typed inventory input must authenticate each body fingerprint"
         );
         let mut warm = TypeChecker::new();
         warm.set_current_module_path(Some(vec!["lib".to_owned()]));
@@ -754,9 +699,9 @@ mod tests {
                 assert_eq!(selection.len(), if invalid.contains("missing()") { 2 } else { 0 });
             }
         }
-        let mut damaged = products.to_bytes()?;
+        let mut damaged = callable_test_fixtures::encode(&products)?;
         damaged.pop();
-        assert!(CallableBodyProducts::from_bytes(&damaged).is_err());
+        assert!(callable_test_fixtures::decode(&damaged).is_err());
         let mut expanded = program.clone();
         if let Some(declaration) = expanded.declarations.first_mut() {
             if let Declaration::Function(function) = &mut declaration.node {
@@ -837,7 +782,7 @@ mod tests {
         let (program, checker) = checked(source, "lib")?;
         let products =
             CallableBodyProducts::from_checked(&program, source, &checker, &scalar_module(&program, &checker))?;
-        let products = CallableBodyProducts::from_bytes(&products.to_bytes()?)?;
+        let products = callable_test_fixtures::decode(&callable_test_fixtures::encode(&products)?)?;
         let edited = source.replace("value * 2", "value * 7");
         let (current, cold) = checked(&edited, "lib")?;
         let selection = products.select(&current, &edited, "interface_test", &["lib".to_owned()])?;
@@ -890,16 +835,9 @@ mod tests {
         );
 
         // ---- Transport: losing a read cannot turn an incomplete product into an accepted caller ----
-        let mut record: serde_json::Value = serde_json::from_slice(super::decode_record(&products.to_bytes()?)?)?;
-        let reads = record
-            .get_mut("entries")
-            .and_then(serde_json::Value::as_array_mut)
-            .and_then(|entries| entries.get_mut(3))
-            .and_then(|entry| entry.get_mut("reads"))
-            .ok_or("the caller product has no retained read field")?;
-        *reads = serde_json::json!([]);
-        let damaged = encode_record(&serde_json::to_vec(&record)?)?;
-        if let Ok(incomplete) = CallableBodyProducts::from_bytes(&damaged) {
+        let incomplete = products.with_missing_reads(3)?;
+        let damaged = callable_test_fixtures::encode(&incomplete)?;
+        if let Ok(incomplete) = callable_test_fixtures::decode(&damaged) {
             assert_eq!(
                 incomplete
                     .select(&program, source, "interface_test", &["lib".to_owned()])?
@@ -930,7 +868,7 @@ mod tests {
         let (program, checker) = checked(source, "lib")?;
         let products =
             CallableBodyProducts::from_checked(&program, source, &checker, &scalar_module(&program, &checker))?;
-        let products = CallableBodyProducts::from_bytes(&products.to_bytes()?)?;
+        let products = callable_test_fixtures::decode(&callable_test_fixtures::encode(&products)?)?;
         let edited = source.replace("value * 2", "value * 7");
         let (current, cold) = checked(&edited, "lib")?;
         let mut warm = TypeChecker::new();

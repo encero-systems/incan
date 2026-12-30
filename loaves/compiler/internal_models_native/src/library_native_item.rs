@@ -28,6 +28,7 @@ struct Model {
     descriptions: Vec<Description>,
     dictionary: Arc<Vec<(Vec<u8>, bool)>>,
     digest: Vec<u8>,
+    admission: crate::library_record_admission::RecordAdmission,
 }
 
 static MODEL: LazyLock<Result<Model, String>> = LazyLock::new(|| {
@@ -50,6 +51,7 @@ static MODEL: LazyLock<Result<Model, String>> = LazyLock::new(|| {
     }
     Ok(Model {
         dictionary: encoded_descriptions(&descriptions)?,
+        admission: crate::library_record_admission::RecordAdmission::prepare(ROOT, &descriptions)?,
         descriptions,
         digest: hash.finalize().to_vec(),
     })
@@ -59,6 +61,14 @@ static MODEL: LazyLock<Result<Model, String>> = LazyLock::new(|| {
 pub fn schema() -> Result<(&'static [u8], &'static [u8]), String> {
     let model = MODEL.as_ref().map_err(Clone::clone)?;
     Ok((&model.digest, ROOT))
+}
+
+/// Admit the actual closed item root and dictionary before its bytes can be published at a whole-record address.
+pub(crate) fn admits_publication(bytes: &[u8]) -> Result<bool, String> {
+    let model = MODEL.as_ref().map_err(Clone::clone)?;
+    Ok(bytes
+        .strip_prefix(model.digest.as_slice())
+        .is_some_and(|row| model.admission.admits(row)))
 }
 
 /// Whether a canonical record is this source-position-free item model.

@@ -37,7 +37,7 @@ pub from native_lookup_records import (
     decode_native_alias_target, decode_native_paths, decode_native_storage, decode_native_type_names,
     encode_native_alias_target, encode_native_paths, encode_native_storage,
     encode_native_type_names, native_alias_target_schema, native_paths_schema, native_storage_schema,
-    native_type_names_schema,
+    native_type_names_schema, native_type_names_description, native_paths_description,
 )
 pub from record_text import read_record, render_record
 pub from executable_publication import (
@@ -98,6 +98,11 @@ pub def map_immutable_file(path: str) -> Result[MappedFile, str]:
 pub def complete_view(owner: MappedFile) -> Option[MappedView]:
     """Retain the complete mapped value without making a second byte buffer."""
     return owner.view(0, owner.len())
+
+
+pub def slice_view(view: Borrowed[MappedView], offset: int, length: int) -> Option[MappedView]:
+    """Retain a checked subview of the same immutable backing without copying its bytes; invalid ranges return None."""
+    return view.slice(offset, length)
 
 
 pub def view_len(view: MappedView) -> int:
@@ -242,6 +247,11 @@ pub def path_suffixed(path: Path, suffix: str) -> Path:
     return Path(path.0 + suffix)
 
 
-pub from invocation_manifest_receipt import (
-    decode_invocation_manifest_receipt, encode_invocation_manifest_receipt, invocation_manifest_receipt_description,
+pub from invocation_manifest_hash_projection import (
+    invocation_manifest_digest, invocation_manifest_hash_projection_description,
+)
+
+pub from library_documentation import (
+    DocumentationRecord, DocumentationSections, decode_documentation, documentation_description, encode_documentation,
+    documentation_row, prepare_documentation, restore_documentation,
 )

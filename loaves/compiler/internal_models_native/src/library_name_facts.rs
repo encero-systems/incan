@@ -224,8 +224,22 @@ fn decode_declaration_source(row: Value) -> Result<DeclarationSource, String> {
     })
 }
 
+/// Borrow a registered name-family model; its current fields remain owned by the ordinary codec.
+pub(crate) fn publication_model(family: RecordFamily) -> Result<Option<(&'static [u8], &'static Description)>, String> {
+    let shape = match family {
+        RecordFamily::SoftKeyword => &*SOFT_KEYWORD,
+        RecordFamily::EnumVariant => &*ENUM_VARIANT,
+        RecordFamily::DeclarationSource => return Ok(Some((DECLARATION_SOURCE, &SOURCE_DESCRIPTION))),
+        _ => return Ok(None),
+    };
+    let shape = shape.as_ref().map_err(Clone::clone)?;
+    Ok(Some((&shape.selector, &shape.description)))
+}
+
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::{
         DeclarationSource, LibraryDeclarationKey, LibraryDeclarationKind, Metadata, decode, encode_declaration_source,
         encode_enum_variant, encode_soft_keyword, entry,
@@ -266,8 +280,13 @@ mod tests {
             let restored = decode(&typed)?;
             assert_eq!(crate::library_fact_values::canonical_bytes(&restored)?, prior);
             assert_eq!(
+                crate::library_fact_values::canonical_digest(restored)?,
+                Sha256::digest(&prior).to_vec()
+            );
+            assert!(crate::library_fact_values::read_value(&prior).is_err());
+            assert_eq!(
                 crate::library_fact_values::decode::<serde_json::Value>(&typed)?,
-                crate::library_fact_values::decode::<serde_json::Value>(&prior)?
+                crate::library_fact_values::restore::<serde_json::Value>(logical)?
             );
             println!("{family} logical bytes {} -> {}", prior.len(), typed.len());
         }

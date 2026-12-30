@@ -578,7 +578,7 @@ impl DeferredTrial<'_> {
             descriptor: stage_descriptor(staging.path(), description)?,
             arguments: arguments.to_vec(),
             native: native.stage(staging.path())?,
-            // This serialization borrows the selected invocation below until the macro proof settles.
+            // The typed packet retains the selected invocation until the macro proof settles.
             externs: externs.clone(),
             directories: directories.clone(),
             rustc_args: rustc_args.clone(),
@@ -599,7 +599,7 @@ impl DeferredTrial<'_> {
             staging: staging.path().to_owned(),
             governed,
             tests,
-            capabilities: capabilities.as_ref().map(serde_json::to_vec).transpose()?,
+            capabilities,
             publication: publication.as_ref(),
             archive_receipt: archive_receipt.as_ref(),
             checked_sources: crate::spans::checked_texts()?,

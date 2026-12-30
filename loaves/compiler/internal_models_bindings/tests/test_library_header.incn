@@ -13,6 +13,9 @@ from loaf.native_lookup_records import (
     encode_native_alias_target, encode_native_paths, encode_native_storage, encode_native_type_names, model_description,
 )
 from loaf.library_fact_text import render_compiler_facts
+from loaf.library_documentation import (
+    DocumentationRecord, DocumentationSections, decode_documentation, encode_documentation,
+)
 from loaf.error_text import crumb_result
 from loaf.executable_publication import (
     LibraryDesugarer, LibraryHeader, encode_library_header, select_library_header,
@@ -52,6 +55,61 @@ pub def test_library_header_materializes_one_selected_field() -> Result[None, st
     assert projected == Metadata.Map([
         MetadataEntry(key="install_record_digest", value=Metadata.Text("selected install receipt")),
     ])
+    check_documentation_records()?
+    return Ok(None)
+
+
+def check_documentation_records() -> Result[None, str]:
+    """
+    Prove the typed documentation boundary.
+
+    1. Restore every parsed section from its declared field.
+    2. Keep absent and present empty sections distinct.
+    3. Refuse the earlier JSON section schema.
+    """
+    # 1. Every section keeps its checked value and order.
+    sections = DocumentationSections(
+        summary=Some(""), params=[("value", "Input prose.")], returns=Some((Some("int"), "Return prose.")),
+        fields=[("field", "Field prose.")], aliases=[("alias", "Alias prose.")],
+        decorators=[("decorator", "Decorator prose.")],
+    )
+    encoded = encode_documentation(DocumentationRecord(
+        anchor="probe", position=7u64, text=Some("Authored prose."), sections=Some(sections),
+    ))?
+    restored = decode_documentation(encoded)?
+    assert restored.anchor == "probe" and restored.position == 7u64 and restored.text == Some("Authored prose.")
+    match restored.sections:
+        Some(found) =>
+            assert found.summary == sections.summary and found.params == sections.params
+            assert found.returns == sections.returns and found.fields == sections.fields
+            assert found.aliases == sections.aliases and found.decorators == sections.decorators
+        None => return Err("present documentation sections were lost")
+    # 2. Presence is a checked fact even when all section groups are empty.
+    for present in [false, true]:
+        mut empty: Option[DocumentationSections] = None
+        if present:
+            empty = Some(DocumentationSections())
+        record = DocumentationRecord(anchor="empty", position=0u64, text=None, sections=empty)
+        selected = decode_documentation(encode_documentation(record)?)?
+        assert (selected.sections is not None) == present
+    # 3. No earlier-format JSON field is read.
+    old_model = model_description(b"libdoc\x00", "compiler.library.documentation/1", [
+        (b"anchor", "identity", "string"), (b"positn", "position", "u64"),
+        (b"sectns", "checked_sections", "option<string>"), (b"text__", "authored_docstring", "option<string>"),
+    ])
+    old_row = RowRecord(key=b"libdoc\x00", value=Value.Record([
+        ValueField(identity=b"anchor", canonical=true, absent=AbsentPolicy.Required, value=Value.Text("probe")),
+        ValueField(
+            identity=b"positn", canonical=true, absent=AbsentPolicy.Required,
+            value=Value.Integer(IntegerValue.Unsigned(0u128)),
+        ),
+        ValueField(identity=b"sectns", canonical=true, absent=AbsentPolicy.Required, value=Value.NoneValue),
+        ValueField(identity=b"text__", canonical=true, absent=AbsentPolicy.Required, value=Value.NoneValue),
+    ]))
+    mut budget = crumb_result(Budget.create(67108864, 4194304, 128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    old = crumb_result(write_rows([old_model], [old_row], registry, false, budget))?
+    assert decode_documentation(old).is_err()
     return Ok(None)
 
 

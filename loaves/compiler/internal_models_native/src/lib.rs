@@ -71,6 +71,7 @@ pub mod library_native_storage;
 pub mod library_native_trait;
 /// Typed nominal native signatures and their layout and structural evidence.
 pub mod library_native_type;
+mod library_record_admission;
 /// Checked roots using the same callable, type and member descriptions as scoped publications.
 pub mod library_root_signature;
 pub mod library_runtime_facts;
@@ -201,8 +202,8 @@ pub use graph_crumb_fields::{
 };
 pub use internal_models_bindings::MappedView;
 pub use manifest_cache::{
-    ManifestCacheValue, ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_cache,
-    encode_manifest_inventory,
+    ManifestCacheValue, ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_identity,
+    encode_manifest_inventory, encode_manifest_inventory_cache,
 };
 pub use namespace_headers::{
     NamespaceHeaderValue, decode_namespace_header, encode_namespace_header, namespace_admission_records,

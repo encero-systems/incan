@@ -1,0 +1,240 @@
+"""Declared positioned handoff rows, with request authority separate from independently selected source facts."""
+
+from record_receipt_rows import RecordReceiptRows
+from rust::std::mem import take
+from std.primitives.views import MappedFile, MappedView
+
+
+pub model PositionedSourceIndex:
+    """One text-free published file index, with exact authored/native positions and Unicode widths."""
+
+    pub file: str
+    pub starts: list[int]
+    pub end: int
+    # Each elision is (authored byte start, exclusive byte end, four coordinate anchors).
+    # Anchors are authored start/end then native start/end.
+    # Each anchor is (byte line, byte column, scalar line, scalar column), with one-based coordinates.
+    pub elisions: list[tuple[int, int, list[tuple[int, int, int, int]]]]
+    pub native_starts: list[int]
+    # Each pair is a native-projection byte offset and its non-ASCII UTF-8 character width (2, 3 or 4 bytes).
+    pub characters: list[tuple[int, int]]
+    pub native_end: int
+
+
+pub model PositionedNativePacket:
+    """The selected native request, its extent authority, placement inputs and transferable publication facts."""
+
+    pub descriptor: bytes
+    pub arguments: list[str]
+    pub roster_size: int
+    pub roster_digest: bytes
+    pub bodies_size: int
+    pub bodies_digest: bytes
+    pub externs: list[tuple[str, str]]
+    pub directories: list[str]
+    pub rustc_args: list[str]
+    pub features: list[str]
+    pub components: list[str]
+    pub dependencies: list[str]
+    pub shared_native: Option[str]
+    pub installed_store: Option[str]
+    pub installed_home: Option[str]
+    pub installed_externs: list[str]
+    pub installed_tools: list[str]
+    pub kind: int
+    pub overflow_checks: bool
+    pub facades: list[tuple[str, str]]
+    pub report: Option[str]
+    pub products: Option[tuple[str, Option[bytes]]]
+    pub capture: Option[str]
+    # Each file keeps the same ordered elision ranges and anchors as PositionedSourceIndex.elisions.
+    pub documentation: list[tuple[str, list[tuple[int, int, list[tuple[int, int, int, int]]]]]]
+    pub published_sources: list[PositionedSourceIndex]
+    pub project_root: str
+    pub staging: str
+    pub governed: bool
+    pub tests: Option[bytes]
+    pub capabilities: Option[list[tuple[bytes, list[tuple[str, int]]]]]
+    pub publication: Option[tuple[str, list[tuple[str, bool]]]]
+    pub archive_receipt: Option[tuple[str, bool]]
+    pub checked_sources: list[tuple[str, str]]
+    pub body_count: Option[tuple[str, int]]
+
+
+pub enum PositionedNativeRow:
+    """One compact header or one file's documentation, position index, or checked text."""
+
+    Header(PositionedNativePacket, int, int, int)
+    Documentation(tuple[str, list[tuple[int, int, list[tuple[int, int, int, int]]]]])
+    Published(PositionedSourceIndex)
+    Checked(tuple[str, str])
+
+
+model PositionedNativeRecord:
+    """Keep every addressed row a declared record root while its enum selects the exact payload."""
+
+    pub payload: PositionedNativeRow
+
+
+pub class PositionedNativePacketCodec:
+    """One thread's declared dictionary; request views and selected source rows remain caller-owned."""
+
+    rows: RecordReceiptRows
+
+    @staticmethod
+    pub def create() -> Result[Self, str]:
+        """Prepare the current header and all independently selected source row models once."""
+        return Ok(PositionedNativePacketCodec(rows=RecordReceiptRows.create[PositionedNativeRecord]()?))
+
+    pub def encode(self, mut value: Owned[PositionedNativePacket]) -> Result[bytes, str]:
+        """
+        1. Move large source fields out of the compact request header.
+        2. Write each source payload once under the same declared dictionary.
+        """
+        # 1. The native FFI transfers this packet; no borrowed-to-owned packet copy is required.
+        documentation = take(value.documentation)
+        published = take(value.published_sources)
+        checked = take(value.checked_sources)
+        header = PositionedNativeRow.Header(value, len(documentation), len(published), len(checked))
+        mut encoded = [self.encode_row(header)?]
+        # 2. Framed extents give selected rows independent reconstruction allowances.
+        for row in documentation:
+            encoded.append(self.encode_row(PositionedNativeRow.Documentation(row))?)
+        for row in published:
+            encoded.append(self.encode_row(PositionedNativeRow.Published(row))?)
+        for row in checked:
+            encoded.append(self.encode_row(PositionedNativeRow.Checked(row))?)
+        return self.rows.write(encoded)
+
+    pub def open(
+        self, view: MappedView,
+    ) -> Result[
+        tuple[PositionedNativePacket, list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]], str
+    ]:
+        """Admit the compact header and return three directories without examining any source row."""
+        ranges = self.rows.admit(view)?
+        if len(ranges) == 0:
+            return Err("positioned native packet has no header; prepare the request again")
+        offset, size = ranges[0]
+        header = self.read_row(view, offset, size)?
+        match header:
+            PositionedNativeRow.Header(metadata, documentation, published, checked) =>
+                if len(metadata.documentation) != 0 or len(metadata.published_sources) != 0 or (
+                    len(metadata.checked_sources) != 0
+                ):
+                    return Err("positioned native header embeds source payloads; prepare the request again")
+                mut remaining = len(ranges) - 1
+                if documentation < 0 or documentation > remaining:
+                    return Err("positioned native documentation directory exceeds its rows")
+                remaining -= documentation
+                if published < 0 or published > remaining:
+                    return Err("positioned native source directory exceeds its rows")
+                remaining -= published
+                if checked != remaining:
+                    return Err("positioned native checked-source directory differs from its rows")
+                source_start = 1 + documentation
+                checked_start = source_start + published
+                return Ok((
+                    metadata, ranges[1:source_start], ranges[source_start:checked_start], ranges[checked_start:],
+                ))
+            _ =>
+                return Err("positioned native packet starts with another row; prepare the request again")
+
+    pub def read(self, view: MappedView, offset: int, size: int) -> Result[PositionedSourceIndex, str]:
+        """Restore only the selected published file's position index, leaving every other source unopened."""
+        row = self.read_row(view, offset, size)?
+        match row:
+            PositionedNativeRow.Published(source) =>
+                return Ok(source)
+            _ =>
+                return Err("positioned native source directory selects another row kind")
+
+    pub def documentation(
+        self, view: MappedView, offset: int, size: int,
+    ) -> Result[tuple[str, list[tuple[int, int, list[tuple[int, int, int, int]]]]], str]:
+        """Restore one selected file's documentation elisions without reading its neighbors."""
+        row = self.read_row(view, offset, size)?
+        match row:
+            PositionedNativeRow.Documentation(documentation) =>
+                return Ok(documentation)
+            _ =>
+                return Err("positioned native documentation directory selects another row kind")
+
+    pub def checked(self, view: MappedView, offset: int, size: int) -> Result[tuple[str, str], str]:
+        """Restore one selected file's checked text, with no request-wide text materialization."""
+        row = self.read_row(view, offset, size)?
+        match row:
+            PositionedNativeRow.Checked(checked) =>
+                return Ok(checked)
+            _ =>
+                return Err("positioned native checked-source directory selects another row kind")
+
+    pub def decode(self, view: MappedView) -> Result[PositionedNativePacket, str]:
+        """Explicitly materialize all source rows for the current worker, which still requires every source map."""
+        mut packet, documentation, published, checked = self.open(view)?
+        for offset, size in documentation:
+            packet.documentation.append(self.documentation(view, offset, size)?)
+        for offset, size in published:
+            packet.published_sources.append(self.read(view, offset, size)?)
+        for offset, size in checked:
+            packet.checked_sources.append(self.checked(view, offset, size)?)
+        return Ok(packet)
+
+    def encode_row(self, value: Owned[PositionedNativeRow]) -> Result[bytes, str]:
+        """Wrap one transferred payload in the record root already declared by the file's shared dictionary."""
+        record = PositionedNativeRecord(payload=value)
+        return self.rows.encode(record)
+
+    def read_row(self, view: MappedView, offset: int, size: int) -> Result[PositionedNativeRow, str]:
+        """Unwrap only one selected record; its enum remains responsible for the caller's row-kind check."""
+        record = self.rows.read[PositionedNativeRecord](view, offset, size)?
+        return Ok(record.payload)
+
+
+pub def encode_positioned_native_packet(value: Owned[PositionedNativePacket]) -> Result[bytes, str]:
+    """Transfer an owning packet into the current row format; native callers retain their prepared codec."""
+    codec = PositionedNativePacketCodec.create()?
+    return codec.encode(value)
+
+
+pub def decode_positioned_native_packet(data: bytes) -> Result[PositionedNativePacket, str]:
+    """Materialize all sources for explicit tools; selective consumers retain a view and use open/read instead."""
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("positioned native packet has no complete immutable view")
+    codec = PositionedNativePacketCodec.create()?
+    return codec.decode(view)
+
+
+pub def prepare_positioned_native_codec() -> Result[PositionedNativePacketCodec, str]:
+    """Prepare one positioned packet dictionary for repeated native-boundary operations."""
+    return PositionedNativePacketCodec.create()
+
+
+pub def encode_positioned_native_packet_rows(
+    codec: Borrowed[PositionedNativePacketCodec], value: Owned[PositionedNativePacket],
+) -> Result[bytes, str]:
+    """Transfer a packet into the prepared row writer without recreating its source dictionary."""
+    return codec.encode(value)
+
+
+pub def decode_positioned_native_packet_view(
+    codec: Borrowed[PositionedNativePacketCodec], view: Borrowed[MappedView],
+) -> Result[PositionedNativePacket, str]:
+    """Materialize the worker's required sources through the caller's dictionary and immutable view."""
+    return codec.decode(view)
+
+
+pub def open_positioned_native_packet(
+    codec: Borrowed[PositionedNativePacketCodec], view: Borrowed[MappedView],
+) -> Result[tuple[PositionedNativePacket, list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]], str]:
+    """Admit packet metadata and return documentation, published-source and checked-source directories."""
+    return codec.open(view)
+
+
+pub def read_positioned_native_source(
+    codec: Borrowed[PositionedNativePacketCodec], view: Borrowed[MappedView], offset: int, size: int,
+) -> Result[PositionedSourceIndex, str]:
+    """Read only the selected published source index without opening neighboring source rows."""
+    return codec.read(view, offset, size)

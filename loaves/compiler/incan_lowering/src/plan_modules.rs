@@ -3,6 +3,11 @@
 mod compact;
 mod file_stamp;
 
+#[path = "plan_admission_receipts.rs"]
+mod receipts;
+
+use receipts::AdmissionModule;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -565,7 +570,6 @@ fn transferred_view(mut bytes: Vec<u8>) -> Option<MappedView> {
 }
 
 /// One request's exact selected graph and module inventory, checked against the digest the selector passed separately.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PlanModuleSelection {
     digest: [u8; 32],
     record: PlanModuleSelectionRecord,
@@ -749,11 +753,10 @@ fn note_suffix(complete: bool) -> &'static str {
 }
 
 /// Settled module admissions from a single compilation request.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 pub struct PlanAdmissions {
     selection: Option<PlanModuleSelection>,
-    modules: BTreeMap<String, SettledModule>,
-    #[serde(skip)]
+    modules: BTreeMap<String, AdmissionModule>,
     frames: OnceLock<Arc<StagedFrames>>,
 }
 
@@ -786,22 +789,19 @@ impl PlanAdmissions {
         self.selection.as_ref()
     }
 
-    /// Borrow the exact module admissions established by lowering.
-    pub(crate) fn modules(&self) -> &BTreeMap<String, SettledModule> {
+    /// Borrow owned admissions or unopened module rows; inspecting keys and counts does not decode placements.
+    pub(crate) fn modules(&self) -> &BTreeMap<String, AdmissionModule> {
         &self.modules
     }
 }
 
 /// A module's exact admission note and the native inputs established for its functions, in the same order.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledModule {
-    #[serde(with = "crate::receipt_fields")]
     pub members: Arc<SettledMembers>,
     compact: Option<WholeModuleAdmission>,
 }
 
 /// Module evidence independent of the activation's current whole-module note.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledMembers {
     pub note: AdmittedModule,
     pub products: Vec<AdmittedProduct>,
@@ -891,10 +891,10 @@ pub(crate) fn settle_members(
     }
     admissions.modules.insert(
         note.module.clone(),
-        SettledModule {
+        AdmissionModule::Owned(SettledModule {
             members: Arc::clone(members),
             compact,
-        },
+        }),
     );
     Ok(())
 }

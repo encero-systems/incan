@@ -9,6 +9,17 @@
 
 mod body_uses;
 mod debug;
+mod native_checked_identity;
+mod native_checked_types;
+mod native_declaration_tables;
+mod native_receipt_identity;
+mod native_receipt_types;
+
+pub use native_receipt_identity::{capture_native_identity, restore_native_identity};
+pub use native_receipt_types::{
+    capture_native_list_leaf, capture_native_numeric, capture_native_tuple_element, capture_native_type,
+    restore_native_list_leaf, restore_native_numeric, restore_native_tuple_element, restore_native_type,
+};
 
 pub mod body;
 pub mod carriers;
@@ -105,3 +116,20 @@ pub use types::{native_coordinate, with_native_positions};
 
 #[cfg(test)]
 mod tests;
+
+pub use records::native_handoff_fields::{
+    NativeCallableFacts, NativeCallableRecord, capture_native_callable, capture_native_callee,
+    capture_native_callee_kind, capture_native_external_function, capture_native_function,
+    capture_native_native_attribute, decode_staged_native_product, decode_staged_native_product_view,
+    decode_staged_retained_frame, encode_staged_native_product, encode_staged_retained_frame, restore_native_callable,
+    restore_native_callee, restore_native_callee_kind, restore_native_external_function, restore_native_function,
+    restore_native_native_attribute, restore_native_source_span, staged_native_product_schema,
+};
+
+pub use records::native_handoff_fields::{
+    capture_native_foreign_function, capture_native_stored_shape, restore_native_foreign_function,
+    restore_native_stored_shape,
+};
+
+pub use native_checked_types::{capture_native_checked_type, restore_native_checked_type};
+pub use native_declaration_tables::{capture_native_declaration_tables, restore_native_declaration_tables};

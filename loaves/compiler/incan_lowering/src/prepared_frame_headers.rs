@@ -6,7 +6,7 @@ use incan_semantics_core::wire_digest::WireDigest;
 
 use incan_mir_plan_native::{Callee, ExternalFunction, Function, FunctionSlot, NativeBodyUse, PlanType};
 
-use super::staged_products::{NativeProduct, ProductExtent};
+use super::staged_products::NativeProduct;
 
 /// One frame's declaration, read from its lowered product. Nothing else declares a lowered frame.
 pub(super) struct FrameHeader {
@@ -77,20 +77,21 @@ pub(super) struct DeclaredFrame {
 }
 
 impl DeclaredFrame {
-    /// Declare a frame from an earlier build's product, and name the staged record that holds it. Without a record the
-    /// frame's product settles after the unit is declared.
+    /// Declare a restored frame and attach one independently staged product per owner and helper.
+    /// Without rows the frame's product settles after the unit is declared; partial groups are refused.
     pub(super) fn retained(
         function: &Function,
         externals: Vec<ExternalFunction>,
         helpers: &[Function],
-        record: Option<ProductExtent>,
+        rows: Option<Vec<NativeProduct>>,
     ) -> Result<Self, String> {
+        if rows.as_ref().is_some_and(|rows| rows.len() != helpers.len() + 1) {
+            return Err("restored frame has a different staged helper count; rebuild the native request".into());
+        }
         let declared = |(position, function): (usize, &Function)| {
             Ok::<_, String>(DeclaredFunction {
                 header: FrameHeader::from(function),
-                product: record
-                    .map(|record| NativeProduct::retained(record, position, function))
-                    .transpose()?,
+                product: rows.as_ref().map(|rows| rows[position]),
             })
         };
         Ok(Self {

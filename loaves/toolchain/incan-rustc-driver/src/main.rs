@@ -144,7 +144,7 @@ use incan_driver::unit::UnitDescription;
 const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH [--watch-caller] | \
-                     --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
+                     --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --source-metadata-report MANIFEST | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | --library-body-report MANIFEST DECLARATION | \
                      --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--editor-document [--document-module PATH]] [--entry-module PATH | --source-module PATH] [--captured-sources DIRECTORY] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [PROJECTION] | --read-codegraph-origins GRAPH... | --codegraph-store-rows GRAPH | --read-codegraph-store-rows INPUT ROOT [PROJECTION] | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
@@ -232,10 +232,12 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--publish-native-carrier") => native_shared::governed::carrier(&args[1..], true),
         Some("--rustc-handoff-worker") => rustc_process::serve_worker(&args[1..]),
         Some("--source-interface") => frontend::source_interface(&args[1..]),
+        Some("--source-metadata-report") => frontend::source_metadata_report(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),
         Some("--compiler-records") => compiler_records::export(&args[1..]),
         Some("--library-registry") => compiler_records::registry(&args[1..]),
         Some("--library-facts") => compiler_records::facts(&args[1..]),
+        Some("--library-body-report") => compiler_records::body_report(&args[1..]),
         Some("--library-forms") => compiler_records::library_forms(&args[1..]),
         Some("--check") => exit_with(check(&args[1..], false)?),
         Some("--check-ranked-reader") => frontend::check_ranked_reader(&args[1..]),

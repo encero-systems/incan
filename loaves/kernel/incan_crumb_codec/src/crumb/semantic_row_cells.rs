@@ -78,6 +78,15 @@ fn read_record_index<'a>(
     Ok((bitmap, index))
 }
 
+/// Admit a record's presence bitmap and complete field index without materializing any field values. The enclosing
+/// envelope already bound `stored` to its supplied current description; selected field readers retain responsibility
+/// for interpreting values inside the admitted extents.
+pub(super) fn admit_record_index(stored: &Stored, raw: &[u8], origin: usize, budget: &mut Budget) -> Positioned<()> {
+    let mut cursor = Span::new(raw, origin);
+    read_record_index(&stored.fields, &mut cursor, budget)?;
+    cursor.finished()
+}
+
 /// Read every field cell in identity order, naming the stored field of any refusal inside it.
 fn read_fields(
     fields: &[StoredField],

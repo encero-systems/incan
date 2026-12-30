@@ -161,7 +161,11 @@ fn native_construction_calls_published_defaults() -> Result<(), Box<dyn std::err
             None,
         )?];
         if let Some(products) = products {
-            let products = crate::declaration_interface::CallableBodyProducts::from_bytes(&products.to_bytes()?)?;
+            let products = crate::declaration_interface::callable_test_fixtures::round_trip_in(
+                &products,
+                &module.module_id,
+                "src/lib.incn",
+            )?;
             let selected = products.select_with_rust(&program, source, "fixture", &module_path, true)?;
             assert_eq!(selected.len(), 2, "both primitive owners select scalar products");
             replays.push(check_default_program(

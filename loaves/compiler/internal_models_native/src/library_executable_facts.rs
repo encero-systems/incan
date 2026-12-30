@@ -312,6 +312,17 @@ fn number(value: Value) -> Result<u64, String> {
     }
 }
 
+/// Borrow the registered executable descriptor or range-header model without opening a record.
+pub(crate) fn publication_model(family: RecordFamily) -> Result<Option<(&'static [u8], &'static Description)>, String> {
+    let shape = match family {
+        RecordFamily::ExecutableDescriptor => &*EXECUTABLE,
+        RecordFamily::ExecutableRangeSet => &*RANGE_HEAD,
+        _ => return Ok(None),
+    };
+    let shape = shape.as_ref().map_err(Clone::clone)?;
+    Ok(Some((shape.selector, &shape.description)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

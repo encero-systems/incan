@@ -756,12 +756,7 @@ fn decode_manifest(
             .iter()
             .map(|bytes| {
                 let item = decode_library_documentation(bytes, name).map_err(|error| unreadable(dir, name, error))?;
-                let docstring_sections = item
-                    .sections
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()
-                    .map_err(|error| unreadable(dir, name, format!("invalid checked docstring sections: {error}")))?;
+                let docstring_sections = item.sections.map(Into::into);
                 Ok(ApiDocumentation {
                     position: item.position,
                     anchor: item.anchor,

@@ -1,19 +1,18 @@
-"""Native manifest cache controls cover the stable file guard, summary semantics and opaque facts integrity."""
+"""Manifest cache controls cover the file guard, declared inventory and byte integrity."""
 
 from std.hash import sha256
-from std.io import BytesIO
 from manifest_cache import (
-    ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_cache, encode_manifest_inventory,
+    ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_identity,
+    encode_manifest_inventory_cache, encode_manifest_inventory,
 )
-from pub::incan_platform.error_text import io_result
 
 
 pub def test_retained_manifest_evidence() -> Result[None, str]:
-    """Round-trip manifest summaries and reject evidence with a changed guard, kind or facts payload."""
+    """Round-trip manifest summaries and reject evidence with a changed guard, kind or inventory payload."""
     guard = sha256.digest(b"observed source and compiler")
     other = sha256.digest(b"changed source or compiler")
     digest = sha256.digest(b"public manifest")
-    identity = encode_manifest_cache("identity", guard, digest, b"")?
+    identity = encode_manifest_identity(guard, digest)?
     assert identity[:4] == b"CRMB"
     assert decode_manifest_cache("identity", guard, identity)?.digest == digest
     assert decode_manifest_cache("identity", other, identity).is_err()
@@ -24,7 +23,7 @@ pub def test_retained_manifest_evidence() -> Result[None, str]:
         native_unions=true, rust_paths=["native::A", "native::B"], declares_abi_cache=true, has_abi_cache=false,
         abi_digest=Some("sha256:abc"), install_digest=Some("sha256:install"))
     summary = encode_manifest_inventory(row)?
-    envelope = encode_manifest_cache("inventory", guard, digest, summary)?
+    envelope = encode_manifest_inventory_cache(guard, digest, row)?
     recovered = decode_manifest_cache("inventory", guard, envelope)?
     decoded = decode_manifest_inventory(recovered.payload)?
     assert recovered.digest == digest and encode_manifest_inventory(decoded)? == summary
@@ -34,19 +33,21 @@ pub def test_retained_manifest_evidence() -> Result[None, str]:
     assert decoded.abi_digest == row.abi_digest
     assert decoded.install_digest == row.install_digest
 
-    payload = b"selected native facts"
-    facts = encode_manifest_cache("facts", guard, digest, payload)?
-    assert decode_manifest_cache("facts", guard, facts)?.payload == payload
-    assert decode_manifest_cache("facts", other, facts).is_err()
-    mut index = -1
-    for offset in range(len(facts) - len(payload) + 1):
-        if facts[offset:offset + len(payload)] == payload:
-            index = offset
-            break
-    assert index >= 0
-    damaged = BytesIO(b"")
-    io_result(damaged.write_bytes(facts[:index]))?
-    io_result(damaged.write_bytes(b"changed! native facts"))?
-    io_result(damaged.write_bytes(facts[index + len(payload):]))?
-    assert decode_manifest_cache("facts", guard, damaged.getvalue()).is_err()
+    assert encode_manifest_identity(guard[:31], digest).is_err()
+    assert encode_manifest_identity(guard, digest[:31]).is_err()
+    assert encode_manifest_inventory_cache(guard[:31], digest, row).is_err()
+    assert encode_manifest_inventory_cache(guard, digest[:31], row).is_err()
+    assert decode_manifest_cache("facts", guard, envelope).is_err()
+    # Corrupt the embedded typed inventory while retaining its outer evidence fields.
+    index = embedded_inventory_offset(envelope, summary)?
+    damaged = envelope[:index] + summary[:len(summary) - 1] + b"!" + envelope[index + len(summary):]
+    assert decode_manifest_cache("inventory", guard, damaged).is_err()
     return Ok(None)
+
+
+def embedded_inventory_offset(envelope: bytes, inventory: bytes) -> Result[int, str]:
+    """Locate the complete encoded inventory before changing its bytes inside the evidence envelope."""
+    for offset in range(len(envelope) - len(inventory) + 1):
+        if envelope[offset:offset + len(inventory)] == inventory:
+            return Ok(offset)
+    return Err("manifest evidence fixture has no embedded inventory to corrupt")

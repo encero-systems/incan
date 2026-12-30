@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 
 mod signature_pack;
 use signature_pack::SignaturePack;
+mod body_report;
+pub(crate) use body_report::report as body_report;
 
 /// Report whether every selected library is present in the record forms this driver writes. This is the descriptor
 /// handoff boundary used before a different compiler reads seed-prepared publications. No record payload is decoded;
@@ -60,7 +62,7 @@ pub(crate) fn registry(arguments: &[String]) -> Result<(), Box<dyn std::error::E
 /// Print the actual admitted library, declaration and optional documentation records in COMIC.
 pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use internal_models_native::library_declaration_rows::{LibraryDeclarationKind, inspect_library_declaration};
-    use internal_models_native::library_documentation::{decode_library_documentation, inspect_library_documentation};
+    use internal_models_native::library_documentation::{documentation_anchor, inspect_library_documentation};
     use internal_models_native::library_metadata::inspect_library_metadata;
 
     let docs = arguments.last().is_some_and(|argument| argument == "--docs");
@@ -107,13 +109,14 @@ pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
         if family == RecordFamily::Metadata.as_str() {
             records.insert(0, inspect_library_metadata(&value, &key)?);
         } else if family == RecordFamily::Documentation.as_str() {
+            let documentation = inspect_library_documentation(&value, &key)?;
             if let Some(selected) = selected {
-                let documentation = decode_library_documentation(&value, &key)?;
-                if documentation.anchor != selected && documentation.anchor.rsplit("::").next() != Some(selected) {
+                let anchor = documentation_anchor(&documentation.1)?;
+                if anchor != selected && anchor.rsplit("::").next() != Some(selected) {
                     continue;
                 }
             }
-            records.push(inspect_library_documentation(&value, &key)?);
+            records.push(documentation);
         } else if let Some(kind) = LibraryDeclarationKind::from_name(family) {
             records.push(inspect_library_declaration(kind, &key, &value)?);
             found = true;

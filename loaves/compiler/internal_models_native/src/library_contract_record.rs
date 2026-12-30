@@ -789,3 +789,8 @@ fn kind_descriptions() -> [Description; 6] {
         ),
     ]
 }
+
+/// Borrow the registered current root and its exact description for publication field-index admission.
+pub(crate) fn publication_model() -> Result<(&'static [u8], &'static Description), String> {
+    Ok(ARCHIVE.as_ref().map_err(Clone::clone)?.publication_model())
+}

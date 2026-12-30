@@ -216,14 +216,13 @@ pub(super) fn read_cache(path: &Path, kind: &str, guard: [u8; 32], maximum: u64)
     Some((format!("sha256:{}", hex::encode(value.digest)), value.payload))
 }
 
-/// The Incan codec owns verification and framing. Failed optional publication leaves full admission available.
+/// Publish only concrete identity or inventory evidence. Failed optional publication leaves full admission available.
 pub(super) fn write_cache(
     path: &Path,
     source: &Path,
-    kind: &str,
     guard: [u8; 32],
     digest: &str,
-    payload: Vec<u8>,
+    inventory: Option<&internal_models::ManifestInventory>,
 ) -> io::Result<()> {
     let raw = hex::decode(
         digest
@@ -231,8 +230,11 @@ pub(super) fn write_cache(
             .ok_or_else(|| io::Error::other("missing manifest digest scheme"))?,
     )
     .map_err(io::Error::other)?;
-    let bytes = internal_models::encode_manifest_cache(&kind.to_owned(), &guard.to_vec(), &raw, &payload)
-        .map_err(io::Error::other)?;
+    let bytes = match inventory {
+        Some(inventory) => internal_models::encode_manifest_inventory_cache(&guard.to_vec(), &raw, inventory),
+        None => internal_models::encode_manifest_identity(&guard.to_vec(), &raw),
+    }
+    .map_err(io::Error::other)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing manifest cache directory"))?;
@@ -267,14 +269,7 @@ fn retained_digest(path: &Path, key: &str, generation: Generation) -> Option<Str
 /// Retain `digest` for the artifact keyed `key` under its current file generation, as an identity record with no
 /// payload.
 fn store(path: &Path, source: &Path, key: &str, generation: Generation, digest: &str) -> io::Result<()> {
-    write_cache(
-        path,
-        source,
-        "identity",
-        generation.guard(key.as_bytes()),
-        digest,
-        Vec::new(),
-    )
+    write_cache(path, source, generation.guard(key.as_bytes()), digest, None)
 }
 
 #[cfg(all(test, unix))]

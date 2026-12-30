@@ -173,6 +173,31 @@ impl Write for CheckedArchive {
 }
 
 impl StagedLoafPublication {
+    /// Lend the concrete publication members to the matched native handoff's declared record adapter.
+    pub fn handoff_members(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.members.iter().map(|member| (member.name.as_str(), member.written))
+    }
+
+    /// Restore transferred publication facts without adopting cleanup until the consuming request knows its output.
+    pub fn from_handoff(directory: String, members: Vec<(String, bool)>) -> CliResult<Self> {
+        if !directory.starts_with(STAGE_PREFIX)
+            || !is_leaf(&directory)
+            || members.iter().any(|(name, _)| !is_leaf(name))
+        {
+            return Err(CliError::failure(
+                "invalid Loaf staging facts in native handoff; prepare the request again",
+            ));
+        }
+        Ok(Self {
+            directory,
+            members: members
+                .into_iter()
+                .map(|(name, written)| StagedMember { name, written })
+                .collect(),
+            scratch: None,
+        })
+    }
+
     /// Identify the private directory that the handoff owner must move into the native worker's product exchange.
     pub fn directory_name(&self) -> &str {
         &self.directory

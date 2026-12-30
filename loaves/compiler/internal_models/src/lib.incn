@@ -219,7 +219,8 @@ pub from rust::internal_models_native import (
     decode_checked_body_counts,
     ManifestCacheValue,
     ManifestInventory,
-    encode_manifest_cache,
+    encode_manifest_identity,
+    encode_manifest_inventory_cache,
     decode_manifest_cache,
     encode_manifest_inventory,
     decode_manifest_inventory,
@@ -414,4 +415,89 @@ pub from caller_metadata import (
 pub from caller_receipt_models import (
     CallerCallee, LibraryCallerReceipt, StandardCallerReceipt, CallerReceipt,
     encode_caller_receipt, decode_caller_receipt,
+)
+
+# Positioned native packets retain only declared receipt, source-index and publication facts.
+pub from positioned_native_records import (
+    PositionedNativePacket, PositionedSourceIndex, PositionedNativePacketCodec,
+    encode_positioned_native_packet, decode_positioned_native_packet,
+    prepare_positioned_native_codec, encode_positioned_native_packet_rows,
+    decode_positioned_native_packet_view, open_positioned_native_packet, read_positioned_native_source,
+)
+
+pub from vocabulary_response_identities import (
+    StoredVocabularyNamespace, StoredVocabularyOrigin, StoredVocabularyTarget,
+    StoredVocabularyIdentity, StoredVocabularyHelper,
+)
+
+pub from vocabulary_response_cache import (
+    VocabularyResponseCodec, DecodedVocabularyResponse, encode_vocabulary_response_cache, decode_vocabulary_response_cache,
+    prepare_vocabulary_response_codec, encode_prepared_vocabulary_response_cache,
+    decode_prepared_vocabulary_response_cache,
+)
+
+pub from native_receipt_types import (
+    NativeReceiptType, NativeReceiptListLeaf, NativeReceiptTupleElement, NativeReceiptNumeric,
+)
+
+pub from native_bodies_records import (
+    NativeProductExtent, SettledNativeProduct, SettledNativeFrame, NativeRuntimeRequirement,
+    NativeRuntimeRedirect, NativeRuntimeRedirects, NativeModuleLease, NativeSelectionScope,
+    NativeSelectedModule, NativeModuleSelection, NativeAdmittedPlacement, NativeAdmittedFunction,
+    NativeAdmittedProduct, NativeWholeAdmission, NativeSettledModule, NativePlanAdmissions,
+    NativeBodiesReceipt, NativeBodiesDirectory, NativeBodiesRowCodec,
+    encode_native_bodies_receipt, decode_native_bodies_receipt,
+    prepare_native_bodies_codec, encode_native_bodies_rows, open_native_bodies_rows,
+    read_native_bodies_frame, read_native_bodies_module,
+)
+
+pub from native_handoff_models import (
+    NativeFunction, NativeParameter, NativeLocal,
+    NativeBasicBlock, NativeStatement, NativeStatementKind,
+    NativePlace, NativeProjection, NativeFieldProjection,
+    NativeRvalue, NativeRvalueKind, NativeOperand,
+    NativeOperandKind, NativeConstant, NativeFrozenValue,
+    NativeBinaryOp, NativeUnaryOp, NativeCallee,
+    NativeCalleeKind, NativeForeignFunction, NativeStoredShape,
+    NativeShapeDeclaration, NativeFieldLifecycle, NativeFieldMetadata,
+    NativeShapeVariant, NativeTerminator, NativeTerminatorKind,
+    NativeUnwind, NativeAttributeRecord, NativeAttributeArgument,
+    NativeAttributeValue, NativeGenericLoan, NativeOpenParameter,
+    NativeOpenBound, NativeGenericLayoutType, NativeOpenOwner,
+    NativeOpenForwarder, NativeExternalFunction, NativeExternalLoanContract,
+    NativeSourceSpan, NativeCallableRecord, NativeStagedProduct,
+)
+
+pub from staged_frame_records import StagedFramePlacement, StagedRetainedFrame
+
+pub from native_staged_codec import (
+    NativeStagedProductCodec, prepare_native_staged_product_codec, native_staged_product_header,
+    encode_prepared_native_staged_product, decode_prepared_native_staged_product,
+    decode_prepared_native_staged_product_view, encode_prepared_staged_retained_frame,
+    decode_prepared_staged_retained_frame,
+)
+
+pub from native_roster_records import (
+    NativeRosterTransfer, NativeRosterGuard, NativeRosterClosure, NativeRosterInjected,
+    NativeRosterRequirements, NativeRosterReceipt, NativeRosterDirectory, NativeRosterRowCodec,
+    encode_native_roster_receipt, decode_native_roster_receipt,
+    prepare_native_roster_codec, encode_native_roster_rows, open_native_roster_rows,
+    read_native_roster_callable,
+)
+
+pub from native_checked_types import (
+    NativeCheckedNumericType, NativeCheckedPrimitiveType, NativeCheckedInputAccess,
+    NativeCheckedCallableParamKind, NativeCheckedRuntimeBuiltin, NativeCheckedCallableParam,
+    NativeCheckedType, NativeRecordOrigin, NativeRecordSpan,
+    NativeRecordIdentity,
+)
+
+pub from native_declaration_tables import (
+    NativeTableCarrier, NativeDeclarationTables, NativeTableOpenTrait,
+    NativeTableOpenTraitField, NativeTableOpenTraitMethod, NativeTableOpenTraitImplementation,
+    NativeTableGenericLayoutField, NativeTableGenericModelDeclaration, NativeTableGenericEnumVariant,
+    NativeTableGenericEnumDeclaration, NativeTableZipCarrier, NativeTablePlanExport,
+    NativeTableStaticCell, NativeTableIteratorMethods, NativeTableFallibleIteratorMethods,
+    NativeTableNativeTraitMethod, NativeTableNativeTraitAdoption, NativeTableModelDeclaration,
+    NativeTableEnumDeclaration, NativeTableEnumVariant,
 )

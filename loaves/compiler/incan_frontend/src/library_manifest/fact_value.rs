@@ -6,21 +6,37 @@ use internal_models_native::library_declaration_rows::{
 };
 use internal_models_native::library_fact_families::RecordFamily;
 
-/// Preserve the excluded invocation manifest receipt while its pair-boundary owner changes the manifest.
-pub(crate) fn encode_manifest_receipt(
-    value: &super::wire::RawLibraryManifest,
-) -> Result<Vec<u8>, LibraryManifestError> {
-    let fields =
-        internal_models_native::library_fact_values::project(value).map_err(LibraryManifestError::Serialize)?;
-    internal_models_native::library_fact_values::canonical_bytes(&fields).map_err(LibraryManifestError::Serialize)
-}
-
 /// Construct old-format bytes only inside existing preservation fixtures, never in a production publisher.
 #[cfg(test)]
 pub(crate) fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, LibraryManifestError> {
+    use internal_models_bindings::{
+        RowRecord, Value, create_budget, crumb_message, empty_registry, encode_metadata,
+        invocation_manifest_hash_projection_description, write_rows,
+    };
+
     let fields =
         internal_models_native::library_fact_values::project(value).map_err(LibraryManifestError::Serialize)?;
-    internal_models_native::library_fact_values::canonical_bytes(&fields).map_err(LibraryManifestError::Serialize)
+    let encode = || -> Result<Vec<u8>, String> {
+        let mut budget = create_budget(1_073_741_824, 16_777_216, 512).map_err(|error| crumb_message(&error))?;
+        let encoded = encode_metadata(&fields, &mut budget).map_err(|error| crumb_message(&error))?;
+        let registry = empty_registry(&mut budget).map_err(|error| crumb_message(&error))?;
+        let row = RowRecord {
+            key: b"libval\0".to_vec(),
+            value: Value::Record(vec![internal_models_native::crumb_rows::required_value(
+                b"value_",
+                Value::Binary(encoded),
+            )]),
+        };
+        write_rows(
+            &vec![invocation_manifest_hash_projection_description()],
+            &vec![row],
+            &registry,
+            false,
+            &mut budget,
+        )
+        .map_err(|error| crumb_message(&error))
+    };
+    encode().map_err(LibraryManifestError::Serialize)
 }
 
 /// Restore a selected checked value under the compiler's library fact schema.

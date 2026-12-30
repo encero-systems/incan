@@ -1,0 +1,291 @@
+"""Compiler-private declared dictionaries, bare cells and canonical envelopes shared across exact-schema formats."""
+
+from rust::std::rc import Rc
+from native_record_budget import pass_allowance, encoding_allowance
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
+from std.primitives.crumb.descriptions import Description, encode_entry
+from std.primitives.crumb.metadata_values import binary, get
+from std.primitives.hex import hexlify
+from rust::std::ops import Index
+from rust::std::mem import take
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.encoding_errors import BinaryError
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.typed_cells import as_crumb
+from record_cell_writer import RecordCellWriter
+from record_cell_source import RecordCellSource, CellCompatibility
+from std.primitives.crumb.typed_schema import model_key
+from std.primitives.crumb.typed_value import descriptions
+from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
+from std.primitives.views import MappedFile, MappedView
+
+const RECORD_LIMIT: int = 1073741824
+const SCHEMA_EXTENT_LIMIT: int = 67108864
+
+
+pub class RecordCells:
+    """The immutable current declared dictionary, with a bounded cache of model compatibility metadata.
+
+    This owner holds no selected row. Its dictionary and compatibility plans depend only on this compiler's declared
+    model and are released with the owner. It retains a prefix of at most 64 MiB plus its zero-row schema envelope;
+    their description bytes are encoded once and copied into the header once. Each row has an independent allowance.
+    """
+
+    dictionary: Rc[Dictionary]
+    schema: bytes
+    prefix: bytes
+    compatibility: CellCompatibility
+
+    @staticmethod
+    pub def create[T with Walk]() -> Result[Self, str]:
+        """
+        1. Admit the caller's complete declared model once.
+        2. Encode its canonical schema-only envelope without admitting the writer's output.
+        """
+        # 1. Only compiler declarations can supply this dictionary.
+        mut budget = cell_allowance(SCHEMA_EXTENT_LIMIT)?
+        shape = ShapeInfo.of[T]()
+        declared = cell_result(descriptions(shape, budget))?
+        registry = cell_result(KindRegistry.create([], budget))?
+        dictionary = Rc.new(cell_result(admit_dictionary(declared, registry, budget))?)
+        # 2. Sorted admitted entries give the standard unsealed envelope with zero rows.
+        prefix = description_prefix(dictionary.as_ref())?
+        if len(prefix) > SCHEMA_EXTENT_LIMIT:
+            return Err("compiler record schema exceeds its bound; split the declared record family")
+        schema = schema_envelope(prefix)?
+        return Ok(RecordCells(
+            dictionary=dictionary, schema=schema, prefix=prefix, compatibility=CellCompatibility.create(),
+        ))
+
+    @staticmethod
+    pub def create_shapes(shapes: Borrowed[list[ShapeInfo]]) -> Result[Self, str]:
+        """
+        1. Merge exact descriptions from the finite current declared roots.
+        2. Admit their complete dictionary once and frame its schema-only envelope.
+
+        Multiple addressed row models share one dictionary without a synthetic union model's expanded spelling.
+        """
+        # 1. Complete selector keys narrow comparisons; different metadata never silently shares a slot.
+        mut budget = cell_allowance(SCHEMA_EXTENT_LIMIT)?
+        mut declared: list[Description] = []
+        mut positions: dict[str, int] = {}
+        for index in range(len(shapes)):
+            let shape: Borrowed[ShapeInfo] = Index.index(shapes, index.saturating_resize[usize]())
+            mut selected = cell_result(descriptions(shape, budget))?
+            for description in take(selected):
+                key = cell_result(binary(cell_result(get(description.metadata, "nominal", budget))?))?
+                selector = hexlify(key)
+                if selector in positions:
+                    position = positions[selector]
+                    let existing: Borrowed[Description] = Index.index(declared, position.saturating_resize[usize]())
+                    if existing != description:
+                        return Err("compiler record roots disagree on a complete selector; rebuild the compiler")
+                else:
+                    positions[selector] = len(declared)
+                    declared.append(description)
+        if len(declared) == 0:
+            return Err("compiler record dictionary has no declared roots; select a current record model")
+        # 2. Fresh complete metadata crosses the existing admission boundary exactly once.
+        registry = cell_result(KindRegistry.create([], budget))?
+        dictionary = Rc.new(cell_result(admit_dictionary(declared, registry, budget))?)
+        prefix = description_prefix(dictionary.as_ref())?
+        if len(prefix) > SCHEMA_EXTENT_LIMIT:
+            return Err("compiler record schema exceeds its bound; split the declared record family")
+        schema = schema_envelope(prefix)?
+        return Ok(RecordCells(
+            dictionary=dictionary, schema=schema, prefix=prefix, compatibility=CellCompatibility.create(),
+        ))
+
+    pub def header(self) -> bytes:
+        """Return the canonical schema-only envelope required before a reader selects this dictionary's cells."""
+        return self.schema
+
+    pub def encode[T with Walk](self, value: Borrowed[T]) -> Result[bytes, str]:
+        """
+        1. Size and walk only the selected value under the shared declared dictionary.
+        2. Return its completed root cell without a schema or writer-side reconstruction.
+        """
+        # 1. A lightweight borrowed sizing pass derives the separate writer allowance.
+        mut budget = cell_result(encoding_allowance(value))?
+        root = self.selected_root[T](budget)?
+        mut writer = cell_result(RecordCellWriter.create_shared_root(root, self.dictionary.clone(), budget))?
+        cell_result(value.__walk__[CrumbError, RecordCellWriter](writer))?
+        # 2. The caller records the extent and authenticates these exact bytes.
+        key, cell = cell_result(writer.finish_root())?
+        data = framed_cell(key, cell, budget)?
+        if len(data) > RECORD_LIMIT:
+            return Err("compiler record cell exceeds its bound; rebuild the record request")
+        return Ok(data)
+
+    pub def encode_envelope[T with Walk](self, value: Borrowed[T]) -> Result[bytes, str]:
+        """
+        1. Size and encode the selected value under the already admitted current dictionary.
+        2. Frame one canonical row with the retained complete description prefix.
+        """
+        # 1. The value gets an independent allowance derived by its borrowed sizing pass.
+        mut writing = cell_result(encoding_allowance(value))?
+        root = self.selected_root[T](writing)?
+        mut writer = cell_result(RecordCellWriter.create_shared_root(root, self.dictionary.clone(), writing))?
+        cell_result(value.__walk__[CrumbError, RecordCellWriter](writer))?
+        _, cell = cell_result(writer.finish_root())?
+        # 2. Only framing copies the completed cell and the already encoded descriptions.
+        if len(cell) > RECORD_LIMIT - len(self.prefix):
+            return Err("compiler record envelope exceeds its bound; rebuild the record request")
+        mut framing = cell_allowance(len(cell) + len(self.prefix))?
+        mut body = EncodingBuffer.create()
+        cell_result(body.append(self.prefix, framing))?
+        cell_result(body.count(1, framing))?
+        cell_result(body.count(root, framing))?
+        cell_result(body.frame(cell, framing))?
+        data = cell_result(frame_envelope(cell_result(body.finish(framing))?, framing))?
+        if len(data) > RECORD_LIMIT:
+            return Err("compiler record envelope exceeds its bound; rebuild the record request")
+        return Ok(data)
+
+    pub def decode_envelope_view[T with Reconstruct](self, view: MappedView) -> Result[T, CrumbError]:
+        """
+        1. Require one canonical envelope and this owner's exact complete description prefix.
+        2. Select its sole declared root and reconstruct directly from the retained cell view.
+
+        This private boundary accepts the current unsealed row writer's physical encoding. Prefix equality carries
+        this owner's prior dictionary admission; no written description or complete response tree is materialized.
+        Canonical map keys and set members use the released seed's temporary typed-key comparison carriers.
+        """
+        # 1. Examine framing and all description bytes under this selected envelope's allowance.
+        mut framing = pass_allowance(view.len())?
+        mut outer = EncodingCursor.create(view).map_err(as_crumb)?
+        require_prefix(outer, b"CRMB", framing)?
+        if outer.length(framing).map_err(as_crumb)? != 1 or outer.byte(framing).map_err(as_crumb)? != 1 or (
+            outer.byte(framing).map_err(as_crumb)? != 0
+        ):
+            return Err(CrumbError.invalid_input("exact model envelope profile differs"))
+        payload = outer.frame(framing).map_err(as_crumb)?
+        payload_origin = outer.absolute() - payload.len()
+        outer.finished().map_err(as_crumb)?
+        mut body = EncodingCursor.create(payload, payload_origin).map_err(as_crumb)?
+        require_prefix(body, self.prefix, framing)?
+        # 2. The count and dictionary slot belong to the same exact current schema.
+        key = model_key(ShapeInfo.of[T](), framing)?
+        root = slot(self.dictionary.as_ref(), key, framing)?
+        if body.length(framing).map_err(as_crumb)? != 1 or body.length(framing).map_err(as_crumb)? != root:
+            return Err(CrumbError.invalid_input("exact model root differs"))
+        cell = body.frame(framing).map_err(as_crumb)?
+        origin = body.absolute() - cell.len()
+        body.finished().map_err(as_crumb)?
+        mut reconstruction = pass_allowance(cell.len())?
+        mut source = RecordCellSource.create_shared_root(
+            root, cell, origin, self.dictionary.clone(), reconstruction, self.compatibility,
+        )?
+        return T.__reconstruct__[CrumbError, RecordCellSource](source)
+
+    pub def decode[T with Reconstruct](self, data: bytes) -> Result[T, str]:
+        """
+        1. Retain the selected cell's owned backing and independent extent allowance.
+        2. Reconstruct only its declared fields using the already admitted current dictionary.
+        """
+        # 1. No unrelated function contributes bytes or work to this pass.
+        _ = cell_allowance(len(data))?
+        owner = MappedFile.owned(data)?
+        view = match owner.view(0, owner.len()):
+            Some(found) => found
+            None => return Err("compiler record cell has no complete view; rebuild the record request")
+        # 2. Share the already admitted dictionary while restoring the selected row.
+        return self.decode_view[T](view)
+
+    pub def decode_view[T with Reconstruct](self, view: MappedView) -> Result[T, str]:
+        """Restore one selected mapped cell without copying its immutable bytes or admitting a dictionary again."""
+        mut budget = cell_allowance(view.len())?
+        # Exact header admission fixed the dictionary; the bare row still identifies its own declared root.
+        root = self.selected_root[T](budget)?
+        mut cursor = binary_result(EncodingCursor.create(view))?
+        key = binary_result(cursor.frame(budget))?
+        expected = self.dictionary.as_ref().entries[root].key
+        require_cell_root(key, expected, budget)?
+        cell = binary_result(cursor.frame(budget))?
+        origin = cursor.absolute() - cell.len()
+        binary_result(cursor.finished())?
+        mut source = cell_result(RecordCellSource.create_shared_root(
+            root, cell, origin, self.dictionary.clone(), budget, self.compatibility,
+        ))?
+        return cell_result(T.__reconstruct__[CrumbError, RecordCellSource](source))
+
+    def selected_root[T with Walk](self, mut budget: Budget) -> Result[int, str]:
+        """Resolve only a root already declared in the prepared closure; no schema admission or inference runs."""
+        key = cell_result(model_key(ShapeInfo.of[T](), budget))?
+        return cell_result(slot(self.dictionary.as_ref(), key, budget))
+
+
+def require_cell_root(key: MappedView, expected: bytes, mut budget: Budget) -> Result[None, str]:
+    """Refuse the wrong declared family before its cell can be reconstructed, copying only the bounded selector."""
+    if key.len() != len(expected):
+        return Err("compiler record cell has a different root; rebuild the selected native request")
+    cell_result(budget.charge_bytes(key.len()))?
+    if key.to_bytes() != expected:
+        return Err("compiler record cell has a different root; rebuild the selected native request")
+    return Ok(None)
+
+
+def framed_cell(key: bytes, cell: bytes, mut budget: Budget) -> Result[bytes, str]:
+    """Keep the root selector and typed cell bounded and unambiguous without repeating the file's descriptions."""
+    mut row = EncodingBuffer.create()
+    cell_result(row.frame(key, budget))?
+    cell_result(row.frame(cell, budget))?
+    return cell_result(row.finish(budget))
+
+
+def description_prefix(dictionary: Borrowed[Dictionary]) -> Result[bytes, str]:
+    """Encode each sorted admitted description once for header and complete-envelope reuse."""
+    mut budget = cell_allowance(SCHEMA_EXTENT_LIMIT)?
+    mut body = EncodingBuffer.create()
+    cell_result(body.count(len(dictionary.entries), budget))?
+    for description in dictionary.entries:
+        cell_result(body.append(cell_result(encode_entry(description, budget))?, budget))?
+    return cell_result(body.finish(budget))
+
+
+def schema_envelope(prefix: Borrowed[bytes]) -> Result[bytes, str]:
+    """Retain the standard zero-row schema header without encoding its descriptions again."""
+    mut budget = cell_allowance(len(prefix))?
+    mut body = EncodingBuffer.create()
+    cell_result(body.append(prefix, budget))?
+    cell_result(body.count(0, budget))?
+    return cell_result(frame_envelope(cell_result(body.finish(budget))?, budget))
+
+
+def frame_envelope(body: bytes, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Place a completed canonical body under the current unsealed row envelope framing."""
+    mut envelope = EncodingBuffer.create()
+    envelope.append(b"CRMB\x01\x01\x00", budget)?
+    envelope.frame(body, budget)?
+    return envelope.finish(budget)
+
+
+def require_prefix(
+    mut cursor: EncodingCursor, expected: Borrowed[bytes], mut budget: Budget,
+) -> Result[None, CrumbError]:
+    """Compare current canonical bytes in place, retaining typed refusal without allocating an input copy."""
+    for octet in expected:
+        if cursor.byte(budget).map_err(as_crumb)? != int(octet):
+            return Err(CrumbError.invalid_input("exact model descriptions differ"))
+    return Ok(None)
+
+
+pub def cell_allowance(extent: int) -> Result[Budget, str]:
+    """Reserve proportional read/copy and element work per pass, bounded by the selected format's byte ceiling.
+
+    A 64-fold byte and 16-fold element allowance covers indexed decoding, nested typed walkers and model plans; the
+    small fixed allowance covers declaration metadata even for tiny rows. The extent is bounded before multiplication.
+    """
+    return cell_result(pass_allowance(extent))
+
+
+def cell_result[T](value: Result[T, CrumbError]) -> Result[T, str]:
+    """Name the selected native record and the rebuild remedy for a current-format refusal."""
+    return value.map_err((error) => f"compiler record cell: {error.message()}; rebuild the record request")
+
+
+def binary_result[T](value: Result[T, BinaryError]) -> Result[T, str]:
+    """Preserve positioned framing errors through the same selected-record diagnostic boundary."""
+    return cell_result(value.map_err(as_crumb))

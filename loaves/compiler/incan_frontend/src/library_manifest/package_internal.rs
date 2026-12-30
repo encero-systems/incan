@@ -522,9 +522,9 @@ mod tests {
 
     /// An empty package-only section omits its default inventory in the typed projection.
     #[test]
-    fn a_section_without_source_defaults_serializes_as_the_empty_frame() -> Result<(), Box<dyn std::error::Error>> {
-        let bytes = crate::library_manifest::fact_value::encode(&PackageInternalExports::new())?;
-        let projected: serde_json::Value = crate::library_manifest::fact_value::decode(&bytes)?;
+    fn a_section_without_source_defaults_projects_no_default_inventory() -> Result<(), Box<dyn std::error::Error>> {
+        let fields = internal_models_native::library_fact_values::project(&PackageInternalExports::new())?;
+        let projected: serde_json::Value = internal_models_native::library_fact_values::restore(fields)?;
         assert!(projected.get("source_defaults").is_none());
         Ok(())
     }

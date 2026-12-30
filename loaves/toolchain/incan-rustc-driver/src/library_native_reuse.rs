@@ -186,6 +186,16 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// Lend the already selected receipt facts to the declared positioned packet.
+    pub(crate) fn handoff_facts(&self) -> (&str, bool) {
+        (&self.key, self.reused)
+    }
+
+    /// Restore the selected key without publishing it before native success.
+    pub(crate) fn from_handoff(key: String, reused: bool) -> Self {
+        Self { key, reused }
+    }
+
     /// Publish beside the actual archive, including when a governed worker relocated it into its output exchange.
     pub(crate) fn write(self, archive: &Path) -> io::Result<()> {
         let directory = archive

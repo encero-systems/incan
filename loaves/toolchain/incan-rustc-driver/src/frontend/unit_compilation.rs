@@ -13,6 +13,8 @@ use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication
 
 #[path = "native_positioned_handoff.rs"]
 mod native_positioned_handoff;
+#[cfg(test)]
+pub(crate) use native_positioned_handoff::qualify_positioned_packet;
 pub(crate) use native_positioned_handoff::{
     CheckedWorker, MAGIC as POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff,
 };

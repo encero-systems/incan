@@ -29,6 +29,7 @@ const LINKED: &[u8] = b"linked";
 struct TableModel {
     description: Description,
     hash: Vec<u8>,
+    admission: crate::library_record_admission::RecordAdmission,
 }
 
 static TABLE_MODEL: LazyLock<Result<TableModel, String>> = LazyLock::new(|| {
@@ -44,7 +45,13 @@ static TABLE_MODEL: LazyLock<Result<TableModel, String>> = LazyLock::new(|| {
     let hash = description_hash(&description.metadata, &mut operation_budget(0)?, false)
         .map_err(|error| crumb_message(&error))?
         .digest;
-    Ok(TableModel { description, hash })
+    let admission =
+        crate::library_record_admission::RecordAdmission::prepare(CRATE_TABLE, std::slice::from_ref(&description))?;
+    Ok(TableModel {
+        description,
+        hash,
+        admission,
+    })
 });
 
 /// The digest of the crate table's record name, by which the library fact archive's directory addresses it.
@@ -53,6 +60,20 @@ static CRATE_TABLE_NAME: LazyLock<[u8; 32]> = LazyLock::new(|| Sha256::digest(CR
 /// The name digest of the crate table record in a fact archive's address.
 pub(crate) fn crate_table_name() -> &'static [u8; 32] {
     &CRATE_TABLE_NAME
+}
+
+/// The crate table's exact model identity, admitted at its registered archive address without decoding its rows.
+pub(crate) fn crate_table_schema() -> Result<(&'static [u8], &'static [u8]), String> {
+    let model = TABLE_MODEL.as_ref().map_err(Clone::clone)?;
+    Ok((&model.hash, CRATE_TABLE))
+}
+
+/// Admit the current table's actual dictionary and record root while retaining the producer's original bytes.
+pub(crate) fn admits_publication(bytes: &[u8]) -> Result<bool, String> {
+    let model = TABLE_MODEL.as_ref().map_err(Clone::clone)?;
+    Ok(bytes
+        .strip_prefix(model.hash.as_slice())
+        .is_some_and(|row| model.admission.admits(row)))
 }
 
 /// One crate a Rust fact set names: its crate name and rustc's stable crate id in hexadecimal.

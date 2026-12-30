@@ -12,7 +12,7 @@ use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarat
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use serde::{Deserialize, Serialize};
 
-use super::{CheckedCallableInterface, encode_record, invalid};
+use super::{CheckedCallableInterface, invalid};
 use crate::ast::{Declaration, Program};
 use crate::library_exports::CheckedNamedExport;
 use crate::library_manifest::LibraryManifestError;
@@ -21,8 +21,7 @@ use crate::typechecker::TypeChecker;
 
 /// One accepted source-only callable namespace, retaining private declarations and every overload candidate.
 /// This deliberately narrower name prevents treating an admitted free-function table as a general module interface.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct CheckedCallableModule {
     pub(super) schema: u32,
     pub(super) origin: SymbolOrigin,
@@ -30,8 +29,7 @@ pub struct CheckedCallableModule {
 }
 
 /// Keep the complete contract digest beside the header whose producer established its nominal correspondence.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub(super) struct CallableEntry {
     pub(super) header: CheckedCallableInterface,
     pub(super) signature: String,
@@ -207,22 +205,8 @@ impl CheckedCallableModule {
             .collect()
     }
 
-    /// Encode a validated namespace with the same authenticated framing as its retained callable headers.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        self.validate()?;
-        encode_record(&serde_json::to_vec(self).map_err(|error| invalid(&error.to_string()))?)
-    }
-
-    /// Decode only an authenticated, complete candidate inventory. A damaged private record is an ordinary miss.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        let payload = super::decode_record(bytes)?;
-        let module: Self = serde_json::from_slice(payload).map_err(|error| invalid(&error.to_string()))?;
-        module.validate()?;
-        Ok(module)
-    }
-
     /// Refuse ambiguous identity ownership, missing digests and noncanonical ordering before exposing a namespace.
-    fn validate(&self) -> Result<(), LibraryManifestError> {
+    pub(super) fn validate(&self) -> Result<(), LibraryManifestError> {
         if self.schema != 1 || self.callables.is_empty() {
             return Err(invalid("unsupported or empty checked callable module"));
         }

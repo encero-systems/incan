@@ -11,6 +11,14 @@ use crate::loaf_index::{LoafIdentity, LoafIndex};
 use crate::typechecker::TypeChecker;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
+/// Compare origin sharing through the declared publication bytes used by checked-interface consumers.
+fn checked_interface_bytes(export: &crate::library_exports::CheckedNamedExport) -> TestResult<Vec<u8>> {
+    let manifest = LibraryManifest::from_checked_exports("consumer", "0.1.0", std::slice::from_ref(export));
+    Ok(manifest
+        .prepare_loaf_facts(&manifest.publication_header()?, None)?
+        .records)
+}
+
 /// Public declarations that see the same accepted import bindings keep one checked origin table.
 #[test]
 fn public_exports_share_their_checked_nominal_origins() -> TestResult {
@@ -72,7 +80,7 @@ fn public_exports_share_their_checked_nominal_origins() -> TestResult {
         assert_eq!(export.identity, reference.identity);
         let checked = crate::library_manifest::CheckedExportReplay::from_checked("consumer", "0.1.0", export)?;
         let original = crate::library_manifest::CheckedExportReplay::from_checked("consumer", "0.1.0", &reference)?;
-        assert_eq!(postcard::to_stdvec(&checked)?, postcard::to_stdvec(&original)?);
+        assert_eq!(checked_interface_bytes(export)?, checked_interface_bytes(&reference)?);
         assert_eq!(checked.to_checked()?.identity, original.to_checked()?.identity);
     }
 

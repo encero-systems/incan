@@ -24,17 +24,19 @@
 
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration_kind,
     encode_library_declaration, library_declaration_hash, library_declaration_hash_with_projection,
 };
 use internal_models_native::library_documentation::{
-    LibraryDocumentation, encode_library_documentation, library_documentation_hash,
+    LibraryDocumentation, encode_library_documentation_with_hash, library_documentation_hash,
+    library_documentation_schema_hash,
 };
 use internal_models_native::library_executable_facts;
 use internal_models_native::library_fact_archive::{FactSetReceipt, surface_schema};
-use internal_models_native::library_fact_values::{Metadata, canonical_bytes, read_value};
+use internal_models_native::library_fact_values::{Metadata, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
 use internal_models_native::library_name_facts;
 use internal_models_native::library_runtime_facts;
@@ -64,6 +66,12 @@ pub type AuthoredDeclarationSources = std::collections::BTreeMap<Vec<String>, Au
 
 /// The executable descriptor's field naming the governed bodies by the digest of their bytes, which carry positions.
 const BODIES_DIGEST_FIELD: &str = "content_digest";
+
+/// Project the public source-metadata report only after the checked interface and its documentation have been read
+/// through their declared library records. The returned JSON is a reporting view and never a compiler-record input.
+pub fn source_metadata_report(path: &std::path::Path) -> Result<Vec<u8>, LibraryManifestError> {
+    crate::loaf_index::read_fact_manifest(path, true)?.source_metadata_json()
+}
 
 /// Read the checked registry projection alone from a compiled library's contract record.
 pub fn read_registry_metadata(
@@ -247,7 +255,8 @@ impl LibraryManifest {
     /// Project the checked source tool's metadata and parser registration without writing a library type manifest.
     ///
     /// What a type's values store and which derives it provides are facts for the checker, which reads them from the
-    /// typed records only.
+    /// typed records only. This JSON is the public reporting view; private source metadata exchange uses the declared
+    /// checked interface instead of retaining this view as another document.
     pub fn source_metadata_json(&self) -> Result<Vec<u8>, LibraryManifestError> {
         let mut contract_metadata = self.contract_metadata.clone();
         let modules = contract_metadata.api.iter_mut().flat_map(|api| &mut api.modules);
@@ -449,12 +458,13 @@ impl LibraryManifest {
             ),
         };
         records.extend(api);
-        records.extend(
-            documentation
-                .into_iter()
-                .map(documentation_record)
-                .collect::<Result<Vec<_>, _>>()?,
-        );
+        let mut documentation_content = BTreeMap::new();
+        for item in documentation {
+            let (record, hash) = prepared_documentation_record(item)?;
+            let schema = library_documentation_schema_hash().map_err(LibraryManifestError::Serialize)?;
+            documentation_content.insert(record.key(), (hex::encode(schema), hex::encode(hash)));
+            records.push(record);
+        }
         records.extend(executable);
         records.extend(transport);
         let metadata = self.metadata_value(manifest_digest);
@@ -467,7 +477,7 @@ impl LibraryManifest {
                 value: encode_library_metadata(metadata).map_err(LibraryManifestError::Serialize)?,
             },
         );
-        let digests = digests(&records)?;
+        let digests = digests_with_documentation(&records, documentation_content)?;
         Ok(CompilerRecordSet { records, digests })
     }
 
@@ -955,25 +965,30 @@ fn type_scope_records(
 pub(crate) fn documentation_record(
     item: crate::api_metadata::ApiDocumentation,
 ) -> Result<CompilerRecord, LibraryManifestError> {
-    let sections = item
-        .docstring_sections
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?;
-    let value = encode_library_documentation(LibraryDocumentation {
+    prepared_documentation_record(item).map(|(record, _)| record)
+}
+
+/// Keep the content digest beside the row built from the checked documentation value, before publishing its bytes.
+fn prepared_documentation_record(
+    item: crate::api_metadata::ApiDocumentation,
+) -> Result<(CompilerRecord, Vec<u8>), LibraryManifestError> {
+    let sections = item.docstring_sections.map(Into::into);
+    let (value, hash) = encode_library_documentation_with_hash(LibraryDocumentation {
         anchor: item.anchor.clone(),
         position: item.position,
         text: item.docstring,
         sections,
     })
     .map_err(LibraryManifestError::Serialize)?;
-    Ok(CompilerRecord {
-        family: RecordFamily::Documentation,
-        index: item.position,
-        name: item.anchor,
-        value,
-    })
+    Ok((
+        CompilerRecord {
+            family: RecordFamily::Documentation,
+            index: item.position,
+            name: item.anchor,
+            value,
+        },
+        hash,
+    ))
 }
 
 /// Encode one file's position record under its ordinal in the Loaf's sorted file paths.
@@ -1070,12 +1085,28 @@ fn checked_declaration<'v>(
 /// without their bodies. A native consumer must separately select the body digests it instantiates before reusing an
 /// executable; this aggregate records the producer's complete projection. Record content authenticates implementation
 /// ranges for lowering.
+#[cfg(test)]
 fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestError> {
+    digests_with_documentation(records, BTreeMap::new())
+}
+
+/// Reuse producer-computed documentation content hashes; independent verification still reads the stored rows.
+fn digests_with_documentation(
+    records: &[CompilerRecord],
+    mut documentation: BTreeMap<String, (String, String)>,
+) -> Result<FactDigests, LibraryManifestError> {
     let mut content = Vec::with_capacity(records.len());
     let mut semantic = Vec::new();
     let mut codegen = Vec::new();
     for record in records {
-        content.push(content_member(record.key(), record.family, &record.value)?);
+        let key = record.key();
+        if record.family == RecordFamily::Documentation
+            && let Some((schema, hash)) = documentation.remove(&key)
+        {
+            content.push([key, schema, hash]);
+        } else {
+            content.push(content_member(key, record.family, &record.value)?);
+        }
         if matches!(
             record.family,
             RecordFamily::Documentation
@@ -1109,7 +1140,7 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
             semantic.push([key, hex::encode(schema), hex::encode(hash)]);
             continue;
         }
-        semantic.push(semantic_entry(record, &canonical_value(record.family, &record.value)?));
+        semantic.push(semantic_entry(record, &canonical_digest(record.family, &record.value)?));
     }
     content.sort();
     semantic.sort();
@@ -1122,7 +1153,8 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
     })
 }
 
-/// The bytes a record's canonical hash covers, excluding source positions and publication fields.
+/// A record's canonical hash, excluding source positions and publication fields. Generic projection bytes stay inside
+/// their hash boundary and cannot become publication input.
 ///
 /// Spans locate a declaration in its producer's source, and a declaration's canonical identity carries its span; a
 /// docstring that changes length moves every later one. What a declaration is stays in its identity's namespace,
@@ -1133,9 +1165,9 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// stays what it was. The descriptor's representation version stays a compile fact; what the bodies execute is
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
-fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
+fn canonical_digest(family: RecordFamily, value: &[u8]) -> Result<String, LibraryManifestError> {
     if internal_models_native::library_native_item::matches(value).map_err(LibraryManifestError::Parse)? {
-        return Ok(Cow::Borrowed(value));
+        return Ok(sha256_hex(value));
     }
     let projection = match family {
         RecordFamily::InstallRecord => project_typed_install_value(value),
@@ -1183,11 +1215,13 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, 
         changed |= remove_fields(&mut decoded, &["path_lookup_digest", "indexed_rust_reexports"]);
     }
     if !changed {
-        return Ok(Cow::Borrowed(value));
+        return Ok(sha256_hex(value));
     }
-    canonical_bytes(&decoded).map(Cow::Owned).map_err(|error| {
-        LibraryManifestError::Serialize(format!("canonical library {} record: {error}", family.as_str()))
-    })
+    internal_models_native::library_fact_values::canonical_digest(decoded)
+        .map(hex::encode)
+        .map_err(|error| {
+            LibraryManifestError::Serialize(format!("canonical library {} record: {error}", family.as_str()))
+        })
 }
 
 /// Select a named metadata child without copying its contents.
@@ -1208,11 +1242,11 @@ fn remove_fields(value: &mut Metadata, names: &[&str]) -> bool {
 }
 
 /// One predecessor projection's semantic facts entry: key, model description hash and canonical hash.
-fn semantic_entry(record: &CompilerRecord, canonical: &[u8]) -> [String; 3] {
+fn semantic_entry(record: &CompilerRecord, canonical: &str) -> [String; 3] {
     [
         record.key(),
         record.family.model_description_hash(),
-        sha256_hex(canonical),
+        canonical.to_owned(),
     ]
 }
 

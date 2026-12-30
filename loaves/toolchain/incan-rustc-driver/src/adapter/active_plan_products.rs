@@ -9,7 +9,7 @@ use rustc_middle::ty::TyCtxt;
 
 use super::{DriverError, NativeQueryOwner, PlanReader, ReaderDeclarations};
 use crate::error::PlanError;
-use crate::native_declarations::CallableHeader;
+use crate::native_declarations::{CallableHeader, DeclarationInputs};
 use crate::native_plan_report::PlanReport;
 use incan_lowering::{PlanAdmissions, PublicationBodies};
 use incan_mir_plan_native::{Function, PlanType, PositionedFunction};
@@ -26,7 +26,12 @@ impl PlanReader {
         {
             return Err(Self::invalid_body(owner, "native body was already placed".into()));
         }
-        self.read_body(position, owner)
+        let declarations = self.declarations_for(self);
+        let body = self
+            .executable
+            .claim(position, &declarations)
+            .map_err(|why| Self::invalid_body(owner, why))?;
+        self.validate_body(position, owner, body, &declarations)
     }
 
     /// Name the native definition that refused placement.
@@ -37,11 +42,25 @@ impl PlanReader {
         }
     }
 
-    /// Read one executable, and hold it to its exact declaration the first time.
+    /// Replay an optional publication/report executable independently of the rustc take lifecycle.
     fn read_body(&self, position: usize, owner: &NativeQueryOwner) -> Result<Arc<PositionedFunction>, PlanError> {
-        let invalid = |reason| Self::invalid_body(owner, reason);
         let declarations = self.declarations_for(self);
-        let body = self.executable.claim(position, &declarations).map_err(invalid)?;
+        let body = self
+            .executable
+            .read(position, &declarations)
+            .map_err(|why| Self::invalid_body(owner, why))?;
+        self.validate_body(position, owner, body, &declarations)
+    }
+
+    /// Check either access route against its exact selected name and the request's declaration/effect inventory.
+    fn validate_body(
+        &self,
+        position: usize,
+        owner: &NativeQueryOwner,
+        body: Arc<PositionedFunction>,
+        declarations: &DeclarationInputs<'_>,
+    ) -> Result<Arc<PositionedFunction>, PlanError> {
+        let invalid = |reason| Self::invalid_body(owner, reason);
         if body.name != owner.name {
             return Err(invalid(
                 "native executable disagrees with its selected declaration".into(),
@@ -61,7 +80,7 @@ impl PlanReader {
                 ));
             };
             header.verify_effects(&body).map_err(invalid)?;
-            validation.verify(&declarations, &body)?;
+            validation.verify(declarations, &body)?;
             uses[position].verified.store(true, Ordering::Relaxed);
         }
         Ok(body)
