@@ -175,7 +175,8 @@ pub class FeedReader:
         Verify one fetched file by the statement served beside it.
 
         1. Check the statement's registry, kind and position, and that its digest is the fetched bytes'.
-        2. Verify its signature over the path the caller fetched, so a statement for another file is refused.
+        2. Verify its signature over the path the caller fetched, so a statement for another file is refused. The
+           signing key must be in force at the statement's position and never revoked since.
         3. Refuse an index signed before the latest event about its package: a stale copy could hide a yank.
         """
         # 1. A manifest or policy keeps its early statement while its bytes do not change.
@@ -188,7 +189,11 @@ pub class FeedReader:
         actual = hexlify(sha256.digest(payload))
         if value.payload_sha256 != actual:
             return Err(f"{path}: the file does not match its signed statement; fetch it again")
-        # 2. The verifier supplies the path; the statement itself holds none.
+        # 2. The verifier supplies the path; the statement itself holds none. No log entry records when a statement was
+        # signed, so the holder of a revoked key could date one before the revocation.
+        if let Some(reason) = audit.authority.revoked.get(value.key):
+            return Err(f"{path}.statement: the registry's root key revoked its signing key {value.key}: {reason}; "
+                + "fetch the file again once the registry has signed it with a key in force")
         signer = audit.authority.signer_at(value.key, value.sequence)?
         selected = match kind:
             FileKind.Index => StatementKind.Index

@@ -97,8 +97,25 @@ def read_closure_units(
     mut admission: BorrowedMut[ClientStoreAdmission],
     host_products: bool = false,
 ) -> Result[RegistryUnits, str]:
+    """Registry units from an installed closure record, judged and bound to the project's lock."""
+    return project_registry(closure_catalog(path, admission, host_products)?, project, reader, use_project_lock)
+
+
+pub def installed_catalog(path: Path) -> Result[RegistryUnits, str]:
     """
-    Registry units from an installed closure record: every compiled unit and its store directory.
+    What an installed closure ships, before any revocation, age bound or target is applied to it. It answers which
+    Loaves and registries an installation names, also in a home that must first read a registry's feed again; a
+    selection takes its units from `read_registry_units`.
+    """
+    mut admission = ClientStoreAdmission()
+    return closure_catalog(path, admission, false)
+
+
+def closure_catalog(
+    path: Path, mut admission: BorrowedMut[ClientStoreAdmission], host_products: bool,
+) -> Result[RegistryUnits, str]:
+    """
+    Every compiled unit of an installed closure record and its store directory.
 
     1. Read the typed page selected for this closure and compiler generation.
     2. Reconcile its exact directory and artifact observations.
@@ -127,18 +144,15 @@ def read_closure_units(
             if frozen:
                 admit_catalog(catalog)?
             record_work(Operation.RegistryCompletion, path.0, completion_clock)
-            registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
-            return project_registry(registry, project, reader, use_project_lock)
+            return catalog_registry(catalog.units, catalog.offers, path, host_products)
     # 3. Only one caller completes a missing generation; waiters recheck after taking its claim.
     held = claim(bakery()?, f"registry/catalog/{key}")?
     if let Some(catalog) = recall_catalog_with_admission(key, admission)?:
         if frozen or catalog_current(catalog):
             if frozen:
                 admit_catalog(catalog)?
-            registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
-            return project_registry(registry, project, reader, use_project_lock)
-    registry = read_registry_catalog(path, key, observed, host_products)?
-    return project_registry(registry, project, reader, use_project_lock)
+            return catalog_registry(catalog.units, catalog.offers, path, host_products)
+    return read_registry_catalog(path, key, observed, host_products)
 
 
 def read_registry_catalog(path: Path, key: str, observed: Observation, host_products: bool) -> Result[RegistryUnits, str]:
@@ -213,9 +227,9 @@ pub def project_registry(
     use_project_lock: bool = true,
 ) -> Result[RegistryUnits, str]:
     """
-    Apply the root project's validated oven.lock as the exact producer constraint for registry selection. Every read
-    of a closure passes here, so this is where a target-domain unit compiled for another target than the selected one
-    leaves the registry (`RegistryUnits.for_target`), and where a unit a signed revocation names is refused
+    Apply the root project's validated oven.lock as the exact producer constraint for registry selection. Every
+    selection from a closure passes here, so this is where a target-domain unit compiled for another target than the
+    selected one leaves the registry (`RegistryUnits.for_target`), and where a unit a signed revocation names is refused
     (`without_revoked`): no selection, lock or release reuse can bind either.
     """
     targeted = available.for_target(selected_target(), build_host())

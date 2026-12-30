@@ -1,0 +1,73 @@
+"""A registry served over HTTPS from this machine's own address, with a certificate made for the one test."""
+
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from files import make_directory, read, read_bytes, write
+from registry_download import Download
+
+# The shell ends the server once the test's process, its parent, has ended, also when an assertion stopped that.
+const SERVE: str = """
+openssl s_server -accept 127.0.0.1:0 -HTTP -cert "$1" -key "$2" > "$3" 2>&1 < /dev/null &
+server=$!
+while kill -0 $PPID 2> /dev/null; do sleep 1; done
+kill $server
+"""
+const LISTENING: str = "ACCEPT 127.0.0.1:"
+const START_ATTEMPTS: int = 200
+
+
+pub class RegistryServer:
+    """One HTTPS server on a free port. A file it was not given is answered by no HTTP status at all."""
+
+    pub base: str
+    pub certificate: Path
+    served: Path
+
+    @staticmethod
+    pub def start(directory: Path) -> Result[RegistryServer, str]:
+        """Make a certificate for 127.0.0.1 in `directory` and serve that directory's `www` with it."""
+        served = directory.joinpath("www")
+        make_directory(served)?
+        certificate = directory.joinpath("server.pem")
+        key = directory.joinpath("server.key")
+        log = directory.joinpath("server.log")
+        made = Command.new("openssl").args([
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+            "-subj", "/CN=registry fixture", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key.0, "-out",
+            certificate.0,
+        ]).output().map_err((error) => str(error))?
+        if not made.status.success():
+            return Err("the test certificate was not made: " + made.stderr.decode("utf-8").map_err((e) => str(e))?)
+        _ = Command.new("sh").args(["-c", SERVE, "sh", certificate.0, key.0, log.0]).current_dir(served.0)
+            .stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).spawn().map_err((error) => str(error))?
+        for _attempt in range(START_ATTEMPTS):
+            if log.is_file():
+                for line in read(log)?.split("\n"):
+                    if line.startswith(LISTENING):
+                        port = line[len(LISTENING):].strip()
+                        return Ok(RegistryServer(
+                            base=f"https://127.0.0.1:{port}", certificate=certificate, served=served,
+                        ))
+            sleep(Duration.from_millis(50))
+        return Err("the test server did not start: " + read(log)?)
+
+    pub def serve(self, mirror: Path, relatives: list[str]) -> Result[None, str]:
+        """Serve these files of a mirror as they are now."""
+        for relative in relatives:
+            self.answer(relative, "200 OK", read_bytes(mirror.joinpath(relative))?)?
+        return Ok(None)
+
+    pub def answer(self, relative: str, status: str, body: bytes) -> Result[None, str]:
+        """Answer a request for `relative` with this status and body from now on."""
+        file = self.served.joinpath(relative)
+        make_directory(file.parent())?
+        header = f"HTTP/1.0 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        io_result(file.write_bytes(header.encode("utf-8") + body))?
+        return Ok(None)
+
+    pub def download(self, relative: str, target: Path, limit: int) -> Download:
+        """The transfer of one served file."""
+        return Download(url=f"{self.base}/{relative}", file=target, limit=limit)

@@ -1,0 +1,169 @@
+"""A unit a registry revoked leaves the Bakery, and nothing built before the revocation is served as if unchanged."""
+
+from rust::incan_std_testing import TestEnv
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.names import folder_name
+from bakery import find, lookup
+from bakery_unit_fixtures import bake, digest_of
+from engine_capture import admitted_home
+from features import FeatureRequest
+from files import make_directory, write
+from home_paths import written_installation_catalog
+from installed_revocations import RevokedEntries
+from intake import ManifestReader, read_digests
+from project_lock import LockCommand, ensure_project_lock, lock_project
+from registry_observation import retain_audit
+from registry_revocation_record import revocations_in
+from scratch import scratch_directory
+from std.hash import sha256
+from std.encoding.hex import hexlify
+from test_registry_feed_fixtures import FeedFixture, REVOKED_ARTIFACT
+from unit import UnitLoaf
+
+const REVOKED_ENTRY: str = "sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+
+pub def test_a_revocation_removes_its_units_and_the_units_that_link_them() -> Result[None, str]:
+    """
+    1. Bake the unit the feed revokes, one that links it, one that links that one, one that holds a revoked file, and
+       a unit that has nothing to do with them.
+    2. The observation that learns of the revocations removes the first four and their names, also from a bakery an
+       operator placed elsewhere.
+    3. A later observation of the same feed acts on nothing again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    mut fixture = FeedFixture.create(root.joinpath("feed"))?
+    held = "sha256:" + hexlify(sha256.digest(b"revoked file"))
+    fixture.before_revocation()?
+    fixture.events.append(fixture.revocation(6, target=held)?)
+    _ = fixture.publish(fixture.events, fixture.now)?
+    store = root.joinpath("bakery")
+    elsewhere = root.joinpath("elsewhere")
+    linking = digest_of("a1")
+    above = digest_of("a2")
+    holding = digest_of("a3")
+    unrelated = digest_of("a4")
+    # 1. The unrelated unit shares the revoked unit's content, which nothing revoked.
+    for bakery in [store, elsewhere]:
+        _ = bake(bakery, REVOKED_ARTIFACT, "revoked", name="revoked")?
+        _ = bake(bakery, linking, "linking", [REVOKED_ARTIFACT], "linking")?
+        _ = bake(bakery, above, "above", [linking], "above")?
+        _ = bake(bakery, holding, "revoked file", name="holding")?
+        _ = bake(bakery, unrelated, "revoked", name="unrelated")?
+    assert revocations_in(store)? == ""
+    # 2. The removal is in the publication that records the observation.
+    _ = retain_audit(store, fixture.root, fixture.directory, fixture.now, work=Some(elsewhere))?
+    for bakery in [store, elsewhere]:
+        for identity, name in [
+            (REVOKED_ARTIFACT, "revoked"), (linking, "linking"), (above, "above"), (holding, "holding"),
+        ]:
+            assert find(bakery, identity)?.is_none(), name
+            assert lookup(bakery, name)?.is_none(), name
+        assert find(bakery, unrelated)?.is_some(), "a unit no revocation names was removed"
+        assert lookup(bakery, "unrelated")? == Some(unrelated)
+    # 3. The row a build compares keeps its value.
+    recorded = revocations_in(store)?
+    assert recorded.startswith("sha256:"), recorded
+    _ = bake(store, holding, "revoked file", name="holding")?
+    _ = retain_audit(store, fixture.root, fixture.directory, fixture.now)?
+    assert revocations_in(store)? == recorded
+    assert find(store, holding)?.is_some(), "a revocation already acted on was acted on again"
+    return Ok(None)
+
+
+pub def test_a_new_revocation_or_a_stated_bound_ends_a_settled_lock(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A lock that needs no change is not resolved again, and a home that has verified no revocation adds no input.
+    2. After the home verifies a revocation, the lock is resolved once more and every build has one more input.
+    3. While an operator states a bound on a registry's age, no lock is taken as settled: age passes with no edit.
+    """
+    scratch = scratch_directory()?
+    home = own_home(scratch.path().joinpath("home"))?
+    env.set("INCAN_HOME", home.0)
+    env.set("INCAN_BAKERY", home.joinpath("bakery").0)
+    root = scratch.path().joinpath("app")
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
+    _ = lock_project(LockCommand(path=root.0))?
+    # 1. Resolving reads the root's manifest; a settled lock does not.
+    _ = resolves(root)?
+    assert not resolves(root)?, "an unchanged lock was resolved again"
+    assert len(revocation_inputs()?) == 0
+    # 2. No unit of this installation is revoked, so the lock resolves to what it was.
+    fixture = FeedFixture.create(scratch.path().joinpath("feed"))?
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, fixture.now)?
+    assert len(revocation_inputs()?) == 1
+    assert resolves(root)?, "a settled lock hid a new revocation"
+    assert not resolves(root)?, "a revocation already compared was compared again"
+    # 3. The bound is for another registry than any this project uses, so nothing is refused.
+    write(home.joinpath("config.toml"), "[registries.fixture]\nkind = \"loaf\"\ntrust = \"require-signature\"\n"
+        + f"id = \"sha256:{fixture.root.registry}\"\nroot-keys = [\"{fixture.encoded_root()?}\"]\n"
+        + "endpoints = [\"https://registry.invalid\"]\ncheckpoint-max-age = \"7d\"\n")?
+    assert resolves(root)? and resolves(root)?, "a settled lock hid the age an operator bounds"
+    return Ok(None)
+
+
+pub def test_a_compiled_library_that_links_a_revoked_unit_is_refused() -> Result[None, str]:
+    """
+    1. A library's native closure names its units by their registry entries, as artifacts or as search directories.
+    2. A refused entry in either refuses the library and names it, the revocation and the remedy.
+    3. A closure without one is linked.
+    """
+    scratch = scratch_directory()?
+    closure = scratch.path().joinpath("widget.native.json")
+    revoked = RevokedEntries(refusals={REVOKED_ARTIFACT: "crates-io/sample 1.0.0: artifact is revoked: fixture"})
+    artifacts = f"absolute:/registry/entries/{REVOKED_ENTRY}/artifacts"
+    for searched, bound in [([artifacts], ""), ([], artifacts + "/libsample.rlib")]:
+        for standard, remedy in [
+            (false, "use a release of widget compiled without it"),
+            (true, "install a toolchain release compiled without it"),
+        ]:
+            match revoked.require_unrevoked(library(standard), closure, native_closure(searched, bound)):
+                Ok(_) => return Err("a library linking a revoked unit was accepted")
+                Err(reason) =>
+                    for expected in ["compiled library of widget links crates-io/sample 1.0.0", "fixture", remedy]:
+                        assert expected in reason, reason
+    other = f"absolute:/registry/entries/sha256-{digest_of("ab")}/artifacts"
+    revoked.require_unrevoked(library(false), closure, native_closure([other], other + "/libsample.rlib"))?
+    return Ok(None)
+
+
+pub def own_home(home: Path) -> Result[Path, str]:
+    """A home that runs the installed toolchain and shares nothing it writes: its bakery and settings are its own."""
+    installed = Path(get_or("INCAN_HOME", ""))
+    make_directory(home.joinpath("bakery"))?
+    for name in ["bin", "toolchains"]:
+        folder_name(installed.joinpath(name).0, home.joinpath(name).0)?
+    return Ok(home)
+
+
+def resolves(root: Path) -> Result[bool, str]:
+    """Whether reading the root's lock, the way a build does, resolved it again."""
+    reader = ManifestReader()
+    _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, reader, false)?
+    return Ok(len(read_digests(reader)) > 0)
+
+
+def revocation_inputs() -> Result[list[str], str]:
+    """The inputs of every build in this home that name verified revocations."""
+    return Ok([pin for pin in admitted_home()?.pinned if pin.startswith("revocations:")])
+
+
+def library(standard: bool) -> UnitLoaf:
+    """A compiled dependency of a program."""
+    return UnitLoaf(key="widget", name="widget", native_crate="widget", dir="/libraries/widget", standard=standard)
+
+
+def native_closure(search: list[str], artifact: str) -> JsonValue:
+    """The linking fields of a library's published native closure."""
+    mut externs: list[JsonValue] = []
+    if artifact != "":
+        externs.append(JsonValue.array([JsonValue.string("sample"), JsonValue.string(artifact)]))
+    return JsonValue.object({
+        "search": JsonValue.array([JsonValue.string(directory) for directory in search]),
+        "externs": JsonValue.array(externs),
+    })

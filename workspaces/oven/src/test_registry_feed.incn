@@ -441,7 +441,8 @@ pub def test_segmented_feed_observation_is_atomic_typed_and_offline() -> Result[
 pub def test_segmented_file_statements_bind_digest_kind_key_and_sequence() -> Result[None, str]:
     """Typed file statements preserve signatures and replace embedded event payloads with fetched-byte checks."""
     scratch = scratch_directory()?
-    fixture = FeedFixture.create(scratch.path())?
+    mut fixture = FeedFixture.create(scratch.path())?
+    fixture.before_revocation()?
     reader = FeedReader(root=fixture.root)
     audit = reader.read(fixture.directory, None, fixture.now)?
     for kind in [FileKind.Index, FileKind.Manifest, FileKind.Policy]:

@@ -1,6 +1,7 @@
-"""A local signed registry mirror of one package, and a project that depends on it."""
+"""A local signed registry mirror of small packages, and a project that depends on one."""
 
-from pub::incan_registry_contract import IndexVersion, PackageIndex
+from pub::incan_registry_contract import FactSummary, IndexVersion, PackageIndex
+from pub::incan_registry_contract.registry_models import IndexDependency
 from pub::incan_registry_contract.statement import StatementKind as FileKind
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
@@ -16,31 +17,59 @@ pub const PACKAGE: str = "incan/widgets"
 pub const PAGE: str = "index/incan/widgets"
 
 
+pub model RowDetail:
+    """What one version's signed row says beside its archive; an empty publisher is the fixture's own."""
+
+    pub publisher: str = ""
+    pub yanked: bool = false
+    pub facts: list[FactSummary] = []
+
+
 pub def publish_version(
-    root: Path, mirror: Path, fixture: FeedFixture, versions: list[str], sequence: int,
+    root: Path, mirror: Path, fixture: FeedFixture, versions: list[str], sequence: int, name: str = PACKAGE,
+    links: Dict[str, str] = {}, details: Dict[str, RowDetail] = {},
 ) -> Result[list[LockedSource], str]:
-    """Publish `versions` of the package in the mirror, each manifest and the page signed at `sequence`."""
+    """
+    Publish `versions` of the package `name` in the mirror, each manifest and the page signed at `sequence`. `links`
+    gives a version's requirement on `PACKAGE`, for one that depends on it, and `details` what its row says.
+    """
     issuer = "sha256:" + fixture.root.registry
     mut rows: list[IndexVersion] = []
     mut sources: list[LockedSource] = []
     for version in versions:
-        relative = f"{PACKAGE}/{version}/loaf.toml"
+        relative = f"{name}/{version}/loaf.toml"
         manifest = mirror.joinpath(relative)
         make_directory(manifest.parent())?
-        text = f"[project]\nname = \"{PACKAGE}\"\nversion = \"{version}\"\n\n"
-        write(manifest, text + "[rust]\nname = \"widgets\"\ntype = \"lib\"\nedition = \"2021\"\n")?
+        crate_name = name.split("/")[-1]
+        mut text = f"[project]\nname = \"{name}\"\nversion = \"{version}\"\n\n"
+        text += f"[rust]\nname = \"{crate_name}\"\ntype = \"lib\"\nedition = \"2021\"\n"
+        if let Some(requirement) = links.get(version):
+            text += f"\n[dependencies]\nwidgets = {{ loaf = \"{PACKAGE}\", version = \"{requirement}\" }}\n"
+        write(manifest, text)?
         # The package's own directory: a statement beside the mirror's manifest is not part of the archive.
-        package = root.joinpath("packages").joinpath(version)
+        package = root.joinpath("packages").joinpath(name).joinpath(version)
         make_directory(package)?
         io_result(package.joinpath("loaf.toml").write_bytes(read_bytes(manifest)?))?
         checksum = archived(package, root.joinpath("sources"))?
         sign_file(fixture, mirror, relative, FileKind.Manifest, sequence)?
-        rows.append(index_record(PACKAGE, version, checksum, 1, relative))
-        sources.append(LockedSource(loaf=PACKAGE, version=version, issuer=issuer, revision=1, checksum=checksum))
-    page = mirror.joinpath(PAGE)
+        mut row = index_record(name, version, checksum, 1, relative)
+        if let Some(requirement) = links.get(version):
+            row.deps = [IndexDependency(
+                name="widgets", loaf=PACKAGE, req=requirement, features=[], default_features=true, optional=false,
+                target=None,
+            )]
+        if let Some(detail) = details.get(version):
+            row.yanked = detail.yanked
+            row.facts = detail.facts
+            if detail.publisher != "":
+                row.publisher = detail.publisher
+        rows.append(row)
+        sources.append(LockedSource(loaf=name, version=version, issuer=issuer, revision=1, checksum=checksum))
+    page_name = f"index/{name}"
+    page = mirror.joinpath(page_name)
     make_directory(page.parent())?
     io_result(page.write_bytes(PackageIndex.comic(rows)?))?
-    sign_file(fixture, mirror, PAGE, FileKind.Index, sequence)?
+    sign_file(fixture, mirror, page_name, FileKind.Index, sequence)?
     return Ok(sources)
 
 
@@ -52,17 +81,17 @@ pub def plan(
     return TargetSources(index=index, candidates=sources)
 
 
-pub def fresh_project(root: Path, requirement: str) -> Result[None, str]:
-    """A root Loaf with one registry dependency on the package at `requirement`."""
+pub def fresh_project(root: Path, requirement: str, name: str = PACKAGE) -> Result[None, str]:
+    """A root Loaf with one registry dependency on the package `name` at `requirement`."""
     make_directory(root.joinpath("src"))?
     write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
     return write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
-        + f"widgets = {{ loaf = \"{PACKAGE}\", version = \"{requirement}\" }}\n")
+        + f"{name.split("/")[-1]} = {{ loaf = \"{name}\", version = \"{requirement}\" }}\n")
 
 
-pub def locked_version(root: Path) -> Result[str, str]:
-    """The version the project's lock selected for the package."""
+pub def locked_version(root: Path, name: str = PACKAGE) -> Result[str, str]:
+    """The version the project's lock selected for the package `name`."""
     for entry in read_lock(lock_path(root))?.loaves:
-        if entry.name == PACKAGE:
+        if entry.name == name:
             return Ok(entry.version)
     return Err("the lock has no entry for the package")

@@ -56,6 +56,7 @@ from observation import (
     children, file_metadata, matches_source_membership, source_reading,
 )
 from project_library import selects_shared_executable
+from registry_revocation_record import revocation_pins
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.path_components import names_current_directory, path_below
 from jec import begin as begin_work, record as record_work
@@ -423,10 +424,9 @@ pub def selected_home() -> Result[SelectedHome, str]:
         SelectedHome(
             admitted=AdmittedHome(
                 home=home()?.0,
-                pin=pin.0,
-                standard_library=standard_library_dir()?.0,
+                pin=pin.0, standard_library=standard_library_dir()?.0,
                 admission=admission,
-                pinned=toolchain_roots(toolchain),
+                pinned=toolchain_roots(toolchain) + revocation_pins()?,
             ),
             toolchain=toolchain,
             standard=standard,

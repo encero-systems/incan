@@ -9,12 +9,13 @@ records the unit, or a requirement nothing else satisfies, is refused with the r
 from home_paths import installation_catalog
 from registry_default import default_registries
 from registry_feed import VerifiedAudit
+from registry_freshness import require_within_bounds
 from registry_observation import observed_registries
 from registry_revocation import RevocationKind, VerifiedRevocation
 from registry_units import RegistryUnit, RegistryUnits
 
 # The spellings of a unit whose producer recorded no registry id: its registry is the installation's default.
-const UNNAMED_REGISTRIES: FrozenList[str] = ["", "loaves.pub"]
+pub const UNNAMED_REGISTRIES: FrozenList[str] = ["", "loaves.pub"]
 
 
 pub def without_revoked(selected: RegistryUnits, installed: RegistryUnits, now: int) -> Result[RegistryUnits, str]:
@@ -22,7 +23,8 @@ pub def without_revoked(selected: RegistryUnits, installed: RegistryUnits, now: 
     The `selected` units of an `installed` registry, with those a revocation this home has verified names refused.
 
     The installation's default registry is consulted first, then every other registry a unit names. The id a unit
-    records is the pin, so no registration is needed; a registry this home has not observed contributes nothing.
+    records is the pin, so no registration is needed; a registry this home has not observed contributes nothing. The
+    age of an observation matters only where an operator's registration states `checkpoint-max-age`.
     """
     defaults = default_registries(installed)
     named = set([unit.registry for unit in selected.units if unit.registry not in UNNAMED_REGISTRIES])
@@ -30,7 +32,9 @@ pub def without_revoked(selected: RegistryUnits, installed: RegistryUnits, now: 
     if len(registries) == 0:
         return Ok(selected)
     ids = [registry[7:] for registry in registries if registry.startswith("sha256:")]
-    return Ok(revoked_units(selected, observed_registries(installation_catalog()?, ids, now)?, defaults))
+    audits = observed_registries(installation_catalog()?, ids, now)?
+    require_within_bounds(registries, audits, now)?
+    return Ok(revoked_units(selected, audits, defaults))
 
 
 pub def revoked_units(registry: RegistryUnits, audits: list[VerifiedAudit], defaults: list[str]) -> RegistryUnits:
@@ -38,8 +42,9 @@ pub def revoked_units(registry: RegistryUnits, audits: list[VerifiedAudit], defa
     These units, with every unit that an authenticated artifact revocation of its own registry names refused.
 
     An artifact is named by its digest: a unit's source archive, which revokes every unit built from it, or the unit's
-    own identity. A unit that records no registry id is one of the `defaults`' units. A publisher revocation acts where
-    a source is selected, since an installed unit records no publisher.
+    own identity. A unit that records no registry id is one of the `defaults`' units. A unit that links a refused unit,
+    directly or through others, is refused with it. A publisher revocation acts where a source is selected, since an
+    installed unit records no publisher.
     """
     mut revoked: Dict[str, VerifiedRevocation] = {}
     for audit in audits:
@@ -49,8 +54,37 @@ pub def revoked_units(registry: RegistryUnits, audits: list[VerifiedAudit], defa
     if len(revoked) == 0:
         return registry
     mut selected = registry.clone()
-    selected.units = [refused(unit, revoked, defaults) for unit in registry.units]
+    selected.units = refuse_linking([refused(unit, revoked, defaults) for unit in registry.units])
     return selected
+
+
+def refuse_linking(units: list[RegistryUnit]) -> list[RegistryUnit]:
+    """
+    Refuse each unit that links a revoked one, so a selection passes over it while another version fits. The refusal
+    names the revoked unit, whichever unit in between links it. Each unit and each link is visited once.
+    """
+    mut linking: Dict[str, list[int]] = {}
+    mut pending: list[int] = []
+    for index in range(len(units)):
+        if units[index].revoked:
+            pending.append(index)
+        for dependency in units[index].dependencies:
+            if dependency not in linking:
+                linking[dependency] = []
+            linking[dependency].append(index)
+    mut kept = units.clone()
+    mut causes: Dict[int, str] = {}
+    while len(pending) > 0:
+        revoked = pending.pop()
+        cause = causes.get(revoked).unwrap_or(kept[revoked].refusal)
+        for index in linking.get(kept[revoked].identity()).unwrap_or([]):
+            if kept[index].revoked:
+                continue
+            kept[index].revoked = true
+            kept[index].refusal = f"{kept[index].loaf} {kept[index].version} links {cause}"
+            causes[index] = cause
+            pending.append(index)
+    return kept
 
 
 def refused(
@@ -68,10 +102,14 @@ def refused(
                 mut kept = unit.clone()
                 kept.revoked = true
                 kept.refusal = (f"{unit.loaf} {unit.version}: artifact {target} is revoked by registry {registry} "
-                    + f"at feed sequence {revocation.sequence}: {revocation.reason}; lock another version of "
-                    + unit.loaf)
+                    + f"at feed sequence {revocation.sequence}: {revocation.reason}" + another_version(unit.loaf))
                 return kept
     return unit
+
+
+pub def another_version(loaf: str) -> str:
+    """The remedy that ends the refusal of a unit a project may select another version of."""
+    return f"; lock another version of {loaf}"
 
 
 def revocation_key(registry: str, target: str) -> str:

@@ -1,0 +1,210 @@
+"""
+Fetch files over HTTPS: URLs and size limits in, files on disk or typed failures out.
+
+This is the one place where Oven opens a registry's endpoint. A caller names what it wants and the certificate
+authorities an operator chose, and learns which files did not arrive and why; it never learns how they were
+transferred. What arrives is untrusted: a caller verifies every file under the registry's pinned root key.
+
+Today's transfers are made by the operating system's own `curl` program, at its fixed place, which checks the server's
+certificate against the authorities the host trusts. No user configuration of that program is read and no redirect is
+followed, so a transfer reaches the named HTTPS host or fails.
+"""
+
+from rust::std::process import Command, Stdio
+from std.fs import Path
+from files import write
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+# Where an operating system keeps its own copy. PATH is not searched, so no other program of that name is ever run.
+const PROGRAMS: FrozenList[str] = ["/usr/bin/curl", "C:/Windows/System32/curl.exe"]
+const PARALLEL_TRANSFERS: int = 8
+const CONNECT_SECONDS: int = 20
+# A transfer that receives nothing for this long has ended, however large the file is.
+const STALL_SECONDS: int = 60
+# The longest one file may take, so that a server which sends a trickle cannot hold a command.
+const TRANSFER_SECONDS: int = 900
+const OK_STATUS: str = "200"
+# The program's exit codes that say more than that a transfer failed.
+const HOST_UNREACHABLE: FrozenList[str] = ["5", "6", "7", "28"]
+const CERTIFICATE_REFUSED: FrozenList[str] = ["35", "51", "58", "60", "77", "83", "90", "91"]
+const OVER_LIMIT: str = "63"
+const HTTP_REFUSED: str = "22"
+# An older program leaves its exit code out of the report.
+const TOO_OLD: str = "the operating system's `curl` program is older than 7.75; update it"
+# The columns of one transfer's report line.
+const REPORT_INDEX: int = 0
+const REPORT_EXIT: int = 1
+const REPORT_STATUS: int = 2
+const REPORT_DETAIL: int = 3
+
+
+@derive(Eq)
+pub enum FetchFailureKind(str):
+    """Why a file did not arrive."""
+
+    Absent = "the server has no such file"
+    Refused = "the server refused the request"
+    Unreachable = "the server cannot be reached"
+    Untrusted = "no secure connection to the server"
+    TooLarge = "the file is over its size limit"
+    Unavailable = "this machine cannot fetch over HTTPS"
+    Interrupted = "the transfer failed"
+
+
+pub model FetchFailure:
+    """One file that did not arrive, with the cause a person can act on."""
+
+    pub kind: FetchFailureKind
+    pub url: str
+    pub detail: str
+
+    pub def message(self) -> str:
+        """The URL, the kind of failure and its detail as one line."""
+        return f"{self.url}: {self.kind.value()}: {self.detail}"
+
+
+pub model Download:
+    """One file to fetch: its HTTPS URL, where to write it, and the most bytes it may have."""
+
+    pub url: str
+    pub file: Path
+    pub limit: int
+
+
+pub def fetch(downloads: list[Download], authorities: Option[Path]) -> Result[list[FetchFailure], str]:
+    """
+    Fetch every file, several at a time, and return a failure for each that did not arrive, in the order given.
+
+    `authorities` is a PEM file whose certificate authorities replace the host's. An error is a problem of this
+    machine's own files, never of a server.
+
+    1. Admit the URLs and write the transfers down outside the command line, whose length is limited.
+    2. Transfer, then read one report line for each file. A file without one did not arrive.
+    """
+    # 1. Only HTTPS is ever attempted, also when a caller is handed another URL.
+    if len(downloads) == 0:
+        return Ok([])
+    for download in downloads:
+        if not download.url.startswith("https://"):
+            return Ok([FetchFailure(
+                kind=FetchFailureKind.Untrusted, url=download.url, detail="only `https://` addresses are fetched",
+            )])
+    program = match system_program():
+        Some(found) => found
+        None =>
+            return Ok([FetchFailure(
+                kind=FetchFailureKind.Unavailable, url=downloads[0].url, detail="there is no `curl` program at "
+                    + " or ".join([place for place in PROGRAMS]) + "; install the operating system's curl",
+            )])
+    work = scratch_directory()?
+    listing = work.path().joinpath("transfers")
+    mut sections: list[str] = []
+    for index in range(len(downloads)):
+        sections.append(transfer(index, downloads[index], authorities)?)
+    write(listing, "\nnext\n".join(sections) + "\n")?
+    # 2. `--disable` must come first: it keeps the user's own settings for the program out of the transfer.
+    mut command = Command.new(program)
+    command.args([
+        "--disable", "--parallel", "--parallel-max", str(PARALLEL_TRANSFERS), "--config", listing.0,
+    ]).stdin(Stdio.null())
+    match command.output():
+        Err(error) =>
+            return Ok([FetchFailure(
+                kind=FetchFailureKind.Unavailable, url=downloads[0].url,
+                detail=f"`{program}` cannot be started: {error}; reinstall the operating system's curl",
+            )])
+        Ok(output) => return Ok(failures(downloads, printed(output.stdout), printed(output.stderr)))
+
+
+def system_program() -> Option[str]:
+    """The operating system's own transfer program."""
+    for place in PROGRAMS:
+        if Path(place).is_file():
+            return Some(place)
+    return None
+
+
+pub def fetch_required(downloads: list[Download], authorities: Option[Path]) -> Result[None, str]:
+    """Fetch every file, or refuse with the first that did not arrive."""
+    for failure in fetch(downloads, authorities)?:
+        return Err(failure.message())
+    return Ok(None)
+
+
+def transfer(index: int, download: Download, authorities: Option[Path]) -> Result[str, str]:
+    """The settings of one transfer; the program forgets every setting at the next one, so each states them all."""
+    mut lines = [
+        f"url = {quoted(download.url)?}",
+        f"output = {quoted(download.file.0)?}",
+        f"max-filesize = {download.limit}",
+        f"write-out = \"{index}\\t%{{exitcode}}\\t%{{response_code}}\\t%{{errormsg}}\\n\"",
+        "proto = \"=https\"",
+        "tlsv1.2",
+        "globoff",
+        "silent",
+        "show-error",
+        "fail",
+        f"connect-timeout = {CONNECT_SECONDS}",
+        "speed-limit = 1",
+        f"speed-time = {STALL_SECONDS}",
+        f"max-time = {TRANSFER_SECONDS}",
+        "retry = 2",
+    ]
+    if let Some(file) = authorities:
+        lines.append(f"cacert = {quoted(file.0)?}")
+    return Ok("\n".join(lines))
+
+
+def quoted(value: str) -> Result[str, str]:
+    """A value of the transfer list as one quoted word."""
+    if "\n" in value or "\r" in value or "\0" in value:
+        return Err(f"`{value.replace("\n", " ").replace("\r", " ")}` cannot be fetched: it spans several lines")
+    return Ok("\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
+
+
+def failures(downloads: list[Download], reported: str, complaint: str) -> list[FetchFailure]:
+    """The failure of each download without a report of success, in the order the downloads were given."""
+    mut reports: Dict[str, list[str]] = {}
+    for line in reported.split("\n"):
+        fields = line.split("\t")
+        if len(fields) > REPORT_DETAIL:
+            reports[fields[REPORT_INDEX]] = fields
+    mut found: list[FetchFailure] = []
+    for index in range(len(downloads)):
+        url = downloads[index].url
+        match reports.get(str(index)):
+            None =>
+                found.append(FetchFailure(kind=FetchFailureKind.Interrupted, url=url, detail=complaint.strip()))
+            Some(fields) =>
+                exit = fields[REPORT_EXIT]
+                status = fields[REPORT_STATUS]
+                if exit == "":
+                    found.append(FetchFailure(kind=FetchFailureKind.Unavailable, url=url, detail=TOO_OLD))
+                elif exit != "0" or status != OK_STATUS:
+                    found.append(failure_of(url, exit, status, fields[REPORT_DETAIL], downloads[index].limit))
+    return found
+
+
+def failure_of(url: str, exit: str, status: str, detail: str, limit: int) -> FetchFailure:
+    """Name the failure of one transfer from what the program reported about it."""
+    # A redirect is a completed transfer of the wrong file.
+    if exit == "0" or exit == HTTP_REFUSED:
+        kind = match status:
+            "404" => FetchFailureKind.Absent
+            "410" => FetchFailureKind.Absent
+            _ => FetchFailureKind.Refused
+        return FetchFailure(kind=kind, url=url, detail=f"HTTP status {status}")
+    if exit == OVER_LIMIT:
+        return FetchFailure(kind=FetchFailureKind.TooLarge, url=url, detail=f"more than {limit} bytes")
+    mut kind = FetchFailureKind.Interrupted
+    if exit in HOST_UNREACHABLE:
+        kind = FetchFailureKind.Unreachable
+    elif exit in CERTIFICATE_REFUSED:
+        kind = FetchFailureKind.Untrusted
+    return FetchFailure(kind=kind, url=url, detail=detail)
+
+
+def printed(content: bytes) -> str:
+    """What the program printed; a byte that is not UTF-8 is replaced, since the text only explains a failure."""
+    return content.decode("utf-8", "replace").unwrap_or("")

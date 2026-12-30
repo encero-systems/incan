@@ -1,15 +1,36 @@
 """Project authenticated registry advisories onto an already validated oven.lock."""
 
 from std.json import JsonValue
-from lock_format import OvenLock
+from lock_format import LockLoaf, OvenLock
 from registry_advisory import VerifiedAdvisory, active_advisories
 from registry_feed import VerifiedAudit
 from registry_checkpoint import Checkpoint
+from registry_revocation import RevocationKind, require_not_revoked
+from registry_revocation_selection import UNNAMED_REGISTRIES
 from files import json_text
 
 pub const NO_REGISTRY_ORIGIN: str = "no registry origin: not covered"
 const UNCOVERED_ORIGINS: FrozenList[str] = ["template", "mix", "asset"]
 const NOT_COVERED: str = "not covered"
+
+
+@derive(Eq)
+pub enum PackageState(str):
+    """What a registry says about a locked version, besides its advisories."""
+
+    Revoked = "revoked"
+    Yanked = "yanked"
+    # No registry read here answers for the version.
+    Unknown = "unknown"
+
+
+pub model PackageFinding:
+    """One locked version that its registry has withdrawn or does not answer for, with the reason."""
+
+    pub package: str
+    pub version: str
+    pub state: PackageState
+    pub reason: str
 
 
 pub model AuditCoverage:
@@ -29,14 +50,33 @@ pub model LockedRegistryAudit:
     pub coverage: list[AuditCoverage]
     pub advisories: list[VerifiedAdvisory]
     pub checkpoints: Dict[str, Checkpoint] = {}
+    pub findings: list[PackageFinding] = []
 
 
-pub def audit_locked_registries(lock: OvenLock, audits: list[VerifiedAudit]) -> Result[LockedRegistryAudit, str]:
+pub def issuing_registries(entry: LockLoaf, defaults: list[str]) -> list[str]:
     """
-    Project the authenticated feeds over a checked lock.
+    The registries that can have issued a locked package, by id: the one its entry records, else, for a compiled Loaf
+    of the toolchain, the registries the toolchain pins. A path or Git Loaf comes from none.
+    """
+    if entry.origin not in ["registry", "toolchain"]:
+        return []
+    if entry.registry not in UNNAMED_REGISTRIES:
+        return [entry.registry]
+    if entry.origin == "toolchain":
+        return defaults
+    return []
+
+
+pub def audit_locked_registries(
+    lock: OvenLock, audits: list[VerifiedAudit], defaults: list[str] = [],
+) -> Result[LockedRegistryAudit, str]:
+    """
+    Project the authenticated feeds over a checked lock. `defaults` are the registries the toolchain pins itself.
 
     1. Require one authenticated observation per pinned identity and mark coverage for every recorded source.
     2. Report the active exact-version advisories whose registry and locked version match.
+    3. Report each entry whose archive, or whose compiled unit, an authenticated revocation names, and each whose
+       registry was not read.
     """
     # 1. A same-named package from a path, toolchain or other root is a different source.
     mut available: Dict[str, Checkpoint] = {}
@@ -47,22 +87,35 @@ pub def audit_locked_registries(lock: OvenLock, audits: list[VerifiedAudit]) -> 
         available[identity] = audit.checkpoint
     mut coverage: list[AuditCoverage] = []
     mut matched: set[tuple[str, str, str]] = set()
+    mut found: list[PackageFinding] = []
     for entry in lock.loaves:
         if entry.origin == "root":
             continue
         mut reason: str = NO_REGISTRY_ORIGIN
-        covered = entry.origin == "registry" and entry.registry in available
+        issuers = issuing_registries(entry, defaults)
+        read = [issuer for issuer in issuers if issuer in available]
+        covered = len(read) > 0
+        registry = match covered:
+            true => read[0]
+            false => entry.registry
         if covered:
             reason = ""
-            matched.add((entry.registry, entry.name, entry.version))
-        elif entry.origin == "registry":
+            for issuer in read:
+                matched.add((issuer, entry.name, entry.version))
+        elif len(issuers) > 0:
             reason = "no authenticated audit feed for the recorded registry"
+            found.append(PackageFinding(
+                package=entry.name, version=entry.version, state=PackageState.Unknown, reason=reason,
+            ))
+        # 3. A compiled entry's checksum is its source archive's, which revokes every unit built from it.
+        if let Some(revoked) = revoked_entry(entry, read, audits):
+            found.append(revoked)
         coverage.append(
             AuditCoverage(
                 package=entry.name,
                 version=entry.version,
                 origin=entry.origin,
-                registry=entry.registry,
+                registry=registry,
                 covered=covered,
                 reason=reason,
             ),
@@ -75,7 +128,24 @@ pub def audit_locked_registries(lock: OvenLock, audits: list[VerifiedAudit]) -> 
             key = (f"sha256:{advisory.registry}", advisory.package, advisory.version)
             if key in matched:
                 findings.append(advisory)
-    return Ok(LockedRegistryAudit(coverage=coverage, advisories=findings, checkpoints=available))
+    return Ok(
+        LockedRegistryAudit(coverage=coverage, advisories=findings, checkpoints=available, findings=found),
+    )
+
+
+def revoked_entry(entry: LockLoaf, issuers: list[str], audits: list[VerifiedAudit]) -> Option[PackageFinding]:
+    """The first revocation by one of `issuers` that names the entry's archive or its compiled unit."""
+    for audit in audits:
+        if f"sha256:{audit.registry}" not in issuers:
+            continue
+        for target in [entry.checksum, entry.entry]:
+            if target == "":
+                continue
+            if let Err(reason) = require_not_revoked(RevocationKind.Artifact, target, audit.revocations):
+                return Some(PackageFinding(
+                    package=entry.name, version=entry.version, state=PackageState.Revoked, reason=reason,
+                ))
+    return None
 
 
 pub def audit_text(report: LockedRegistryAudit) -> str:
@@ -83,6 +153,11 @@ pub def audit_text(report: LockedRegistryAudit) -> str:
     mut lines: list[str] = []
     for finding in report.advisories:
         lines.append(f"{finding.package} {finding.version}: vulnerable ({finding.identifier}): {finding.reason}")
+    for item in report.findings:
+        mut line = f"{item.package} {item.version}: {item.state.value()}: {item.reason}"
+        if item.state != PackageState.Unknown:
+            line += "; run `oven update` to select another version"
+        lines.append(line)
     for row in report.coverage:
         origin = f"{row.package} {row.version}"
         if row.covered:

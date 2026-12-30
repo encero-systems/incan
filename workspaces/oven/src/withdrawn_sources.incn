@@ -1,0 +1,101 @@
+"""
+Index sources a signed revocation withdraws from a source lock, besides those its own feed names directly (RFC 125).
+
+A lock's recorded version stays its own when the index plan stops offering it, and a version whose dependency only
+withdrawn versions satisfy is withdrawn with it.
+"""
+
+from rust::std::str import from_utf8
+from std.fs import Path
+from closure_sources import IssuedManifest, LockedSource, SourceIndex, admitted_index, issued_source_pins, selected_row
+from dependency_plans import RegistryDependency, unconditional_dependencies
+from error_text import intake_result
+from files import read_bytes
+from lock_format import OvenLock
+from rust_activation import version_matches
+
+
+pub def with_withdrawn(
+    manifests: Dict[str, IssuedManifest], index: SourceIndex, scratch: Path, previous: Option[OvenLock],
+) -> Result[Dict[str, IssuedManifest], str]:
+    """
+    These candidates with every withdrawn version refused by name.
+
+    1. A recorded version the plan does not offer joins the candidates when its archive or publisher is revoked. It
+       has no manifest and needs none: a refused candidate is never activated.
+    2. A candidate is refused with the first of its unconditional dependencies that only refused candidates satisfy,
+       until no further one is.
+    """
+    # 1. An unoffered version that is not revoked is still replaced, as before.
+    mut staged = manifests.clone()
+    offered = set([unit.source.key() for unit in manifests.values()])
+    pins = issued_source_pins(previous)?
+    for key in sorted([name for name in pins.keys() if name not in offered]):
+        source = pins[key]
+        refusal = unoffered_refusal(index, source)
+        if refusal == "":
+            continue
+        root = scratch.joinpath(f"withdrawn-{len(staged)}")
+        staged[root.0] = IssuedManifest(source=source, root=root, manifest_digest="", refusal=refusal, recorded=true)
+    if len([unit for unit in staged.values() if unit.refusal != ""]) == 0:
+        return Ok(staged)
+    # 2. The manifests are parsed only when something is withdrawn.
+    mut declared: Dict[str, list[RegistryDependency]] = {}
+    for root in staged.keys():
+        if staged[root].refusal == "":
+            declared[root] = manifest_dependencies(staged[root])?
+    mut changed = true
+    while changed:
+        changed = false
+        for root in sorted([name for name in declared.keys()]):
+            if staged[root].refusal != "":
+                continue
+            for dependency in declared[root]:
+                refusal = withdrawn_dependency(dependency, staged)?
+                if refusal != "":
+                    mut unit = staged[root].clone()
+                    unit.refusal = f"{unit.source.loaf} {unit.source.version} links {refusal}"
+                    staged[root] = unit
+                    changed = true
+                    break
+    return Ok(staged)
+
+
+def unoffered_refusal(index: SourceIndex, source: LockedSource) -> str:
+    """
+    Why a recorded version the plan does not offer is refused; empty when it is not. Its archive is judged by the
+    digest the lock records. Its publisher is known only while the index still has the version's row.
+    """
+    refusal = index.archive_refusal(source)
+    if refusal != "":
+        return refusal
+    match admitted_index(index, [source], fresh=false):
+        Err(_) => return ""
+        Ok(admitted) =>
+            match selected_row(index, admitted, source):
+                Err(_) => return ""
+                Ok(row) => return index.refusal(source, row)
+
+
+def manifest_dependencies(unit: IssuedManifest) -> Result[list[RegistryDependency], str]:
+    """The registry dependencies one staged candidate always has, from its signed manifest."""
+    path = unit.root.joinpath("loaf.toml")
+    raw = read_bytes(path)?
+    text = from_utf8(raw).map_err((_) => f"{path.0}: the manifest is not UTF-8")?
+    return unconditional_dependencies(str(text), f"{unit.source.loaf} {unit.source.version}")
+
+
+def withdrawn_dependency(
+    dependency: RegistryDependency, staged: Borrowed[Dict[str, IssuedManifest]],
+) -> Result[str, str]:
+    """The refusal that leaves `dependency` without a candidate; empty when one satisfies it, or none was offered."""
+    mut refusal = ""
+    for unit in staged.values():
+        if unit.source.loaf != dependency.loaf:
+            continue
+        if not intake_result(version_matches(dependency.requirement, unit.source.version, dependency.key))?:
+            continue
+        if unit.refusal == "":
+            return Ok("")
+        refusal = unit.refusal
+    return Ok(refusal)

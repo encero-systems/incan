@@ -1,0 +1,482 @@
+"""A registry read over HTTPS: what is fetched, what is refused, and the commands a fresh project runs with it."""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from pub::incan_registry_contract import FactSummary
+from pub::incan_registry_contract.audit_feed import AdvisoryAction, Envelope
+from pub::incan_registry_contract.common import Subject
+from pub::incan_registry_contract.registry_models import FactStatus
+from closure_sources import LockedSource
+from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
+from files import make_directory, read, read_bytes, write
+from home_paths import installation_catalog
+from lock_format import graph_identity, lock_path, read_lock, write_lock
+from observation import now_seconds
+from project_lock import LockCommand
+from registry_audit_command import audited_lock, audited_project, parse_audit, refused_by
+from registry_audit_selection import LockedRegistryAudit, audit_text
+from registry_configuration import configured_registries
+from registry_download import FetchFailureKind, fetch
+from registry_feed import FeedReader
+from registry_freshness import require_within_bounds
+from registry_observation import observed_registries
+from registry_route import lock_project
+from rust_target import compiler_version, target_configuration
+from scratch import scratch_directory
+from target_source_lock import lock_target_sources
+from test_registry_feed_fixtures import FeedFixture
+from test_registry_mirror_fixtures import (
+    PACKAGE, PAGE, RowDetail, fresh_project, locked_version, plan, publish_version,
+)
+from test_registry_server_fixtures import RegistryServer
+from test_revoked_unit_reuse import own_home
+from toolchain import load_toolchain, rust_compiler
+from version_offers import publisher_repository
+
+const HEAD: str = "audit/v2/head.comic"
+const SEGMENT: str = "audit/v2/segments/000001.comic"
+const TOOL: str = "incan/tool"
+const COMPILED_ENTRY: str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+const ELSEWHERE: str = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+const OTHER_PUBLISHER: str = "https://github.com/someone/else/.github/workflows/publish.yml@refs/heads/main"
+
+
+pub class ServedRegistry:
+    """A test registry's mirror, the server that serves it, and a project in a home that registered it."""
+
+    pub root: Path
+    pub mirror: Path
+    pub fixture: FeedFixture
+    pub server: RegistryServer
+    pub project: Path
+
+    @staticmethod
+    pub def create(root: Path, mut env: BorrowedMut[TestEnv]) -> Result[ServedRegistry, str]:
+        """Publish a feed dated now, serve it, and register the registry with the certificate of its server."""
+        mirror = root.joinpath("mirror")
+        mut fixture = FeedFixture.create(mirror)?
+        fixture.now = now_seconds()
+        fixture.transition = None
+        fixture.before_revocation()?
+        server = RegistryServer.start(root.joinpath("server"))?
+        home = own_home(root.joinpath("home"))?
+        env.set("INCAN_HOME", home.0)
+        env.set("INCAN_BAKERY", home.joinpath("bakery").0)
+        project = root.joinpath("app")
+        served = ServedRegistry(root=root, mirror=mirror, fixture=fixture, server=server, project=project)
+        served.register(true)?
+        served.serve([])?
+        return Ok(served)
+
+    pub def register(self, certificates: bool, settings: str = "") -> Result[None, str]:
+        """
+        Write the operator's registration, with or without the authority that vouches for the test's server. Nothing
+        answers at its first endpoint, so every command also passes over that one.
+        """
+        mut text = ("[registries.fixture]\nkind = \"loaf\"\ntrust = \"require-signature\"\n"
+            + f"id = \"sha256:{self.fixture.root.registry}\"\nroot-keys = [\"{self.fixture.encoded_root()?}\"]\n"
+            + f"endpoints = [\"https://127.0.0.1:1\", \"{self.server.base}\"]\n" + settings)
+        if certificates:
+            text += f"certificates = \"{self.server.certificate.0}\"\n"
+        return write(self.root.joinpath("home").joinpath("config.toml"), text)
+
+    pub def publish(
+        self, versions: list[str], details: Dict[str, RowDetail] = {}, name: str = PACKAGE,
+        links: Dict[str, str] = {},
+    ) -> Result[list[LockedSource], str]:
+        """Publish these versions of a package, signed at the feed's present length, and serve every file of them."""
+        length = len(self.fixture.events)
+        sources = publish_version(
+            self.root, self.mirror, self.fixture, versions, length, name, links, details,
+        )?
+        mut files = [f"index/{name}"]
+        files.extend([f"{name}/{version}/loaf.toml" for version in versions])
+        self.serve(files + [file + ".statement" for file in files])?
+        return Ok(sources)
+
+    pub def advise(mut self, version: str, reason: str) -> Result[None, str]:
+        """Publish an advisory against one version of the package, and serve the feed with it."""
+        about = Subject(scope="incan", name="widgets", version=version)
+        sequence = len(self.fixture.events) + 1
+        event = self.fixture.advisory(sequence, AdvisoryAction.Publish, reason, 3, target=Some(about))?
+        self.fixture.events.append(event)
+        _ = self.fixture.publish(self.fixture.events, self.fixture.now)?
+        return self.serve([])
+
+    pub def serve(self, files: list[str]) -> Result[None, str]:
+        """Serve the feed as it is now, and these files."""
+        return self.server.serve(self.mirror, [HEAD, SEGMENT] + files)
+
+    pub def change(self, verb: DependencyVerb, name: str = PACKAGE) -> Result[list[str], str]:
+        """Run one dependency command on the project."""
+        return dependency_command(DependencyRequest(verb=verb, name=name, project=self.project.0))
+
+    pub def audit(self, offline: bool = false) -> Result[LockedRegistryAudit, str]:
+        """Audit the project against the served registry alone: no test asks the canonical one."""
+        lock = read_lock(lock_path(self.project))?
+        return audited_lock(lock, [], configured_registries(self.project)?, offline, now_seconds())
+
+
+pub def test_an_audit_reads_the_issuing_registry_over_https(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A package its registry has nothing against is covered, and passes with every warning denied.
+    2. A yanked version is a warning, which fails the audit only when it is denied; so is a package of a registry
+       that is not registered here.
+    3. An advisory fails the audit, and the feed the home kept still reports it offline.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    fresh_project(served.project, "^1")?
+    sources = served.publish(["1.0.0"])?
+    reader = FeedReader(root=served.fixture.root)
+    verified = reader.read(served.mirror, None, served.fixture.now)?
+    issuer = "sha256:" + served.fixture.root.registry
+    command = LockCommand(path=served.project.0)
+    _ = lock_target_sources(command, plan(served.mirror, issuer, reader, verified, sources))?
+    # 1. The report says which checkpoint covers the package.
+    clean = served.audit()?
+    assert not refused_by(clean, ["yanked", "unknown"]), audit_text(clean)
+    assert f"{PACKAGE} 1.0.0: checked advisories from {issuer} at" in audit_text(clean), audit_text(clean)
+    # 2. Both warnings are printed whether or not they fail the audit.
+    _ = served.publish(["1.0.0"], {"1.0.0": RowDetail(yanked=true)})?
+    yanked = served.audit()?
+    assert f"{PACKAGE} 1.0.0: yanked" in audit_text(yanked), audit_text(yanked)
+    assert not refused_by(yanked, []) and refused_by(yanked, ["yanked"])
+    unknown = audited_lock(read_lock(lock_path(served.project))?, [], [], false, now_seconds())?
+    assert f"{PACKAGE} 1.0.0: unknown" in audit_text(unknown), audit_text(unknown)
+    assert not refused_by(unknown, []) and refused_by(unknown, ["unknown"]), audit_text(unknown)
+    _ = served.publish(["1.1.0"])?
+    unlisted = audit_text(served.audit()?)
+    assert f"{PACKAGE} 1.0.0: unknown: registry {issuer} has no signed index entry" in unlisted, unlisted
+    assert parse_audit(["--offline", "--deny", "yanked"])?.denied == ["yanked"]
+    assert parse_audit(["--deny", "revoked"]).is_err() and parse_audit(["--deny"]).is_err()
+    # 3. Offline, only what the home verified before is known.
+    served.advise("1.0.0", "reads past its buffer")?
+    _ = served.publish(["1.0.0"])?
+    for offline in [false, true]:
+        vulnerable = served.audit(offline)?
+        assert f"{PACKAGE} 1.0.0: vulnerable" in audit_text(vulnerable), audit_text(vulnerable)
+        assert refused_by(vulnerable, [])
+    return Ok(None)
+
+
+pub def test_an_audit_renews_a_feed_that_is_older_than_its_bound(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A home verified a feed that is three days old, and the operator then allows two: offline, the feed is refused.
+    2. An audit of a project that has no lock yet is refused, but fetches the feed first, so that it can be locked.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    bare_project(served.project)?
+    issuer = "sha256:" + served.fixture.root.registry
+    now = now_seconds()
+    _ = served.fixture.publish(served.fixture.events, now - 3 * 86400)?
+    served.serve([])?
+    served.register(true, "checkpoint-max-age = \"4d\"\n")?
+    unlocked = "there is no lock to audit"
+    refused_audit(served, unlocked)?
+    # 1. The home has the feed; only its age is refused.
+    served.register(true, "checkpoint-max-age = \"2d\"\n")?
+    observed = observed_registries(installation_catalog()?, [served.fixture.root.registry], now)?
+    match require_within_bounds([issuer], observed, now):
+        Ok(_) => return Err("a feed older than the operator's bound was admitted")
+        Err(reason) => assert "72 hours old" in reason and "run `oven audit`" in reason, reason
+    # 2. The registry publishes a new checkpoint.
+    _ = served.fixture.publish(served.fixture.events, now)?
+    served.serve([])?
+    refused_audit(served, unlocked)?
+    renewed = observed_registries(installation_catalog()?, [served.fixture.root.registry], now)?
+    require_within_bounds([issuer], renewed, now)?
+    return Ok(None)
+
+
+pub def test_a_fresh_project_adds_updates_and_audits_over_https(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. `oven add` reads the feed, the package's page and its manifest, and locks the newest version.
+    2. `oven update` takes a newer version of the same publisher; plain `oven lock` keeps it, whatever its mode is.
+    3. An advisory published against the locked version fails the audit.
+    4. A revocation of its archive refuses the lock and fails the audit, also offline, and an update moves off it.
+    5. A yanked version stays locked until an update, which gives it up.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    project = served.project.clone()
+    bare_project(project)?
+    # 1. The project has no dependency yet.
+    _ = served.publish(["1.0.0"])?
+    added = served.change(DependencyVerb.Add)?
+    assert locked_version(project)? == "1.0.0", "\n".join(added)
+    assert "registry Loaves come from fixture (sha256:" in "\n".join(added), "\n".join(added)
+    assert PACKAGE in read(project.joinpath("loaf.toml"))?
+    # 2. An offer of the same publisher is followed.
+    _ = served.publish(["1.0.0", "1.1.0"])?
+    updated = "\n".join(served.change(DependencyVerb.Update)?)
+    assert locked_version(project)? == "1.1.0", updated
+    _ = lock_project(LockCommand(path=project.0, mode="newest"))?
+    _ = served.publish(["1.0.0", "1.1.0", "1.1.1"])?
+    before = read_bytes(lock_path(project))?
+    assert not lock_project(LockCommand(path=project.0))?.changed
+    assert read_bytes(lock_path(project))? == before
+    # 3. The page is signed again, since the advisory changed the package.
+    assert not refused_by(served.audit()?, ["yanked", "unknown"])
+    served.advise("1.1.0", "reads past its buffer")?
+    _ = served.publish(["1.0.0", "1.1.0"])?
+    vulnerable = served.audit()?
+    assert f"{PACKAGE} 1.1.0: vulnerable" in audit_text(vulnerable) and refused_by(vulnerable, [])
+    # 4. The removal offer: the version stays refused until an update gives it up.
+    archive = locked_archive(project)?
+    served.fixture.events.append(served.fixture.revocation(7, target=archive)?)
+    _ = served.fixture.publish(served.fixture.events, served.fixture.now)?
+    _ = served.publish(["1.0.0", "1.1.0", "1.2.0"])?
+    match lock_project(LockCommand(path=project.0)):
+        Ok(_) => return Err("a lock kept a version its registry revoked")
+        Err(reason) => assert f"{PACKAGE} 1.1.0" in reason and "is revoked: fixture removal" in reason, reason
+    for offline in [false, true]:
+        withdrawn = served.audit(offline)?
+        assert f"{PACKAGE} 1.1.0: revoked" in audit_text(withdrawn), audit_text(withdrawn)
+        assert refused_by(withdrawn, [])
+    moved = "\n".join(served.change(DependencyVerb.Update)?)
+    assert locked_version(project)? == "1.2.0", moved
+    assert f"{PACKAGE}: locked 1.1.0 → 1.2.0 (" in moved and "is revoked" in moved, moved
+    # 5. Nothing newer is needed for the yank to matter.
+    _ = served.publish(["1.2.0", "1.2.1"], {"1.2.0": RowDetail(yanked=true)})?
+    _ = lock_project(LockCommand(path=project.0))?
+    assert locked_version(project)? == "1.2.0"
+    given_up = "\n".join(served.change(DependencyVerb.Update)?)
+    assert locked_version(project)? == "1.2.1", given_up
+    return Ok(None)
+
+
+pub def test_a_registry_takes_over_a_toolchain_lock_without_moving_it(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project locked from the toolchain's compiled Loaves adds its first Loaf that only the registry has.
+
+    1. The compiled Loaf stays at its version, from the same registry, although newer ones are published, one by
+       another repository.
+    2. A compiled Loaf of another registry, or of another archive, is named and nothing changes.
+    3. A check of the lock needs the registry, and says so when it cannot reach it.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    project = served.project.clone()
+    issuer = "sha256:" + served.fixture.root.registry
+    fresh_project(project, "^1.0")?
+    _ = served.publish(["1.0.0"])?
+    _ = lock_project(LockCommand(path=project.0))?
+    archive = locked_archive(project)?
+    _ = served.publish(["1.0.0", "1.1.0", "1.2.0"], {"1.2.0": RowDetail(publisher=OTHER_PUBLISHER)})?
+    _ = served.publish(["1.0.0"], name=TOOL, links={"1.0.0": "^1"})?
+    manifest = read(project.joinpath("loaf.toml"))?
+    # 2. Nothing is written for a version that cannot be kept.
+    for registry, checksum, reason in [
+        (ELSEWHERE, archive, "it is not from registry fixture"),
+        (issuer, ELSEWHERE, "registry fixture has no signed index entry for this version and archive"),
+    ]:
+        locked_from_toolchain(project, registry, checksum)?
+        before = read_bytes(lock_path(project))?
+        named = f"{PACKAGE} 1.0.0: the lock took it from the toolchain, and {reason}"
+        refused(served.change(DependencyVerb.Add, TOOL), named)?
+        assert read_bytes(lock_path(project))? == before and read(project.joinpath("loaf.toml"))? == manifest
+    # 1. The lock now names the source the unit was compiled from.
+    locked_from_toolchain(project, issuer, archive)?
+    added = "\n".join(served.change(DependencyVerb.Add, TOOL)?)
+    assert locked_version(project)? == "1.0.0" and locked_version(project, TOOL)? == "1.0.0", added
+    assert locked_archive(project)? == archive and f"{PACKAGE}: locked" not in added, added
+    kept = [entry for entry in read_lock(lock_path(project))?.loaves if entry.name == PACKAGE]
+    assert [(entry.origin, entry.registry) for entry in kept] == [("registry", issuer)]
+    # 3. The registration keeps its key, and nothing answers at its address.
+    config = scratch.path().joinpath("home").joinpath("config.toml")
+    write(config, read(config)?.replace(served.server.base, "https://127.0.0.1:2"))?
+    match lock_project(LockCommand(path=project.0, check=true)):
+        Ok(_) => return Err("a lock was checked without its registry")
+        Err(reason) => assert "`oven lock --check` included, need the network" in reason, reason
+    return Ok(None)
+
+
+pub def test_what_a_server_sends_is_refused_unless_it_verifies(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A server whose certificate no trusted authority vouches for is refused.
+    2. A changed page, and a feed with an event nobody signed, are refused by name; the manifest stays as it was.
+    3. A package the registry does not publish is named, with its registry; a server that denies one the signed feed
+       names is refused instead of believed.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    bare_project(served.project)?
+    _ = served.publish(["1.0.0"])?
+    manifest = read(served.project.joinpath("loaf.toml"))?
+    # 1. Without `certificates` the host's own authorities decide, and none of them issued the test's certificate.
+    served.register(false)?
+    refused(served.change(DependencyVerb.Add), FetchFailureKind.Untrusted.value())?
+    served.register(true)?
+    # 2. The page differs from its statement in one byte.
+    page = read_bytes(served.mirror.joinpath(PAGE))?
+    served.server.answer(PAGE, "200 OK", page + b"\n")?
+    refused(served.change(DependencyVerb.Add), "does not match its signed statement")?
+    served.server.answer(PAGE, "200 OK", page)?
+    signed = served.fixture.events.clone()
+    unsigned = served.fixture.advisory(6, AdvisoryAction.Publish, "never signed", 3)?
+    match unsigned:
+        Envelope.Advisory(event) =>
+            mut forged = event.clone()
+            forged.reason = "changed after signing"
+            _ = served.fixture.publish(signed + [Envelope.Advisory(forged)], served.fixture.now)?
+        _ => return Err("the fixture's advisory is another envelope")
+    served.serve([])?
+    refused(served.change(DependencyVerb.Add), "the feed it serves is refused: the registry ")?
+    _ = served.fixture.publish(signed, served.fixture.now)?
+    served.serve([])?
+    # 3. The server says that it has no such page.
+    for file in ["index/incan/absent", "index/incan/absent.statement"]:
+        served.server.answer(file, "404 Not Found", b"")?
+    refused(served.change(DependencyVerb.Add, "incan/absent"), "registry fixture does not publish incan/absent")?
+    served.advise("1.0.0", "reads past its buffer")?
+    for file in [PAGE, PAGE + ".statement"]:
+        served.server.answer(file, "404 Not Found", b"")?
+    refused(served.change(DependencyVerb.Add), f"the registry's signed feed names {PACKAGE}")?
+    assert read(served.project.joinpath("loaf.toml"))? == manifest
+    return Ok(None)
+
+
+pub def test_an_update_declines_an_offer_that_changes_what_was_chosen(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A newer version another repository published is declined, with the publisher and the remedy.
+    2. A newer version without signed facts for a profile the locked version has is declined the same way.
+    3. A newer version that changes neither is taken, past the declined ones, and a declined one above it is named.
+    4. Writing the declined version by hand takes it.
+    5. A version that links only a declined one is passed over with it, also when the update names just the first.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    project = served.project.clone()
+    fresh_project(project, "^1.0")?
+    facts = [fact("debug")?, fact("release")?]
+    _ = served.publish(["1.0.0"], {"1.0.0": RowDetail(facts=facts)})?
+    _ = lock_project(LockCommand(path=project.0))?
+    # 1. The same workflow of another repository is another publisher.
+    details = {
+        "1.0.0": RowDetail(facts=facts), "1.1.0": RowDetail(publisher=OTHER_PUBLISHER, facts=facts),
+        "1.2.0": RowDetail(facts=[fact("debug")?]), "1.3.0": RowDetail(facts=facts),
+        "1.4.0": RowDetail(publisher=OTHER_PUBLISHER, facts=facts),
+    }
+    _ = served.publish(["1.0.0", "1.1.0"], details)?
+    untrusted = "\n".join(served.change(DependencyVerb.Update)?)
+    assert len(untrusted.split("untrusted publisher someone/else")) == 2, untrusted
+    assert "write version `1.1.0`" in untrusted and locked_version(project)? == "1.0.0", untrusted
+    # 2. The debug facts it has do not replace the release facts it lacks.
+    _ = served.publish(["1.0.0", "1.2.0"], details)?
+    profile = "\n".join(served.change(DependencyVerb.Update)?)
+    assert len(profile.split("wrong profile: it has no signed build facts for release")) == 2, profile
+    assert locked_version(project)? == "1.0.0"
+    # 3. The newest acceptable version is newer than both.
+    _ = served.publish(["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"], details)?
+    taken = "\n".join(served.change(DependencyVerb.Update)?)
+    assert locked_version(project)? == "1.3.0", taken
+    assert "not raised further" in taken and f"{PACKAGE} 1.4.0: untrusted publisher someone/else" in taken, taken
+    # 4. A requirement the developer writes is their own choice of publisher.
+    fresh_project(project, "=1.1.0")?
+    _ = lock_project(LockCommand(path=project.0))?
+    assert locked_version(project)? == "1.1.0"
+    assert publisher_repository(OTHER_PUBLISHER) == "someone/else"
+    # 5. The tool's own publisher never changes.
+    linked = served.root.joinpath("linked")
+    served.project = linked
+    fresh_project(linked, "^1.0", TOOL)?
+    _ = served.publish(["1.0.0"])?
+    _ = served.publish(["1.0.0"], name=TOOL, links={"1.0.0": "^1"})?
+    _ = lock_project(LockCommand(path=linked.0))?
+    _ = served.publish(["1.0.0", "2.0.0"], {"2.0.0": RowDetail(publisher=OTHER_PUBLISHER)})?
+    _ = served.publish(["1.0.0", "1.1.0"], name=TOOL, links={"1.0.0": "^1", "1.1.0": "^2"})?
+    for name in [TOOL, ""]:
+        kept = "\n".join(served.change(DependencyVerb.Update, name)?)
+        assert f"{TOOL} 1.1.0 links {PACKAGE} 2.0.0: untrusted publisher someone/else" in kept, kept
+        assert locked_version(linked, TOOL)? == "1.0.0" and locked_version(linked)? == "1.0.0", kept
+    return Ok(None)
+
+
+pub def test_a_transfer_reports_why_a_file_did_not_arrive(mut env: TestEnv) -> Result[None, str]:
+    """
+    Each failure has its own kind; the files that did arrive are written, and one failure does not stop the rest. The
+    program that transfers is the operating system's own, whatever PATH holds.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    server = RegistryServer.start(root.joinpath("server"))?
+    env.set("PATH", root.0)
+    server.answer("here", "200 OK", b"content")?
+    server.answer("large", "200 OK", b"more than allowed")?
+    server.answer("absent", "404 Not Found", b"")?
+    server.answer("moved", "302 Found", b"")?
+    server.answer("failing", "403 Forbidden", b"")?
+    names = ["large", "absent", "moved", "failing", "here"]
+    downloads = [server.download(name, root.joinpath(name), 10) for name in names]
+    failures = fetch(downloads, Some(server.certificate))?
+    assert [failure.kind for failure in failures] == [
+        FetchFailureKind.TooLarge, FetchFailureKind.Absent, FetchFailureKind.Refused, FetchFailureKind.Refused,
+    ], "; ".join([failure.message() for failure in failures])
+    assert read(root.joinpath("here"))? == "content"
+    untrusted = fetch([server.download("here", root.joinpath("again"), 10)], None)?
+    assert [failure.kind for failure in untrusted] == [FetchFailureKind.Untrusted]
+    mut plain = server.download("here", root.joinpath("plain"), 10)
+    plain.url = plain.url.replace("https://", "http://")
+    assert [failure.kind for failure in fetch([plain], None)?] == [FetchFailureKind.Untrusted]
+    return Ok(None)
+
+
+def bare_project(root: Path) -> Result[None, str]:
+    """A root Loaf without a dependency."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
+    return write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")
+
+
+def locked_from_toolchain(root: Path, registry: str, checksum: str) -> Result[None, str]:
+    """Rewrite the project's lock as if the toolchain's compiled units of the same versions had served it."""
+    path = lock_path(root)
+    mut lock = read_lock(path)?
+    for index in range(len(lock.loaves)):
+        if lock.loaves[index].origin in ["registry", "toolchain"]:
+            lock.loaves[index].origin = "toolchain"
+            lock.loaves[index].registry = registry
+            lock.loaves[index].checksum = checksum
+            lock.loaves[index].revision = 0
+            lock.loaves[index].adopted = false
+            lock.loaves[index].entry = COMPILED_ENTRY
+        for edge in range(len(lock.loaves[index].dependencies)):
+            lock.loaves[index].dependencies[edge].entry = COMPILED_ENTRY
+    lock.graph = graph_identity(lock)?
+    return write_lock(path, lock)
+
+
+def refused_audit(served: Borrowed[ServedRegistry], expected: str) -> Result[None, str]:
+    """Require that auditing the served registry's project is refused with `expected` in the reason."""
+    registrations = configured_registries(served.project)?
+    match audited_project(served.project, [], registrations, false, now_seconds()):
+        Ok(report) => return Err(f"the audit answered, but `{expected}` was expected: " + audit_text(report))
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def locked_archive(root: Path) -> Result[str, str]:
+    """The digest of the package's source archive, as the project's lock records it."""
+    for entry in read_lock(lock_path(root))?.loaves:
+        if entry.name == PACKAGE:
+            return Ok(entry.checksum)
+    return Err("the lock has no entry for the package")
+
+
+def fact(profile: str) -> Result[FactSummary, str]:
+    """A signed build fact for this machine's own toolchain and target."""
+    rustc = rust_compiler(load_toolchain()?)
+    return Ok(FactSummary(
+        toolchain=compiler_version(rustc)?.split("\n")[0].strip(), target=target_configuration(rustc)?.triple,
+        profile=profile, features=[], owners=[], status=FactStatus.Harvested,
+    ))
+
+
+def refused(result: Result[list[str], str], expected: str) -> Result[None, str]:
+    """Require that a command was refused with `expected` in its reason."""
+    match result:
+        Ok(lines) => return Err(f"accepted, but `{expected}` was expected: " + "\n".join(lines))
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)

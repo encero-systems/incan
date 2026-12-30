@@ -1,0 +1,204 @@
+"""
+Read a registered registry over HTTPS (RFC 125).
+
+A registry serves its signed feed, one page for each Loaf and one manifest for each version, each file with a signed
+statement beside it. A client fetches the feed first, verifies it under the root key the operator or the toolchain
+pinned, keeps what it verified in the home, and only then reads other files, each under that feed. An endpoint that
+does not answer, or whose feed does not verify, is passed over for the registration's next one, since every endpoint
+that verifies serves the same registry. The other files come from the endpoint that served the feed.
+
+The files live in a temporary directory for as long as the client does. Only the feed's verified observation is kept.
+"""
+
+from std.fs import Path
+from std.primitives.reflection import ShapeInfo
+from std.tempfile import TemporaryDirectory
+from pub::incan_registry_contract import (
+    IndexVersion, PackageIndex, ROOT_FILE, RecordCodec, RecordTypeReader, RegistryRoot,
+)
+from pub::incan_registry_contract.audit_feed import FeedHead, SEGMENT_SIZE
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from closure_sources import INDEX_PAGE_BYTES, IndexTrust, MANIFEST_BYTES, SourceIndex, safe_component
+from files import make_directory
+from loaf_identity import validate_loaf_identity
+from lock_format import LockLoaf
+from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
+from registry_configuration import FEED_HEAD, RegistryConfiguration, RegistryEndpoint, configured_root
+from registry_download import Download, FetchFailureKind, fetch, fetch_required
+from registry_feed import (
+    FeedReader, HEAD_BYTES, SEGMENT_BYTES, STATEMENT_BYTES, VerifiedAudit, bounded_read, segment_file,
+)
+from registry_observation import observe_audit, observed_length
+from scratch import scratch_directory
+
+# The registry an installation pins by itself, and its public address. Its key is never taken from this address alone:
+# the served key must have the digest the installation pins.
+const DEFAULT_ENDPOINT: str = "https://loaves.pub"
+const ROOT_BYTES: int = 65536
+# A registry that publishes while it is read serves a new head beside the segment the old one named.
+const FEED_ATTEMPTS: int = 3
+
+
+pub class RegistryClient:
+    """One registry's verified feed and the files read under it, from the endpoint that served the feed."""
+
+    pub registration: RegistryConfiguration
+    pub index: SourceIndex
+    endpoint: RegistryEndpoint
+    work: TemporaryDirectory
+    pages: Dict[str, PackageIndex] = {}
+    absent: set[str] = set()
+    fetched: set[str] = set()
+
+    @staticmethod
+    pub def connect(registration: RegistryConfiguration, now: int) -> Result[RegistryClient, str]:
+        """Fetch and verify the registry's feed from the first of its endpoints whose feed verifies."""
+        mut refused: list[str] = []
+        for endpoint in registration.endpoints:
+            work = scratch_directory()?
+            match served_feed(registration, endpoint, work.path(), now):
+                Err(reason) => refused.append(reason)
+                Ok(audit) =>
+                    trust = IndexTrust(
+                        reader=FeedReader(root=registration.root), audit=audit,
+                        max_age_seconds=registration.max_age_seconds,
+                    )
+                    index = SourceIndex(
+                        root=work.path(), issuer=f"sha256:{registration.root.registry}", trust=trust,
+                    )
+                    return Ok(RegistryClient(registration=registration, index=index, endpoint=endpoint, work=work))
+        return Err(f"registry {registration.alias}: " + "; ".join(refused))
+
+    pub def package(mut self, loaf: str) -> Result[Option[PackageIndex], str]:
+        """The verified page of a Loaf; none when the registry publishes no such Loaf."""
+        self.read_pages([loaf])?
+        return Ok(self.pages.get(loaf))
+
+    pub def locked_row(mut self, entry: LockLoaf) -> Result[Option[IndexVersion], str]:
+        """
+        The signed row of a locked package, or none when the registry's page has none. A source is locked at its
+        revision; a compiled unit can record only the archive it was built from.
+        """
+        if let Some(page) = self.package(entry.name)?:
+            if entry.origin == "registry" or entry.revision > 0:
+                return Ok(page.records.get((entry.version, entry.revision)))
+            for row in page.records.values():
+                if row.version == entry.version and row.cksum == entry.checksum:
+                    return Ok(Some(row))
+        return Ok(None)
+
+    pub def read_pages(mut self, loaves: list[str]) -> Result[None, str]:
+        """Fetch and verify the pages of these Loaves that this client has not read, in one batch."""
+        wanted = sorted([loaf for loaf in set(loaves) if loaf not in self.pages and loaf not in self.absent])
+        mut downloads: list[Download] = []
+        for loaf in wanted:
+            validate_loaf_identity(loaf).map_err((reason) => f"`{loaf}`: {reason}")?
+            downloads.extend(self.signed(["index"] + loaf.split("/"), INDEX_PAGE_BYTES)?)
+        for failure in fetch(downloads, self.endpoint.authorities)?:
+            missing = [loaf for loaf in wanted if failure.url == f"{self.endpoint.base}/index/{loaf}"]
+            if failure.kind != FetchFailureKind.Absent or (
+                len(missing) == 0 and not failure.url.endswith(".statement")
+            ):
+                return Err(failure.message())
+            for loaf in missing:
+                # The server's word alone is no answer: the signed feed names every Loaf the registry has published.
+                if loaf in self.index.trust.audit.authority.latest:
+                    return Err(f"{failure.message()}, but the registry's signed feed names {loaf}; this copy is "
+                        + "incomplete, so use another endpoint")
+                self.absent.add(loaf)
+        mut reader = RecordTypeReader.create([ShapeInfo.of[IndexVersion]()])?
+        for loaf in wanted:
+            if loaf in self.absent:
+                continue
+            page = self.index.verified(["index"] + loaf.split("/"), FileKind.Index, INDEX_PAGE_BYTES)?
+            self.pages[loaf] = PackageIndex.from_records(reader.read[IndexVersion](page)?, Some(loaf))?
+        return Ok(None)
+
+    pub def fetch_manifests(mut self, versions: list[IndexVersion]) -> Result[None, str]:
+        """Fetch the manifests of these versions with their statements, in one batch; reading one verifies it."""
+        mut downloads: list[Download] = []
+        for version in versions:
+            if version.manifest not in self.fetched:
+                self.fetched.add(version.manifest)
+                # A signed page is still a server's text: it names a file to write only below this client's directory.
+                parts = version.manifest.split("/")
+                if len([part for part in parts if not safe_component(part)]) > 0:
+                    return Err(f"{version.name} {version.version}: manifest locator `{version.manifest}` is not a "
+                        + "plain path below the registry's address")
+                downloads.extend(self.signed(parts, MANIFEST_BYTES)?)
+        return fetch_required(downloads, self.endpoint.authorities)
+
+    def signed(self, parts: list[str], limit: int) -> Result[list[Download], str]:
+        """The transfers of one served file and the signed statement beside it."""
+        relative = "/".join(parts)
+        file = self.index.root.joinpath(relative)
+        make_directory(file.parent())?
+        url = f"{self.endpoint.base}/{relative}"
+        return Ok([
+            Download(url=url, file=file, limit=limit),
+            Download(url=url + ".statement", file=Path(file.0 + ".statement"), limit=STATEMENT_BYTES),
+        ])
+
+
+pub def default_registration(id: str) -> Result[RegistryConfiguration, str]:
+    """
+    The registry an installation pins without a registration, by the id it pins. The registry serves its own root key;
+    only the key whose digest is that id is accepted, so the address cannot substitute another registry.
+    """
+    work = scratch_directory()?
+    served = work.path().joinpath("root")
+    endpoint = RegistryEndpoint(base=DEFAULT_ENDPOINT)
+    fetch_required(
+        [Download(url=f"{endpoint.base}/{ROOT_FILE}", file=served, limit=ROOT_BYTES)], endpoint.authorities,
+    )?
+    root = RegistryRoot.read(bounded_read(served, ROOT_BYTES, "registry root key")?)?
+    return Ok(RegistryConfiguration(
+        alias="loaves.pub", root=configured_root(id, root.root)?, endpoints=[endpoint],
+        audit_urls=[endpoint.base + FEED_HEAD], max_age_seconds=DEFAULT_MAX_AGE_SECONDS, source="this toolchain",
+    ))
+
+
+def served_feed(
+    registration: RegistryConfiguration, endpoint: RegistryEndpoint, directory: Path, now: int,
+) -> Result[VerifiedAudit, str]:
+    """
+    Fetch the feed from one endpoint into `directory` and retain what verifies.
+
+    A full segment never changes, so only the segments past what this home has verified are fetched. When the head
+    changed while its segments were read, the feed is read again.
+    """
+    mut seen = b""
+    mut refusal = ""
+    head_file = Path(directory.0 + FEED_HEAD)
+    make_directory(directory.joinpath(segment_file(1)).parent())?
+    for _attempt in range(FEED_ATTEMPTS):
+        fetch_required(
+            [Download(url=endpoint.base + FEED_HEAD, file=head_file, limit=HEAD_BYTES)], endpoint.authorities,
+        )?
+        data = bounded_read(head_file, HEAD_BYTES, "feed head")?
+        if data == seen:
+            break
+        seen = data
+        match fetched_audit(registration, endpoint, directory, data, now):
+            Ok(audit) => return Ok(audit)
+            Err(reason) => refusal = reason
+    return Err(f"{endpoint.base}: the feed it serves is refused: {refusal}")
+
+
+def fetched_audit(
+    registration: RegistryConfiguration, endpoint: RegistryEndpoint, directory: Path, data: bytes, now: int,
+) -> Result[VerifiedAudit, str]:
+    """Fetch the segments one head names beyond what this home has verified, then verify and retain the feed."""
+    head = RecordCodec.one[FeedHead](data)?
+    length = observed_length(registration.root)?
+    mut downloads: list[Download] = []
+    for index in range(len(head.segments)):
+        summary = head.segments[index]
+        if summary.count == SEGMENT_SIZE and summary.first_sequence + summary.count - 1 <= length:
+            continue
+        member = segment_file(index + 1)
+        downloads.append(Download(
+            url=f"{endpoint.base}/{member}", file=directory.joinpath(member), limit=SEGMENT_BYTES,
+        ))
+    fetch_required(downloads, endpoint.authorities)?
+    return observe_audit(registration.root, directory, now, registration.max_age_seconds)
