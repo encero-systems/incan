@@ -1,0 +1,7 @@
+[project]
+name = "leaf"
+version = "0.1.0"
+
+[rust]
+name = "leaf"
+type = "lib"

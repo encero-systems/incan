@@ -93,3 +93,13 @@ oven describe-unit src/main.incn
 The unit description lists active features, Loaves, Rust crates and native artifacts. `incan lock` remains an unknown command.
 
 The [manifest reference](../reference/project_configuration.md) lists accepted fields and defaults.
+
+## Prepare source inputs for copying and publication
+
+Use paths relative to the containing C or Rust file for literal inputs, and keep the target inside the Loaf. Replace an input of the generated `oven.lock` with a separate authored file.
+
+Use a path through the directories of selected files. Even a directory canceled by `..` needs a selected file beneath it to survive copying. The [archive explanation](../explanation/projects_today.md#source-archive-boundaries) describes this constraint.
+
+For C inputs named by `#include_next`, `#embed`, `#import` or assembler `.incbin`, put the required files in a declared `include` directory. A computed include or an angle-bracket include also needs its files selected independently; declaring their include directory carries the complete tree. The [manifest reference](../reference/project_configuration.md#dependencies) gives the selection rules.
+
+Rename a decomposed filename to its composed spelling before copying or publication. For example, replace `e` followed by a combining accent with the composed `é`. The [source-name rules](../reference/project_configuration.md#names-of-a-sources-files) give the full portable-name contract.

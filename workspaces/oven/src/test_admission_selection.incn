@@ -4,10 +4,12 @@ from std.fs import Path
 from rust::incan_std_primitives::crumb import scalar_text
 from rust::incan_std_testing import TestEnv
 from files import make_directory, read, write
+from git_fixtures import GitFixture, route
+from git_sources import GitRequest, GitRevisionKind
 from git_store import GitStore
 from local_admission import loaf_entries
 from loaf_source_manifest import selection_of
-from loaf_sources import LoafSelection, loaf_source_paths, loaf_source_paths_with
+from loaf_sources import LoafSelection, loaf_archive_entries, loaf_source_paths, loaf_source_paths_with
 from manifest_intent import decoded_manifest, parse_intent
 from error_text import intake_result
 from source_file_names import SourceFileNames, SourceName
@@ -15,7 +17,6 @@ from testing import directory_test_sources
 from toolchain_archive import stage_standard_source_closure
 from intake import ManifestReader
 from rust_freshness import compilation_observations
-from toolchain import load_toolchain
 from rust_macro_files import declared_macro_inputs
 from loaf_local_graph import LocalFacet
 from observation import ObservationClock, file_digest
@@ -24,6 +25,7 @@ from rust_activation import DependencyDomain
 from rust_build import RustBuild, rust_output
 from rust_manifest import rust_facet
 from rust_fact_out import PreparedOut
+from rust_source_literals import rust_literal_inputs
 from rust_source_reads import require_declared_reads
 from rust_units import compile_rust_library
 from scratch import scratch_directory
@@ -121,6 +123,19 @@ def assert_source_directories_stay_inside(root: Path) -> Result[None, str]:
     names.add("", SourceName(name="src", directory=true))
     names.add("src", SourceName(name="lib.incn", directory=false))
     assert loaf_source_paths_with(relative, names)? == ["./loaf.toml", "./src/lib.incn"]
+    # Different external spellings share one internal directory inventory.
+    aliases = SourceFileNames(virtual=true)
+    aliases.ensure_directory(".")
+    aliases.add(".", SourceName(name="private.h", directory=false))
+    aliases.add(".", SourceName(name="src", directory=true))
+    aliases.add("./src", SourceName(name="lib.incn", directory=false))
+    assert aliases.sources("./src", true)? == ["./src/lib.incn"]
+    assert aliases.literal_file(Path("."), "./private.h", "literal")?
+    assert aliases.literal_file(Path("."), "./src/lib.incn", "literal")?
+    aliases.require_literal_directories(Path("."), ["./src/lib.incn"])?
+    match aliases.literal_file(Path("."), "./Private.h", "literal"):
+        Ok(_) => return Err("a virtual relative literal with incorrect case was selected")
+        Err(reason) => assert "OVEN-SOURCE-CASE" in reason and "private.h" in reason, reason
     return Ok(None)
 
 
@@ -197,6 +212,232 @@ pub def test_c_include_directory_is_a_static_archive_selection() -> Result[None,
     return Ok(None)
 
 
+pub def test_a_quoted_c_include_beside_its_source_travels(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A header beside its source, and one that header includes, are selected without an include directory.
+    2. Missing, angle-bracket and computed includes select nothing; nonportable quoted paths are refused.
+    3. A pinned Git commit selects the same files.
+    4. Linked folders and files are refused; comment-only references do not select them.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("headers")
+    make_directory(root.joinpath("csrc"))?
+    number_tokens = ["1.R", "1e+R", "1p-R", "0x1p+R", "1'R"]
+    mut files = {
+        "loaf.toml": (
+            "[project]\nname = 'headers'\nversion = '0.1.0'\n"
+            + "[c]\nlibrary = 'headers'\npublic-headers = ['public']\n"
+            + "[[c.compile]]\nsources = ['csrc/main.c', 'csrc/shim.cpp']\n"
+        ),
+        "csrc/main.c": (
+            '#include "private.h"\n  #  include "private.h" // again\n#include <angled.h>\n#include "stdio.h"\n'
+            + '#include HEADER\n#include "../../outside.h"\n/*\n#include "unread.h"\n*/\n'
+            + '#inc' + "\\\n" + 'lude /* gap */ "spliced"\nint value(void) { return VALUE; }\n'
+        ),
+        "csrc/private.h": '#include "../detail"\n',
+        "csrc/shim.cpp": (
+            'PRIuPTR"(text";\n#include "after-identifier"\n'
+            + "".join([
+                f'#define UNUSED {number_tokens[index]}"(text"\n#include "after-number-{index}"\n'
+                for index in range(len(number_tokens))
+            ])
+            + "".join([
+                f'const auto text = {prefix}"(\n#include "unread.h"\n)";\n'
+                for prefix in ["R", "LR", "uR", "UR", "u8R"]
+            ])
+            + 'const auto TEXT = R"tag(\n)ta\ng"\n)ta' + "\\\n"
+            + 'g"\n/*\n#include "unread.h"\n)tag";\n#include "cpp-detail"\n'
+        ),
+        "csrc/after-identifier": "/* ordinary identifier before a string */\n",
+        "csrc/cpp-detail": "/* a header after a multiline raw string */\n",
+        "detail": '#include "README"\n',
+        "README": '#include "shared.h"\n',
+        "public": '#include "public-detail"\n',
+        "public-detail": "/* public header without a suffix */\n",
+        "csrc/angled.h": "not selected\n",
+        "csrc/unread.h": "not selected\n",
+        "csrc/spliced": "/* spliced directive header */\n",
+        "shared.h": "#define VALUE 1\n",
+    }
+    for index in range(len(number_tokens)):
+        files[f"csrc/after-number-{index}"] = "/* a preprocessing number is not a raw prefix */\n"
+    # 1. and 2. The unread neighbors stay behind.
+    for path, content in files.items():
+        write(root.joinpath(path), content)?
+    entries = loaf_entries(root)?
+    selected = [entry.path for entry in entries]
+    assert selected == [
+        "README", "csrc/after-identifier", "csrc/after-number-0", "csrc/after-number-1", "csrc/after-number-2",
+        "csrc/after-number-3", "csrc/after-number-4", "csrc/cpp-detail", "csrc/main.c", "csrc/private.h", "csrc/shim.cpp",
+        "csrc/spliced", "detail",
+        "loaf.toml", "public", "public-detail", "shared.h",
+    ], str(selected)
+    # 3. The commit's names and blobs lead to the same archive.
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    env.set("GIT_CONFIG_GLOBAL", scratch.path().joinpath("gitconfig").0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    repository = GitFixture.init(scratch.path().joinpath("repository"))?
+    for path, content in files.items():
+        repository.write(path, content)?
+    commit = repository.commit("a Clove with private headers")?
+    route([repository], scratch.path().joinpath("gitconfig"))?
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    pin = store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit,
+    ), clock)?
+    assert archive_digest(loaf_entries(store.tree(pin, clock)?)?)? == archive_digest(entries)?
+    assert_nested_c_include_placement(repository, files, store, clock)?
+    assert_c_literal_refusals(root.parent().joinpath("literal-refusals"), scratch.path().joinpath("gitconfig"))?
+    # 4. No file from behind a link is carried.
+    return linked_includes_refused(
+        io_result(scratch.path().resolve())?.joinpath("linked"), scratch.path().joinpath("gitconfig"),
+    )
+
+
+def assert_nested_c_include_placement(
+    repository: GitFixture, files: Dict[str, str], store: GitStore, mut clock: ObservationClock,
+) -> Result[None, str]:
+    """Retain the widest C root without requiring the parent to own a nested Loaf's selected header."""
+    # A nested dependency owns its README/header, even when the parent's C facet reached it first.
+    repository.write("loaf.toml", files["loaf.toml"] + "[dependencies]\nchild = {path = 'child'}\n")?
+    repository.write("csrc/main.c", files["csrc/main.c"] + '#include "../child/header.h"\n')?
+    repository.write("child/loaf.toml", "[project]\nname = 'child'\nversion = '0.1.0'\nreadme = 'header.h'\n")?
+    repository.write("child/src/lib.incn", "pub const VALUE: int = 1\n")?
+    repository.write("child/header.h", '#include "detail.h"\n#include "../parent-detail.h"\n')?
+    repository.write("child/detail.h", "/* nested header */\n")?
+    repository.write("parent-detail.h", "/* inside the parent C facet's source boundary */\n")?
+    nested = repository.commit("a parent reaches the nested source owner's header")?
+    chosen = store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=nested,
+    ), clock)?
+    assert store.tree(chosen, clock)?.joinpath("child/detail.h").is_file(), "a nested owner's include was lost"
+    assert store.tree(chosen, clock)?.joinpath("parent-detail.h").is_file(), "the parent C context was lost"
+    # Only the child owns the selected header beneath child; it still materializes the parent's include path.
+    repository.write("csrc/main.c", files["csrc/main.c"] + '#include "../child/include/x.h"\n')?
+    repository.write("child/loaf.toml", (
+        "[project]\nname = 'child'\nversion = '0.1.0'\n[c]\nlibrary = 'child'\n"
+        + "include = ['include']\npublic-headers = []\n[[c.compile]]\nsources = ['main.c']\n"
+    ))?
+    repository.write("child/main.c", "int child;\n")?
+    repository.write("child/include/x.h", "/* selected only by the child's declared tree */\n")?
+    child_owned = repository.commit("only the child selects files under the included directory")?
+    parent_entries = loaf_entries(repository.root)?
+    assert "child/include/x.h" in [entry.path for entry in parent_entries]
+    child_pin = store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=child_owned,
+    ), clock)?
+    assert store.tree(child_pin, clock)?.joinpath("child/include/x.h").is_file()
+    return Ok(None)
+
+
+def assert_c_literal_refusals(base: Path, gitconfig: Path) -> Result[None, str]:
+    """The disk archive and pinned commit refuse the same nonportable or generated quoted inputs."""
+    cases = [
+        ("outside", "../outside.h", "outside the Loaf"),
+        ("absolute", "", "absolute source path"),
+        ("case-file", "Private.h", "stored spelling"),
+        ("case-directory", "Nest/plain.h", "stored spelling"),
+        ("lock", "oven.lock", "generated from the Loaf's closure"),
+    ]
+    for name, include, expected in cases:
+        repository = GitFixture.init(base.joinpath(name))?
+        root = repository.root.joinpath("inside")
+        literal = match name:
+            "absolute" => repository.root.joinpath("outside.h").0
+            _ => include
+        repository.write("loaf.toml", "[workspace]\nmembers = ['inside']\n")?
+        manifest = (
+            "[project]\nname = 'inputs'\nversion = '0.1.0'\n[c]\nlibrary = 'inputs'\n"
+            + "public-headers = []\n[[c.compile]]\nsources = ['main.c']\n"
+        )
+        repository.write("inside/loaf.toml", manifest)?
+        repository.write("inside/main.c", f'#include "{literal}"\n')?
+        repository.write("inside/private.h", "/* the stored spelling is lowercase */\n")?
+        repository.write("inside/nest/plain.h", "/* the directory spelling is lowercase */\n")?
+        repository.write("outside.h", "/* outside the selected Loaf, inside the repository */\n")?
+        if name == "lock":
+            repository.write("inside/oven.lock", "generated lock input")?
+        # Exercise the disk archive directly so a generated lock is not first parsed as a manifest input.
+        source = root.joinpath("main.c").0
+        match loaf_archive_entries(root, [root.joinpath("loaf.toml").0, source], manifest.encode(), c_files=[source]):
+            Ok(_) => return Err(f"{name}: the disk archive accepted a nonportable C input")
+            Err(reason) =>
+                assert "main.c:1" in reason and expected in reason, reason
+                assert "use" in reason or "move" in reason, reason
+        if name in ["case-file", "case-directory"]:
+            names = SourceFileNames()
+            names.archive_owner(root)
+            rust_text = f'const VALUE: &[u8] = include_bytes!("{literal}");\n'
+            match rust_literal_inputs(root, root.joinpath("main.rs").0, rust_text.encode(), names):
+                Ok(_) => return Err(f"{name}: a Rust input with incorrect case was selected")
+                Err(reason) => assert "OVEN-SOURCE-CASE" in reason and expected in reason, reason
+        commit = repository.commit("a nonportable quoted C input")?
+        route([repository], gitconfig)?
+        mut clock = ObservationClock()
+        match GitStore.selected()?.resolved(GitRequest(
+            repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit, loaf=Some("inputs"),
+        ), clock):
+            Ok(_) => return Err(f"{name}: the pinned archive accepted a nonportable C input")
+            Err(reason) => assert "main.c:1" in reason and expected in reason, reason
+    return Ok(None)
+
+
+def linked_includes_refused(base: Path, gitconfig: Path) -> Result[None, str]:
+    """Refuse live linked inputs on disk and Git, while ignoring links named only in comments."""
+    make_directory(base.joinpath("outside"))?
+    write(base.joinpath("outside/x.h"), "outside\n")?
+    cases = [
+        ("folder", '#include "ext/x.h"\n', 2),
+        ("canceled", '#include "ext/../own.h"\n', 2),
+        ("file", '#include "alias.h"\n', 2),
+        ("spliced", '#inc' + "\\\r\n" + 'lude "ext/x.h"\n', 2),
+        ("after-splice", '// continued' + "\\\n" + 'comment\n#include "ext/x.h"\n', 4),
+    ]
+    for name, directive, line in cases:
+        root = base.joinpath(name)
+        make_directory(root.joinpath("csrc"))?
+        write(root.joinpath("loaf.toml"), (
+            "[project]\nname = 'linked'\nversion = '0.1.0'\n"
+            + "[c]\nlibrary = 'linked'\npublic-headers = []\n[[c.compile]]\nsources = ['csrc/main.c']\n"
+        ))?
+        write(root.joinpath("csrc/own.h"), "own\n")?
+        io_result(root.joinpath("csrc/ext").symlink_to(base.joinpath("outside")))?
+        io_result(root.joinpath("csrc/alias.h").symlink_to(base.joinpath("outside/x.h")))?
+        # A comment neither follows nor refuses the linked folder it names.
+        write(root.joinpath("csrc/main.c"), '/*\n#include "ext/x.h"\n*/\n#include "own.h"\n')?
+        accepted = loaf_entries(root)?
+        repository = GitFixture.init(root)?
+        comment = repository.commit("a comment names a linked folder")?
+        route([repository], gitconfig)?
+        store = GitStore.selected()?
+        mut clock = ObservationClock()
+        pin = store.resolved(GitRequest(
+            repository=repository.url(), kind=GitRevisionKind.Rev, revision=comment,
+        ), clock)?
+        assert archive_digest(loaf_entries(store.tree(pin, clock)?)?)? == archive_digest(accepted)?
+        write(root.joinpath("csrc/main.c"), "int value;\n" + directive)?
+        match loaf_entries(root):
+            Ok(_) => return Err(f"{name}: a file behind a link was packed")
+            Err(reason) =>
+                if name == "file":
+                    assert "csrc/alias.h is a link" in reason, reason
+                else:
+                    assert f"csrc/main.c:{line}" in reason and root.joinpath("csrc/ext").0 in reason, reason
+                    assert "source link is refused" in reason, reason
+        commit = repository.commit("a live include names a link")?
+        match store.resolved(GitRequest(
+            repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit,
+        ), clock):
+            Ok(_) => return Err(f"{name}: a pinned Loaf selected an include through a link")
+            Err(reason) =>
+                if name == "file":
+                    assert "csrc/alias.h" in reason and "not a regular file (mode 120000)" in reason, reason
+                else:
+                    assert "is a link" in reason and f"csrc/main.c:{line}" in reason, reason
+    return Ok(None)
+
+
 pub def test_undeclared_rust_reads_are_refused_at_the_author_and_consumer(mut env: TestEnv) -> Result[None, str]:
     """
     1. Literal inputs close the never-built producer's admitted copy, which builds without declarations.
@@ -223,12 +464,12 @@ pub def test_undeclared_rust_reads_are_refused_at_the_author_and_consumer(mut en
         'include_str!(concat!("../data/", "computed.txt"))'))?
     write(origin.joinpath("data/computed.txt"), "computed input")?
     assert_refused_build(origin, origin, scratch.path(), "data/computed.txt")?
-    # 2. Admission is closed without compiling; the never-built producer omitted the include.
-    missing = store.admit(origin, "late", loaf_entries(origin)?, clock)?
-    copy = match store.admitted(origin.0, missing)?:
-        Some(found) => found
-        None => return Err("the first admitted copy is missing")
-    assert_refused_build(copy, origin, scratch.path(), "data/computed.txt")?
+    # 2. Admission reads the same path from the source text and refuses it before any consumer builds.
+    match loaf_entries(origin):
+        Ok(_) => return Err("admission copied a Loaf whose computed input no consumer can read")
+        Err(reason) =>
+            assert "src/lib.rs:1" in reason and origin.0 in reason, reason
+            assert 'inputs = ["data/computed.txt"] under [rust.source]' in reason, reason
     # 3. All explicit files travel under the ordinary archive digest; builds cannot extend it.
     computed = read(source)?
     rust_project(origin, true)?
@@ -239,7 +480,7 @@ pub def test_undeclared_rust_reads_are_refused_at_the_author_and_consumer(mut en
     assert build_rust(origin, scratch.path())?, "an unchanged declared producer did not reuse its stored unit"
     entries = loaf_entries(origin)?
     digest = store.admit(origin, "late", entries, clock)?
-    assert digest == archive_digest(entries)? and digest != missing
+    assert digest == archive_digest(entries)? and digest != literal_digest
     complete = match store.admitted(origin.0, digest)?:
         Some(found) => found
         None => return Err("the declared admitted copy is missing")

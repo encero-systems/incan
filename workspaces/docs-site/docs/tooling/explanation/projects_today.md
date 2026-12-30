@@ -24,4 +24,14 @@ This separates source ownership from reusable native outputs. Editing an artifac
 
 The [source-name rules](../reference/project_configuration.md#names-of-a-sources-files) keep source archives portable across file systems. Windows and macOS can read two such names as one file: a second entry would replace the first or merge into its folder, and the tree on disk would differ from the tree whose digest was checked.
 
+## Source archive boundaries
+
+A source archive carries regular files only. It can materialize a directory only when a selected file lies beneath it. This is why a literal path through an otherwise empty directory cannot be reproduced from the archive, even when `..` cancels that directory before reaching the input file.
+
+Literal C includes and Rust file inputs are interpreted from their original paths before directory cancellation. A link or a path that leaves the Loaf and returns would otherwise hide the source traversal from the copied archive. The [source-input how-to](../how-to/dependencies.md#prepare-source-inputs-for-copying-and-publication) shows how to prepare such inputs.
+
+## Native library boundaries
+
+Rust's dynamic-library format has no stable interface between compiler versions. This is why a local Rust facet excludes `dylib`; [Rust in a Loaf](../reference/rust_in_a_loaf.md#library-and-binary-declarations) lists the accepted library and binary declarations.
+
 For a task-oriented walkthrough, see [Getting started](../tutorials/getting_started.md). For accepted manifest fields and CLI behavior, see [Project configuration](../reference/project_configuration.md) and [CLI reference](../reference/cli_reference.md).

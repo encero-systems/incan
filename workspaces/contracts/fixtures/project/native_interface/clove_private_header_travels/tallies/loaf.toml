@@ -1,0 +1,11 @@
+[project]
+name = "tallies"
+version = "0.1.0"
+
+[c]
+library = "tallies"
+public-headers = ["include/tallies.h"]
+include = ["include"]
+
+[[c.compile]]
+sources = ["csrc/tallies.c"]

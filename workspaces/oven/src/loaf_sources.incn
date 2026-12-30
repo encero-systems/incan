@@ -6,7 +6,8 @@ Each facet's initial sources are named by the routine its own build uses: an Inc
 them (`unit_source_files`), the Rust tree as membership capture names it (`rust_source_tree`), and a C facet's sources
 as its Clove expands them. A build that learns a new kind of source teaches admission with it. A C include directory
 is taken whole, every header under it, since only a compiler's dependency output says which of them a compile reads.
-Assembly extends the Rust literal-input closure from each payload read, before any archive or copy is published.
+Assembly extends the literal-input closure of Rust and C sources from each payload read, before any archive or copy is
+published.
 """
 
 from rust::std::fs import symlink_metadata
@@ -19,7 +20,9 @@ from observation import Ledger, load_ledger
 from rust_macro_files import declared_macro_inputs
 from source_archive_codec import TarEntry, checked_paths
 from source_file_names import SourceFileNames
-from rust_source_literals import rust_literal_inputs
+from c_source_literals import CSourceClosure
+from rust_source_closure import RustCrateRoots, RustSourceClosure
+from rust_source_literals import rust_inputs, selected_literals
 from pub::incan_platform.path_places import folded_path
 from workspace_inheritance import WorkspaceMembers
 from pub::incan_platform.path_components import path_below, place_below, same_place
@@ -58,9 +61,13 @@ pub model LoafSources:
     """The initial physical paths and checked closure lock; payload assembly closes literal Rust inputs once."""
 
     pub files: list[str]
+    # C source/header names, excluding native artifacts and documents.
+    pub c_files: list[str] = []
     pub lock: Option[SourceLock] = None
     # The operation's checked names and parent proofs survive until the payload closure is complete.
     pub names: SourceFileNames = SourceFileNames()
+    # What a consumer always compiles of the Rust facet, for the check of the finished closure.
+    pub crate_roots: RustCrateRoots = RustCrateRoots()
 
 
 pub def unit_source_files(
@@ -158,14 +165,30 @@ pub def named_documents(parsed: TomlValue) -> list[str]:
 pub def loaf_sources(selection: LoafSelection) -> Result[LoafSources, str]:
     """Select source paths and generate the authoritative closure lock through the same archive contract."""
     names = SourceFileNames()
-    files = loaf_source_paths_with(selection, names)?
+    mut c_files: list[str] = []
+    files = loaf_source_paths_with(selection, names, c_files)?
     mut lock: Option[SourceLock] = None
     if selection.kind != SourceArchiveKind.Adopted:
         lock = source_lock_entry(
             selection.root, selection.intent.name, selection.intent.version, selection.workspace_root,
             selection.membership, selection.lock_source, publishing=selection.kind == SourceArchiveKind.Published,
         )?
-    return Ok(LoafSources(files=files, lock=lock, names=names))
+    return Ok(LoafSources(
+        files=files, c_files=c_files, lock=lock, names=names, crate_roots=rust_crate_roots(selection, names)?,
+    ))
+
+
+pub def rust_crate_roots(selection: LoafSelection, names: SourceFileNames) -> Result[RustCrateRoots, str]:
+    """
+    The Rust entry a consumer compiles: the library, or the binaries of a Loaf without one. A library's consumer never
+    builds the binaries beside it, so an input only they lack does not stop the Loaf from being consumed.
+    """
+    mut files = selection.rust_binaries.clone()
+    library = selection.root.joinpath(selection.rust_root).joinpath("src/lib.rs").0
+    if names.has_file(library):
+        files = [library]
+    declared = declared_macro_inputs(selection.root, selection.intent.rust_macro_inputs)?
+    return Ok(RustCrateRoots(files=files, declared=declared))
 
 
 pub def loaf_source_paths(selection: LoafSelection) -> Result[list[str], str]:
@@ -173,7 +196,9 @@ pub def loaf_source_paths(selection: LoafSelection) -> Result[list[str], str]:
     return loaf_source_paths_with(selection, SourceFileNames())
 
 
-pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames) -> Result[list[str], str]:
+pub def loaf_source_paths_with(
+    selection: LoafSelection, names: SourceFileNames, mut c_files: list[str] = [],
+) -> Result[list[str], str]:
     """
     Select a Loaf's source paths from names alone; the archive's lock is generated separately.
 
@@ -181,6 +206,8 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
     2. Each Incan unit's files: the library, every script and the vocabulary entry.
     3. Its Rust source tree and explicit inputs; payload assembly adds literal inputs. Escaping roots are refused.
     4. Its C facet's and C interop's declared files, with every header under their include directories.
+
+    `c_files` retains the preprocessing roots from that same selection for later payload closure.
     """
     root = selection.root
     intent = selection.intent
@@ -220,7 +247,7 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
     for tree in rust_trees:
         files.extend(names.sources(tree.0, true, ".rs")?)
     # 4. C sources as the Clove expands them, for every target and configuration.
-    files.extend(c_sources(selection, names)?)
+    files.extend(c_sources(selection, names, c_files)?)
     if root.joinpath("oven.lock").0 in files:
         return Err(
             f"{intent.name}: oven.lock is generated from the Loaf's closure; remove it from facet source selections",
@@ -230,7 +257,9 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
     return Ok(sorted(distinct(files)))
 
 
-def c_sources(selection: LoafSelection, names: SourceFileNames) -> Result[list[str], str]:
+def c_sources(
+    selection: LoafSelection, names: SourceFileNames, mut preprocessing: list[str],
+) -> Result[list[str], str]:
     """A C facet's and C interop's declared files, absolute, with every header under their include directories."""
     root = selection.root
     intent = selection.intent
@@ -246,26 +275,28 @@ def c_sources(selection: LoafSelection, names: SourceFileNames) -> Result[list[s
         for name in sorted([key for key in facet.configurations.keys()]):
             for pattern in facet.configurations[name].sources:
                 relative.extend(names.expanded(intent.name, root, pattern)?)
+    mut artifacts: list[str] = []
     for target in intent.c_targets:
         relative.extend(target.headers)
         for artifact in target.artifacts:
             if artifact.path != "":
-                relative.append(artifact.path)
-    mut files = [root.joinpath(path).0 for path in relative]
-    files.extend(names.headers(root, include)?)
-    return Ok(files)
+                artifacts.append(root.joinpath(artifact.path).0)
+    files = [root.joinpath(path).0 for path in relative] + names.headers(root, include)?
+    preprocessing.extend(files)
+    return Ok(files + artifacts)
 
 
 pub def loaf_archive_entries(
     root: Path, files: list[str], manifest: bytes, lock: Option[SourceLock] = None,
-    names: Option[SourceFileNames] = None,
+    names: Option[SourceFileNames] = None, crate_roots: RustCrateRoots = RustCrateRoots(), c_files: list[str] = [],
 ) -> Result[list[TarEntry], str]:
     """
     The selected files as archive entries, each relative to the Loaf's directory. A file outside that directory, a
     link and any entry that is not a regular file are refused by name, and so is a name a case-folding file system
     takes for another (`checked_paths`), as the archive reader refuses them. The manifest uses the byte snapshot
     whose declarations selected the entries. Literal Rust inputs extend this closure from each payload read; newly
-    reached Rust files are scanned in turn, without reopening files. `lock` carries the authoritative closure
+    reached Rust files are scanned in turn, without reopening files. An input that the entries in `crate_roots` always
+    read and their consumer cannot is refused (`RustSourceClosure`). `lock` carries the authoritative closure
     selection, which may have been sliced from a workspace lock outside this Loaf; no other outside file crosses
     this boundary. The supplied name view shares the initial selection's directory evidence through this read.
     """
@@ -274,14 +305,29 @@ pub def loaf_archive_entries(
         Some(selected) => selected
         None => SourceFileNames()
     inventory.archive_owner(root)
+    mut closure = RustSourceClosure(root=root, crate_roots=crate_roots)
+    mut c_closure = CSourceClosure(root=root, files=set([folded_path("", file) for file in c_files]))
     mut pending: list[str] = []
     mut selected = set([folded_path("", file) for file in files])
     mut index = 0
-    while index < len(files) + len(pending):
-        file = match index < len(files):
-            true => files[index]
-            false => pending[index - len(files)]
-        index += 1
+    mut c_pending = sorted([file for file in c_closure.files])
+    mut c_index = 0
+    mut read: set[str] = set()
+    # Drain C reach first: a header can include a document already in the initial selection.
+    while index < len(files) + len(pending) or c_index < len(c_pending):
+        mut file = ""
+        if c_index < len(c_pending):
+            file = c_pending[c_index]
+            c_index += 1
+        else:
+            file = match index < len(files):
+                true => files[index]
+                false => pending[index - len(files)]
+            index += 1
+        key = folded_path("", file)
+        if key in read:
+            continue
+        read.add(key)
         relative = source_archive_name(root, file)?
         info = symlink_metadata(file).map_err((error) => f"{root.0}: {relative}: {error}")?
         if info.file_type().is_symlink():
@@ -292,14 +338,22 @@ pub def loaf_archive_entries(
             "loaf.toml" => manifest
             _ => Path(file).read_bytes().map_err((error) => f"{root.0}: {relative}: {error.message()}")?
         # Extend the closure from the payload already read, scanning each newly selected Rust file once.
-        for input in rust_literal_inputs(root, file, data, inventory)?:
-            if input not in selected:
-                selected.add(input)
-                pending.append(input)
+        if file.endswith(".rs"):
+            scan = rust_inputs(file, data)?
+            inputs = selected_literals(root, file, scan.literals, inventory)?
+            for input in inputs:
+                if input not in selected:
+                    selected.add(input)
+                    pending.append(input)
+            closure.add(file, scan, inputs)
+        for input in c_closure.inputs(file, data, inventory)?:
+            selected.add(input)
+            c_pending.append(input)
         program = match unix_metadata_mode(info):
             Some(mode) => (mode & 73) != 0
             None => program_name(relative)
         entries.append(TarEntry(path=relative, executable=program, data=data))
+    closure.require_inputs(inventory)?
     if inventory.has_literal_directories():
         inventory.require_literal_directories(root, [root.joinpath(entry.path).0 for entry in entries])?
     if let Some(selected) = lock:

@@ -50,7 +50,10 @@ pub def create_source_loaf(
     mut carried: Option[OvenLock] = None
     if let Some(selected) = sources.lock:
         carried = Some(selected.closure)
-    entries = loaf_archive_entries(root, sources.files, manifest, sources.lock, names=Some(sources.names))?
+    entries = loaf_archive_entries(
+        root, sources.files, manifest, sources.lock, names=Some(sources.names),
+        crate_roots=sources.crate_roots, c_files=sources.c_files,
+    )?
     # 3. Both producers use the codec's canonical bytes and digest; no other archive layout is accepted.
     archive = write_archive(entries)?
     digest = encoded_archive_digest(archive)

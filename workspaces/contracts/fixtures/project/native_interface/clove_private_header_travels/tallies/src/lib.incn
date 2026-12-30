@@ -1,0 +1,6 @@
+"""A facade whose Clove keeps a header beside its source."""
+
+
+pub def ready() -> bool:
+    """Whether the facade loaded."""
+    return true
