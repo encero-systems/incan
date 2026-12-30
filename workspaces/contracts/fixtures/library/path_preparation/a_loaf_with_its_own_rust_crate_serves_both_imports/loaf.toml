@@ -1,0 +1,9 @@
+[project]
+name = "a_loaf_with_its_own_rust_crate_serves_both_imports"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+duo = { path = "deps/duo" }

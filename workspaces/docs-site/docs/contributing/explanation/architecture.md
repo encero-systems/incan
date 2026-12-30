@@ -50,7 +50,7 @@ Loaf manifests currently describe package names and dependency intent, but do no
 
 ## Build and inspection
 
-`incan build PATH` describes and compiles a unit or Rust project. `incan run PATH` builds and executes a source program. Unchanged executables and resident project preparation can be reused. Tests still execute afresh.
+`incan build PATH` describes and compiles a unit or Rust project. `incan run PATH` builds and executes a source program. Unchanged executables, checked records and native results are reused from disk, and the engine that serves unit requests stays running between commands. Tests still execute afresh.
 
 `incan inspect codegraph` exposes checked declaration and call relationships across Incan and Rust. It can return parseable facts for units that fail checking, with explicit warnings and degraded state. Strict inspection refuses those units.
 

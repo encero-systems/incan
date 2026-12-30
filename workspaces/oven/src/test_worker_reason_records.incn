@@ -1,0 +1,61 @@
+"""Retained worker reasons use declared Crumb fields and project reports only when requested."""
+
+from std.fs import Path
+from engine_worker_reasons import WorkerReasons
+from engine_capture import CaptureCounters
+from engine_programs import ProgramOutcome
+from engine_proofs import prepare_report, report, retain
+from files import make_directory, parse_json
+from json_fields import required_items
+from pub::incan_platform.store import PublicationOrder, SnapshotAdmission, put
+from pub::incan_platform.error_text import store_result
+from scratch import scratch_directory
+from store_path_conversion import store_path
+from trace_adapter import collect_reasons, collected_reasons, worker_retired
+
+
+const OLD_RUN: str = "11111111111111111111111111111111"
+
+
+pub def test_earlier_worker_reasons_are_absent_and_replaced() -> Result[None, str]:
+    """Discard old array bytes and retain freshly observed ordered reasons, including empty and Unicode text."""
+    assert WorkerReasons.decode(b'["old worker reason"]')? is None
+    fresh = WorkerReasons(reasons=["retired: idle", "", "wait: café"])
+    encoded = fresh.encoded()?
+    assert encoded[:4] == b"CRMB"
+    restored = match WorkerReasons.decode(encoded)?:
+        Some(found) => found
+        None => return Err("fresh worker reasons were not retained")
+    assert restored.reasons == fresh.reasons
+    assert WorkerReasons.decode(b"CRMB").is_err()
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    make_directory(store)?
+    verify_report_replacement(store)?
+    earlier = parse_json(report(store, OLD_RUN)?)?
+    assert earlier.get("worker_retirements").is_none()
+    return retain_fresh_reasons(store)
+
+
+def verify_report_replacement(store: Path) -> Result[None, str]:
+    """Publish earlier worker bytes beside a current proof without interpreting them."""
+    # Publish a current proof with an obsolete optional worker value, as an older retained run can hold.
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))))?
+    transaction = prepare_report(store_result(order.home())?, OLD_RUN, CaptureCounters(), ProgramOutcome(code=0))?
+    obsolete = put(transaction, f"incan.engine.proofs\t{OLD_RUN}\tworker-retirements", b'["older reason"]')
+    _ = store_result(order.commit([obsolete]))?
+    return Ok(None)
+
+
+def retain_fresh_reasons(store: Path) -> Result[None, str]:
+    """Retain newly observed worker reasons and require their unchanged report projection."""
+    run = "22222222222222222222222222222222"
+    collect_reasons()
+    worker_retired("fresh retirement")
+    result = retain(store, run, CaptureCounters(), ProgramOutcome(code=0))
+    _ = collected_reasons()
+    _ = result?
+    rendered = parse_json(report(store, run)?)?
+    reasons = required_items(rendered, "worker_retirements")?
+    assert len(reasons) == 1 and reasons[0].as_str() == Some("fresh retirement")
+    return Ok(None)

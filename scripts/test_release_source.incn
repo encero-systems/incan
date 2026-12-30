@@ -1,6 +1,10 @@
 """The seed's tools come from the seed's commit alone."""
 
+from host_programs import program_name
 from rust::std::time import Instant
+from rust::std::env import current_exe
+from rust::std::process import Command
+from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -10,7 +14,7 @@ from release_archive_writer import require_archive_writer
 from release_git import command_text
 from release_helpers import host_target
 from release_run import ReleasePaths, ReleaseRun, release_paths
-from release_source import require_seed_manifest_forms, seed_tool_source
+from release_source import SEED_READ_PROJECTS, native_context, require_seed_manifest_forms, seed_tool_source
 from release_support import parse_release_options
 from release_trace import ReleaseTrace
 
@@ -37,7 +41,11 @@ def test_seed_tools_check_out_the_seed_commit_whole() -> Result[None, str]:
     repository = paths.source
     seed = commit_sources(repository, "seed")?
     qualified = commit_sources(repository, "qualified")?
-    run = fixture_run(paths, repository, qualified, seed, paths.home)?
+    mut run = fixture_run(paths, repository, qualified, seed, paths.home)?
+    run.options.link_owner = "/owner"
+    run.link_owners = "/offered"
+    native = native_context(run, paths.home, paths.home)
+    assert native.link_owner == "/owner" and native.link_owners == "/offered"
     checkout = seed_tool_source(run)?
     # 1. Every source is the seed's.
     for source in SOURCES:
@@ -70,7 +78,7 @@ def test_a_manifest_form_the_seed_cannot_read_stops_the_release_before_any_build
     sha = commit_sources(repository, "release")?
     run = fixture_run(paths, repository, sha, sha, Path(home))?
     # 1. The refusal names the project, the form and the rule.
-    match require_seed_manifest_forms(run, Path(home).joinpath("bin/oven")):
+    match require_seed_manifest_forms(run, Path(home).joinpath(program_name("bin/oven"))):
         Ok(_) => return Err("the seed's Oven read a manifest form it does not know")
         Err(message) =>
             assert "loaves/toolchain/incan-rustc-driver" in message, message
@@ -79,6 +87,57 @@ def test_a_manifest_form_the_seed_cannot_read_stops_the_release_before_any_build
     # 2. Nothing was built.
     assert not paths.home.exists()
     assert not paths.lane.exists()
+    return Ok(None)
+
+
+def test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_builds() -> Result[None, str]:
+    """
+    A release runs with no `INCAN_STDLIB` of its own, as `release.yml` starts it, and the seed's Oven still reads the
+    release commit's standard Loaves:
+
+    1. The test runs without a selected standard library, as the release does.
+    2. A `std/` Loaf of the release commit's `loaves/stdlib` is read beside every tool project, and nothing is built.
+    """
+    home = get_or("INCAN_HOME", "")
+    assert home != "", "the release-script tests run with the installed home selected by INCAN_HOME"
+    # 1. Compilation may need the checkout's standard library; the exact runtime case must not inherit it.
+    if get_or("INCAN_STDLIB", "") != "":
+        return check_without_selected_stdlib()
+    assert get_or("INCAN_STDLIB", "") == ""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    repository = paths.source
+    for project in SEED_READ_PROJECTS:
+        fixture_loaf(repository.joinpath(project), project.split("/")[-1].replace("-", "_") + "_fixture")?
+    fixture_loaf(repository.joinpath("loaves/stdlib/fixture"), "std/fixture")?
+    sha = commit_sources(repository, "release")?
+    run = fixture_run(paths, repository, sha, sha, Path(home))?
+    # 2. Every manifest reads, the standard Loaf's among them, and nothing was built.
+    require_seed_manifest_forms(run, Path(home).joinpath(program_name("bin/oven")))?
+    assert not paths.home.exists()
+    assert not paths.lane.exists()
+    return Ok(None)
+
+
+def check_without_selected_stdlib() -> Result[None, str]:
+    """Re-execute this exact native case without its compile-time override; no global environment is changed."""
+    executable = current_exe().map_err((error) => f"cannot locate the seed source test executable: {error}")?
+    binary = executable.to_string_lossy().into_owned()
+    name = "test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_builds"
+    output = Command.new(binary).args(["--exact", name, "--nocapture"]).env_remove("INCAN_STDLIB").output()
+        .map_err((error) => f"cannot run the seed source case without a standard override: {error}")?
+    printed = RustString.from_utf8_lossy(output.stdout).into_owned()
+    complained = RustString.from_utf8_lossy(output.stderr).into_owned()
+    assert output.status.success(), printed + complained
+    assert "1 passed; 0 failed" in printed, "the isolated process ran no exact seed source case: " + printed
+    return Ok(None)
+
+
+def fixture_loaf(root: Path, name: str) -> Result[None, str]:
+    """A one-module Loaf named `name` at `root`."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    write(root.joinpath("loaf.toml"), f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n")?
     return Ok(None)
 
 
@@ -130,8 +189,8 @@ def fixture_run(paths: ReleasePaths, repository: Path, qualified: str, seed: str
         options=options,
         paths=paths,
         seed_home=home,
-        seed_oven=home.joinpath("bin/incan"),
-        seed_lsp=paths.bundle.joinpath("incan-lsp"),
+        seed_oven=home.joinpath(program_name("bin/incan")),
+        seed_lsp=paths.bundle.joinpath(program_name("incan-lsp")),
         target=host_target()?,
         started=Instant.now(),
         trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,

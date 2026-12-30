@@ -1,0 +1,30 @@
+"""A program started under another name, as a multi-call executable reads its role from the name it was started by."""
+
+from rust::std::path import Path as RustPath
+from rust::std::process import Command
+from rust::std::io import Error
+from rust::incan_platform_clock import (
+    named_program as native_named_program,
+    prepare_program_alias as native_prepare_program_alias,
+    publish_program_alias as native_publish_program_alias,
+)
+
+
+pub def named_program(program: str, name: str) -> Command:
+    """
+    A command that runs `program` as the program called `name`. On Unix the executable at `program` starts with `name`
+    as its first argument. Windows passes no separate first argument, so there it runs the file called `name` beside
+    `program`, such as the hard link `oven.exe` beside `incan.exe`. A name without its executable suffix gets that
+    suffix once; a full file name keeps its suffix, including its case.
+    """
+    return native_named_program(RustPath.new(program), name)
+
+
+pub def prepare_program_alias(directory: str, primary: str, alias: str) -> Result[None, Error]:
+    """Prepare the second command name beside its primary selector, refusing a foreign entry."""
+    return native_prepare_program_alias(RustPath.new(directory), primary, alias)
+
+
+pub def publish_program_alias(directory: str, primary: str, alias: str) -> Result[None, Error]:
+    """Publish the second command name after its primary executable is in place."""
+    return native_publish_program_alias(RustPath.new(directory), primary, alias)

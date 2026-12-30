@@ -4,6 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from relink import seed_candidate_toolchain
+from release_registry_fixture import assert_paired_registry
 from release_support import TOOLCHAIN_DIRECTORY
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
@@ -31,6 +32,8 @@ const INSTALLED_FILES: FrozenList[str] = [
     "c/clang/bin/clang",
     "c/clang/lib/clang/22/include/stddef.h",
 ]
+# A closure document without units, as an earlier Oven installs it.
+const SEED_RECEIPT: str = """{"externs":{},"schema":"incan.oven.closure/1","units":[]}"""
 const INSTALLED_DIRECTORIES: FrozenList[str] = ["sysroot", "loaves"]
 
 
@@ -72,6 +75,33 @@ def test_a_relink_candidate_names_the_c_compiler_its_seed_installed() -> Result[
     expected_entries = io_result(seed.joinpath("registry/entries").resolve())?
     assert entries.is_symlink() and io_result(entries.resolve())?.0 == expected_entries.0
     assert not candidate.joinpath("registry/closure.json").exists(), "the candidate will write its own registry receipt"
+    return Ok(None)
+
+
+def test_a_private_provider_home_holds_the_seed_registry_receipt() -> Result[None, str]:
+    """
+    A private provider home writes no registry receipt of its own and links the seed's entries, so it holds a copy of
+    the seed's receipt: a library built there names its entries by this home's path, and the next build in the home
+    authenticates them instead of compiling the library again. Nothing it writes reaches the seed.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed = temporary.path().joinpath("seed").joinpath(TOOLCHAIN_DIRECTORY)
+    for relative in INSTALLED_FILES:
+        file = seed.joinpath(relative)
+        make_directory(file.parent())?
+        write(file, relative)?
+    for relative in INSTALLED_DIRECTORIES:
+        make_directory(seed.joinpath(relative))?
+    write(seed.joinpath("toolchain.json"), INSTALLED_MANIFEST)?
+    write(seed.joinpath("registry/closure.json"), SEED_RECEIPT)?
+    private = temporary.path().joinpath("private").joinpath(TOOLCHAIN_DIRECTORY)
+    seed_candidate_toolchain(seed, private, private=true)?
+    receipt = private.joinpath("registry/closure.json")
+    assert receipt.is_file() and not receipt.is_symlink(), "the private home holds no receipt of its own"
+    assert read(receipt)? == SEED_RECEIPT, "the private home's receipt is not the seed's"
+    assert_paired_registry(receipt.parent())?
+    write(receipt, "rewritten")?
+    assert read(seed.joinpath("registry/closure.json"))? == SEED_RECEIPT, "a private write reached the seed"
     return Ok(None)
 
 

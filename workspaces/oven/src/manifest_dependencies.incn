@@ -113,7 +113,9 @@ pub def parse_dependencies(
             if value.kind() == TomlKind.Array:
                 entries = value
                     .as_array()
-                    .map_err((error) => refusal(manifest, [group, alias], IntakeErrorKind.Invalid, error.message()))?
+                    .map_err((error) => refusal(
+                        manifest, [group.clone(), alias.clone()], IntakeErrorKind.Invalid, error.message()
+                    ))?
                 if len(entries) == 0:
                     return Err(
                         refusal(

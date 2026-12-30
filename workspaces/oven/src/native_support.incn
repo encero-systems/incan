@@ -1,20 +1,37 @@
 """Build native support once, the Rust runtime among its crates, and bind standard source units to that generation."""
 
-from rust::incan_loaf_names import native_crate_name
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::env import args
 from std.fs import Path
+from pub::incan_platform.target_names import is_any_dynamic_library
 from std.json import JsonValue
 from std.environ import get_or
 from features import FeatureRequest
 from files import json_text, read_json
 from home import home, standard_artifact_dir, standard_packages
-from home_paths import native_support_directory
+from home_paths import native_support_directory, written_home
+from compile_memory_prior import COMPILE_MEMORY_MEMBER, export_compile_memory
+from intake import ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
 from publication import publish
 from rust_activation import DependencyDomain
 from rust_units import compile_library
-from rust_build import BuiltUnit, RustBuild, artifact_context, facet_bindings, native_artifacts, ordered, prepared_build
-from rust_registry import bind_standard_registry_facets, read_registry_units, selected_registry
+from rust_build import (
+    BuiltUnit,
+    RustBuild, rust_output,
+    artifact_context,
+    facet_bindings,
+    native_artifacts,
+    ordered,
+    prepared_build,
+    support_producers,
+)
+from rust_registry import (
+    bind_standard_registry_facets,
+    bind_support_registry_facets,
+    read_registry_units,
+    selected_registry,
+)
 from rust_manifest import rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -28,7 +45,8 @@ from toolchain import (
     toolchain_file,
 )
 from unit import UnitDescription, describe
-from unit_rust import add_extern, add_rust_root, prepare_linked
+from unit_rust import add_extern, add_rust_root, linked_crates, prepare_linked
+from unit_transport import descriptor_path, publish_unit_document
 from compiler_rust_records import bind_request_rust_records
 from vocabulary import stage_vocabulary
 from standard_native_publication import publish_prepared
@@ -45,7 +63,8 @@ const PROFILE_ARGUMENT: int = 3
 # Where each operand sits on the command line `toolchain_native REPOSITORY MODE UNIT [DIRECTORY]`.
 const MODE_ARGUMENT: int = 2
 # Where each operand sits on the command line
-# `toolchain_native --readmit --retain-driver-facts COMPILER_HOME DRIVER LINKER DESTINATION`.
+# `toolchain_native --readmit --retain-driver-facts COMPILER_HOME DRIVER LINKER DESTINATION`, or
+# `--retain-seed-driver-facts` when the release's seed writes compiler receipts in their earlier form.
 const RETAIN_OPTION_ARGUMENT: int = 2
 const COMPILER_HOME_ARGUMENT: int = 3
 const DRIVER_ARGUMENT: int = 4
@@ -61,10 +80,20 @@ pub def run() -> Result[None, str]:
     2. Read the selected source root and installed toolchain.
     3. Produce support artifacts or describe the selected source unit.
     """
-    # 1. Only support production and a package/profile description are accepted.
+    # 1. Admit support, measurement export, description and readmission operands before accessing the toolchain.
     arguments = [argument for argument in args()]
+    if len(arguments) >= 2 and arguments[1] == "--compile-memory":
+        if len(arguments) != 5:
+            return Err("usage: toolchain_native --compile-memory PROJECT PROFILE TOOLCHAIN")
+        return export_compile_memory(
+            rust_output(Path(arguments[2]), arguments[3]), arguments[3],
+            Path(arguments[4]).joinpath(COMPILE_MEMORY_MEMBER),
+        )
     if len(arguments) >= 2 and arguments[1] == "--readmit":
-        retain_pair = len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-driver-facts"
+        earlier_receipts = len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-seed-driver-facts"
+        retain_pair = earlier_receipts or (
+            len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-driver-facts"
+        )
         if len(arguments) != 2 and not retain_pair:
             return Err(f"invalid toolchain readmission operands: {len(arguments) - 2} after --readmit")
         _ = readmit_selected_installation()?
@@ -74,6 +103,7 @@ pub def run() -> Result[None, str]:
                 Path(arguments[DRIVER_ARGUMENT]),
                 Path(arguments[LINKER_ARGUMENT]),
                 Path(arguments[DESTINATION_ARGUMENT]),
+                earlier_receipts,
             )
         return Ok(None)
     if len(arguments) >= 4 and arguments[MODE_ARGUMENT] in ["identify", "publish", "codegraph"]:
@@ -99,6 +129,7 @@ def publish_support(repository: Path) -> Result[None, str]:
     """
     # 1. Re-read publication only after the generation lock excludes another support producer.
     generation = native_support_directory()?
+    _ = written_home()?
     generation.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     publishing = generation.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
     toolchain = load_toolchain()?
@@ -107,7 +138,9 @@ def publish_support(repository: Path) -> Result[None, str]:
     packages = standard_packages()?
     facets = support_facets(repository, rustc, packages)?
     # A fresh support generation has no installed providers to bind.
-    registry = selected_registry(read_registry_units(Path(toolchain.registry_units))?, facets, "release")?
+    registry = selected_registry(
+        read_registry_units(Path(toolchain.registry_units))?, facets, "release", project=repository.0,
+    )?
     mut sources = SourceReads()
     records = production_source_records(repository, facets, registry, packages, sources)?
     # 2. These are the runtime and its Rust support crates, never compiled Incan standard facades.
@@ -129,8 +162,9 @@ pub def describe_standard(
     Describe one standard source unit without rebuilding the installed generation's Rust facets.
 
     1. Resolve the repository path before matching its native facets, then prepare the exact installed inputs.
-    2. Stage its vocabulary worker and emit the compiler's unit description. For a candidate build, include the
-       native crate name the candidate will publish.
+    2. Stage its vocabulary worker and publish the unit record in the caller's publication directory, printing its path;
+       for a candidate build, also print the native crate name the candidate will publish. Without a publication
+       directory, print the record's text.
     """
     # 1. Standard providers retain their admitted compiled dependencies.
     root = repository.resolve().map_err((error) => f"cannot {error.message()}")?
@@ -142,14 +176,15 @@ pub def describe_standard(
     ready = bind_request_rust_records(prepared_source_unit(project, stdlib, profile, toolchain)?, toolchain)?
     # 2. Only standard publication stages a vocabulary worker.
     stage_standard_worker(ready)?
-    unit = ready.to_json(toolchain.typed_unit_descriptions())
+    directory = get_or("SELFBUILD_LIBRARY_OUTPUT", "")
+    if directory == "":
+        ready.print_text()?
+        return Ok(None)
+    record = descriptor_path(Path(directory), artifact_stem(ready.package))
+    publish_unit_document(record, ready, Some(toolchain))?
+    println(record.0)
     if include_crate_name:
-        println(json_text(JsonValue.object({
-            "unit": unit,
-            "crate_name": JsonValue.string(native_crate_name(ready.package)),
-        }))?)
-    else:
-        println(json_text(unit)?)
+        println(ready.native_crate())
     return Ok(None)
 
 
@@ -178,8 +213,13 @@ def prepared_source_unit(
     )
     facets = local_facets(demand, configuration)?
     mut available = read_registry_units(Path(toolchain.registry_units))?
-    bind_standard_registry_facets(available, stdlib, facets, toolchain.native_closures)?
-    registry = selected_registry(available, facets, "release")?
+    # The support generation built these facets once, against the registry closure of all its facets.
+    reader = ManifestReader()
+    bind_support_registry_facets(
+        available, facets, support_producers(facets, toolchain, reader)?, toolchain.native_closures, reader,
+    )?
+    bind_standard_registry_facets(available, stdlib, facets, toolchain.native_closures, reader)?
+    registry = selected_registry(available, facets, "release", project=project.0)?
     built = installed_support(facets, toolchain, registry)?
     own_key = f"{project.0}@target"
     if own_key in built:
@@ -212,7 +252,8 @@ def prepared_source_unit(
                 unit = add_extern(unit, binding)?
                 native_edges.append(binding.name)
     unit.loaves = [loaf for loaf in unit.loaves if loaf.standard or loaf.key.replace("-", "_") not in native_edges]
-    # 3. Only the selected and admitted providers join the closure.
+    # 3. Only the selected and admitted providers join the closure; the libraries its graph links answer forwards.
+    unit.linked_crates = linked_crates(built, registry)?
     return prepare_linked(unit, toolchain, registry=Some(registry))
 
 
@@ -260,8 +301,10 @@ def installed_support(
         if declared.crate_name not in artifacts or len(artifacts[declared.crate_name]) != 1:
             return Err(f"native support generation has no unique {declared.crate_name} artifact")
         artifact = Path(artifacts[declared.crate_name][0])
-        expected = f"lib{declared.crate_name}-{artifact_context(facet, declared, "release")?}."
-        if not artifact.name().startswith(expected):
+        expected = f"{declared.crate_name}-{artifact_context(facet, declared, "release")?}."
+        # A Rust archive keeps its `lib` prefix on every target; a Windows dynamic library has none.
+        name = artifact.name()
+        if not name.startswith("lib" + expected) and not (is_any_dynamic_library(name) and name.startswith(expected)):
             return Err(f"native support generation does not match {facet.project}'s selected features")
         if not artifact.is_file():
             return Err(f"native support artifact does not exist: {artifact.0}")
@@ -272,6 +315,7 @@ def installed_support(
 def require_fresh_generation(toolchain: Toolchain) -> Result[None, str]:
     """Refuse support replacement once its generation is published, including before runtime bootstrap begins."""
     generation = native_support_directory()?
+    _ = written_home()?
     generation.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     support = generation.resolve().map_err((error) => f"cannot {error.message()}")?.0
     for native in toolchain.externs:

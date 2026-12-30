@@ -1,0 +1,121 @@
+# behavior: a loop over a set or a dictionary of six entries visits each entry once and copies no key it does not keep
+# expect-stdout:
+#   keys 15 clones 0 hashes 0 equals 0
+#   indexed 15 clones 0 hashes 0 equals 0
+#   key view 15 clones 0 hashes 0 equals 0
+#   value view 15 clones 0 hashes 0 equals 0
+#   set 15 clones 0 hashes 0 equals 0
+#   generic 15 clones 0 hashes 0 equals 0
+#   method 15 clones 0 hashes 0 equals 0
+#   overwrite 6 clones 0 hashes 0 equals 0
+#   kept 6 clones 6 hashes 0 equals 0
+
+from rust::entry_counter import Tag, counts, reset
+
+
+@derive(Eq, Hash, Clone)
+model Key:
+    pub tag: Tag
+
+
+model Index:
+    pub table: dict[Key, int]
+    pub seen: int
+
+    def tally(mut self) -> int:
+        for key in self.table:
+            self.seen += self.table[key]
+        return self.seen
+
+
+def table() -> dict[Key, int]:
+    mut built: dict[Key, int] = {}
+    for value in range(6):
+        built[Key(tag=Tag.new(value))] = value
+    return built
+
+
+def keyset() -> set[Key]:
+    mut built: set[Key] = set()
+    for value in range(6):
+        built.add(Key(tag=Tag.new(value)))
+    return built
+
+
+def keys_read(table: dict[Key, int]) -> int:
+    mut total = 0
+    for key in table:
+        total += key.tag.value()
+    return total
+
+
+def keys_indexed(table: dict[Key, int]) -> int:
+    mut total = 0
+    for key in table:
+        total += table[key]
+    return total
+
+
+def key_view(table: dict[Key, int]) -> int:
+    mut total = 0
+    for key in table.keys():
+        total += key.tag.value()
+    return total
+
+
+def value_view(table: dict[Key, int]) -> int:
+    mut total = 0
+    for value in table.values():
+        total += value
+    return total
+
+
+def set_read(values: set[Key]) -> int:
+    mut total = 0
+    for key in values:
+        total += key.tag.value()
+    return total
+
+
+def generic_total[K with (Eq, Hash)](table: dict[K, int]) -> int:
+    mut total = 0
+    for key in table:
+        total += table[key]
+    return total
+
+
+def overwrite(mut table: dict[Key, int]) -> int:
+    for key in table:
+        table[key] = table[key] + 1
+    return len(table)
+
+
+def kept(table: dict[Key, int]) -> list[Key]:
+    mut found: list[Key] = []
+    for key in table:
+        found.append(key)
+    return found
+
+
+def report(label: str, result: int) -> None:
+    println(f"{label} {result} {counts()}")
+    reset()
+
+
+def main() -> None:
+    entries = table()
+    members = keyset()
+    reset()
+    report("keys", keys_read(entries))
+    report("indexed", keys_indexed(entries))
+    report("key view", key_view(entries))
+    report("value view", value_view(entries))
+    report("set", set_read(members))
+    report("generic", generic_total(entries))
+    mut index = Index(table=table(), seen=0)
+    reset()
+    report("method", index.tally())
+    mut changed = table()
+    reset()
+    report("overwrite", overwrite(changed))
+    report("kept", len(kept(entries)))

@@ -1,0 +1,139 @@
+"""Acquire exactly a lock's registry source through retained trust, registered transport and the shared source store."""
+
+from rust::std::io import Write, stderr
+from rust::std::string import String as RustString
+from std.fs import Path
+from authored_index_lines import AUTHORED_REVISION, AuthoredVersion, require_authored
+from closure_sources import LockedSource, selected_row
+from home_paths import installation_catalog
+from observation import ObservationClock, now_seconds, trace
+from registry_advisory import active_advisories
+from registry_client import RegistryClient
+from registry_configuration import RegistryConfiguration, configured_registries
+from registry_feed import VerifiedAudit
+from registry_freshness import require_within_bounds
+from registry_index_reader import IndexPackage, IndexRow
+from registry_observation import observed_registries
+from registry_revocation import RevocationKind, require_not_revoked
+from registry_source_store import admit_registry_source, held_registry_admission
+from scratch import scratch_directory
+
+
+pub def source_tree(
+    source: LockedSource, project: Path, offline: bool, mut clock: BorrowedMut[ObservationClock],
+) -> Result[Path, str]:
+    """
+    Return the exact locked source tree; no version selection happens here.
+
+    1. Check retained revocations and the operator's stated age bounds before using any held tree.
+    2. Reuse an admitted tree, including its verified publisher identity, without unpacking or reaching the network.
+    3. On a miss, refuse offline or fetch the exact signed row and digest-addressed archive from its pinned issuer.
+    """
+    # A feed-age refusal already names audit, which must succeed before a fetch can acquire this source.
+    now = now_seconds()
+    audits = retained_sources(source, now).map_err((reason) => (
+        f"INCAN-C0005: {source.loaf} {source.version} at {project.0}: {reason}"
+    ))?
+    return acquired_source(source, project, offline, clock, audits, now).map_err((reason) => (
+        f"INCAN-C0005: {source.loaf} {source.version} at {project.0}: {reason}; "
+        + f"run `oven fetch '{project.0}'` to fetch the locked source, or lock another version"
+    ))
+
+
+def acquired_source(
+    source: LockedSource, project: Path, offline: bool, mut clock: BorrowedMut[ObservationClock],
+    audits: list[VerifiedAudit], now: int,
+) -> Result[Path, str]:
+    """Apply the age-checked retained audits before cache use or transport; acquisition failures name fetch."""
+    # 1. A revocation learned after admission still refuses the held tree.
+    for audit in audits:
+        require_source_audit(source, audit)?
+    # 2. Publisher provenance is authenticated metadata in the ordinary selected-tree receipt.
+    if let Some(held) = held_registry_admission(source)?:
+        if held.publisher != "":
+            if len(audits) == 0:
+                return Err(f"this home has no authenticated feed of registry {source.issuer}; run `oven audit` "
+                    + "before using its retained source")
+            for audit in audits:
+                require_source_audit(source, audit, held.publisher)?
+                report_advisories(source, audit)
+            return Ok(held.root)
+    # 3. A missing tree does not authorize offline transfer or a different registry.
+    if offline:
+        return Err("the locked registry source is absent from this Bakery while offline")
+    registration = issuing_registration(source, project)?
+    mut client = RegistryClient.connect(registration, now)?
+    publisher = pinned_publisher(client, source)?
+    report_advisories(source, client.index.trust.audit)
+    work = scratch_directory()?
+    archive = work.path().joinpath("source.tar")
+    client.fetch_archive(source.checksum, archive)?
+    trace(f"registry source fetched {source.loaf} {source.version} ({source.checksum})")
+    return admit_registry_source(source, archive, clock, publisher)
+
+
+def retained_sources(source: LockedSource, now: int) -> Result[list[VerifiedAudit], str]:
+    """Read only this pinned issuer's retained findings, enforcing any operator-stated offline age bound."""
+    mut ids: list[str] = []
+    if source.issuer.startswith("sha256:"):
+        ids.append(source.issuer[7:])
+    audits = observed_registries(installation_catalog()?, ids, now)?
+    require_within_bounds([source.issuer], audits, now)?
+    return Ok(audits)
+
+
+pub def require_source_audit(source: LockedSource, audit: VerifiedAudit, publisher: str = "") -> Result[None, str]:
+    """
+    Refuse this issuer's revoked source archive or verified publisher. Advisories never affect this decision; a
+    caller reports them separately. An empty publisher is used only before the source receipt or exact row is read.
+    """
+    if source.issuer != f"sha256:{audit.registry}":
+        return Ok(None)
+    require_not_revoked(RevocationKind.Artifact, source.checksum, audit.revocations)?
+    if publisher != "":
+        require_not_revoked(RevocationKind.Publisher, publisher, audit.revocations)?
+    return Ok(None)
+
+
+def issuing_registration(source: LockedSource, project: Path) -> Result[RegistryConfiguration, str]:
+    """Use only an operator registration whose pinned root is the lock's issuer; an alias cannot change authority."""
+    for registration in configured_registries(project)?:
+        if f"sha256:{registration.root.registry}" == source.issuer:
+            return Ok(registration)
+    return Err(f"no operator registration pins registry {source.issuer}; register its root and HTTPS endpoint "
+        + "in the user or organization configuration")
+
+
+def pinned_publisher(mut client: BorrowedMut[RegistryClient], source: LockedSource) -> Result[str, str]:
+    """
+    Read the signed row of the exact locked tuple, retaining its publisher. A yanked locked source remains usable;
+    another version, adopted revision or checksum cannot replace it.
+    """
+    page = match client.package(source.loaf)?:
+        Some(found) => found
+        None => return Err("the issuing registry has no signed page for this locked Loaf")
+    package = IndexPackage(records=[IndexRow.from_typed(row) for row in page.records.values()])
+    admitted = {source.loaf: package}
+    row = selected_row(client.index, admitted, source)?
+    if source.revision == AUTHORED_REVISION:
+        require_authored(
+            package, AuthoredVersion(loaf=source.loaf, version=source.version, checksum=source.checksum),
+            client.index.trust.audit, fresh=false,
+        )?
+    publisher = row.publisher()
+    if publisher == "":
+        return Err("the exact signed index row records no publisher; ask the registry to repair its source record")
+    require_source_audit(source, client.index.trust.audit, publisher)?
+    return Ok(publisher)
+
+
+def report_advisories(source: LockedSource, audit: VerifiedAudit) -> None:
+    """Report active findings on this exact issuer and version without changing source admission or program output."""
+    if source.issuer != f"sha256:{audit.registry}":
+        return
+    mut err = stderr()
+    for advisory in active_advisories(audit.advisories):
+        if advisory.package == source.loaf and advisory.version == source.version:
+            line = (f"oven: warning: {source.loaf} {source.version}: advisory {advisory.identifier}: "
+                + f"{advisory.reason}; run `oven audit` for the registry's findings\n")
+            _ = err.write_all(RustString.from(line).into_bytes())

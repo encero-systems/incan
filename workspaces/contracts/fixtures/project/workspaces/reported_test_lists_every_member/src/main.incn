@@ -1,0 +1,19 @@
+# behavior: `test --report json` with a member selection prints one report of every member's programs, numbered on across members, each with its own member's name, mode and grants, and complete when every member's Oven reported what it launched (#3542).
+# cli-commands:
+#   test --workspace --allow host.env.read:key=REPORT_MEMBER --report json
+#   oven test --workspace --allow host.env.read:key=REPORT_MEMBER --report json
+# environment:
+#   REPORT_MEMBER=available
+# expect-stdout-contains:
+#     "complete": true,
+#       "programs": 2,
+#     "diagnostics": [],
+#         "member": "alpha",
+#         "member": "beta",
+#         "id": "1.1",
+#         "id": "2.1",
+# expect-exit: 0
+
+def main() -> None:
+    """No project owns this program; the virtual workspace root only lists its members."""
+    pass

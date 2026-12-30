@@ -1,0 +1,65 @@
+# behavior: Owning methods lend their owned inputs to ordinary mutable helpers for one invocation.
+# expect-stdout:
+#   owned helpers passed
+
+"""Forward owned collections and models through inferred exclusive helper inputs."""
+
+from rust::std::mem import drop, take
+
+
+model Counter:
+    """Store the value changed by the helper."""
+
+    pub value: int
+
+
+class Sink:
+    """Consume owned inputs while preserving ordinary helper contracts."""
+
+    pub def consume(mut self, mut values: Owned[list[int]]) -> None:
+        """Lend the owned list to the draining helper."""
+        self.release(values)
+        assert len(values) == 0
+
+    def release(mut self, mut values: list[int]) -> None:
+        """Drain the caller's list through Rust's existing move primitive."""
+        drop(take(values))
+
+    pub def consume_dict(mut self, mut values: Owned[dict[str, int]]) -> None:
+        """Lend the owned dictionary to an ordinary helper."""
+        self.clear_dict(values)
+        assert len(values) == 0
+
+    def clear_dict(mut self, mut values: dict[str, int]) -> None:
+        """Drain a borrowed dictionary."""
+        drop(take(values))
+
+    pub def consume_model(mut self, mut value: Owned[Counter]) -> None:
+        """Lend the owned model and observe the helper's change."""
+        self.change_model(value)
+        assert value.value == 9
+
+    def change_model(mut self, mut value: Counter) -> None:
+        """Change the caller's model in place."""
+        value.value = 9
+
+
+def release_values(mut values: list[int]) -> None:
+    """Drain a list through an ordinary free function."""
+    drop(take(values))
+
+
+def consume_values(mut values: Owned[list[int]]) -> None:
+    """Lend an owned list to an ordinary free function."""
+    release_values(values)
+    assert len(values) == 0
+
+
+def main() -> None:
+    """Exercise the owning method and three nearby forwarding forms."""
+    mut sink = Sink()
+    sink.consume([1])
+    sink.consume_dict({"one": 1})
+    sink.consume_model(Counter(value=1))
+    consume_values([2])
+    println("owned helpers passed")

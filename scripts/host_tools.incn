@@ -1,0 +1,20 @@
+"""Resolve the executable host tools release scripts start by name."""
+
+from rust::std::fs import metadata
+from rust::std::os::unix::fs import PermissionsExt
+from std.fs import Path
+
+
+pub def executable_on_path(name: str, search: str) -> Result[str, str]:
+    """The executable file `name` names: itself when it is a path, else its first match in colon-separated `search`."""
+    if name == "":
+        return Err("empty executable name")
+    paths = match name.startswith("/"):
+        true => [name]
+        false => [Path(directory).joinpath(name).0 for directory in search.split(":") if directory != ""]
+    for path in paths:
+        if let Ok(info) = metadata(path):
+            mode = int(info.permissions().mode())
+            if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
+                return Ok(path)
+    return Err(f"{name} must be executable")

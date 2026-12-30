@@ -158,8 +158,10 @@ error JsonDecodeError extends JsonError:
         message = f"Invalid value at {path}."
         caused_by = cause
 
-    Multiple(failures: FrozenList[JsonDecodeError]) = f"{len(failures)} decoding failures."
+    Multiple = "Several values failed to decode."
 ```
+
+`Multiple` holds no authored list of failures. Its failures are only known at runtime, while `FrozenList` holds compile-time constants. Instead, the generated decoder registers each retained failure as an aggregate member under RFC 131. Callers read the members through RFC 131's shared aggregate traversal, which lends each one as a read-only typed view for as long as the error lives. A failure is stored once, in the error that owns it.
 
 For this test drive, the decoding method returns `Result[PackageSnapshot, JsonDecodeError]`. An application boundary therefore needs only the umbrella:
 

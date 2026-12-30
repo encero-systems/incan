@@ -45,7 +45,7 @@ fn a_borrowed_value_enum_selects_its_raw_value_by_the_tag_behind_the_loan() -> R
         PlanType::EnumMutRef(0, "Status".into()),
     ] {
         let mut builder = synthetic_builder(
-            synthetic_program_context(&module, Arc::default()),
+            synthetic_program_context(&module, Arc::default()).lowering_frame(),
             SyntheticFrame {
                 locals: vec![Local {
                     ty: stored.clone(),

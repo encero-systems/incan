@@ -1,0 +1,409 @@
+"""A Bakery collection leaves nothing for the next one: a second collection with no new work reclaims nothing."""
+
+from rust::std::mem import drop
+from bakery import claim
+from bakery_roots import Collected, collect
+from compiler_evaluation_history import RETAINED_PREFIX, SupersededOutput, stage_superseded
+from compiler_compact_receipt_fixtures import witnessed_receipt
+from compiler_graph_records import (
+    PublishedEvaluation, evaluation_keys, prepare_evaluation, publish_evaluation, output_index_key, retire_output,
+    supersede_outputs,
+)
+from compiler_graph_record_fixtures import request, key
+from pub::incan_platform.store.view_layers import binding_location, layered_view, register_layer, drop_views
+from pub::incan_platform.store.public_views import fork_snapshot
+from std.encoding.hex import hexlify
+from compiler_graph_readers import REVERSE_EDGE
+from compiler_graph_rows import READER_IDENTITY_PREFIX
+from compiler_stored_receipts import REQUEST_PREFIX, stored_receipt, snapshot_record
+from compiler_shared_records import settle_shared_records, mark_receipt_changed
+from compiler_shared_ownership import CHANGED_PREFIX
+from compiler_receipt_projections import authenticated_receipt
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import ReadReceipt, ReadWitness
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Transaction, Snapshot, HOME_VIEW, view_snapshot, commit_group, get
+from compiler_stored_receipts import RECEIPT_PREFIX, request_identity
+from pub::incan_platform.store import (
+    begin, commit, delete, keys_with_prefix, put, measure_frame_reads, finish_frame_reads,
+)
+from scratch import scratch_directory
+from store_path_conversion import snapshot
+
+from pub::incan_platform.store.files import observe_work
+from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static written_bytes: int = 0
+
+
+pub def test_a_second_collection_of_a_settled_bakery_reclaims_no_layout() -> Result[None, str]:
+    """The claims a collection takes and retires itself are no layouts, so a collection with no work counts none."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "value", b"kept")))?
+    _ = collect(store, 0)?
+    second = collect(store, 0)?
+    assert_reclaimed_nothing(second)
+    verify_shared_identity_retirement()?
+    return Ok(None)
+
+
+pub def test_a_collection_reports_the_ended_claims_it_retires() -> Result[None, str]:
+    """A claim a baker took and released is retired by the next collection, which counts it apart from layouts."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "value", b"kept")))?
+    _ = collect(store, 0)?
+    drop(claim(store, "sha256:ended")?)
+    collected = collect(store, 0)?
+    assert collected.claims_retired > 0, "the ended claim was not reported as retired"
+    return Ok(None)
+
+
+pub def test_history_naming_a_generation_the_mark_expires_leaves_in_the_same_collection() -> Result[None, str]:
+    """
+    A superseded evaluation's retained row names the generation that held it. Once no lease holds that generation, the
+    collection that expires it also removes the row, so the next collection publishes nothing and reclaims nothing.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    mut receipt = witnessed_receipt()
+    receipt.witnesses = []
+    receipt.operations = 0
+    receipt.response_bytes = 0
+    published = publish_evaluation(store_result(snapshot(store))?, "history", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"first", receipt)?
+    mut accounting = begin(published.snapshot)
+    mut other_views: list[Transaction] = []
+    settle_shared_records(published.snapshot, accounting, other_views)?
+    seeded = store_result(commit(accounting))?
+    mut moving = delete(begin(seeded), output_index_key(receipt.scope.profile, published.value_key)?)
+    superseded = [SupersededOutput(output=published.value_key, profile=receipt.scope.profile,
+        evaluation_key=published.evaluation_key, receipt_key=published.receipt_key)]
+    # Put discardable values beside the retained row, so moving it before expiry is observable work.
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    for number in range(64):
+        moving = put(moving, f"discard-history-{number}", large)
+    stage_superseded(seeded, moving, superseded)?
+    moved = store_result(commit(moving))?
+    assert len(store_result(keys_with_prefix(moved, RETAINED_PREFIX))?) == 1, "no retained row names the generation"
+    mut clearing = begin(moved)
+    for number in range(64):
+        clearing = delete(clearing, f"discard-history-{number}")
+    cleared = store_result(commit(clearing))?
+    drop(cleared)
+    drop(moved)
+    drop(seeded)
+    drop(published)
+    first = collect(store, 0)?
+    println(f"history expiry compacted frames={first.compacted_frames}")
+    # The slot pointer, value, evaluation and receipt leave four masking tombstones; no retained or accounting row moves.
+    assert first.compacted_frames <= 4, "collection copied a retained or accounting row before expiring it"
+    left = store_result(keys_with_prefix(store_result(snapshot(store))?, RETAINED_PREFIX))?
+    assert len(left) == 0, f"the collection that expired the generation kept {len(left)} rows naming it"
+    written_bytes = 0
+    observe_work(WorkObserver(start=Some(start_writes), finish=Some(count_writes)))
+    collected = collect(store, 0)
+    observe_work(WorkObserver())
+    second = collected?
+    assert_reclaimed_nothing(second)
+    assert written_bytes == 0, f"the immediate second collection wrote {written_bytes} bytes"
+    return Ok(None)
+
+
+def start_writes() -> Option[Clock]:
+    """Enable the ordinary work observer only around the immediate second collection."""
+    return begin_span(true)
+
+
+def count_writes(operation: Operation, key: str, clock: Option[Clock], size: int, records: int) -> None:
+    """Count actual file writes, including the collector's aggregated private marker writes."""
+    if clock is not None and operation == Operation.StoreFileWrite:
+        written_bytes += size
+
+
+def assert_reclaimed_nothing(second: Collected) -> None:
+    """A collection that found no work removed no layout and no payload, and reclaimed no byte of either."""
+    observed = (
+        f"reclaimed {second.layouts_removed} layouts ({second.bytes_reclaimed} bytes) and "
+        + f"{second.payloads_removed} payloads ({second.payload_bytes_reclaimed} bytes)"
+    )
+    assert second.layouts_removed == 0 and second.bytes_reclaimed == 0, observed
+    assert second.payloads_removed == 0 and second.payload_bytes_reclaimed == 0, observed
+
+
+def verify_shared_identity_retirement() -> Result[None, str]:
+    """Collection drops only unreferenced shared bindings, while a pinned earlier view still resolves its receipt."""
+    before = store_result(store_snapshot(memory_root()))?
+    receipt = witnessed_receipt()
+    published = publish_evaluation(before, "claim", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"checked local", receipt)?
+    mut initial_settlement = begin(published.snapshot)
+    mut other_views: list[Transaction] = []
+    settle_shared_records(published.snapshot, initial_settlement, other_views)?
+    old = store_result(commit(initial_settlement))?
+    mut unchanged = begin(old)
+    measure_frame_reads(true)
+    other_views = []
+    observed = settle_shared_records(old, unchanged, other_views)
+    reads = finish_frame_reads()
+    observed?
+    assert len(reads) == 0, f"unchanged shared settlement opened {len(reads)} frames"
+    assert len(unchanged.writes) == 0, "unchanged shared settlement staged writes"
+    request_keys = store_result(keys_with_prefix(old, REQUEST_PREFIX))?
+    reader_keys = store_result(keys_with_prefix(old, READER_IDENTITY_PREFIX))?
+    assert len(request_keys) == 4 and len(reader_keys) == 1
+    mut removing = begin(old)
+    removing = delete(removing, published.receipt_key)
+    mark_receipt_changed(removing, published.receipt_key)?
+    for edge in store_result(keys_with_prefix(old, REVERSE_EDGE + "\t"))?:
+        removing = delete(removing, edge)
+    current = store_result(commit(removing))?
+    mut collecting = begin(current)
+    other_views = []
+    settle_shared_records(current, collecting, other_views)?
+    settled = store_result(commit(collecting))?
+    assert len(store_result(keys_with_prefix(settled, REQUEST_PREFIX))?) == 0
+    assert len(store_result(keys_with_prefix(settled, READER_IDENTITY_PREFIX))?) == 0
+    frame = authenticated_receipt(old, published.receipt_root)?
+    assert stored_receipt(frame, (key) => snapshot_record(old, key))? == receipt
+    mut second = begin(settled)
+    other_views = []
+    settle_shared_records(settled, second, other_views)?
+    assert len(second.writes) == 0, "a settled shared identity set published again"
+    verify_changed_receipt_ownership(receipt)?
+    verify_layered_slot_renewal(receipt, false)?
+    verify_layered_slot_renewal(receipt, true)?
+    verify_layered_receipt_ownership(receipt)?
+    verify_copied_receipt_ownership(receipt)?
+    return Ok(None)
+
+
+def verify_changed_receipt_ownership(receipt: ReadReceipt) -> Result[None, str]:
+    """Only changed inventories are read; shared requests survive one owner and leave after the last, even unsettled."""
+    empty = store_result(store_snapshot(memory_root()))?
+    first = publish_evaluation(empty, "first", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"first local", receipt)?
+    mut accounting = begin(first.snapshot)
+    mut other_views: list[Transaction] = []
+    settle_shared_records(first.snapshot, accounting, other_views)?
+    old = store_result(commit(accounting))?
+    first_key = first.receipt_key
+    mut sibling = receipt.clone()
+    sibling.preparation.rank_certificate = "another-owner"
+    sibling.preparation.output = key("sibling-output")
+    published = publish_evaluation(old, "another-claim", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"another local", sibling)?
+    mut adding = begin(published.snapshot)
+    measure_frame_reads(true)
+    other_views = []
+    result = settle_shared_records(published.snapshot, adding, other_views)
+    reads = finish_frame_reads()
+    result?
+    for read in reads:
+        assert not read.key.startswith(REVERSE_EDGE + "\t"), "settlement opened an incoming frame"
+        assert not read.key.startswith(RECEIPT_PREFIX), "settlement reopened a receipt payload"
+        assert not read.key.endswith(first_key[len(RECEIPT_PREFIX):]), "settlement read an unchanged receipt inventory"
+    both = store_result(commit(adding))?
+    mut deleting = delete(begin(both), first_key)
+    mark_receipt_changed(deleting, first_key)?
+    one = store_result(commit(deleting))?
+    mut collecting = begin(one)
+    other_views = []
+    settle_shared_records(one, collecting, other_views)?
+    kept = store_result(commit(collecting))?
+    assert len(store_result(keys_with_prefix(kept, REQUEST_PREFIX))?) == 4, "one owner lost its shared requests"
+    mut removing = delete(begin(kept), published.receipt_key)
+    mark_receipt_changed(removing, published.receipt_key)?
+    none = store_result(commit(removing))?
+    mut final = begin(none)
+    other_views = []
+    settle_shared_records(none, final, other_views)?
+    settled = store_result(commit(final))?
+    assert len(store_result(keys_with_prefix(settled, REQUEST_PREFIX))?) == 0
+    # A receipt removed before its first settlement never incremented a count, but its orphan requests still leave.
+    unstaged = publish_evaluation(store_result(store_snapshot(memory_root()))?, "unsettled", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"unsettled local", receipt)?
+    mut dropping = delete(begin(unstaged.snapshot), unstaged.receipt_key)
+    mark_receipt_changed(dropping, unstaged.receipt_key)?
+    deleted = store_result(commit(dropping))?
+    mut cleanup = begin(deleted)
+    other_views = []
+    settle_shared_records(deleted, cleanup, other_views)?
+    cleaned = store_result(commit(cleanup))?
+    assert len(store_result(keys_with_prefix(cleaned, REQUEST_PREFIX))?) == 0
+    return Ok(None)
+
+
+def shared_group(selected: Snapshot) -> Result[list[Transaction], str]:
+    """One collection transaction for each other current view, in its manifest order."""
+    mut group: list[Transaction] = []
+    for entry in selected.views.as_ref():
+        if entry.root != "" and entry.view != HOME_VIEW:
+            group.append(begin(store_result(view_snapshot(selected, entry.view))?))
+    return Ok(group)
+
+
+def settle_current_shared(selected: Snapshot) -> Result[Snapshot, str]:
+    """Commit the same all-view ownership settlement the collector uses, without unrelated history fixtures."""
+    mut home = begin(selected)
+    mut others = shared_group(selected)?
+    settle_shared_records(selected, home, others)?
+    return store_result(commit_group([home] + others))
+
+
+def retire_fixture(selected: Snapshot, receipt: ReadReceipt) -> Result[Snapshot, str]:
+    """Use ordinary slot retirement so later fixture publications never encounter a dangling output pointer."""
+    mut transaction = begin(selected)
+    retire_output(transaction, receipt.scope.profile, receipt.preparation.output)?
+    supersede_outputs(selected, transaction)?
+    return store_result(commit(transaction))
+
+
+def verify_layered_slot_renewal(receipt: ReadReceipt, changed: bool) -> Result[None, str]:
+    """
+    1. Publish an identical inherited evaluation or a changed one with identical incoming edges in a layer.
+    2. Renew its locally owned evaluation without publishing its held records again.
+    3. Replace the parent's slot, then read and replace the layer's complete local evaluation.
+    """
+    # 1. Every local pointer owns its evaluation, receipt, requests and incoming edges, even when inherited bytes match.
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
+    original = publish_evaluation(store_result(store_snapshot(memory_root()))?, "parent", rank, b"parent", receipt)?
+    parent = settle_current_shared(original.snapshot)?
+    layer = store_result(layered_view("renewal-editor", HOME_VIEW))?
+    store_result(register_layer(parent.root, layer))?
+    mut child_receipt = receipt.clone()
+    if changed:
+        child_receipt.preparation.rank_certificate = "changed-layer"
+    child = publish_evaluation(
+        store_result(store_snapshot(parent.root, layer))?, "parent", rank, b"parent", child_receipt,
+    )?
+    settled = settle_current_shared(store_result(store_snapshot(parent.root))?)?
+    selected = store_result(view_snapshot(settled, layer))?
+    assert_local_evaluation(selected, child, child_receipt)?
+    # 2. Owning the evaluation still permits the exact renewal to retain every held record.
+    mut renewal = begin(selected)
+    _ = prepare_evaluation(renewal, "parent", rank, b"parent", child_receipt)?
+    supersede_outputs(selected, renewal)?
+    pointer = output_index_key(child_receipt.scope.profile, child.value_key)?
+    held = evaluation_keys(child.receipt_key, child_receipt)?
+    for staged in renewal.writes:
+        key = staged.as_ref().key
+        assert key == pointer or key not in held, "renewal republished a locally held evaluation record"
+    _ = store_result(commit(renewal))?
+    # 3. Home retires its old records; the layer can still read and supersede its own complete evaluation.
+    mut replacement = receipt.clone()
+    replacement.preparation.output.context = "new-parent-context"
+    newer = publish_evaluation(store_result(store_snapshot(parent.root))?, "new-parent", rank, b"new", replacement)?
+    latest = settle_current_shared(newer.snapshot)?
+    assert store_result(get(latest, original.evaluation_key))? is None, "home did not retire the old evaluation"
+    editor = store_result(view_snapshot(latest, layer))?
+    assert_local_evaluation(editor, child, child_receipt)?
+    frame = authenticated_receipt(editor, child.receipt_root)?
+    assert stored_receipt(frame, (key) => snapshot_record(editor, key))? == child_receipt
+    mut edited_receipt = child_receipt.clone()
+    edited_receipt.preparation.output.context = "new-editor-context"
+    edited = publish_evaluation(editor, "new-editor", rank, b"edited", edited_receipt)?
+    final_home = settle_current_shared(store_result(store_snapshot(edited.snapshot.root))?)?
+    assert_local_evaluation(store_result(view_snapshot(final_home, layer))?, edited, edited_receipt)?
+    return Ok(None)
+
+
+def assert_local_evaluation(
+    selected: Snapshot, published: PublishedEvaluation, receipt: ReadReceipt,
+) -> Result[None, str]:
+    """Every pointer, value, evaluation, receipt, shared request and incoming edge is held by the layer itself."""
+    for key in evaluation_keys(published.receipt_key, receipt)?:
+        # Settlement consumes its change marker; all records the evaluation still references remain locally owned.
+        if key.startswith(CHANGED_PREFIX):
+            continue
+        location, inherited = store_result(binding_location(selected, key))?
+        match location:
+            Some(found) => assert not inherited and not found.tombstone, f"layer inherited {key}"
+            None => return Err(f"layer lost {key}")
+    return Ok(None)
+
+
+def verify_layered_receipt_ownership(receipt: ReadReceipt) -> Result[None, str]:
+    """
+    1. Keep a layer's shared requests after the parent releases its receipt.
+    2. Clear a dead local binding without masking a later parent publication of the same immutable name.
+    3. Retire the last receipt through view removal and reclaim its shared bindings.
+    """
+    # 1. A new layer reads both parent requests and one request of its own.
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
+    original = publish_evaluation(store_result(store_snapshot(memory_root()))?, "parent", rank, b"parent", receipt)?
+    parent = settle_current_shared(original.snapshot)?
+    layer = store_result(layered_view("editor-proof", HOME_VIEW))?
+    store_result(register_layer(parent.root, layer))?
+    mut child_receipt = receipt.clone()
+    child_receipt.preparation.rank_certificate = "child"
+    mut child_request = ""
+    if let ReadWitness.Found(found, selection) = receipt.witnesses[0]:
+        mut changed = found.clone()
+        changed.request = request("layer-only", found.request.selection)
+        child_request = REQUEST_PREFIX + hexlify(request_identity(changed.request)?)
+        child_receipt.witnesses[0] = ReadWitness.Found(changed, selection)
+    assert child_request != "", "the fixture has no present witness"
+    child = publish_evaluation(
+        store_result(store_snapshot(parent.root, layer))?, "child", rank, b"child", child_receipt,
+    )?
+    both = settle_current_shared(store_result(store_snapshot(parent.root))?)?
+    kept = settle_current_shared(retire_fixture(both, receipt)?)?
+    selected_child = store_result(view_snapshot(kept, layer))?
+    frame = authenticated_receipt(selected_child, child.receipt_root)?
+    assert stored_receipt(frame, (key) => snapshot_record(selected_child, key))? == child_receipt
+    # 2. The layer's own request leaves, then a later parent publication becomes visible through the cleared slot.
+    ended = retire_fixture(selected_child, child_receipt)?
+    cleared = settle_current_shared(store_result(store_snapshot(ended.root))?)?
+    assert store_result(get(store_result(view_snapshot(cleared, layer))?, child_request))? is None
+    mut renewed_receipt = child_receipt.clone()
+    renewed_receipt.preparation.rank_certificate = "renewed-parent"
+    renewed = publish_evaluation(cleared, "renewed", rank, b"renewed", renewed_receipt)?
+    renewed_home = settle_current_shared(renewed.snapshot)?
+    assert store_result(get(store_result(view_snapshot(renewed_home, layer))?, child_request))? is not None
+    # 3. Only the layer keeps the last receipt; dropping that view must dirty its roots without reading every receipt.
+    mut last_receipt = renewed_receipt.clone()
+    last_receipt.preparation.rank_certificate = "last-layer"
+    last = publish_evaluation(store_result(view_snapshot(renewed_home, layer))?, "last", rank, b"last", last_receipt)?
+    last_home = settle_current_shared(store_result(store_snapshot(last.snapshot.root))?)?
+    held = settle_current_shared(retire_fixture(last_home, renewed_receipt)?)?
+    assert store_result(get(held, child_request))? is not None, "the layer's receipt lost its inherited request"
+    store_result(drop_views(held.root, set([layer])))?
+    gone = settle_current_shared(store_result(store_snapshot(held.root))?)?
+    assert len(store_result(keys_with_prefix(gone, REQUEST_PREFIX))?) == 0
+    return Ok(None)
+
+
+def verify_copied_receipt_ownership(receipt: ReadReceipt) -> Result[None, str]:
+    """A copied view keeps a receipt after its original owner retires; removing that copy ends the last ownership."""
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
+    original = publish_evaluation(
+        store_result(store_snapshot(memory_root()))?, "copy-source", rank, b"copied", receipt,
+    )?
+    parent = settle_current_shared(original.snapshot)?
+    mut copying = begin(parent)
+    copying.fork = "receipt-copy"
+    copied = store_result(commit(copying))?
+    copied_home = settle_current_shared(store_result(store_snapshot(copied.root))?)?
+    kept = settle_current_shared(retire_fixture(copied_home, receipt)?)?
+    copy = store_result(view_snapshot(kept, "receipt-copy"))?
+    frame = authenticated_receipt(copy, original.receipt_root)?
+    assert stored_receipt(frame, (key) => snapshot_record(copy, key))? == receipt
+    store_result(drop_views(kept.root, set(["receipt-copy"])))?
+    gone = settle_current_shared(store_result(store_snapshot(kept.root))?)?
+    assert len(store_result(keys_with_prefix(gone, REQUEST_PREFIX))?) == 0
+    # Restore a settled old snapshot after its original requests left home's accounting.
+    store_result(fork_snapshot(parent, "receipt-copy"))?
+    restored = settle_current_shared(store_result(store_snapshot(parent.root))?)?
+    restored_copy = store_result(view_snapshot(restored, "receipt-copy"))?
+    restored_frame = authenticated_receipt(restored_copy, original.receipt_root)?
+    assert stored_receipt(restored_frame, (key) => snapshot_record(restored_copy, key))? == receipt
+    # Replacing the same name before collection must reconcile the previous owner's receipt set too.
+    store_result(drop_views(restored.root, set(["receipt-copy"])))?
+    store_result(fork_snapshot(gone, "receipt-copy"))?
+    replaced = settle_current_shared(store_result(store_snapshot(restored.root))?)?
+    assert len(store_result(keys_with_prefix(replaced, REQUEST_PREFIX))?) == 0
+    return Ok(None)

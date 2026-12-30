@@ -21,6 +21,7 @@ pub fn scalar_storage_place(locals: &[Local], reference_values: &[i64], source: 
 }
 
 /// Lend the value seen through an implicit scalar reference, after the caller has ruled out explicit reference values.
+/// A `mut` parameter of a frozen collection, function pointer or type token writes through its exclusive reference.
 pub(crate) fn implicit_scalar_referent(ty: &PlanType) -> Result<Option<&PlanType>, String> {
     let (PlanType::ScalarRef(elements) | PlanType::ScalarMutRef(elements)) = ty else {
         return Ok(None);
@@ -41,6 +42,11 @@ pub(crate) fn implicit_scalar_referent(ty: &PlanType) -> Result<Option<&PlanType
                 | PlanType::Closure(_)
                 | PlanType::BorrowingClosure(_)
                 | PlanType::ExclusiveClosure(_)
-        ))
+        )
+        || (matches!(ty, PlanType::ScalarMutRef(_))
+            && matches!(
+                referent,
+                PlanType::FrozenCollection(..) | PlanType::FunctionPointer(_) | PlanType::TypeToken(_)
+            )))
     .then_some(referent))
 }

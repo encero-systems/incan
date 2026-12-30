@@ -1,8 +1,8 @@
 """
 Autodetection helpers for `std.compression`.
 
-Autodetection is deliberately decompression-only and signature-driven. Raw deflate and raw Snappy are not guessed
-because they lack reliable framing signatures.
+Autodetection is deliberately decompression-only and signature-driven. Raw deflate, raw Snappy and Brotli are not
+guessed because they lack reliable framing signatures.
 
 Stream autodetection keeps concrete `BytesIO` and `File` branches instead of a generic Rust `Read` helper. Current
 generic lowering adds bounds that Rust codec adapters do not satisfy, so the source keeps the duplication visible until
@@ -68,6 +68,7 @@ def _matching_codec(candidate: Codec, data: bytes) -> Option[Codec]:
             if _looks_like_snappy_frame(data):
                 return Some(Codec.Snappy)
             return None
+        Codec.Brotli => return None
 
 
 def _detect_codec(data: bytes, allowed: list[Codec], operation: str) -> Result[Option[Codec], CompressionError]:
@@ -122,6 +123,7 @@ pub def decompress_auto(
         Some(Codec.Lzma) => return Ok((Codec.Lzma, _lzma_decompress(data)?))
         Some(Codec.Snappy) => return Ok((Codec.Snappy, _snappy_decompress(data)?))
         Some(Codec.Deflate) => pass
+        Some(Codec.Brotli) => pass
         None => pass
     return Err(_unsupported_autodetect_error("decompress_auto"))
 
@@ -169,6 +171,7 @@ pub def decompress_auto_stream(
             _decompress_snappy_stream(prefix, source, target, chunk_size)?
             return Ok(Codec.Snappy)
         Some(Codec.Deflate) => pass
+        Some(Codec.Brotli) => pass
         None => pass
     return Err(_unsupported_autodetect_error("decompress_auto_stream"))
 

@@ -1,0 +1,17 @@
+"""A program is named as its host names programs: `oven.exe` is Oven on Windows, in any case."""
+
+from surfaces import INCAN, OVEN, surface_named
+
+
+def test_oven_is_found_by_each_spelling_its_host_starts() -> None:
+    """
+    1. On Windows `oven.exe` and `oven` are Oven in any case, and `incan.exe` is not.
+    2. On macOS and Linux only the exact name `oven` is Oven.
+    """
+    assert surface_named("oven.exe", "windows") == OVEN
+    assert surface_named("Oven.EXE", "windows") == OVEN
+    assert surface_named("OVEN", "windows") == OVEN
+    assert surface_named("incan.exe", "windows") == INCAN
+    assert surface_named("oven", "macos") == OVEN
+    assert surface_named("oven.exe", "linux") == INCAN
+    assert surface_named("Oven", "macos") == INCAN

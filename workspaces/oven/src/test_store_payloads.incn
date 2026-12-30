@@ -1,8 +1,8 @@
 """A stored payload that cannot be read is an I/O failure, never damage to report, replace or quarantine."""
 
-from rust::std::fs import Permissions, set_permissions
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
 from rust::std::mem import drop
-from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from std.testing import feature, skipif
@@ -63,7 +63,7 @@ pub def test_an_unreadable_payload_is_an_io_failure_and_stays_in_place() -> Resu
     digest = store_result(put_payload(root, disk_root(source.0)))?.digest
     assert store_result(checked_payload(root, digest))?
     stored = payload_path(root, digest)
-    set_permissions(stored.value, Permissions.from_mode(0)).map_err((error) => str(error))?
+    set_file_mode(RustPath.new(stored.value), 0u32).map_err((error) => str(error))?
     match put_payload(root, disk_root(source.0)):
         Ok(_) => return Err("an unreadable payload was accepted as stored")
         Err(error) => assert error.kind == StoreFailure.Io and error.object == stored.value, error.message()
@@ -73,6 +73,6 @@ pub def test_an_unreadable_payload_is_an_io_failure_and_stays_in_place() -> Resu
         Ok(_) => return Err("an unreadable payload was quarantined as damaged")
         Err(error) => assert error.kind == StoreFailure.Io and error.object == stored.value, error.message()
     assert stored.is_file() and not payload_intact(root, digest)
-    set_permissions(stored.value, Permissions.from_mode(STORED_MODE)).map_err((error) => str(error))?
+    set_file_mode(RustPath.new(stored.value), STORED_MODE).map_err((error) => str(error))?
     assert store_result(checked_payload(root, digest))?
     return Ok(None)

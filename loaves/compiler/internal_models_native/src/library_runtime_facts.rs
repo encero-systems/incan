@@ -405,6 +405,11 @@ fn decode_identity(value: Value) -> Result<CanonicalSymbolId, String> {
     incan_semantics_core::emitted_symbol::decode_checked_declaration_bytes(&bytes).map_err(|error| error.to_string())
 }
 
+/// Borrow the same registered runtime description that encodes the addressed family.
+pub(crate) fn publication_model(family: RecordFamily) -> Result<Option<(&'static [u8], &'static Description)>, String> {
+    Ok(shape(family)?.map(|shape| (shape.selector, &shape.description)))
+}
+
 #[cfg(test)]
 mod tests {
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
@@ -460,9 +465,9 @@ mod tests {
             ("executable-range", project(&range)?, encode_executable_range(&range)?),
         ];
         for (family, value, typed) in cases {
-            let prior = crate::library_fact_values::encode_value(&value)?;
+            let prior = crate::library_fact_values::canonical_bytes(&value)?;
             let restored = crate::library_fact_values::read_value(&typed)?;
-            assert_eq!(crate::library_fact_values::encode_value(&restored)?, prior);
+            assert_eq!(crate::library_fact_values::canonical_bytes(&restored)?, prior);
             println!("{family} logical bytes {} -> {}", prior.len(), typed.len());
         }
         Ok(())

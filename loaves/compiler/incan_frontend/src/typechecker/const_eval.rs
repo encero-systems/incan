@@ -23,7 +23,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use super::{PartialProjectionTargetKind, TypeChecker, numeric_type_id_for_compat};
 use crate::typechecker::helpers::{
-    freeze_const_type, frozen_bytes_ty, frozen_str_ty, is_frozen_str, is_intlike_for_index,
+    freeze_const_type, frozen_bytes_ty, frozen_str_ty, is_bytes_like, is_frozen_str, is_intlike_for_index,
     is_mutable_collection_const_annotation, is_str_like,
 };
 
@@ -102,6 +102,12 @@ pub(crate) enum BakedConst {
 }
 
 impl ConstEvalResult {
+    /// Borrow the scalar this initializer will publish, including when another constant evaluated it before its own
+    /// declaration check. Nonfinite baked floats keep their existing non-publication boundary.
+    pub(crate) fn published_scalar(&self) -> Option<&ConstValue> {
+        published_const_scalar(self.value.as_ref(), self.baked.as_deref())
+    }
+
     /// Read a folded scalar for aggregate storage without changing scalar publication.
     fn baked_scalar(&self) -> Option<&ConstValue> {
         self.value.as_ref().or_else(|| match self.baked.as_deref() {
@@ -129,10 +135,31 @@ impl ConstEvalResult {
     }
 }
 
+/// Select the same published scalar from either a current evaluator result or completed declaration facts. This does
+/// not evaluate an initializer or authorize facts from another module.
+pub(crate) fn published_const_scalar<'a>(
+    scalar: Option<&'a ConstValue>,
+    baked: Option<&'a BakedConst>,
+) -> Option<&'a ConstValue> {
+    scalar.or_else(|| match baked {
+        Some(BakedConst::Scalar(ConstValue::Float(value))) if !value.is_finite() => None,
+        Some(BakedConst::Scalar(value)) => Some(value),
+        _ => None,
+    })
+}
+
 /// Borrow known frozen text without reconstructing or copying the value.
 fn const_str(value: &ConstValue) -> Option<&str> {
     match value {
         ConstValue::FrozenStr(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Borrow known frozen bytes without copying them.
+fn const_bytes(value: &ConstValue) -> Option<&[u8]> {
+    match value {
+        ConstValue::FrozenBytes(bytes) => Some(bytes.as_slice()),
         _ => None,
     }
 }

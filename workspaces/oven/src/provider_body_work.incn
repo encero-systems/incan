@@ -35,7 +35,12 @@ pub model ProviderBodyTotal:
 
     pub evaluations: int = 0
     pub rust_unit_builds: int = 0
+    pub registry_bakes: int = 0
     pub incomplete: str = ""
+
+    pub def with_native_bakes(self, root: int) -> int:
+        """Include completed registry source producers in the root's native work; reused producers add nothing."""
+        return root + self.registry_bakes
 
     pub def with_root(self, root: int) -> tuple[int, str]:
         """Combine current provider and checker work without certifying an incomplete subtotal."""
@@ -60,13 +65,20 @@ pub model ProviderBodyWork:
         held = self.state.as_ref().borrow()
         total = held.deref()
         return ProviderBodyTotal(
-            evaluations=total.evaluations, rust_unit_builds=total.rust_unit_builds, incomplete=total.incomplete,
+            evaluations=total.evaluations, rust_unit_builds=total.rust_unit_builds, registry_bakes=total.registry_bakes,
+            incomplete=total.incomplete,
         )
 
     pub def record_rust_unit(self) -> None:
         """Count a completed rustc library producer, excluding reuse and refreshed graph-only products."""
         mut held = self.state.as_ref().borrow_mut()
         add_rust_unit(held.deref_mut())
+
+    pub def record_registry_bake(self) -> None:
+        """Count a completed registry source producer as native work, excluding a reused Bakery unit."""
+        mut held = self.state.as_ref().borrow_mut()
+        mut total = held.deref_mut()
+        total.registry_bakes += 1
 
 
 def add_rust_unit(mut total: BorrowedMut[ProviderBodyTotal]) -> None:

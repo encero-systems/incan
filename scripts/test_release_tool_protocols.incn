@@ -1,36 +1,174 @@
 """Verify that a release compares the driver protocols its seed's tools and its candidate name."""
 
-from release_tool_protocols import changed_protocols, protocol_names
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
+from release_git import command_text
+from driver_evidence import retained_receipt_name
+from release_tool_protocols import (
+    PROTOCOL_SOURCES, changed_protocols, protocol_names, seed_writes_earlier_native_arguments,
+    seed_writes_earlier_receipts, tool_protocol_changes,
+)
 
 const CHECKER: str = "pub const CHECKER_PROFILE: &str = \"incan.checker-free-functions/25\";\n"
 const CAPABILITIES: str = """const PLAN_ONLY: str = "incan.driver-capabilities/1"
 const WITH_LIBRARY_LOCAL: str = "incan.driver-capabilities/2"
-# A comment naming "incan.not a protocol/3" and a path "incan.a/b" is not an identifier.
+# A comment naming "incan.comment-only/3" and a path "incan.a/b" is not a declaration.
 """
 
 
-def test_protocol_names_are_the_quoted_versioned_identifiers() -> None:
+def test_protocol_names_are_the_quoted_versioned_identifiers() -> Result[None, str]:
     """Each quoted `incan.NAME/N` is read once; text that is not one is not."""
     assert protocol_names(CHECKER + CAPABILITIES + CHECKER) == [
         "incan.checker-free-functions/25",
         "incan.driver-capabilities/1",
         "incan.driver-capabilities/2",
     ]
+    # Every current native handoff description participates in selecting the complete replacement pair.
+    root = repository_from_working_directory()?
+    source = read(root.joinpath("loaves/compiler/internal_models/src/native_handoff_records.incn"))?
+    native = protocol_names(source)
+    assert len(native) == 13
+    assert len([name for name in native if name.startswith("incan.native-handoff/2/")]) == len(native)
+    link = protocol_names(read(root.joinpath("loaves/compiler/internal_models/src/native_link_records.incn"))?)
+    assert len(link) == 10
+    assert len([name for name in link if name.startswith("incan.native-link/1/")]) == len(link)
+    assert changed_protocols(native, native + link) == link
+    # Every private query family declares its form under the source-built schema authority.
+    for module, count in [("query_proofs", 4), ("query_tests", 4), ("query_editor", 5)]:
+        names = protocol_names(read(root.joinpath(f"loaves/compiler/internal_models/src/{module}.incn"))?)
+        assert len(names) == count
+        assert len([name for name in names if name.startswith("incan.query.")]) == count
+        assert changed_protocols([], names) == names
+    return Ok(None)
 
 
-def test_a_moved_checker_profile_is_a_changed_protocol() -> None:
+def test_a_moved_checker_profile_is_a_changed_protocol() -> Result[None, str]:
     """A release that moves the checker profile needs tools of the candidate's generation."""
     seed = protocol_names(CHECKER + CAPABILITIES)
-    qualified = protocol_names(CHECKER.replace("/25", "/32") + CAPABILITIES)
-    assert changed_protocols(seed, qualified) == [
-        "incan.checker-free-functions/25",
-        "incan.checker-free-functions/32",
-    ]
+    root = repository_from_working_directory()?
+    source = read(root.joinpath("loaves/compiler/internal_models_native/src/checker_records.rs"))?
+    current = [name for name in protocol_names(source) if name.startswith("incan.checker-free-functions/")]
+    assert len(current) == 1
+    qualified = current + protocol_names(CAPABILITIES)
+    assert changed_protocols(seed, qualified) == ["incan.checker-free-functions/25"] + current
+    return Ok(None)
 
 
-def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not() -> None:
+def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not() -> Result[None, str]:
     """A capability the candidate adds changes the protocols; the same identifiers on both sides do not."""
     seed = protocol_names(CAPABILITIES)
     added = protocol_names(CAPABILITIES + "const WITH_PROVIDER_COUNT: str = \"incan.driver-capabilities/3\"\n")
     assert changed_protocols(seed, added) == ["incan.driver-capabilities/3"]
     assert changed_protocols(seed, protocol_names(CAPABILITIES)) == []
+    # Newly introduced codec modules have no source object in the released seed. No decoder or probe is executed.
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    _ = command_text("git", ["-C", root.0, "init", "-q", "--template="])?
+    path = root.joinpath("loaves/compiler/internal_models/src/private_records.incn")
+    make_directory(path.parent())?
+    write(path, CHECKER)?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "seed schema"])?
+    export = root.joinpath("loaves/toolchain/incan-rustc-driver/src/compiler_records.rs")
+    search = root.joinpath("workspaces/oven/src/search_index.incn")
+    for writer, name in [(export, "export"), (search, "search")]:
+        make_directory(writer.parent())?
+        write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "seed writers"])?
+    seed_commit = command_text("git", ["-C", root.0, "rev-parse", "HEAD"])?.strip()
+    assert tool_protocol_changes(root, seed_commit)? == []
+    added_path = path.parent().joinpath("new_private_records.incn")
+    write(added_path, 'const RECORD: str = "incan.new-private/2/Result"\n')?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    assert tool_protocol_changes(root, seed_commit)? == ["incan.new-private/2/Result"]
+    write(added_path, "# no private declarations\n")?
+    assert tool_protocol_changes(root, seed_commit)? == []
+    # Each removed writer declaration independently requires a complete current pair before either exchange runs.
+    for writer, name in [(export, "export"), (search, "search")]:
+        write(writer, "# the typed shared codec is the only writer now\n")?
+        assert tool_protocol_changes(root, seed_commit)? == [f"incan.retired-{name}/1"]
+        write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
+    # Native compile request declarations participate in the same complete-pair selection.
+    write(added_path, 'const REQUEST: str = "incan.mixed-rust-request/1"\n'
+        + 'const REUSE: str = "incan.native-library-reuse-request/1"\n')?
+    assert tool_protocol_changes(root, seed_commit)? == [
+        "incan.mixed-rust-request/1", "incan.native-library-reuse-request/1",
+    ]
+    for writer in [export, search]:
+        write(writer, "# the typed shared codec is the only writer now\n")?
+    assert tool_protocol_changes(root, seed_commit)? == [
+        "incan.mixed-rust-request/1", "incan.native-library-reuse-request/1",
+        "incan.retired-export/1", "incan.retired-search/1",
+    ]
+    # Back to the seed's declarations before the next case.
+    write(added_path, "# no private declarations\n")?
+    for writer, name in [(export, "export"), (search, "search")]:
+        write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
+    assert tool_protocol_changes(root, seed_commit)? == []
+    # The standard vocabulary Loaf declares the registration record's form, outside the compiler model directories.
+    repository = repository_from_working_directory()?
+    vocabulary_paths = [path for path in PROTOCOL_SOURCES if path.endswith("/_registration.incn")]
+    assert len(vocabulary_paths) == 1
+    vocabulary_path = vocabulary_paths[0]
+    vocabulary_source = read(repository.joinpath(vocabulary_path))?
+    vocabulary_forms = protocol_names(vocabulary_source)
+    assert len(vocabulary_forms) > 0
+    make_directory(root.joinpath(vocabulary_path).parent())?
+    write(root.joinpath(vocabulary_path), vocabulary_source)?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    assert tool_protocol_changes(root, seed_commit)? == vocabulary_forms
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "current schema"])?
+    assert tool_protocol_changes(root, "HEAD")? == []
+    # Each Oven-owned caller/worker form independently selects the complete current pair.
+    caller_sources = [path for path in PROTOCOL_SOURCES if (
+        path.startswith("workspaces/oven/src/native_") or path.endswith("/rust_caller_receipt.incn")
+        or path.endswith("/engine_unit_options.incn") or path.endswith("/engine_state.incn")
+    )]
+    assert len(caller_sources) > 0
+    for caller_source in caller_sources:
+        declarations = read(repository.joinpath(caller_source))?
+        forms = protocol_names(declarations)
+        assert len(forms) > 0
+        destination = root.joinpath(caller_source)
+        make_directory(destination.parent())?
+        write(destination, declarations)?
+        _ = command_text("git", ["-C", root.0, "add", "."])?
+        assert tool_protocol_changes(root, "HEAD")? == forms
+        _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "current caller schema"])?
+    return Ok(None)
+
+
+def test_only_a_seed_without_the_typed_receipt_leaves_earlier_receipts() -> Result[None, str]:
+    """The seed's tree selects its receipt and native-argument generation; moving the seed retires earlier forms."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    models = root.joinpath("loaves/compiler/internal_models/src")
+    make_directory(models)?
+    _ = command_text("git", ["-C", root.0, "init", "-q", "--template="])?
+    write(models.joinpath("private_records.incn"), CHECKER)?
+    before = committed(root, "seed before the typed receipt")?
+    write(models.joinpath("native_handoff_records.incn"), CHECKER)?
+    after = committed(root, "typed receipt")?
+    assert seed_writes_earlier_receipts(root, before)?
+    assert not seed_writes_earlier_receipts(root, after)?
+    assert seed_writes_earlier_native_arguments(root, after)?
+    write(models.joinpath("native_compile_requests.incn"), CHECKER)?
+    current = committed(root, "typed native requests")?
+    assert not seed_writes_earlier_native_arguments(root, current)?
+    assert not seed_writes_earlier_native_arguments(root, "")?
+    assert seed_writes_earlier_native_arguments(root, before)?
+    typed = "driver.macro-compiler.crumb"
+    earlier = "driver.macro-compiler.json"
+    assert retained_receipt_name("driver", [earlier], true) == earlier
+    assert retained_receipt_name("driver", [earlier, typed], true) == typed
+    assert retained_receipt_name("driver", [earlier], false) == typed
+    return Ok(None)
+
+
+def committed(root: Path, subject: str) -> Result[str, str]:
+    """Commit the checkout's files and return the commit."""
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", subject])?
+    return Ok(command_text("git", ["-C", root.0, "rev-parse", "HEAD"])?.strip())

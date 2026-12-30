@@ -1,0 +1,28 @@
+"""Join a check's owner records to its already prepared source transaction."""
+
+from std.fs import Path
+from rust::std::mem import take
+from pub::incan_platform.store import Snapshot
+from compiler_body_publication import CompiledBodyInputs, PreparedSourceInputs, stage_checking_pairs
+from compiler_graph_records import EditCutoff
+from unit import UnitDescription
+
+
+pub def checked_sources(
+    mut projected: BorrowedMut[PreparedSourceInputs], unit: UnitDescription, output: Option[Path],
+    graph: Snapshot, compiler: str,
+) -> Result[None, str]:
+    """
+    Attach fresh owner evaluations to the prepared source transaction; a replay adds none. Carry the exact unchanged
+    captures so publication reads their selected declaration slots without projecting them again.
+    """
+    if let Some(directory) = output:
+        mut inputs = CompiledBodyInputs(
+            changed_sources=projected.keys, captured_positions=take(projected.positioned),
+            compiler=compiler, captured_sources=take(projected.projections), checking=true,
+            cutoff=EditCutoff(carried=take(projected.carried)),
+        )
+        match stage_checking_pairs(projected.transaction, unit, directory, inputs, graph)?:
+            Ok(transaction) => projected.transaction = transaction
+            Err(stale) => return Err(stale.message())
+    return Ok(None)

@@ -1,14 +1,12 @@
 """Dependency reuse contracts: a changed dependency artifact, worker or installed interface rekeys its consumers."""
 
-from pub::internal_models.library_fact_archive import FactSetReceipt
-from publication import publish_binary
-from rust::std::fs import metadata, remove_dir_all, rename
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.names import folder_name
+
+from rust::std::fs import metadata, remove_dir_all
 from rust::std::process import Command
 from rust::std::time import Instant
 from std.fs import Path
-from std.encoding.hex import hexlify
-from std.hash import sha256
-from home_paths import home
 from std.json import JsonValue
 from pub::internal_models_bindings import LibraryDesugarer
 from std.environ import get_or
@@ -17,6 +15,11 @@ from json_fields import required_items, required_text
 from bakery import bakery, library_directory
 from observation import file_digest
 from vocabulary import published_workers, stage_vocabulary
+from vocabulary_record_fixtures import prepared_registration
+from publication import publish_binary
+from std.vocab._registration import (
+    PREPARED_REGISTRATION_MEMBER, PreparedVocabularyWorker, encode_prepared_registration,
+)
 from native_closure_input import NativeClosureInput, native_bindings
 from rust_units import closure_search
 from standalone_rust import published_bindings
@@ -30,14 +33,16 @@ from toolchain import (
     read_toolchain,
     load_toolchain_at,
 )
-from compiler_facts import admit_fact, verified_fact, relocate_fact, fact_identity
 from unit_rust import add_extern, compile_library_unit, prepare_linked
-from unit_publication import admit_payload, import_publication, published_facts, published_identity, record_path, record_payload, verified_payload, relocate_payload
-from pub::internal_models_bindings.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
+from unit_publication import published_identity, record_path, record_payload
 from unit_freshness import ArtifactIdentities, artifact_files, published_artifact_files, record, fingerprint
 from lowering_record_fixtures import stop_example_engine
-from freshness_fixtures import fixture, make_executable, publish_manifest, reconcile, unit_key, write
+from freshness_fixtures import (
+    fixture, make_executable, publish_manifest, reconcile, unit_key, verify_compiled_dependency,
+    verify_library_consumers, write,
+)
 from dependency_freshness_archive import verify_archive_members
+from installed_registry_fixtures import write_receipt
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -55,14 +60,16 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     first = reconcile(scratch.path(), setup)?
     verify_closure_readings(scratch.path().joinpath("closure.json"))?
     verify_toolchain_interface_admission(scratch.path(), setup.toolchain)?
-    dependency = artifact_files(Path(setup.unit.loaves[0].dir), "dep")?
+    dependency = artifact_files(Path(setup.unit.loaves[0].dir), "dep", "dep")?
     write(dependency[0], "dependency rebuilt with different code")?
     record_payload(dependency[0], fingerprint(["rebuilt dependency"])?)?
     record_payload(dependency[1], fingerprint(["rebuilt dependency"])?)?
     rebuilt = reconcile(scratch.path(), setup)?
     assert rebuilt.key != first.key
     assert rebuilt.hashed == 0
-    standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std")?
+    verify_compiled_dependency(scratch.path().joinpath("rebuilt-dependency"))?
+    verify_library_consumers(scratch.path().joinpath("library-consumers"))?
+    standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std", "std")?
     publish_manifest(standard_artifacts[1], "std", "standard package recompiled")?
     record_payload(standard_artifacts[1], fingerprint(["rebuilt standard"])?)?
     recompiled = reconcile(scratch.path(), setup)?
@@ -72,11 +79,11 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     manifest = standard.joinpath("std.incnlib")
     worker = LibraryDesugarer(artifact_kind=Some("NativeWorker"))
     publish_manifest(manifest, "std", "standard package recompiled", Some(worker))?
-    assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std")?]
+    assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std", "std")?]
     publish_manifest(manifest, "std", "standard package recompiled")?
-    assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std")?]
+    assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std", "std")?]
     write(manifest, "malformed manifest")?
-    match artifact_files(standard, "std"):
+    match artifact_files(standard, "std", "std"):
         Ok(_) =>
             assert false, "a malformed manifest cannot authorize an incomplete artifact set"
         Err(_) => pass
@@ -921,9 +928,11 @@ def verify_worker_publication(scratch: Path) -> Result[None, str]:
     registration_id = fingerprint(["registration producer"])?
     record_payload(worker, "sha256:" + worker_id)?
     digest = file_digest(worker)?
-    metadata = scratch.joinpath("vocabulary/registration.json")
-    prepared = f"{{\"crate_path\":\"syntax.incn\",\"package_name\":\"app\",\"unit_identity\":\"{registration_id}\",\"metadata\":{{}},\"worker\":{{\"artifact_kind\":\"NativeWorker\",\"abi_version\":1,\"relative_path\":\"vocab-worker\",\"unit_identity\":\"{worker_id}\",\"sha256\":\"{digest}\"}}}}"
-    write(metadata, prepared)?
+    metadata = scratch.joinpath("vocabulary").joinpath(PREPARED_REGISTRATION_MEMBER)
+    mut prepared = prepared_registration(registration_id, Some(PreparedVocabularyWorker(
+        abi_version=1, relative_path="vocab-worker", unit_identity=worker_id, sha256=digest,
+    )))
+    publish_binary(metadata, encode_prepared_registration(prepared)?)?
     mut unit = setup.unit
     unit.vocab = Some(metadata.0)
     before = unit_key(unit, setup.toolchain)?
@@ -932,7 +941,10 @@ def verify_worker_publication(scratch: Path) -> Result[None, str]:
     carried = directory.joinpath("vocab-worker")
     record(directory.joinpath("library.inputs"), before, [carried], published_workers(unit, directory)?)?
     assert published_identity(carried)? == "sha256:" + worker_id
-    write(metadata, prepared.replace(digest, fingerprint(["another payload"])?))?
+    prepared.worker = Some(PreparedVocabularyWorker(
+        abi_version=1, relative_path="vocab-worker", unit_identity=worker_id, sha256=fingerprint(["another payload"])?,
+    ))
+    publish_binary(metadata, encode_prepared_registration(prepared)?)?
     assert unit_key(unit, setup.toolchain)?.digest == before.digest
     match stage_vocabulary(unit, scratch.joinpath("refused")):
         Ok(_) =>
@@ -1042,7 +1054,8 @@ def compiled_library_members(scratch: Path) -> Result[Path, str]:
     assert output.status.success(), decoded(output.stderr)
     members = scratch.joinpath("real-library-members")
     make_directory(members)?
-    for member in published_artifact_files(project.joinpath("target/incan/loaves/app/debug"), "app")?:
+    published = project.joinpath(f"target/incan/loaves/{component("app")}/debug")
+    for member in published_artifact_files(published, "app", "app")?:
         io_result(members.joinpath(member.name()).write_bytes(read_bytes(member)?))?
     return Ok(members)
 
@@ -1067,15 +1080,8 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     write(registry, read(original)?)?
     view = directory.joinpath("registry")
     make_directory(view)?
-    io_result(view.joinpath("entries").symlink_to(seed.joinpath("entries")))?
-    selected_registry = JsonValue.object({
-        "path": JsonValue.string(relative),
-        "payload_digest": JsonValue.string(file_digest(original)?),
-    })
-    write(
-        view.joinpath("closure.json"),
-        json_text(JsonValue.object({"externs": JsonValue.object({identity: selected_registry})}))?,
-    )?
+    folder_name(seed.joinpath("entries").0, view.joinpath("entries").0)?
+    write_receipt(view, identity, relative, file_digest(original)?)?
     document = JsonValue.object(
         {"schema": JsonValue.string("incan.toolchain/1"), "driver": JsonValue.string(toolchain.driver), "sysroot": JsonValue.string(
             toolchain.sysroot,
@@ -1095,7 +1101,6 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     write(registry, read(original)?)?
     selected = read_toolchain(directory)?
     assert selected.codegraph_on_request
-    verify_renamed_admission(scratch, original)?
     assert published_identity(copied)? == "runtime producer"
     assert published_identity(standard)? == "runtime producer"
     assert published_identity(view.joinpath(relative))? == identity
@@ -1108,55 +1113,6 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
                 assert false, "a changed payload cannot retain its transported producer identity"
             Err(_) => pass
         write(payload, read(original)?)?
-    return Ok(None)
-
-
-def verify_renamed_admission(scratch: Path, original: Path) -> Result[None, str]:
-    """A published installation retains verified generations and refuses replacements without reading payload bytes again."""
-    stage = scratch.joinpath("admission-stage")
-    payload = stage.joinpath("library.rlib")
-    compiler = stage.joinpath("driver")
-    write(payload, read(original)?)?
-    record_payload(payload, "renamed producer")?
-    write(compiler, "compiler generation")?
-    admit_fact(compiler)?
-    admitted_payload = verified_payload(payload)?
-    admitted_compiler = verified_fact(compiler)?
-    physical = io_result(compiler.resolve())?
-    key = hexlify(sha256.digest(physical.0.encode("utf-8")))
-    records = home()?.joinpath("cache/compiler-facts")
-    current = records.joinpath(key + ".crumb")
-    encoded = read_bytes(current)?
-    assert encoded[:4] == b"CRMB"
-    old = JsonValue.object({
-        "digest": JsonValue.string(admitted_compiler.digest),
-        "observation": JsonValue.string(admitted_compiler.observation),
-        "provenance": JsonValue.string(compiler.0),
-    })
-    write(records.joinpath(key + ".json"), json_text(old)?)?
-    io_result(current.unlink())?
-    assert fact_identity(compiler)? == admitted_compiler.digest
-    admit_fact(compiler)?
-    assert current.is_file()
-    target = scratch.joinpath("admission-published")
-    rename(stage.0, target.0).map_err((error) => str(error))?
-    installed_payload = target.joinpath("library.rlib")
-    installed_compiler = target.joinpath("driver")
-    relocate_payload(installed_payload, admitted_payload)?
-    check_unit_admission(scratch)?
-    relocate_fact(installed_compiler, admitted_compiler)?
-    assert published_identity(installed_payload)? == "renamed producer"
-    assert fact_identity(installed_compiler)? == admitted_compiler.digest
-    write(installed_payload, "damaged payload")?
-    write(installed_compiler, "damaged compiler")?
-    match relocate_payload(installed_payload, admitted_payload):
-        Ok(_) =>
-            assert false, "changed payload retained installation admission"
-        Err(_) => pass
-    match relocate_fact(installed_compiler, admitted_compiler):
-        Ok(_) =>
-            assert false, "changed compiler retained installation admission"
-        Err(_) => pass
     return Ok(None)
 
 
@@ -1203,63 +1159,6 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
     assert json_text(readings.read(path)?)? == json_text(first)?
     return Ok(None)
 
-
-
-def check_unit_admission(scratch: Path) -> Result[None, str]:
-    """A refused, transported manifest keeps its proof through cache migration, import and a directory rename."""
-    empty = PayloadAdmission(identity="unit proof", payload="payload", observation="observation", provenance=[])
-    assert empty.facts == "" and empty.refusal == ""
-    stage = scratch.joinpath("unit-cache-stage")
-    manifest = stage.joinpath("fixture.incnlib")
-    write(manifest, "fixture manifest")?
-    digest = file_digest(manifest)?
-    receipt = FactSetReceipt(
-        manifest_digest=digest, semantic_facts="semantic proof",
-        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
-    )
-    publish_binary(stage.joinpath("fixture.incnfacts"), receipt.encode()?)?
-    record_payload(manifest, "unit proof", ["source owner"], "producer refused")?
-    proof = verified_payload(manifest)?
-    assert proof.refusal == "producer refused" and proof.facts == "semantic proof"
-    # The portable record is intentionally JSON. Changing its observation forces byte verification on import.
-    portable = record_path(manifest)
-    mut fields = json_result(read_json(portable)?.expect_object())?
-    fields["observation"] = JsonValue.string("")
-    write(portable, json_text(JsonValue.object(fields))?)?
-    io_result(stage.joinpath("fixture.incnfacts").unlink())?
-    import_publication(manifest)?
-    key = hexlify(sha256.digest(manifest.0.encode("utf-8")))
-    directory = home()?.joinpath("cache/unit-admissions")
-    current = directory.joinpath(key + ".crumb")
-    raw = read_bytes(current)?
-    assert raw[:4] == b"CRMB"
-    decoded = decode_unit_admission(raw, manifest.0)?
-    assert encode_unit_admission(manifest.0, decoded)? == raw
-    assert decoded.identity == "unit proof" and decoded.payload == digest
-    assert decoded.provenance == ["source owner"] and decoded.facts == "semantic proof"
-    assert decoded.refusal == "producer refused"
-    assert decode_unit_admission(raw, scratch.joinpath("different.incnlib").0).is_err()
-    # Earlier homes stored these exact fields as JSON. Admission rewrites the verified generation as Crumb.
-    mut legacy = json_result(read_json(portable)?.expect_object())?
-    legacy["observation"] = JsonValue.string(proof.observation)
-    write(directory.joinpath(key + ".json"), json_text(JsonValue.object(legacy))?)?
-    io_result(current.unlink())?
-    assert verified_payload(manifest)?.facts == "semantic proof"
-    import_publication(manifest)?
-    assert current.is_file()
-    admit_payload(manifest)?
-    assert verified_payload(manifest)?.refusal == "producer refused"
-    assert published_facts(manifest)? == Some("semantic proof")
-    target = scratch.joinpath("unit-cache-published")
-    rename(stage.0, target.0).map_err((error) => str(error))?
-    moved = target.joinpath("fixture.incnlib")
-    relocate_payload(moved, decoded)?
-    io_result(record_path(moved).unlink())?
-    assert published_facts(moved)? == Some("semantic proof")
-    match published_identity(moved):
-        Err(reason) => assert reason == "producer refused"
-        Ok(_) => return Err("a relocated refused unit acquired a usable identity")
-    return Ok(None)
 
 
 @test_fixture(autouse=true)

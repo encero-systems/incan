@@ -1,25 +1,32 @@
 //! One checking attempt: collect the selected program, analyze it, reach its Loaf declarations, settle its recorded
 //! call reads and assemble its Body IR, or name the modules a changed read reopens.
 
-use internal_models_native::library_fact_archive::SignatureDocumentation;
-
 use super::{
-    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CheckedSourceMetadata, CompilationAnalysis,
-    CompilationSession, LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt, RetainedNamespaceBody, RootOrigin,
-    RuntimeDependencyContext, RustFactsSetup, UnitDescription, UnitKind, callable_products, canonical_lowering_inputs,
-    checked_local_identities, collect_test_entries, complete_dependency_context, graph_body_output, load_loaf_modules,
-    lower_authored_modules, program_entrypoints, required_loaf_identities, retained_body_call_requirements,
-    retained_generated_member_owners, retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses,
-    validate_module_declarations,
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckFailure, CheckedProgram, CheckedSourceMetadata,
+    CompilationAnalysis, CompilationSession, LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt,
+    RetainedNamespaceBody, RootOrigin, RuntimeDependencyContext, RustFactsSetup, UnitDescription, UnitKind,
+    callable_products, canonical_lowering_inputs, checked_local_identities, collect_test_entries,
+    complete_dependency_context, graph_body_output, library_program_entry, load_loaf_modules, lower_authored_modules,
+    program_entrypoints, required_loaf_identities, retained_body_call_requirements, retained_generated_member_owners,
+    retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses, validate_module_declarations,
 };
 
+#[path = "executable_catalog.rs"]
+mod executable_catalog;
 #[path = "lowering_inputs.rs"]
 mod input_witnesses;
+use executable_catalog::executable_capabilities;
 use input_witnesses::lowering_inputs;
+#[path = "kept_modules.rs"]
+mod kept_modules;
 
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
+    /// Checking finished; optional owned Body IR supplies newly published namespaces' planning companions.
+    Checked(Option<CheckedPlanning>),
     ReopenNamespaces(BTreeSet<String>, usize),
+    /// Restored modules whose stored namespace refused the restore lowering needed, by source, with the reason.
+    RestoreRefused(BTreeMap<String, String>, usize),
     Reopen(
         BTreeMap<String, BTreeSet<String>>,
         Vec<incan_frontend::checker_records::CompletedGraphBody>,
@@ -41,6 +48,18 @@ pub(super) struct AttemptRequest<'a> {
     /// Check the library's sources for its checked metadata only: no Rust facts and no native verification.
     pub(super) checked_metadata: bool,
     pub(super) test_layout: Option<&'a crate::test_unit::TestLayout>,
+    /// A check command's observation.
+    pub(super) observation: Option<&'a std::cell::RefCell<crate::frontend::check_observation::CheckObservation>>,
+}
+
+impl AttemptRequest<'_> {
+    /// Whether this attempt ends once checking has: a check command, unless its shared Rust crate still needs the
+    /// lowered bodies for its own analysis. A library that stops publishes its checked output when checking ends
+    /// instead of deferring it to native preparation.
+    fn stops_after_checking(&self) -> bool {
+        self.observation
+            .is_some_and(|observation| !observation.borrow().analyzes_rust)
+    }
 }
 
 /// Check the selected program and collect the current imports, physical owners and Body IR for this attempt.
@@ -48,12 +67,15 @@ pub(super) fn checked_attempt(
     request: &AttemptRequest<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     collected: Option<CollectedAttempt>,
-) -> Result<CheckedAttempt, String> {
+) -> Result<CheckedAttempt, CheckFailure> {
     let unit = request.unit;
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::checked_modules", input = %unit.source.display()).entered();
     let library = unit.kind == UnitKind::Library;
     let collects_codegraph = request.collect_codegraph && (library || request.rust.local_headers.is_some());
     let mut analyzed = analyzed_attempt(request, graph_body_records, collects_codegraph, collected)?;
+    if request.stops_after_checking() {
+        return checked_analysis(request, graph_body_records, analyzed);
+    }
     let inputs = match analyzed.prepare_body_inputs(request)? {
         BodyPreparation::Ready(inputs) => inputs,
         BodyPreparation::ReopenNamespaces(sources) => {
@@ -66,19 +88,65 @@ pub(super) fn checked_attempt(
     finish_checked_attempt(request, graph_body_records, analyzed, inputs, collects_codegraph)
 }
 
-/// Settle checked call reads before assembling the selected unit and releasing its pass-owned state.
+#[path = "checked_planning.rs"]
+mod checked_planning;
+pub(in crate::frontend) use checked_planning::CheckedPlanning;
+use checked_planning::checked_analysis;
+
+/// Settle checked call reads, publish the checked output, then assemble the selected unit and release its
+/// pass-owned state.
 fn finish_checked_attempt(
     request: &AttemptRequest<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     analyzed: AnalyzedAttempt,
     inputs: CheckedBodyInputs,
     collects_codegraph: bool,
-) -> Result<CheckedAttempt, String> {
+) -> Result<CheckedAttempt, CheckFailure> {
+    match published_attempt(request, graph_body_records, analyzed, inputs, collects_codegraph)? {
+        PublishedAttempt::Reopen(reopened) => Ok(reopened),
+        PublishedAttempt::Published(published) => completed_attempt(request, graph_body_records, *published),
+    }
+}
+
+/// An attempt whose checked output is published, with what assembling its unit still needs.
+struct PublishedParts {
+    session: CompilationSession,
+    modules: Vec<incan_frontend::ParsedModule>,
+    native_documentation: crate::spans::NativeDocumentation,
+    tests: Vec<crate::test_unit::CollectedTest>,
+    program: ProgramBodies,
+    manifest: Option<LibraryManifest>,
+    requested: BTreeSet<CanonicalSymbolId>,
+    checked_local: BTreeSet<CanonicalSymbolId>,
+    runtime_callable_bindings: Vec<incan_semantics_core::body_ir::RuntimeCallableBinding>,
+    runtime_binding_scopes: Vec<(String, Vec<String>)>,
+    restored: BTreeSet<String>,
+    namespace_plan: incan_driver::body_ir::CompilationNamespacePlan,
+    string_conversion_contract: incan_semantics_core::body_ir::StringConversionContract,
+    capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
+    body_evaluations: usize,
+    signature_documentation: Option<Vec<u8>>,
+    checked: CheckedPublication,
+}
+
+/// An attempt that published its checked output, or one that a changed read or a refused restore sends back.
+enum PublishedAttempt {
+    Published(Box<PublishedParts>),
+    Reopen(CheckedAttempt),
+}
+
+/// Settle checked call reads and publish the checked output of the analyzed modules.
+fn published_attempt(
+    request: &AttemptRequest<'_>,
+    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+    analyzed: AnalyzedAttempt,
+    inputs: CheckedBodyInputs,
+    collects_codegraph: bool,
+) -> Result<PublishedAttempt, CheckFailure> {
     let unit = request.unit;
-    let package_identity = unit.package.as_str();
     let observes_graph = request.graph_body_output.is_some();
     let CheckedBodyInputs {
-        mut manifest,
+        manifest,
         mut requested,
         checked_local,
         runtime_callable_bindings,
@@ -94,6 +162,12 @@ fn finish_checked_attempt(
         mut analysis,
         entry,
     } = analyzed;
+    let source_package = unit.source_package();
+    // Retain launch declarations before Body IR consumes the checked module facts.
+    let capabilities = executable_capabilities(unit.kind, &modules, &analysis, &session);
+    if let Some(observation) = request.observation {
+        observation.borrow_mut().warnings = analysis.take_warnings();
+    }
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
     let restored = restored_modules(unit, &modules, &analysis);
     let namespace_plan = program.prepare_authored(
@@ -102,6 +176,7 @@ fn finish_checked_attempt(
         &session,
         request,
         (&mut requested, &checked_local),
+        source_package,
         graph_body_records.publishes_namespace_planning(),
         collects_codegraph,
     )?;
@@ -117,6 +192,7 @@ fn finish_checked_attempt(
         &modules,
         &mut program,
         &analysis,
+        source_package,
         &restored,
         graph_body_records,
         &observers.graph_body_output,
@@ -127,25 +203,85 @@ fn finish_checked_attempt(
             let current = observers
                 .graph_body_output
                 .completed_owners(&modules, &mut program.bodies[own..], &reads)?;
-            return Ok(CheckedAttempt::Reopen(changed, current, observers.body_evaluations));
+            return Ok(PublishedAttempt::Reopen(CheckedAttempt::Reopen(
+                changed,
+                current,
+                observers.body_evaluations,
+            )));
         }
         SettledReads::Settled(reads, inputs) => (reads, inputs),
     };
-    let capabilities = executable_capabilities(unit.kind, &modules, &analysis, &session);
     let body_evaluations = observers.body_evaluations;
     let (signature_documentation, checked) = observers.publish_with_documentation(
         &modules,
+        &unit.project_root,
         &mut program.bodies[own..],
         analysis,
         (reads_by_module, settled_inputs),
         graph_body_records,
         &restored,
+        session.loaves(),
         observes_graph,
         collects_codegraph,
     )?;
+    let checked = match checked {
+        Publication::Checked(checked) => checked,
+        Publication::RestoreRefused(refused) => {
+            return Ok(PublishedAttempt::Reopen(CheckedAttempt::RestoreRefused(
+                refused,
+                body_evaluations,
+            )));
+        }
+    };
+    Ok(PublishedAttempt::Published(Box::new(PublishedParts {
+        session,
+        modules,
+        native_documentation,
+        tests,
+        program,
+        manifest,
+        requested,
+        checked_local,
+        runtime_callable_bindings,
+        runtime_binding_scopes,
+        restored,
+        namespace_plan,
+        string_conversion_contract,
+        capabilities,
+        body_evaluations,
+        signature_documentation,
+        checked,
+    })))
+}
+
+/// Assemble the selected unit from a published attempt and release its pass-owned state.
+fn completed_attempt(
+    request: &AttemptRequest<'_>,
+    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+    published: PublishedParts,
+) -> Result<CheckedAttempt, CheckFailure> {
+    let unit = request.unit;
+    let PublishedParts {
+        session,
+        modules,
+        native_documentation,
+        tests,
+        mut program,
+        mut manifest,
+        requested,
+        checked_local,
+        runtime_callable_bindings,
+        runtime_binding_scopes,
+        restored,
+        namespace_plan,
+        string_conversion_contract,
+        capabilities,
+        body_evaluations,
+        signature_documentation,
+        checked,
+    } = published;
+    let package_identity = unit.source_package();
     let CheckedPublication {
-        pending_graph_output,
-        native_meanings,
         cacheable_bodies,
         member_owners,
         codegraph_analysis,
@@ -162,15 +298,15 @@ fn finish_checked_attempt(
     )?;
     let authored_declaration_sources = program.complete_entry(
         unit,
+        session.loaves(),
         modules,
         manifest.as_mut(),
         string_conversion_contract,
         runtime_callable_bindings,
         runtime_binding_scopes,
+        request.receipt,
     )?;
     let checked = AttemptProducts {
-        pending_graph_output,
-        native_meanings,
         signature_documentation,
         native_documentation,
         authored_declaration_sources,
@@ -187,54 +323,6 @@ fn finish_checked_attempt(
     let program = checked.into_program(program, &session, requested, &checked_local, package_identity)?;
     session.loaves().validate_demands().map_err(|error| error.to_string())?;
     Ok(CheckedAttempt::Complete(program))
-}
-
-/// Retain the checked capability declarations needed for policy resolution on executable units.
-fn executable_capabilities(
-    kind: UnitKind,
-    modules: &[incan_frontend::parsed_module::ParsedModule],
-    analysis: &CompilationAnalysis,
-    session: &CompilationSession,
-) -> Vec<incan_semantics_core::authority::CapabilityGrantDeclaration> {
-    if kind == UnitKind::Library {
-        return Vec::new();
-    }
-    let loaves = session.loaves();
-    let runtime_package = incan_lang::lang::stdlib::STDLIB_NAMESPACES
-        .iter()
-        .find(|entry| entry.name == incan_lang::lang::stdlib::STDLIB_RUNTIME)
-        .and_then(|entry| entry.package);
-    let runtime = runtime_package.and_then(|package| loaves.manifest(package));
-    let manifests = runtime.into_iter().chain(
-        loaves
-            .provider_operation_entries()
-            .map(|entry| entry.artifact.manifest.as_ref()),
-    );
-    let mut selected = BTreeMap::new();
-    for manifest in manifests {
-        for checked in &manifest.contract_metadata.provider.capability_declarations {
-            selected
-                .entry(checked.identity.clone())
-                .or_insert_with(|| checked.clone());
-        }
-        for operation in &manifest.contract_metadata.provider.operation_descriptors {
-            if let Some(checked) = loaves.capability_declaration(&operation.required_capability) {
-                selected
-                    .entry(checked.identity.clone())
-                    .or_insert_with(|| checked.clone());
-            }
-        }
-    }
-    for module in modules {
-        if let Some(info) = analysis.type_info_for_path(&module.file_path) {
-            for checked in info.declarations.capabilities.values() {
-                selected
-                    .entry(checked.capability.clone())
-                    .or_insert_with(|| checked.grant_declaration(checked.capability.clone()));
-            }
-        }
-    }
-    selected.into_values().collect()
 }
 
 /// Check a library once for its checked source metadata: analysis only, with no Body IR and no native products.
@@ -284,7 +372,7 @@ enum BodyPreparation {
 impl AnalyzedAttempt {
     /// Resolve the declarations the authored Body IR can consume after releasing decoded Rust facts and freed checker
     /// workspace.
-    fn prepare_body_inputs(&mut self, request: &AttemptRequest<'_>) -> Result<BodyPreparation, String> {
+    fn prepare_body_inputs(&mut self, request: &AttemptRequest<'_>) -> Result<BodyPreparation, CheckFailure> {
         // The checked facts own the Rust information they use. Dependency discovery reads Loaf declarations.
         self.session.loaves().release_resolved_rust_items();
         if request.graph_body_output.is_some() {
@@ -298,11 +386,20 @@ impl AnalyzedAttempt {
         let manifest =
             self.observers
                 .checked_manifest(&self.modules, self.entry, request.unit, &self.analysis, &self.session)?;
-        let mut requested = required_loaf_identities(&self.modules, &self.analysis, &request.unit.package)?;
+        let source_package = request.unit.source_package();
+        let mut requested =
+            required_loaf_identities(&self.modules, &self.analysis, source_package).map_err(String::from)?;
+        // A program that links its entry from its project library resolves that entry's published frame as it
+        // resolves any linked declaration, so lowering can call it.
+        requested.extend(
+            library_program_entry(request.unit, self.session.loaves())
+                .ok()
+                .flatten(),
+        );
         let checked_local = checked_local_identities(manifest.as_ref());
         let (runtime_callable_bindings, runtime_binding_scopes) =
             runtime_declarations(&self.session, manifest.as_ref())?;
-        let package = request.unit.package.as_str();
+        let package = source_package;
         let inheritance = self
             .analysis
             .receiver_selection(&self.modules, package)
@@ -330,22 +427,19 @@ impl AnalyzedAttempt {
                     }
                 }
                 let error = incan_driver::body_ir::BodyIrError::LoafDeclaration(error);
-                return Err(super::executable_diagnostics::checked_requirement(
-                    error,
-                    &self.modules,
-                    &self.analysis,
-                    &[],
-                    self.entry,
+                return Err(CheckFailure::Refused(
+                    super::executable_diagnostics::checked_requirement(
+                        error,
+                        &self.modules,
+                        &self.analysis,
+                        &[],
+                        self.entry,
+                    ),
                 ));
             }
         };
         self.analysis
-            .validate_receiver_inheritance(
-                &inheritance,
-                &self.modules,
-                &resolved.modules,
-                (request.unit.kind == UnitKind::Library).then_some(package),
-            )
+            .validate_receiver_inheritance(&inheritance, &self.modules, &resolved.modules, package)
             .map_err(|failure| request.receipt.diagnostic(failure))?;
         Ok(BodyPreparation::Ready(CheckedBodyInputs {
             manifest,
@@ -364,7 +458,7 @@ fn analyzed_attempt(
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     collect_codegraph: bool,
     collected: Option<CollectedAttempt>,
-) -> Result<AnalyzedAttempt, String> {
+) -> Result<AnalyzedAttempt, CheckFailure> {
     let AttemptRequest {
         unit,
         rust,
@@ -392,6 +486,9 @@ fn analyzed_attempt(
                 inspection,
                 checked_metadata,
                 test_layout: request.test_layout,
+                document: request
+                    .observation
+                    .and_then(|observation| observation.borrow().document_module(&request.unit.source)),
             },
             graph_body_records,
         )?,
@@ -409,11 +506,10 @@ fn analyzed_attempt(
             library && graph_body_records.is_empty(),
         )?,
         publication,
-        signature_documentation: SignatureDocumentation::new(),
+        signature_documentation: Default::default(),
+
         body_evaluations: 0,
         retained_meanings: Vec::new(),
-        native_meanings: Default::default(),
-        defer_native_output: unit.kind == UnitKind::Library && !request.inspection && !request.checked_metadata,
     };
     let imports = {
         let _invocation =
@@ -424,7 +520,14 @@ fn analyzed_attempt(
             session.own_standard_package(),
         ))
     };
-    let analysis = observers.analyze(
+    if let Some(observation) = request.observation {
+        let mut observation = observation.borrow_mut();
+        observation.reach_from(&unit.project_root, &modules, &imports)?;
+        if observation.missing_entry {
+            observation.missing_entry = library_program_entry(unit, session.loaves()).ok().flatten().is_none();
+        }
+    }
+    let analyzed = observers.analyze(
         AttemptSources {
             unit,
             path: &path,
@@ -435,7 +538,26 @@ fn analyzed_attempt(
         graph_body_records,
         collect_codegraph,
         receipt,
-    )?;
+        request.observation,
+    );
+    let analysis = match analyzed {
+        Ok(analysis) => analysis,
+        Err(FailedAnalysis { failure, partial }) => {
+            // A failed check keeps what it checked of the modules that neither failed nor read a failed one.
+            if let (Some(partial), CheckFailure::Diagnostics(diagnostics)) = (partial, &failure) {
+                let kept = kept_modules::KeptModules {
+                    session,
+                    modules,
+                    native_documentation,
+                    observers,
+                    imports: &imports,
+                    entry_path: &path,
+                };
+                kept.publish(request, graph_body_records, collect_codegraph, *partial, diagnostics);
+            }
+            return Err(failure);
+        }
+    };
     let entry = modules
         .iter()
         .position(|module| module.file_path == path)
@@ -461,8 +583,7 @@ fn restored_modules(
     modules
         .iter()
         .filter(|module| analysis.namespace_admitted(&module.file_path))
-        .filter_map(|module| module.file_path.strip_prefix(&unit.project_root).ok())
-        .map(|path| path.to_string_lossy().into_owned())
+        .filter_map(|module| crate::frontend::source_keys::source_key(&unit.project_root, &module.file_path))
         .collect()
 }
 
@@ -475,6 +596,8 @@ struct AttemptSession<'a> {
     inspection: bool,
     checked_metadata: bool,
     test_layout: Option<&'a crate::test_unit::TestLayout>,
+    /// The module whose tokens are retained for the editor document a check reports, if it reports one.
+    document: Option<PathBuf>,
 }
 
 /// An attempt's resolved entry, open session, collected modules and tests, and its library publication.
@@ -512,11 +635,13 @@ impl CollectedAttempt {
     }
 }
 
-/// Open the ordinary compilation's sources before rustc resolves the crate that will supply its Rust headers.
+/// Open the ordinary compilation's sources before rustc resolves the crate that will supply its Rust headers. A check
+/// that reports an editor document names its module here, where the module is parsed.
 pub(super) fn collect_mixed_sources(
     request: &AttemptRequest<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-) -> Result<CollectedAttempt, String> {
+    document: Option<PathBuf>,
+) -> Result<CollectedAttempt, CheckFailure> {
     collect_attempt_modules(
         AttemptSession {
             unit: request.unit,
@@ -526,15 +651,17 @@ pub(super) fn collect_mixed_sources(
             inspection: false,
             checked_metadata: false,
             test_layout: request.test_layout,
+            document,
         },
         graph_body_records,
     )
 }
+
 /// Resolve the source, open the session for its unit, and collect its modules, test entries included.
 fn collect_attempt_modules(
     attempt: AttemptSession<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-) -> Result<CollectedAttempt, String> {
+) -> Result<CollectedAttempt, CheckFailure> {
     let AttemptSession {
         unit,
         rust,
@@ -543,10 +670,9 @@ fn collect_attempt_modules(
         inspection,
         checked_metadata,
         test_layout,
+        document,
     } = attempt;
-    let path = unit
-        .source
-        .canonicalize()
+    let path = incan_loaf_names::physical(&unit.source)
         .map_err(|error| format!("cannot resolve source {}: {error}", unit.source.display()))?;
     // The resident process already keeps immutable readings. Its full canonical index needs no on-disk lookup
     // footprint, whose directory census would otherwise be repeated before and after every source edit. Checked
@@ -563,6 +689,9 @@ fn collect_attempt_modules(
     }
     .map_err(|error| error.to_string())?;
     session.set_graph_body_records(graph_body_records.clone());
+    if let Some(module) = document {
+        session.retain_document_tokens_of(module);
+    }
     let (mut modules, publication) =
         super::library_sources::collect_attempt(&path, &session, receipt, inspection, checked_metadata)?;
     session
@@ -635,11 +764,7 @@ impl AttemptSources<'_> {
             .dependencies(index)
             .iter()
             .filter_map(|&dependency| {
-                self.modules[dependency]
-                    .file_path
-                    .strip_prefix(&self.unit.project_root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned())
+                crate::frontend::source_keys::source_key(&self.unit.project_root, &self.modules[dependency].file_path)
             })
             .collect::<Vec<_>>();
         dependencies.sort();
@@ -652,11 +777,16 @@ include!("attempt_observers.rs");
 
 /// Checked witnesses needed after graph publication, including analysis only for the optional codegraph.
 struct CheckedPublication {
-    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     codegraph_analysis: Option<CompilationAnalysis>,
+}
+
+/// What publishing an attempt gives: its checked witnesses, or the restored modules whose stored namespace refused the
+/// restore lowering needed, by source, with the reason, before anything was published.
+enum Publication {
+    Checked(CheckedPublication),
+    RestoreRefused(BTreeMap<String, String>),
 }
 
 /// The Body IR modules an attempt lowers: the Loaf declarations it reaches first, then its own modules.
@@ -684,9 +814,10 @@ impl ProgramBodies {
         session: &CompilationSession,
         request: &AttemptRequest<'_>,
         (requested, checked_local): (&mut BTreeSet<CanonicalSymbolId>, &BTreeSet<CanonicalSymbolId>),
+        source_package: Option<&str>,
         publishes_planning: bool,
         collects_codegraph: bool,
-    ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
+    ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, CheckFailure> {
         self.namespace_planning = modules
             .iter()
             .filter_map(|module| {
@@ -694,7 +825,10 @@ impl ProgramBodies {
                 Some((path.clone(), std::sync::Arc::clone(analysis.namespace_planning(path)?)))
             })
             .collect();
-        let defer_executables = request.unit.kind == UnitKind::Program
+        // Programs and libraries use selected planning reads for restored namespaces. Lowering opens only the
+        // executable items it reaches; checks, which lower nothing, never open them, whatever their unit kind.
+        let defer_executables = (matches!(request.unit.kind, UnitKind::Program | UnitKind::Library)
+            || request.stops_after_checking())
             && !request.inspection
             && request.graph_body_output.is_some()
             && publishes_planning
@@ -713,7 +847,7 @@ impl ProgramBodies {
             modules,
             analysis,
             session,
-            request.unit.package.as_str(),
+            source_package,
             requested,
             checked_local,
             &plan.rebindings,
@@ -758,7 +892,7 @@ impl ProgramBodies {
         modules: &[incan_frontend::ParsedModule],
         analysis: &CompilationAnalysis,
         session: &CompilationSession,
-        package_identity: &str,
+        package_identity: Option<&str>,
         requested: &mut BTreeSet<CanonicalSymbolId>,
         checked_local: &BTreeSet<CanonicalSymbolId>,
         rebound: &incan_driver::body_ir::NamespaceRebindings,
@@ -864,11 +998,13 @@ impl ProgramBodies {
     fn complete_entry(
         &mut self,
         unit: &UnitDescription,
+        loaves: &incan_frontend::loaf_index::LoafIndex,
         modules: Vec<incan_frontend::ParsedModule>,
         manifest: Option<&mut LibraryManifest>,
         string_conversion_contract: incan_semantics_core::body_ir::StringConversionContract,
         runtime_callable_bindings: Vec<incan_semantics_core::body_ir::RuntimeCallableBinding>,
         runtime_binding_scopes: Vec<(String, Vec<String>)>,
+        receipt: &RefusalReceipt,
     ) -> Result<incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources, String> {
         let authored_sources = if let Some(manifest) = manifest {
             crate::rust_caller_defaults::publish(manifest, &modules, &self.bodies[self.loaf_modules..]);
@@ -877,7 +1013,7 @@ impl ProgramBodies {
             Default::default()
         };
         self.sources.extend(modules.into_iter().map(|module| module.source));
-        let program_entrypoints = program_entrypoints(unit, &self.bodies, &self.files)?;
+        let program_entrypoints = program_entrypoints(unit, loaves, &self.bodies, &self.files, receipt)?;
         let entry_module = self
             .bodies
             .get_mut(self.entry)
@@ -909,11 +1045,13 @@ type SettledCallInputs = (
 );
 
 /// Compare each module's recorded call reads with this attempt's checked bodies.
+/// Settle calls against the exact selected providers, including this project's library when the unit is executable.
 fn settle_call_reads(
     unit: &UnitDescription,
     modules: &[incan_frontend::ParsedModule],
     program: &mut ProgramBodies,
     analysis: &CompilationAnalysis,
+    source_package: Option<&str>,
     restored: &BTreeSet<String>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     graph_body_output: &graph_body_output::GraphBodyOutput,
@@ -928,10 +1066,9 @@ fn settle_call_reads(
     let previous = modules
         .iter()
         .map(|module| {
-            let Ok(relative) = module.file_path.strip_prefix(&unit.project_root) else {
+            let Some(source) = crate::frontend::source_keys::source_key(&unit.project_root, &module.file_path) else {
                 return Ok(None);
             };
-            let source = relative.to_string_lossy().into_owned();
             let replayed = restored.contains(&source);
             let reads = if replayed {
                 graph_body_records.settled_call_reads(&source)?
@@ -945,9 +1082,7 @@ fn settle_call_reads(
         .iter()
         .filter_map(|module| analysis.type_info_for_path(&module.file_path))
         .flat_map(incan_frontend::typechecker::TypeCheckInfo::call_overlap_targets)
-        .filter(|target| {
-            matches!(&target.origin, incan_semantics_core::SymbolOrigin::Package { library, .. } if library != &unit.package)
-        })
+        .filter(|target| incan_driver::body_ir::requires_package_artifact(target, source_package))
         .collect();
     let retained = previous
         .iter()
@@ -1020,8 +1155,6 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
-    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
     authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     signature_documentation: Option<Vec<u8>>,
     native_documentation: crate::spans::NativeDocumentation,
@@ -1044,15 +1177,13 @@ impl AttemptProducts {
         session: &CompilationSession,
         requested: BTreeSet<CanonicalSymbolId>,
         checked_local: &BTreeSet<CanonicalSymbolId>,
-        package_identity: &str,
+        package_identity: Option<&str>,
     ) -> Result<CheckedProgram, String> {
         let _dependency_context =
             tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::complete_checked_dependency_context")
                 .entered();
         complete_dependency_context(
             CheckedProgram {
-                pending_graph_output: self.pending_graph_output,
-                native_meanings: self.native_meanings,
                 signature_documentation: self.signature_documentation,
                 authored_declaration_sources: self.authored_declaration_sources,
                 native_documentation: self.native_documentation.into(),
@@ -1076,7 +1207,8 @@ impl AttemptProducts {
                     diagnostics: std::sync::Arc::new(program.diagnostics),
                     layout_admissions: program.layout_admissions,
                     checked_callables: program.checked_callables,
-                    package: package_identity.to_owned(),
+                    package: session.unit().package.clone(),
+                    owns_package: package_identity.is_some(),
                     layout_modules: Vec::new(),
                 },
                 modules: program.bodies,

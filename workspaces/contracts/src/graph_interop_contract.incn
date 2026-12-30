@@ -125,22 +125,46 @@ def check_consumer(incan: str, project: Path, environment: list[str]) -> Result[
     rows = export(incan, consumer, environment, [])?
     edge = only(rows, "edge", "kind", "rust_consumes_incan_library")?
     target = only(rows, "target", "id", required_text(edge, "target_id")?)?
-    selected = parse_json(read(consumer.joinpath("target/incan/rust/debug/units.json"))?)?
-    units = items(required(selected, "units")?)?
-    provider = only_unit(units, "receipt_provider")?
-    member = required_text(provider, "artifact")?
-    receipt = parse_json(read(Path(f"{member}.oven-unit"))?)?
-    if required_text(target, "unit")? != required_text(receipt, "unit")?:
-        return Err("the consumer edge names a different Incan provider than the bake's receipt")
+    check_provider_publication(consumer, target)?
     return Ok(edge)
 
 
-def only_unit(units: list[JsonValue], name: str) -> Result[JsonValue, str]:
-    """Recover a unique crate entry in the native build's unit receipt."""
-    found = [unit for unit in units if optional_text(unit, "crate") == name]
-    if len(found) != 1:
-        return Err(f"expected one built native unit for {name}")
-    return Ok(found[0])
+def check_provider_publication(consumer: Path, target: JsonValue) -> Result[None, str]:
+    """
+    Authenticate the canonical provider publication and the archive materialized from it.
+
+    1. Find the fixture's single selected provider view.
+    2. Match the graph's producer to the canonical manifest's receipt and bytes.
+    3. Verify the authored archive's bytes and its binding to that exact manifest.
+    """
+    # 1. The selected native view supplies independent artifact evidence; the unit roster is private.
+    mut candidates: list[Path] = []
+    for directory in io_result(consumer.joinpath("target/incan/loaves").iterdir())?:
+        member = directory.joinpath("debug/libreceipt_provider.rlib")
+        if member.is_file():
+            candidates.append(member)
+    if len(candidates) != 1:
+        return Err("the fixture has no single selected Incan provider view")
+    member = candidates[0]
+    # 2. The debugger-facing archive has its own identity; the manifest names the original linked provider.
+    manifest = member.parent().joinpath("receipt_provider.incnlib")
+    published = parse_json(read(Path(f"{manifest.0}.oven-unit"))?)?
+    if required_text(target, "unit")? != required_text(published, "unit")?:
+        return Err("the consumer edge names a different Incan provider than the bake's receipt")
+    manifest_digest = hexlify(hash_result(file_digest(manifest, "sha256"))?)
+    if required_text(published, "payload")? != manifest_digest:
+        return Err("the consumer edge's Incan provider has a different manifest payload")
+    # 3. The materialized archive must carry its own payload receipt and the selected canonical source publication.
+    receipt = parse_json(read(Path(f"{member.0}.oven-unit"))?)?
+    digest = hexlify(hash_result(file_digest(member, "sha256"))?)
+    if required_text(receipt, "payload")? != digest:
+        return Err("the consumer edge's Incan provider has a different native artifact payload")
+    provenance = items(required(receipt, "source_provenance")?)?
+    selected = JsonValue.string(manifest_digest)
+    for value in provenance:
+        if value.equals(selected):
+            return Ok(None)
+    return Err("the authored Incan archive does not bind the selected provider manifest")
 
 
 def export(incan: str, project: Path, environment: list[str], flags: list[str]) -> Result[list[JsonValue], str]:

@@ -71,7 +71,8 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Register the enclosing values carried into the invocation as independent inputs.
+    /// Register the enclosing values as owned invocation inputs. Captures retain the same declared-input membership
+    /// as an owned parameter, so constructor storage and call adaptation cannot mistake them for reusable locals.
     pub(super) fn captured_inputs(&mut self, span: Span) {
         for capture in self.checker.closure_captures(span).into_iter().flatten() {
             if let Some(identity) = &capture.identity {
@@ -85,9 +86,26 @@ impl Builder<'_> {
                         caller_visible: false,
                     },
                 );
+                self.declared_constrained_inputs.insert(root.clone());
                 self.constrained.insert(root);
             }
         }
+    }
+
+    /// A non-Copy place owned by this invocation's captured environment must transfer when stored. Ordinary
+    /// copy adaptation cannot silently duplicate it; an authored clone is a fresh expression rather than this place.
+    pub(super) fn captured_owner(&mut self, value: &Spanned<Expr>) -> Result<bool, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .expr_type(value.span)
+            .is_some_and(|ty| self.copy_value(ty))
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .optional_place(value)?
+            .is_some_and(|path| path.through.is_none() && self.graph.captured_input(&path.place.root)))
     }
 
     /// Connect each current predecessor to one evaluated operation, preserving distinct branch paths.
@@ -123,8 +141,8 @@ impl Builder<'_> {
                         })?;
                     }
                     Permission {
-                        exclusive: false,
-                        writable: false,
+                        exclusive: self.static_effects.is_some(),
+                        writable: self.static_effects.is_some(),
                         transferable: false,
                         caller_visible: false,
                     }
@@ -182,8 +200,15 @@ impl Builder<'_> {
                     if !captures.borrowed.is_empty() || captures.consumes_environment {
                         return Err(stop);
                     }
-                    if !self.prospective {
-                        self.require_source_profile(stop)?;
+                    // A repeatable environment with no loans owns all its retained captures. Its construction
+                    // record authenticates those reads and transfers in either source profile.
+                    if self
+                        .graph
+                        .closures
+                        .get(&captures.expression)
+                        .is_none_or(|capture| capture.local.as_ref() != Some(&identity))
+                    {
+                        return Err(stop);
                     }
                 }
                 match self.aliases.get(&identity) {
@@ -329,6 +354,18 @@ impl Builder<'_> {
     ) -> Result<Option<(Vec<usize>, Path)>, Unavailable> {
         match &expression.node {
             Expr::Paren(inner) => self.projected_view_place(inner, incoming),
+            Expr::Field(..)
+                if self
+                    .checker
+                    .type_info
+                    .computed_property_access(expression.span)
+                    .is_some() =>
+            {
+                let Some(view) = self.view_source(expression)? else {
+                    return Ok(None);
+                };
+                self.evaluate_view_source(expression, view, incoming).map(Some)
+            }
             Expr::Field(base, _) => {
                 let Some((incoming, mut path)) = self.projected_view_place(base, incoming)? else {
                     return Ok(None);
@@ -358,6 +395,50 @@ impl Builder<'_> {
     /// authorizes duplication, including inside tuples and native carriers with incomplete trait metadata.
     pub(super) fn copy_value(&self, ty: &ResolvedType) -> bool {
         self.checker.input_copy_value(ty)
+    }
+
+    /// Whether a transfer of `path` takes a plain value the program may copy instead: a whole local or parameter
+    /// read directly, of a type the compiler can copy, with no ownership written on its declaration. A transfer of
+    /// such a value while a partial, view or reader still reads it copies it field by field instead, as a later use
+    /// of its name would (derives_and_traits.md). An explicit `Owned`, `Borrowed` or `BorrowedMut` declaration is a
+    /// contract the compiler never repairs with a copy.
+    pub(super) fn plain_whole_value(&self, path: &Path, ty: &ResolvedType) -> bool {
+        let Root::Binding(identity) = &path.place.root else {
+            return false;
+        };
+        path.through.is_none()
+            && path.place.projection.is_empty()
+            && matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
+            )
+            && !self.declared_constrained_inputs.contains(&path.place.root)
+            && !self.graph.owned_locals.contains_key(identity)
+            && !self.aliases.contains_key(identity)
+            && !self
+                .checker
+                .type_info
+                .protocols
+                .explicit_local_modes
+                .contains_key(identity)
+            && !self.checker.type_holds_borrow(ty)
+            && !self.checker.type_holds_native_loan(ty)
+            && self.source_can_copy(ty)
+    }
+
+    /// Record each move of `place` emitted since node `first` as a transfer that a live loan of the place turns into
+    /// a copy (`flow::copied_transfers`).
+    pub(super) fn record_copyable_transfer(&mut self, place: &super::Place, first: usize) {
+        for node in first..self.graph.nodes.len() {
+            if matches!(&self.graph.nodes[node].event, Event::Access {
+                place: moved,
+                access: super::Access::Move,
+                through: None,
+            } if moved == place)
+            {
+                self.graph.copyable_moves.insert(node);
+            }
+        }
     }
 
     /// A statement `if` evaluates each condition on the path where the previous ones were false, and its branches,
@@ -422,6 +503,11 @@ impl Builder<'_> {
                 break;
             }
             incoming = self.statement(statement, incoming)?;
+            if !matches!(statement.node, Statement::Expr(_))
+                && self.checker.type_info.resolved_operator_call(statement.span).is_some()
+            {
+                incoming = self.static_call_effects(statement.span, incoming);
+            }
         }
         Ok(incoming)
     }
@@ -482,6 +568,24 @@ impl Builder<'_> {
         source: &Place,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let retained = match self.retained_result(value, incoming.clone(), true)? {
+            Some(result) => Some(result),
+            None => self.stored_result(value, incoming.clone())?,
+        };
+        if let Some(result) = retained {
+            self.reader_return_sources(value, &result.loans, Some(source));
+            return Ok(result.incoming);
+        }
+        if self
+            .checker
+            .type_info
+            .expr_type(value.span)
+            .is_some_and(super::retained_results::holds_lazy_reader)
+        {
+            let result = self.evaluate_input_value(value, incoming, true)?;
+            self.reader_return_sources(value, &result.loans, Some(source));
+            return Ok(result.incoming);
+        }
         let native = self
             .native_result_relation(value)?
             .filter(|relation| !relation.sources.is_empty());
@@ -525,7 +629,14 @@ impl Builder<'_> {
 
     /// Distinguish stored sources from fresh computed values without swallowing missing checked projection facts.
     pub(super) fn optional_place(&mut self, expression: &Spanned<Expr>) -> Result<Option<Path>, Unavailable> {
-        if super::call_results::call_result_projection(&self.checker.type_info, expression).is_some() {
+        if self
+            .checker
+            .type_info
+            .computed_property_access(expression.span)
+            .is_some()
+            || super::call_results::call_result_projection(&self.checker.type_info, expression).is_some()
+            || super::call_results::retained_computed_index(&self.checker.type_info, expression)
+        {
             return Ok(None);
         }
         let mut root = expression;

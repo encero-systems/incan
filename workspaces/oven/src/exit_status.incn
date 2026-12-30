@@ -1,8 +1,11 @@
 """
 The exit status a command reports for a child it waited for: the child's own exit status, or the shell's status for a
-child that a signal ended, with one line on stderr that names the signal.
+child that a signal ended, with one line on stderr that names the signal. A Windows child that crashed keeps its
+exception code as its status, with one line that names the exception.
 """
 
+from pub::incan_platform.host_conventions import exception_text
+from rust::std::env::consts import OS
 from rust::std::io import Write, stderr
 from rust::std::process import ExitStatus
 from rust::std::string import String as RustString
@@ -11,8 +14,6 @@ from surfaces import invoked
 
 # The shell's convention: a process that a signal ended reports 128 plus the signal's number.
 const SIGNALED_BASE: int = 128
-
-
 pub model WaitedStatus:
     """A waited child's result as its command reports it: the exit status, and the stderr line a signal needs."""
 
@@ -39,7 +40,11 @@ pub def settled_status(status: ExitStatus, command: str, subject: str) -> Waited
     `SURFACE COMMAND: SUBJECT was ended by signal N (NAME)`.
     """
     match terminal_from_status(status):
-        ChildTerminal.Exited(code) => return WaitedStatus(code=status_code(code))
+        ChildTerminal.Exited(code) =>
+            if let Some(crash) = crash_text(code, OS):
+                line = f"{invoked()} {command}: {subject} crashed with {crash}"
+                return WaitedStatus(code=status_code(code), report=Some(line))
+            return WaitedStatus(code=status_code(code))
         ChildTerminal.Signaled(signal) =>
             line = f"{invoked()} {command}: {subject} was ended by {signal_text(signal)}"
             return WaitedStatus(code=status_code(SIGNALED_BASE + signal), report=Some(line))
@@ -54,11 +59,26 @@ pub def signal_text(signal: int) -> str:
         None => return f"signal {signal}"
 
 
+pub def crashed(terminal: ChildTerminal) -> bool:
+    """Whether a child crashed: a signal ended it, or on Windows its exit code is an exception code."""
+    match terminal:
+        ChildTerminal.Signaled(_) => return true
+        ChildTerminal.Exited(code) => return crash_text(code, OS).is_some()
+        _ => return false
+
+
+pub def crash_text(code: int, host: str) -> Option[str]:
+    """
+    How a report names the exit code `code` of a child on `host` (the Platform's `OS` value) that crashed: on Windows a
+    code from 0xC0000000 on, read as an unsigned 32-bit value, such as `exception 0xC0000005 (access violation)`. None
+    for an ordinary exit, and on every other host, where a crash ends a child by a signal.
+    """
+    return exception_text(code, host)
+
+
 pub def status_code(code: int) -> i32:
-    """An exit status as the process type. Incan has no conversion from `int` to `i32`; statuses are 0 to 255."""
-    if code < 0 or code > 255:
-        return 1
-    mut status: i32 = 0
-    for step in range(code):
-        status += 1
-    return status
+    """
+    Preserve all 32 bits of the host's exit code in the signed process type, including Windows system codes.
+    Unix has already reduced an ordinary exit code to eight bits before reporting it to its parent.
+    """
+    return code.wrapping_resize[i32]()

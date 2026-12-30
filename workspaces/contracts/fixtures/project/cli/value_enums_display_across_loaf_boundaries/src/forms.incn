@@ -1,0 +1,28 @@
+"""Enums of the project's own library, which a test module imports from another unit."""
+
+
+pub enum Form(str):
+    Home = "1"
+    Oven = "oven"
+
+
+@derive(Display)
+pub enum Labeled(str):
+    First = "first"
+    Second = "second"
+
+
+@derive(Hash)
+pub enum Room(str):
+    Kitchen = "kitchen"
+    Hall = "hall"
+
+
+pub model Ticket:
+    pub form: Form
+
+
+pub def pick(value: str) -> Result[Form, str]:
+    match value:
+        "oven" => return Ok(Form.Oven)
+        _ => return Err(value)

@@ -8,7 +8,7 @@ The accepted root tables are `project`, `dependencies`, `build`, `incan`, `rust`
 
 ## `[project]`
 
-`name` and `version` are required nonempty strings. Accepted metadata fields are `description`, `authors`, `maintainers`, `license`, `license-files`, `readme`, `homepage`, `repository`, `documentation`, `issues`, `keywords`, `classifiers`, `requires-incan` and `private`. `requires-incan` is a version requirement that the active toolchain must satisfy before `run`, `build`, `test`, `lint`, `oven check`, `oven lock`, `oven add`, `oven dependency` and `oven update` compile, run or lock anything; a toolchain it excludes is refused with `COMMAND refused: REASON`, exit `1`. `incan check` does not enforce it, and neither does `incan run --direct`. A prerelease toolchain satisfies it by its release version: `0.6.0-dev.8` meets `>=0.5` and misses `>=0.5.0,<0.6.0`, as `0.6.0` does, unless the requirement names a prerelease of that release, such as `>=0.6.0-dev.5`.
+`name` is a required nonempty string. `version` is a required nonempty string or the workspace opt-in `version = { workspace = true }`. An opting member takes the root’s `[workspace.project].version` as its version for intake, locks, Rust’s `CARGO_PKG_VERSION`, inspection and publication. A member that writes a string keeps its own version. Published and admitted members carry the resolved version as a string and stand alone outside the workspace. Accepted metadata fields are `description`, `authors`, `maintainers`, `license`, `license-files`, `readme`, `homepage`, `repository`, `documentation`, `issues`, `keywords`, `classifiers`, `requires-incan` and `private`. `requires-incan` is a version requirement that the active toolchain must satisfy before `run`, `build`, `test`, `lint`, `oven check`, `oven lock`, `oven add`, `oven dependency` and `oven update` compile, run or lock anything; a toolchain it excludes is refused with exit `1`, identifying the command and failed requirement. `incan check` does not enforce it, and neither does `incan run --direct`. A prerelease toolchain satisfies it by its release version: `0.6.0-dev.8` meets `>=0.5` and misses `>=0.5.0,<0.6.0`, as `0.6.0` does, unless the requirement names a prerelease of that release, such as `>=0.6.0-dev.5`.
 
 ```toml
 [project]
@@ -63,9 +63,11 @@ pricing = { path = "../producer" }
 
 Accepted local-edge fields are `path`, `optional` (default `false`), `default-features` (default `true`) and `features` (default empty). A local edge with `loaf` names a sibling Rust facet. An Incan dependency's alias is its `pub::ALIAS` namespace.
 
-Oven admits both Incan and Rust-facet path dependencies outside the root project's workspace by copying the dependency's source archive into the Bakery under its archive digest. The archive contains the dependency's `loaf.toml`, the sources and native inputs its facets select, and its `oven.lock`, license and README when present. Selected links and other nonregular files are refused by name. An admitted Rust facet's source reads must stay within the files selected for its archive. Oven names a source path that the copy cannot supply.
+Oven admits both Incan and Rust-facet path dependencies outside the root project's workspace by copying the dependency's source archive into the Bakery under its archive digest. The archive contains the dependency's `loaf.toml`, the sources and native inputs its facets select, and its `oven.lock`, license and README when present. Selected links and other nonregular files are refused by name. Every directory between the named Loaf root and a selected file must be a real directory; a selected source link is refused without following it to infer its contents, naming the link and the Loaf. A Rust facet's source reads must stay within the files selected for its archive. The author's own build refuses an undeclared compiler read, naming the file, the Loaf and the `[rust.source] inputs` declaration to add. A failed Rust compile of a source copy that cannot read an omitted file adds its Loaf-relative name, the Loaf and the `[rust.source] inputs` declaration; a local admitted copy points at the author's manifest. After that manifest changes, the consumer admits the new archive with `oven update NAME`.
 
-A consumer builds an admitted dependency from its copy even when the dependency's original directory is gone. The root's `oven.lock` pins the archive digest. When the root has no lock, the Bakery supplies its remembered admission. Edits reach consumers only after `oven update NAME` reads the named Loaf's current files, admits them under their archive digest, and reports what it admitted. Workspace members build from their source directories, so edits reach other members on their next build.
+Declared C include directories are static archive selections: each directory selects its complete file tree, including every header, whether or not a compile reads it. Header filenames have no required suffix. A file of the Loaf that a selected C source or header includes by a quoted path relative to itself is selected too, without an include directory. Conditions are not evaluated. An include of a file of the Loaf is refused when its path passes through a linked directory, leaves the Loaf and returns to it, or ends at a link. Every directory traversed by the original path, including a directory canceled by `..`, must hold a selected file. An absolute quoted path, an existing quoted input outside the Loaf, or a quoted input selecting the generated `oven.lock` is refused. Literal C and Rust input paths must match each component's stored case; `OVEN-SOURCE-CASE` names the stored spelling to use. A quoted include that names no file there, an angle-bracket include and an include computed by a macro select nothing; the C compiler reports one it cannot find. `#include_next`, `#embed`, `#import` and assembler `.incbin` do not select files either. Executable representations are publication products and are not selected by copy admission. Consumers of admitted copies build from source. See [source-input preparation](../how-to/dependencies.md#prepare-source-inputs-for-copying-and-publication) and [source-archive boundaries](../explanation/projects_today.md#source-archive-boundaries).
+
+A consumer builds an admitted dependency from its copy even when the dependency's original directory is gone. The root's `oven.lock` pins the archive digest. When the root has no lock, the Bakery supplies its remembered admission. Edits reach consumers only after [`oven update`](cli_reference.md#oven-update) reads the Loaf's current files, admits them under their archive digest, and reports what it admitted: `oven update NAME` for the Loaf of that name, `oven update` for every admitted local Loaf. Workspace members build from their source directories, so edits reach other members on their next build.
 
 A registry dependency requires `loaf` and `version`. It also accepts `features` (default empty), `default-features` (default `true`), `optional` (default `false`) and `target`.
 
@@ -75,7 +77,7 @@ regex = { loaf = "crates-io/regex", version = "1" }
 serde = { loaf = "crates-io/serde", version = "1", features = ["derive"] }
 ```
 
-The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A registry request needs an installed declaration that names the package, offers a compatible version and covers the requested features. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
+The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A registry request needs an installed declaration that names the package, offers a compatible version and covers the requested features. Declaration does not download a Loaf. A project may also name a Loaf that only a [registered registry](cli_reference.md#storage-policy) publishes; [`oven lock`](cli_reference.md#oven-lock) locks it, and a build refuses it. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
 
 A Git dependency names a Loaf that is not on a registry by its repository's URL, `git`, and exactly one revision: `rev`, a full commit id, `tag` or `branch`. `loaf` names the Loaf when the repository holds more than one, and `version` is a requirement the Loaf's version must satisfy. It also accepts `features` (default empty), `default-features` (default `true`) and `optional` (default `false`), and its alias is its `pub::ALIAS` namespace, as for a local edge. A Loaf whose library is its Rust crate, with a `[rust]` table or a conventional `src/lib.rs` and no Incan library, is linked as that crate, as `loaf` beside `path` links a local one. `oven dependency list` prints the entry as `KEY: git URL KIND REVISION`, followed by `, Loaf NAME` when it names one.
 
@@ -87,7 +89,9 @@ parser = { git = "https://github.com/acme/tools", rev = "3f2a9c41d0c85e7a6b1f4d2
 
 The URL uses `https://`, `ssh://` or `USER@HOST:PATH`; a mirror or a repository on this machine is reached through Git's own `url.<base>.insteadOf` configuration. A URL that carries a password, or for `https` a user name, is refused: Git's own credential helpers supply credentials, which never enter `loaf.toml` or `oven.lock`. An entry with no revision or with two, a `rev` that is not a full commit id, and `path` or `registry` beside `git` are refused. A Rust crate named by Git, with `crate` or `package` or under `[rust-dependencies]`, is refused naming the Loaf a registry adopted from the crate and the repository given a `loaf.toml` whose `[rust]` table declares the crate.
 
-Oven fetches the revision with the system `git` when the project is first resolved, resolving a tag or branch to its commit, and keeps the commit's tree in the bakery. The repository's root must hold a `loaf.toml`: its project, or the members its `[workspace]` lists. A repository without one is refused, and one that holds a Rust crate is refused with the two ways forward. A path dependency of a fetched Loaf stays inside its repository. [`oven.lock`](lock_file.md#loaf-entries) records the repository, the revision, its commit and the tree's digest, and from then on every command reads the recorded commit's tree and fetches nothing: a tag or branch that moves upstream changes nothing until the entry's revision is edited. A Git dependency's compile-time code runs unattended only under a `repositories` or `commits` trust entry (see [`oven trust`](cli_reference.md#oven-trust)).
+Oven resolves a Git revision with the system `git` and stores only the selected Loaf's source archive files, the files selected for its repository-local path dependencies, and the repository and workspace manifests needed to read them. The file selection is the same as for copy admission, including declared Rust inputs and complete C include trees. Each reached Loaf carries its own closure lock when one is present. Paths retain their place within the repository. Every selected file must be regular; a refused entry names its path and Loaf. Files outside the selection are not extracted.
+
+The repository's root must hold a `loaf.toml`: its project, or the members its `[workspace]` lists. A repository without one is refused, and one that holds a Rust crate is refused with the two ways forward. A requested name that matches no Loaf or more than one Loaf is refused. A path dependency of a fetched Loaf stays inside its repository. [`oven.lock`](lock_file.md#loaf-entries) records the repository, revision, full commit, archive selection profile, selecting Loaf and selected archive digest. Later commands use that immutable selection; a tag or branch that moves upstream changes nothing until `oven update` moves it or the entry's revision is edited. A Git dependency's compile-time code runs unattended only under a `repositories` or `commits` trust entry (see [`oven trust`](cli_reference.md#oven-trust)).
 
 `loaf` accepts an unscoped identity or one scope and name separated by `/`. Components contain 1 through 64 lowercase ASCII letters, digits or hyphens and begin with a letter or digit. Unscoped local identities and exact upstream names under `crates-io/` may also contain underscores. Capitals are refused and are never folded. The default Rust crate name is the identity's final component with hyphens replaced by underscores.
 
@@ -97,6 +101,16 @@ A provider dependency is a `provider`-kind requirement: a target-specific librar
 [dependencies]
 vision = { provider = "vision-runtime", version = ">=2.0" }
 ```
+
+### Names of a source's files
+
+Every route that writes a source onto disk admits the names of its files the same way on every host, before it writes the first one: a Git dependency's tree, a path dependency's admitted copy, a registry source Loaf, a toolchain archive and a packed toolchain. A name is a relative path whose components are not empty, `.` or `..`, hold none of `\`, `:`, `<`, `>`, `"`, `|`, `?`, `*` or a control character, do not end in a dot or a space, and are not a Windows device name such as `NUL`. In addition:
+
+- No component has the form of a Windows short name: the part before its first dot ending in `~` and digits, such as `LONGFI~1.TXT`.
+- Every component is in Unicode composed form (NFC). A decomposed `é` (`e` and a combining accent) is refused. Git and registry sources admit only printable ASCII names.
+- No two entries are one name after letter case is folded, at the whole path or at any folder above it: `Read.txt` and `read.TXT` are refused together, and so are `Lib/a` and `lib/b`.
+
+Every file is then created new, and a name the folder already holds is refused with both entries named, never written over.
 
 ## `[build]`
 
@@ -111,6 +125,10 @@ vision = { provider = "vision-runtime", version = ">=2.0" }
 | `sysroot-dependencies` | Array of distinct Rust identifiers | Libraries of the pinned toolchain that the Loaf's Incan units link, such as `rustc_driver`. Empty by default. |
 
 Declaring a target or profile does not install its artifacts.
+
+Every build links only release-built target-domain registry units, including transitive dependencies. If the selected unit has no release producer, Oven builds it from its admitted source archive in the user's Bakery and reuses that producer afterwards. Without the required producer or admitted source, the build is refused with the unit's name, version and features, the required producer profile and the available profiles. A unit that contains compiled C is never built this way; the refusal names the release unit that is missing. An installed native producer's exact dependency entries cannot be replaced under its compiled artifact; an incompatible installed closure is refused.
+
+A `debug` build uses the same release-built registry dependencies; it does not promise debug assertions, overflow checks or debug information for those dependencies. Host-domain registry code runs during compilation and may reuse any available producer profile without rebuilding for the consumer's profile.
 
 `registry-lock` is not an accepted `[build]` field. Exact selected producers are generated in [`oven.lock`](lock_file.md); the project manifest does not name a second producer record.
 
@@ -140,9 +158,9 @@ Every Loaf has the standard environments `dev`, `test`, `lint` and `docs` withou
 
 Other keys are refused. `rust-dependencies` is refused with the `[envs.NAME.dependencies]` form of its entry.
 
-An environment resolves through its overlay chain: the project, then `dev` unless the environment is `dev` or `detached`, then the chain of each environment it `extends`, in order, then the environment itself. An environment appears in a chain once. A cycle is refused with ``environment `NAME` extends itself through A -> B -> NAME``, and an environment that is neither standard nor declared with ``environment `NAME` is not configured``. A later layer replaces `cwd` and adds or replaces each variable, script and dependency entry by name. Every `requires-incan` along the chain, the project's included, applies.
+An environment resolves through its overlay chain: the project, then `dev` unless the environment is `dev` or `detached`, then the chain of each environment it `extends`, in order, then the environment itself. An environment appears in a chain once. A cycle is refused, naming the environment and its cycle. An environment that is neither standard nor declared is refused by name. A later layer replaces `cwd` and adds or replaces each variable, script and dependency entry by name. Every `requires-incan` along the chain, the project's included, applies. See [environment refusals](../how-to/troubleshooting.md#resolve-a-manifest-environment-refusal).
 
-`incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. Ordinary builds do not select that overlay, and a dependency's own test environment does not propagate to consumers.
+`incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. `incan check` of a test module (`test_*.incn`, `*_test.incn` or `conftest.incn`), and an editor's check of one, selects the same environment, so it reports what `incan test` reports for that file. Ordinary builds, and checks of other modules, do not select that overlay, and a dependency's own test environment does not propagate to consumers.
 
 ## `[incan]`
 
@@ -150,27 +168,7 @@ The only accepted key is the optional table `source`. When `[incan.source]` is p
 
 ## `[rust]`
 
-Accepted fields are `name`, `type`, `edition`, `source`, `bin`, `lib`, `build-script` and `lints`. The `name` default is the project identity's final component after replacing each hyphen with an underscore. `type` accepts `lib` (the default) or `proc-macro`. `edition` accepts `2015`, `2018`, `2021` or `2024`, overrides `build.rust-edition` and defaults to `2024`. `build-script` is a boolean and defaults to `false`. Local intake refuses `true`, naming the Loaf identity and the absence of an exact recorded build fact.
-
-`[rust.source]` accepts the optional string `root`, relative to the project. The library source is `src/lib.rs` under that directory, or under the project when `root` is omitted. `rust.lib` does not override this discovery.
-
-`inputs` is an optional array of files that procedural macros may read when compiling this Rust facet. Each entry names a distinct regular file relative to `loaf.toml`. Missing files, symbolic links, duplicate paths, and paths outside the project are refused. Each file’s contents enter the governed compiler’s input identity, and editing its contents recompiles the consuming unit.
-
-`[rust.lib]` accepts `unstable_features`, an array of distinct Rust feature names. The default is an empty array. A declaration permits only the listed unstable features in the Rust library crate and its unit test harness. The list is part of the library's compilation identity.
-
-Each `[[rust.bin]]` requires string fields `name` and `path`; the source path is relative to the project. It also accepts `unstable_features`, `toolchain_components` and `sysroot_dependencies`, which take the values of the `[build]` keys spelled with hyphens. Other keys are refused. A nonempty `unstable_features` or `sysroot_dependencies` enables unstable-feature compilation or pinned-sysroot library linking, respectively, for the binary that declares it.
-
-`[rust.lints]` sets lint levels for the Loaf's Rust units. It accepts two tables, `rust` for rustc's lints and `clippy` for clippy's; any other key is refused by name. Each entry maps a lint or lint group to `allow`, `warn`, `deny` or `forbid`, or to a table of a required `level` and an optional integer `priority` (default `0`); any other key in that table is refused by name. A lint name carries no tool prefix, since its table names the tool. `expect` is refused: rustc accepts it only as a source attribute, `#[expect(...)]`. `oven lint` passes the levels as `-A`, `-W`, `-D` and `-F` flags after the unit's own arguments, lowest priority first and by lint name within one priority, so a crate's own lint attributes still apply. Each Loaf declares its own table; a dependency's table applies to that dependency's units only.
-
-```toml
-[rust.lints.rust]
-unsafe_code = "forbid"
-warnings = "deny"
-
-[rust.lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-needless_return = "allow"
-```
+The Rust facet's library and binary declarations, dependency roles, native-link boundary, lint tables and refusals are specified in [Rust in a Loaf](rust_in_a_loaf.md). The facet selects the pinned compiler; a neighboring Cargo manifest supplies no configuration.
 
 ## `[vocab]`
 
@@ -179,6 +177,24 @@ Accepts a required nonempty string `entry`; `crate` and other keys are refused. 
 ## `[workspace]`
 
 A manifest with a `[workspace]` table is a workspace root. `members`, `default-members` and `exclude` are arrays of member directories relative to the root. In the tree of a virtual workspace (a root without `[project]`), a file or project that lies in no member stands alone: it gets nothing from the workspace, neither its shared dependencies nor its lock. An entry of `members` or `exclude` may be a glob pattern (`*`, `?`, `[abc]`): it names every directory it matches that holds a `loaf.toml`, a wildcard never crosses a `/`, and a `members` pattern that matches nothing names no member; `oven workspace inspect --format json` lists it under `warnings` as `{"kind": "unmatched_glob", "pattern": PATTERN}`. [Workspaces](../../language/how-to/workspaces.md) covers member selection.
+
+`[workspace.project]` accepts only `version`, a SemVer string. A root may declare a shared version without requiring any member to take it. A member inherits the whole value with `version = { workspace = true }` under `[project]`; no other key is permitted in that value. Other identity fields remain member-local. Publication remains per member; there is no workspace release or atomic publication.
+
+```toml
+[workspace]
+members = ["catalog", "client"]
+
+[workspace.project]
+version = "1.2.3"
+```
+
+```toml
+[project]
+name = "catalog"
+version = { workspace = true }
+```
+
+Inheritance outside the root’s membership, including an excluded member, is refused at the member manifest with the member-local string form as a remedy. A missing shared version is refused naming both the member and root manifests and the root declaration to add. Extra keys in the member’s version table are refused naming the key and the whole-value opt-in form. Any shared project key other than `version` is refused at the root and must stay per member. An invalid shared version is refused at the root with a SemVer string as the remedy. `[workspace.project]` declares its parent workspace table; a separately written `[workspace]` header is optional. A project outside that workspace’s membership cannot inherit its version.
 
 `[workspace.dependencies]` declares dependencies the members share. Each entry names a local `path`, relative to the root, or a registry `loaf` with its `version`, and accepts the fields of a `[dependencies]` entry. A member inherits one with `NAME = { workspace = true }` in its own `[dependencies]`, optionally with `features`, added to the entry's, and `optional`. The member must be the root or one of its `members`; a local `path` is rebased from the root onto the member. `[workspace.rust-dependencies]` is refused with the corresponding `[workspace.dependencies]` Loaf form. `[workspace.rust-dev-dependencies]` is refused with that form too, and with `NAME = { workspace = true }` for each member's `[envs.test.dependencies]`, which inherits a shared entry as `[dependencies]` does.
 
@@ -202,7 +218,7 @@ A manifest with a `[workspace]` table is a workspace root. `members`, `default-m
 
 `mode` is an optional string, one of `observe`, `permissive`, and `governed`. `allow` is an optional array of grant strings. `[tool.incan.authority.environments.NAME]` and `[tool.incan.authority.targets.TRIPLE]` each accept those two keys. An unknown key, an unknown mode, or a value of the wrong type is refused.
 
-Run and test apply the project layer, then the layer named `run` or `test`, then the selected target's layer, then CLI options. The last specified mode wins. Grant requests accumulate. Relative paths in a manifest grant resolve from the project directory. See the [launch options](cli_reference.md#unit-options).
+Modes, grant strings and the order in which `run` and `test` apply these layers and the [launch options](cli_reference.md#unit-options) are specified in [Run-time authority](run_time_authority.md#layers). Relative paths in a manifest grant resolve from the project directory.
 
 ## `[interop.c]`
 
@@ -281,7 +297,7 @@ A Loaf with a `[c]` table carries a C facet and is a Clove. Every path is relati
 | `[[c.compile]]` | At least one entry. | Compile units. |
 | `[c.configurations.NAME]` | Tables. | Named configurations. |
 
-Each `[[c.compile]]` entry accepts `sources` (required: files, or globs whose `*`, `?` and `[...]` match file names in one directory), `target` (an exact triple or a `cfg(...)` predicate; the entry applies only where it holds), `include` and `defines` (a table of C identifiers to string values). A source is C (`.c`), assembly (`.S`, `.s`) or C++ (`.cc`, `.cpp`, `.cxx`) behind a C interface.
+Each `[[c.compile]]` entry accepts `sources` (required: files, or globs whose `*`, `?` and `[...]` match file names in one directory; a glob follows the path rules below, except that it may hold `*` and `?`, and each file it matches must itself be a portable path), `target` (an exact triple or a `cfg(...)` predicate; the entry applies only where it holds), `include` and `defines` (a table of C identifiers to string values). A source is C (`.c`), assembly (`.S`, `.s`) or C++ (`.cc`, `.cpp`, `.cxx`) behind a C interface.
 
 A configuration accepts `extends` (one other configuration), `sources` and `defines`. It compiles the compile entries' sources and the sources and definitions of its `extends` chain and its own. Without `[c.configurations]`, the facet has one configuration, `default`, with no definitions.
 
@@ -289,7 +305,11 @@ An `oven build`, `run`, `test` or `check` of a unit that reaches a Clove (its ow
 
 A Clove compiles only with the host compiler, which `INCAN_C_COMPILER=host` selects: Xcode's Clang and `libtool` on macOS, `cc`, `c++` and `ar` elsewhere. The unit records the host compiler's identity and is not publishable.
 
-- Refused: a missing `library`, `public-headers` or `[[c.compile]]` entry; a `library` that is not a C identifier; a declared `[c.configurations]` without `default`; an `extends` that names no configuration or forms a cycle; a definition that redefines one inherited through `extends`; a source of another file kind; an absolute path, a path naming an environment variable, or a path that leaves the Loaf root; a glob that matches nothing or spans directories; compiler flags (`flags`, `cflags` and other keys); a build without `INCAN_C_COMPILER=host`; and a compile that reads a file outside the Loaf root.
+- Refused: a missing `library`, `public-headers` or `[[c.compile]]` entry; a `library` that is not a C identifier; a declared `[c.configurations]` without `default`; an `extends` that names no configuration or forms a cycle; a definition that redefines one inherited through `extends`; a source of another file kind; an absolute path, a path naming an environment variable, or a path that is not a portable relative path inside the Loaf (it leaves the Loaf root, holds a `\`, a `:`, one of `<`, `>`, `"`, `|`, `?`, `*` or a control character, has an empty, `.` or `..` component or one that ends in a dot or a space, or names a Windows device such as `NUL`), refused the same way on every host; a glob that matches nothing, spans directories, or matches a file whose name is not such a path; compiler flags (`flags`, `cflags` and other keys); a build without `INCAN_C_COMPILER=host`; and a compile that reads a file outside the Loaf root.
+
+## Publication
+
+`oven publish` publishes a Loaf as its source Loaf: the files copy admission selects (the manifest, the sources its facets select, literal and declared Rust inputs, and C files), the license file and README, and the lock of its own resolved closure. A published Loaf is named `SCOPE/NAME` with a SemVer version, depends on registry Loaves only, and carries a license file and a README at its root or at the paths `license-files` and `readme` name. When the Loaf has an Incan library, the source Loaf also carries the library's executable representation. Copy admission does not select it, and nothing in `loaf.toml` names it. A file a compile reads must be among the selected files: a Rust facet's compile-time input that [source selection](rust_in_a_loaf.md#source-inputs) does not find is listed in `[rust.source] inputs`, or the publication is refused, naming the file. See [`oven publish`](cli_reference.md#oven-publish) and [`oven yank`](cli_reference.md#oven-yank).
 
 ## Related contracts
 

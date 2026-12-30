@@ -2,12 +2,13 @@
 
 from rust::std::collections import HashMap, HashSet
 from rust::std::ops import RangeFrom
+from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from loaf.store.path import (
-    MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
+    MemoryFile, SegmentPlacement, SpoolPolicy, StoreContext, StoreContextRef, StoreIoError, StorePath, StorePathOps,
     child_key, directory_entry_bytes, record_spool_bytes, restore_context as _restore,
     spill_policy, spool_bytes, store_context,
     take_context as _take,
@@ -39,7 +40,7 @@ def _operations() -> StorePathOps:
         create_directory=_create_directory,
         read_all=_read_all,
         write_all=_write_all,
-        write_segment=_write_segment,
+        segment_placement=SegmentPlacement.Memory,
         children=_children,
         length=_length,
         copy=_copy,
@@ -213,12 +214,20 @@ def _install_backing(context: StoreContextRef, path: str, mapping: MappedFile) -
     _restore(context, current)
 
 
-def _write_segment(context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
-    """Store one immutable memory object and return the same content name as disk placement."""
+pub def write_segment(
+    context: StoreContextRef, path: str, data: SegmentData, create_new: bool = false,
+) -> Result[str, str]:
+    """Store canonical bytes; exclusive creation refuses occupied names in this single-threaded placement."""
     _check_parent(context.clone(), path)?
+    if create_new and _exists(context.clone(), path):
+        return Err("private segment name already exists")
     if let Some(policy) = spill_policy(context.clone(), data.length):
-        write = policy.write_segment
-        backing, name = write(data)?
+        open_segment = policy.open_segment
+        file = open_segment()?
+        # Two descriptors share one anonymous inode; cloning the descriptor never copies its payload bytes.
+        output = file.try_clone().map_err((error) => str(error))?
+        name = data.write_file(output)?
+        backing = MappedFile(NativeMapping.map_open(file)?)
         record_spool_bytes(context.clone(), data.length, true)
         _install_backing(context, path, backing)
         return Ok(name)
@@ -265,9 +274,11 @@ def append_children(current: Borrowed[StoreContext], path: str, maximum: int, mu
     return true
 
 
-def _length(context: StoreContextRef, path: str) -> Result[int, str]:
-    """Return one memory object's byte length."""
-    return _mapping(context, path).map((mapping) => mapping.len())
+def _length(context: StoreContextRef, path: str) -> Result[int, StoreIoError]:
+    """Return one memory object's byte length; a memory object that cannot be found is gone."""
+    return _mapping(context, path).map((mapping) => mapping.len()).map_err(
+        (detail) => StoreIoError(path=path, detail=detail, missing=true),
+    )
 
 
 def _copy(context: StoreContextRef, source: str, target: str) -> Result[None, str]:

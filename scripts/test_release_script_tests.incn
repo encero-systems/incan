@@ -8,6 +8,7 @@ from pub::incan_platform.probes import process_table
 from check_support import io_result, make_directory, read
 from check_test_support import write
 from release_script_tests import GATE, INVENTORY, OVEN_TEST_STATE_ROOT, ScriptTests
+from release_trace import RELEASE_PROGRESS
 
 const EMPTY: str = "def marker() -> str:\n    return \"this is not a test\"\n"
 const PASSING: str = "def test_fixture_passes() -> None:\n    println(\"passing fixture output\")\n"
@@ -64,13 +65,14 @@ def test_the_gate_names_absent_prerequisites_before_launching_tests() -> Result[
     absent = gate.root.joinpath("missing-tool").0
     shared = "tool:" + absent
     host = "file:missing-checkout-fixture"
-    write(gate.root, "scripts/" + INVENTORY, f"{source}\t{shared}\t-\t-\n")?
+    write(gate.root, "scripts/" + INVENTORY, f"{source}\t{shared}\t-\t-\t-\n")?
     shared_message = refusal(gate.run())
     assert source in shared_message and shared in shared_message, shared_message
     columns = match str(OS):
-        "macos" => [host, "wrong-platform"]
-        _ => ["wrong-platform", host]
-    write(gate.root, "scripts/" + INVENTORY, f"{source}\t-\t{columns[0]}\t{columns[1]}\n")?
+        "macos" => [host, "wrong-platform", "wrong-platform"]
+        "linux" => ["wrong-platform", host, "wrong-platform"]
+        _ => ["wrong-platform", "wrong-platform", host]
+    write(gate.root, "scripts/" + INVENTORY, f"{source}\t-\t{columns[0]}\t{columns[1]}\t{columns[2]}\n")?
     host_message = refusal(gate.run())
     assert source in host_message and host in host_message, host_message
     assert not gate.evidence.joinpath(GATE).exists(), "a missing prerequisite launched a test"
@@ -123,7 +125,41 @@ def test_a_script_test_does_not_inherit_the_verifier_s_test_state_root() -> Resu
     planned = gate.plan([gate.root.joinpath("scripts/test_pass.incn")], logs, scratch, "")?
     assert len(planned) == 1
     assert str(OVEN_TEST_STATE_ROOT) in planned[0].remove_environment, str(planned[0].remove_environment)
+    assert str(RELEASE_PROGRESS) in planned[0].remove_environment, str(planned[0].remove_environment)
     assert str(OVEN_TEST_STATE_ROOT) not in planned[0].environment
+    return Ok(None)
+
+
+def test_scripts_that_reach_a_standard_loaf_by_path_select_the_checkout_s_standard_library() -> Result[None, str]:
+    """
+    The scripts reach the checkout's Platform by path, and the Platform reaches a standard Loaf: that admits only under
+    the checkout's standard library, so the gate selects it. Scripts that reach none keep the gate's empty selection.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_pass.incn", PASSING)?
+    logs = gate.evidence.joinpath(GATE)
+    scratch = temporary.path().joinpath("scratch")
+    make_directory(scratch)?
+    sources = [gate.root.joinpath("scripts/test_pass.incn")]
+    alone = gate.plan(sources, logs, scratch, "")?
+    assert alone[0].environment["INCAN_STDLIB"] == "", str(alone[0].environment)
+    write(
+        gate.root,
+        "scripts/loaf.toml",
+        "[project]\nname = \"scripts\"\n\n[dependencies]\nplatform = { path = \"../loaves/platform\" }\n",
+    )?
+    write(
+        gate.root,
+        "loaves/platform/loaf.toml",
+        "[project]\nname = \"platform\"\n\n[dependencies]\n"
+        + "primitives = { loaf = \"std/primitives\", path = \"../stdlib/primitives\" }\n",
+    )?
+    second = temporary.path().joinpath("scratch-2")
+    make_directory(second)?
+    reaching = gate.plan(sources, logs, second, "")?
+    stdlib = gate.root.joinpath("loaves/stdlib").0
+    assert reaching[0].environment["INCAN_STDLIB"] == stdlib, str(reaching[0].environment)
     return Ok(None)
 
 
@@ -188,7 +224,7 @@ def fixture(root: Path) -> Result[ScriptTests, str]:
 
 def write_inventory(root: Path, names: list[str]) -> Result[None, str]:
     """Declare one complete inventory row for each named fixture."""
-    return write(root, "scripts/" + INVENTORY, "".join([name + "\t-\t-\t-\n" for name in names]))
+    return write(root, "scripts/" + INVENTORY, "".join([name + "\t-\t-\t-\t-\n" for name in names]))
 
 
 def refusal(outcome: Result[None, str]) -> str:

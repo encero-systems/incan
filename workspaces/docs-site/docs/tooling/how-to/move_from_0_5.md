@@ -358,6 +358,22 @@ To request features in the import itself, add a `with` clause:
 from rust::toml_edit @ "0.25" with ["parse", "serde"] import DocumentMut
 ```
 
+### `TestEnv` comes from `rust::incan_std_testing`
+
+0.5 documented the `env` fixture's type under `rust::incan_stdlib::testing`. That path is removed, and `incan check`, `incan test` and `incan build` all refuse it with `INCAN-T0150`:
+
+```incan
+from rust::incan_stdlib::testing import TestEnv
+```
+
+```text
+type error: `rust::incan_stdlib::testing` has been removed; import from `rust::incan_std_testing` instead
+```
+
+```incan
+from rust::incan_std_testing import TestEnv
+```
+
 ### A `rusttype` conversion method cannot be named `parse`
 
 A conversion method named `parse` on a `rusttype` over `String` is refused:

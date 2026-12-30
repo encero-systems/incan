@@ -362,6 +362,7 @@ pub(crate) fn boxed_field_referent(field: &PlanType) -> Option<&PlanType> {
 /// Close the exact native allocation shared by a recursive field and a stored callable adopter.
 pub(crate) fn box_value_declaration(referent: PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "std::boxed::Box::new".into(),
         type_arguments: vec![referent.clone()],
         parameters: vec![referent.clone()],

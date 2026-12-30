@@ -33,6 +33,24 @@ impl CallableInputChecks {
         }
     }
 
+    /// The checks of the modules `kept` selects, renumbered to their positions among the kept modules.
+    pub(crate) fn retain_modules(self, kept: &[bool]) -> Self {
+        let positions = kept_positions(kept);
+        let renumber = |module: usize| positions.get(module).copied().flatten();
+        Self {
+            required: self
+                .required
+                .into_iter()
+                .filter_map(|(module, checks)| Some((renumber(module)?, checks)))
+                .collect(),
+            place_aliases: self
+                .place_aliases
+                .into_iter()
+                .filter_map(|(module, info)| Some((renumber(module)?, info)))
+                .collect(),
+        }
+    }
+
     /// Diagnostic-only requests can skip source Body IR when no use requires further input checking.
     pub(crate) fn is_empty(&self) -> bool {
         self.required.is_empty() && self.place_aliases.is_empty()
@@ -73,12 +91,7 @@ impl CallableInputChecks {
                     return None;
                 }
                 let error = check.refusal(frames.get(check.target()).copied().flatten())?;
-                Some(CliDiagnostic {
-                    file_path: source.file_path.to_string_lossy().into_owned(),
-                    source: source.source.clone(),
-                    phase: DiagnosticPhase::Typecheck,
-                    error,
-                })
+                Some(CliDiagnostic::in_module(source, error, DiagnosticPhase::Typecheck))
             }));
         }
         for (&index, info) in &self.place_aliases {
@@ -86,12 +99,7 @@ impl CallableInputChecks {
             failure.diagnostics.extend(
                 info.place_alias_refusals(|target| frames.get(target).copied().flatten())
                     .into_iter()
-                    .map(|error| CliDiagnostic {
-                        file_path: source.file_path.to_string_lossy().into_owned(),
-                        source: source.source.clone(),
-                        phase: DiagnosticPhase::Typecheck,
-                        error,
-                    }),
+                    .map(|error| CliDiagnostic::in_module(source, error, DiagnosticPhase::Typecheck)),
             );
         }
         if failure.diagnostics.is_empty() {
@@ -146,4 +154,17 @@ fn inferred_lending_destinations(
         }
     }
     lending
+}
+
+/// The position of each module among the modules `kept` selects; `None` for a module left out.
+pub(crate) fn kept_positions(kept: &[bool]) -> Vec<Option<usize>> {
+    let mut next = 0;
+    kept.iter()
+        .map(|&keep| {
+            keep.then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
 }

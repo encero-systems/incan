@@ -1,0 +1,10 @@
+# behavior: a local bound to a setdefault entry holds its dict exclusively, because the call may insert, so putting the dict into a list while the entry is still used is refused; the error names the entry and shows both fixes
+# expect-diagnostic: INCAN-T0126
+
+def main() -> None:
+    mut table: dict[str, list[str]] = {}
+    entry = table.setdefault("a", ["first", "second"])
+    mut held = [table]
+    held[0]["b"] = ["junk"]
+    println(entry)
+    println(len(held[0]))

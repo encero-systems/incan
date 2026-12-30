@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{Body, BodyIrModule, EnumDeclaration, NominalDeclaration};
 
-use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
+use crate::native_type_identity::{ConstructorIndex, extend_argument_sources, extend_constructor_index};
 use crate::nominal_instances::NominalInstance;
 
 /// The refreshed entry and runtime modules that contribute facts the retained contexts do not contain.
@@ -172,6 +172,7 @@ pub fn extend_continuation_context(
             template_references.push(reference);
         }
     }
+    extend_argument_sources(template_constructors, &added_context)?;
     extend_source_declarations(source_context, added_source_context)?;
     extend_execution_context(context, added_context)?;
     extend_nominal_instances(retained_nominals, added_nominals);

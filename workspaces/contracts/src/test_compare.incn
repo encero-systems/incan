@@ -1,9 +1,16 @@
-"""Whole-stream and substring expectations see the same project paths, and stderr uses the stdout line matcher."""
+"""
+Whole-stream and substring expectations see the same project paths, and stderr uses the stdout line matcher; a
+described unit reads the same from its record's text and from a seed's JSON.
+"""
 
+from rust::std::env::consts import OS
 from std.fs import Path
-from compare import compare, expected_prerequisite_refusal
+from compare import compare, described_facts, expected_prerequisite_refusal
 from header import parse_header
+from ordinary_package_inputs import RegistryInput, require_locked_inputs, require_ordinary_inputs
+from std.toml import parse as parse_toml
 from run import Outcome
+from unit_text import SEED_ERA_UNIT_RECORD_TEXT_PATH, model_path, read_described_unit
 
 
 def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
@@ -24,7 +31,7 @@ def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
     project = Path("/example/project")
     source = f"from {project.0}/leaf\n"
     duration = "finished in 0.02s\n"
-    version = "version 0.6.0-dev.16\n"
+    version = "version 0.0.0-dev.0\n"
     outcome = Outcome(stdout=duration, stderr=source + duration + version, code=Some(0))
     assert compare("library", header, outcome, project) == []
 
@@ -38,6 +45,12 @@ def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
         changed = Outcome(stdout=duration, stderr=wrong, code=Some(0))
         failures = compare("library", header, changed, project)
         assert len(failures) == 1 and failures[0].startswith("stderr differs"), wrong
+    host = parse_header("# behavior: host status\n# expect-exit: linux=0 macos=0 windows=256\n")?
+    assert host.declares("expect-exit")
+    assert host.exit_hosts == {"linux": 0, "macos": 0, "windows": 256}
+    assert host.expected_exit() == host.exit_hosts[OS]
+    for invalid in ["linux=0 macos=0", "linux=0 macos=0 windows=256 windows=3", "linux=0 macos=0 windows=4294967296"]:
+        assert parse_header(f"# behavior: invalid status\n# expect-exit: {invalid}\n").is_err()
     return Ok(None)
 
 
@@ -74,3 +87,211 @@ def test_stderr_substrings_use_the_substituted_project_path() -> Result[None, st
     exit_only = parse_header("# behavior: a failing program\n# expect-exit: 1\n")?
     assert not expected_prerequisite_refusal(exit_only, leaf, project)
     return Ok(None)
+
+
+def test_a_described_unit_reads_the_same_from_its_record_text_and_a_seed_s_json() -> Result[None, str]:
+    """
+    `describe-unit` prints the unit record's COMIC text; a toolchain from before its enums prints v3 text, and a seed
+    from before unit records prints JSON.
+    """
+    kind = model_path("unit_kind")
+    loaf = model_path("unit_loaf")
+    unit = model_path("unit_descriptor")
+    record = (
+        f"{kind} = Enum {{ program, library, test }}\n\n"
+        + f"{loaf} = Record {{ key: string, name: string, standard: boolean, toolchain_provided: boolean }}\n\n"
+        + f"{unit} = Record {{\n    active_features: list<string>\n    kind: {kind}\n    loaves: list<{loaf}>\n"
+        + "    profile: string\n    project_library: string?\n    project_root: string\n    source: string\n"
+        + f"    source_root: string\n}}\n\n{unit} << (\n    active_features=[\"fast\"],\n    kind=program,\n"
+        + "    loaves=[(key=\"db\", name=\"tables\", standard=false, toolchain_provided=false)],\n"
+        + "    profile=\"debug\",\n    project_library=None,\n    project_root=\"/app\",\n"
+        + "    source=\"/app/src/main.incn\",\n    source_root=\"/app/src\",\n)\n"
+    )
+    seed = (
+        "{\"kind\": \"program\", \"profile\": \"debug\", \"project_root\": \"/app\", "
+        + "\"source\": \"/app/src/main.incn\", \"source_root\": \"/app/src\", \"active_features\": [\"fast\"], "
+        + "\"loaves\": [{\"key\": \"db\", \"name\": \"tables\", \"standard\": false, \"toolchain_provided\": false}]}"
+    )
+    # A toolchain built before the enums prints the same record as v3 text, its kind a text.
+    older = (
+        record.replace(model_path(""), f"{SEED_ERA_UNIT_RECORD_TEXT_PATH}.")
+        .replace(f"{SEED_ERA_UNIT_RECORD_TEXT_PATH}.unit_kind = Enum {{ program, library, test }}\n\n", "")
+        .replace(f"kind: {SEED_ERA_UNIT_RECORD_TEXT_PATH}.unit_kind\n", "kind: string\n")
+        .replace("kind=program,", "kind=\"program\",")
+    )
+    for text in [record, older, seed]:
+        described = described_facts(text)?
+        assert described.kind == "program" and described.profile == "debug", described.kind
+        assert described.source == "/app/src/main.incn" and described.source_root == "/app/src"
+        assert described.active_features == ["fast"], ", ".join(described.active_features)
+        assert len(described.loaves) == 1
+        assert described.loaves[0].key == "db" and described.loaves[0].name == "tables"
+        assert not described.loaves[0].standard and not described.loaves[0].toolchain_provided
+    return Ok(None)
+
+
+def test_a_unit_text_the_compiler_would_refuse_is_refused() -> Result[None, str]:
+    """
+    A text of another record version, a root that is not the unit record, a Loaf of another model and a bare text in
+    the optional `project_library` are each refused, as the compiler's decoder refuses them; the record itself reads.
+    """
+    kind = model_path("unit_kind")
+    loaf = model_path("unit_loaf")
+    unit = model_path("unit_descriptor")
+    record = (
+        f"{kind} = Enum {{ program, library, test }}\n\n"
+        + f"{loaf} = Record {{ key: string, name: string, standard: boolean, toolchain_provided: boolean }}\n\n"
+        + f"{unit} = Record {{\n    active_features: list<string>\n    kind: {kind}\n    loaves: list<{loaf}>\n"
+        + "    profile: string\n    project_library: string?\n    project_root: string\n    source: string\n"
+        + f"    source_root: string\n}}\n\n{unit} << (\n    active_features=[],\n    kind=test,\n"
+        + "    loaves=[(key=\"db\", name=\"tables\", standard=false, toolchain_provided=false)],\n"
+        + "    profile=\"debug\",\n    project_library=\"app\",\n    project_root=\"/app\",\n"
+        + "    source=\"/app/tests/test_app.incn\",\n    source_root=\"/app/src\",\n)\n"
+    )
+    read = read_described_unit(record)?
+    assert read.project_library == Some("app"), "the present project library"
+    refused = [
+        ("another version", record.replace(model_path(""), "incan.compiler_unit.v0.")),
+        ("another root", record.replace(unit, "incan.compiler_unit.other.unit_descriptor")),
+        ("another Loaf model", record.replace(loaf, model_path("unit_crate"))),
+        ("a bare text", record.replace("project_library: string?", "project_library: string")),
+        ("a text kind", record.replace(f"kind: {kind}\n", "kind: string\n").replace("kind=test,", "kind=\"test\",")),
+    ]
+    for form, text in refused:
+        assert read_described_unit(text).is_err(), f"{form} was read"
+    return Ok(None)
+
+
+def test_an_ordinary_package_requires_its_complete_selected_closure() -> Result[None, str]:
+    """Refuse a missing or misidentified producer, a partial feature union and a proc macro in the target domain."""
+    units = ordinary_inputs()
+    require_ordinary_inputs(units, "fixture-host")?
+    lock = parse_toml(ordinary_lock(units)).map_err((error) => error.message())?
+    require_locked_inputs(units, lock)?
+    mut wrong_checksum = ordinary_inputs()
+    wrong_checksum["target:crates-io/markdown"].checksum = (
+        "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    )
+    assert require_locked_inputs(wrong_checksum, lock).is_err(), "a valid but different source checksum was admitted"
+    mut omitted_edges = ordinary_inputs()
+    omitted_edges["target:crates-io/markdown"].dependencies = []
+    assert require_locked_inputs(omitted_edges, lock).is_err(), "the locked dependency edges were omitted"
+    mut rewired = ordinary_inputs()
+    rewired["target:crates-io/markdown"].dependencies = [rewired["target:crates-io/caseless"].entry]
+    assert require_locked_inputs(rewired, lock).is_err(), "an edge was redirected to another present producer"
+    mut another_target = ordinary_inputs()
+    for key in another_target.keys():
+        if another_target[key].domain == "target":
+            another_target[key].target = "another-coherent-target"
+    require_ordinary_inputs(another_target, "fixture-host")?
+    assert require_locked_inputs(another_target, lock).is_err(), "a coherent target disagreed with the lock"
+    # Each required producer must be present in its proper domain, even if a different domain holds the same name.
+    for key in units.keys():
+        missing = {name: units[name] for name in units.keys() if name != key}
+        assert require_ordinary_inputs(missing, "fixture-host").is_err(), f"the ordinary closure admitted no {key}"
+    for key in [
+        "target:crates-io/markdown", "target:crates-io/unicode-id", "target:crates-io/caseless",
+        "target:crates-io/unicode-normalization", "target:crates-io/tinyvec",
+    ]:
+        mut changed = ordinary_inputs()
+        changed[key].version = "0.0.0"
+        assert require_ordinary_inputs(changed, "fixture-host").is_err(), (
+            f"the ordinary closure admitted another version of {key}"
+        )
+    for key, feature in [
+        ("target:crates-io/markdown", "serde"), ("target:crates-io/unicode-id", "no_std"),
+        ("target:crates-io/unicode-normalization", "std"), ("target:crates-io/tinyvec", "alloc"),
+        ("target:crates-io/serde", "derive"),
+        ("target:crates-io/serde_json", "raw_value"), ("target:crates-io/serde_json", "unbounded_depth"),
+    ]:
+        mut changed = ordinary_inputs()
+        changed[key].features = [item for item in changed[key].features if item != feature]
+        assert require_ordinary_inputs(changed, "fixture-host").is_err(), (
+            f"the ordinary closure admitted {key} without {feature}"
+        )
+    mut changed = ordinary_inputs()
+    changed["host:crates-io/serde_derive"].version = "1.0.0"
+    assert require_ordinary_inputs(changed, "fixture-host").is_err(), "serde and serde_derive versions disagreed"
+    changed = ordinary_inputs()
+    changed["host:crates-io/serde_derive"].domain = "target"
+    assert require_ordinary_inputs(changed, "fixture-host").is_err(), (
+        "a target-domain proc macro passed as a host producer"
+    )
+    changed = ordinary_inputs()
+    changed["target:crates-io/unicode-id"].target = "another-target"
+    assert require_ordinary_inputs(changed, "fixture-host").is_err(), (
+        "a target dependency was compiled for another target"
+    )
+    changed = ordinary_inputs()
+    changed["host:crates-io/serde_derive"].target = "another-host"
+    assert require_ordinary_inputs(changed, "fixture-host").is_err(), "coherent host producers had another host triple"
+    changed = ordinary_inputs()
+    changed["target:crates-io/markdown"].payload = "sha256:" + changed["target:crates-io/markdown"].payload
+    assert require_ordinary_inputs(changed, "fixture-host").is_err(), (
+        "a tagged producer identity passed as a bare payload hash"
+    )
+    for digest in ["", "sha256:short", "sha256:" + "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG"]:
+        mut invalid = ordinary_inputs()
+        invalid["target:crates-io/markdown"].checksum = digest
+        assert require_ordinary_inputs(invalid, "fixture-host").is_err(), "an incomplete source identity was admitted"
+    return Ok(None)
+
+
+def ordinary_inputs() -> Dict[str, RegistryInput]:
+    """One coherent required closure; mutations above test omissions independently of native code generation."""
+    mut units: Dict[str, RegistryInput] = {}
+    mut position = 1
+    for loaf, version, domain, features in [
+        ("markdown", "1.0.0", "target", ["serde"]),
+        ("caseless", "0.2.2", "target", []),
+        ("brotli", "9.0.0", "target", []),
+        ("unicode-id", "0.3.7", "target", ["no_std"]),
+        ("unicode-normalization", "0.1.25", "target", ["default", "std"]),
+        ("tinyvec", "1.13.3", "target", ["alloc"]),
+        ("serde", "1.0.229", "target", ["default", "derive", "std"]),
+        ("serde_derive", "1.0.229", "host", ["default"]),
+        ("serde_json", "1.0.151", "target", ["default", "raw_value", "std", "unbounded_depth"]),
+    ]:
+        name = f"crates-io/{loaf}"
+        entry = "sha256:000000000000000000000000000000000000000000000000000000000000000" + str(position)
+        position += 1
+        target = match domain:
+            "host" => "fixture-host"
+            _ => "fixture-target"
+        units[f"{domain}:{name}"] = RegistryInput(
+            loaf=name, version=version, domain=domain, features=features,
+            target=target, profile="release",
+            checksum="sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            entry=entry,
+            producer="sha256:" + "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            payload="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", dependencies=[],
+        )
+    units["target:crates-io/markdown"].dependencies = [units["target:crates-io/serde"].entry]
+    units["target:crates-io/serde"].dependencies = [units["host:crates-io/serde_derive"].entry]
+    return units
+
+
+def ordinary_lock(units: Dict[str, RegistryInput]) -> str:
+    """A lock generated independently of the report mutation, using the public format-1 field names."""
+    mut lines = ["format = 1"]
+    entries = {unit.entry: unit for unit in units.values()}
+    for unit in units.values():
+        lines += ["", "[[loaf]]", 'origin = "toolchain"']
+        for field, value in [
+            ("name", unit.loaf), ("version", unit.version), ("checksum", unit.checksum), ("entry", unit.entry),
+        ]:
+            lines.append(f'{field} = "{value}"')
+        mut edges: list[str] = []
+        for entry in unit.dependencies:
+            child = entries[entry]
+            key = child.loaf.split("/")[-1].replace("-", "_")
+            fields = [
+                f'key = "{key}"', f'loaf = "{child.loaf}"', f'version = "{child.version}"',
+                f'domain = "{child.domain}"', f'entry = "{entry}"',
+            ]
+            edges.append("{ " + ", ".join(fields) + " }")
+        lines.append("dependencies = [" + ", ".join(edges) + "]")
+        lines += ["[[loaf.features]]", 'target = "fixture-target"', f'domain = "{unit.domain}"']
+        enabled = ", ".join(['"' + feature + '"' for feature in unit.features])
+        lines.append(f"enabled = [{enabled}]")
+    return "\n".join(lines) + "\n"

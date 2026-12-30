@@ -1,0 +1,52 @@
+"""One Oven-compiled unit, embedded in a closure and written beside its transport artifacts."""
+
+
+pub model ClosureDependency:
+    """The exact compiled unit reached by a dependency, in the producer's selected edge order."""
+
+    pub entry: str
+
+
+@derive(Eq)
+pub model NativeOwner:
+    """
+    The compiler owner of one native library a unit carries. `recorded` is the owner its link fact names, and
+    `substitute` the identity of the local owner that compiled the C objects in its place, when one did.
+    """
+
+    pub library: str
+    pub recorded: str
+    pub substitute: Option[str]
+
+    pub def statement(self, loaf: str, version: str) -> str:
+        """Say under which compiler owner this library's C objects were compiled."""
+        named = f"native link {loaf} {version} {self.library}: "
+        match self.substitute:
+            Some(local) => return named + f"substitute owner {local}, recorded owner {self.recorded}"
+            None => return named + f"recorded owner {self.recorded}"
+
+
+pub model ClosureUnit:
+    """Portable product metadata; every digest uses the shared `sha256:` convention, revision is numeric."""
+
+    pub entry: str
+    pub unit: str
+    pub payload_digest: str
+    pub loaf: str
+    pub version: str
+    pub registry: str
+    pub revision: int
+    pub checksum: str
+    pub domain: str
+    pub kind: str
+    pub profile: str
+    pub target: str
+    pub name: str
+    pub crate_hash: str
+    pub artifact: str
+    pub refusal: Option[str]
+    pub features: list[str]
+    pub dependencies: list[ClosureDependency]
+    # The owners of the native libraries built into this unit, in its link fact's order. None for a unit that links no C
+    # objects and for one whose producer recorded no owner; such a producer compiled under the recorded owner only.
+    pub native_owners: Option[list[NativeOwner]]

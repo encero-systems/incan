@@ -1,14 +1,17 @@
 """
 Run installed CI's Oven test step through an installed Oven, with isolated projects tested concurrently.
 
-From a checkout, run `incan run scripts/oven_tests.incn -- OVEN EVIDENCE`.
-Optional arguments are `--jobs N`, `--memory GIB`, `--timeout SECONDS`, and `--keep-going`.
+From a checkout, run `incan run scripts/relink_start/oven_tests.incn -- OVEN EVIDENCE`.
+Optional arguments are `--jobs N`, `--memory GIB`, `--timeout SECONDS`, `--keep-going` and `--staged-feed PLAN`.
 OVEN is the installed command; EVIDENCE is the run's evidence directory. Without `--keep-going` the first failure stops
-the step; with it every planned invocation runs, so one run names every failure. The step runs, one source per
+the step; with it every planned invocation runs, so one run names every failure. `--staged-feed` names a target source
+plan whose index holds the registry's feed, and requires the test that reads it; without it that test is skipped, is
+not expected and the outcome says so. The step runs, one source per
 invocation so a source can be excluded on its own:
 
 1. `OVEN test` for every `workspaces/oven/src/test_*.incn`, from `workspaces/oven`.
-2. `OVEN test --profile release` for every `loaves/*/*/tests/test_*.incn`, from its Loaf.
+2. `OVEN test --profile release` for every Loaf test, including `tests/*/tests/test_*.incn` consumer projects,
+   from the project that owns the test and its declared test environment.
 
 Each invocation writes its own log under `EVIDENCE/oven-tests/`. `oven-tests.log` joins them in the order above, so
 it does not depend on scheduling. The passing ids must equal those `oven_test_ids.incn` expects on this host: the ids
@@ -57,6 +60,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.environ import get_or
 from std.fs import Path
+from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
 from oven_test_host import host_cores, host_memory as physical_host_memory
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -70,13 +74,20 @@ from check_support import (
     compile_pattern, io_result, make_directory, repository_from_working_directory, write, write_stderr,
 )
 from repository_workspace import oven_copy_workspace
-from oven_test_ids import expected_on_this_host
-from oven_test_permissions import permission_test_options, tests_run_as_root
+from oven_test_ids import expected_on_this_host, list_difference
+from oven_test_sources import listed_tests, loaf_tests
+from oven_test_permissions import (
+    STAGED_FEED_TEST, permission_test_options, staged_feed_options, tests_run_as_root, without_staged_feed,
+)
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
+from bounded_child import ChildPoll, poll_child
 from release_processes import (
     ReleaseMember,
     ReleaseTermination,
+    exit_disposition,
+    exit_description,
+    exit_terminal,
     live_invocation_children,
     merge_release_terminations,
     observe_release_processes,
@@ -84,6 +95,7 @@ from release_processes import (
 )
 
 from oven_test_queue import OvenTestQueue
+from release_paths import place_in
 
 const GIB: int = 1073741824
 # What one invocation reserves. Peaks measured one invocation at a time, as the summed RSS of its processes and the
@@ -101,7 +113,8 @@ const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn"
 # How long a running invocation's observed process tree stands before it is probed again: each probe starts `ps`.
 pub const CUSTODY_INTERVAL_MS: int = 1000
 # Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
-const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
+const SHARED_OPTIONS: str = "[--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
+const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE " + SHARED_OPTIONS + " [--staged-feed PLAN]"
 const DEFAULT_TIMEOUT_SECONDS: int = 3600
 const TIMEOUT_LOG_PREFIX: str = "Oven invocation timed out: "
 const FAILURE_LOG_BYTES: int = 8192
@@ -124,6 +137,8 @@ pub model Options:
     pub timeout_seconds: int
     # Whether a failure leaves the remaining invocations running, so one run reports every failure.
     pub keep_going: bool = false
+    # The target source plan whose index holds the registry's own feed; empty when this run has none.
+    pub staged_feed: str = ""
 
 
 pub model Invocation:
@@ -171,6 +186,13 @@ pub model Summary:
     pub failed: int
     pub passed_ids: list[str]
     pub expected_ids: list[str]
+
+    pub def totals(self) -> OvenTestTotals:
+        """The totals the receipt takes in."""
+        return OvenTestTotals(
+            passed=self.passed, failed=self.failed, expected=len(self.expected_ids),
+            staged_feed_checked=STAGED_FEED_TEST in self.passed_ids,
+        )
 
 
 pub model PlannedOutcome:
@@ -272,9 +294,13 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
     mut memory = shared_memory(physical)
     mut timeout = DEFAULT_TIMEOUT_SECONDS
     mut keep_going = false
+    mut staged_feed = ""
     mut pending = ""
     for argument in arguments:
-        if pending != "":
+        if pending == "--staged-feed":
+            staged_feed = io_result(Path(argument).resolve())?.0
+            pending = ""
+        elif pending != "":
             if not positive(argument):
                 return Err(f"`{pending}` needs a positive number")
             if pending == "--jobs":
@@ -284,7 +310,7 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
             else:
                 timeout = int(argument)
             pending = ""
-        elif argument in ["--jobs", "--memory", "--timeout"]:
+        elif argument in ["--jobs", "--memory", "--timeout", "--staged-feed"]:
             pending = argument
         elif argument == "--keep-going":
             keep_going = true
@@ -292,6 +318,8 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
             return Err(f"unknown option `{argument}`")
         else:
             operands.append(argument)
+    if pending == "--staged-feed":
+        return Err("`--staged-feed` needs a target source plan")
     if pending != "":
         return Err(f"`{pending}` needs a positive number")
     if len(operands) != 2:
@@ -299,6 +327,7 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
     evidence = io_result(Path(operands[1]).absolute())?
     return Ok(Options(
         oven=operands[0], evidence=evidence, jobs=jobs, memory=memory, timeout_seconds=timeout, keep_going=keep_going,
+        staged_feed=staged_feed,
     ))
 
 
@@ -339,6 +368,7 @@ def run(options: Options) -> Result[str, str]:
     execution = get_or(str(EXECUTION_ROOT), "")
     planned = invocations(
         root, options.evidence, logs, options.jobs, bakery, scratch.0, options.timeout_seconds, execution,
+        options.staged_feed,
     )?
     # Once invocations can start residents, only the checked retirement path may delete the tree.
     _ = io_result(temporary.persist())?
@@ -350,8 +380,11 @@ def run(options: Options) -> Result[str, str]:
     remove_worker_projects(planned)?
     log = options.evidence.joinpath("oven-tests.log")
     joined = join_logs(outcome.started, log)?
-    summary = summarize(joined, expected_on_this_host(root)?)?
-    return report(options.evidence, summary, outcome.succeeded)
+    expected = without_staged_feed(expected_on_this_host(root)?, options.staged_feed)
+    result = report(options.evidence, summarize(joined, expected)?, outcome.succeeded)?
+    if options.staged_feed == "":
+        return Ok(f"{result}; NOT CHECKED: {STAGED_FEED_TEST}, no staged registry feed")
+    return Ok(result)
 
 
 pub def step_scratch() -> Result[TemporaryDirectory, str]:
@@ -383,6 +416,7 @@ pub def invocations(
     scratch: str = "",
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     execution: str = "",
+    staged_feed: str = "",
 ) -> Result[list[Invocation], str]:
     """
     Plan fixed-order invocations; each Oven source may run in any of one private worker project per job.
@@ -407,12 +441,14 @@ pub def invocations(
     if scratch != "":
         shared["OVEN_TEST_SCRATCH"] = scratch
     residents = shared_places(get_or("INCAN_HOME", ""), builder_bakery, scratch)
+    oven_shared = loaf_test_environment(shared, root, oven)
     private_dependencies = disposable_verification_views()
     root_user = tests_run_as_root()?
     for source in sources:
         if not source.is_file():
             return Err("Oven test sources are absent")
-        unit = ["test", f"src/{source.name()}"] + permission_test_options(source.name(), root_user)
+        feed_options = staged_feed_options(source.name(), staged_feed)
+        unit = ["test", f"src/{source.name()}"] + permission_test_options(source.name(), root_user) + feed_options
         alone = source.name() in NEEDS_SETTLED_INSTALLATION
         # The workspace smoke tests compile the actual Contracts and Oven projects from the verification checkout.
         mut directory = ""
@@ -425,13 +461,15 @@ pub def invocations(
             unit, directory, PROJECT_RESERVATION_BYTES, logs, len(planned), source, alone, projects,
         )
         planned_source.timeout_seconds = timeout_seconds
-        planned_source.environment = invocation_environment(shared, execution, len(planned))
+        planned_source.environment = invocation_environment(oven_shared, execution, len(planned))
+        if len(feed_options) != 0:
+            planned_source.environment["INCAN_TARGET_SOURCES"] = staged_feed
         planned_source.owned_execution = planned_source.environment.get(str(EXECUTION_ROOT), "")
         planned_source.private_dependency_views = private_dependencies
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"
         planned_source.shared = residents
         planned.append(planned_source)
-    compiler = root.joinpath("loaves/compiler").0 + "/"
+    compiler = root.joinpath("loaves/compiler").0
     for source in loaf_tests(root.joinpath("loaves"))?:
         # Compiler Loaves link native support, which an installed bundle ships for the release profile only.
         loaf = source.parent().parent()
@@ -684,9 +722,10 @@ def invocation(
     )
 
 
+
 def reservation_of(source: Path, compiler: str) -> int:
     """A compiler Loaf's tests reserve lowering scale; any other Loaf's tests reserve project scale."""
-    if source.0.startswith(compiler):
+    if place_in(source.0, compiler).unwrap_or("") != "":
         return LOWERING_RESERVATION_BYTES
     return PROJECT_RESERVATION_BYTES
 
@@ -697,43 +736,6 @@ pub def log_name(position: int, source: Borrowed[Path]) -> str:
     while len(number) < 3:
         number = "0" + number
     return f"{number}-{source.stem()}.log"
-
-
-pub def listed_tests(directory: Path) -> Result[list[Path], str]:
-    """The `test_*.incn` entries of `directory` in byte order, as a shell glob lists them."""
-    if not directory.is_dir():
-        return Ok([])
-    mut found: list[Path] = []
-    for entry in io_result(directory.iterdir())?:
-        name = entry.name()
-        if name.startswith("test_") and name.endswith(".incn"):
-            found.append(entry)
-    return Ok(sorted_paths(found))
-
-
-pub def loaf_tests(loaves: Path) -> Result[list[Path], str]:
-    """Every `*/*/tests/test_*.incn` file under `loaves`, in byte order of the whole path."""
-    mut found: list[Path] = []
-    for group in visible_directories(loaves)?:
-        for loaf in visible_directories(group)?:
-            for source in listed_tests(loaf.joinpath("tests"))?:
-                if source.is_file():
-                    found.append(source)
-    return Ok(sorted_paths(found))
-
-
-def visible_directories(directory: Path) -> Result[list[Path], str]:
-    """The directories a shell `*` selects in `directory`: hidden names are skipped."""
-    mut found: list[Path] = []
-    for entry in io_result(directory.iterdir())?:
-        if entry.is_dir() and not entry.name().startswith("."):
-            found.append(entry)
-    return Ok(found)
-
-
-def sorted_paths(paths: list[Path]) -> list[Path]:
-    """Paths in byte order of their spelling."""
-    return [Path(spelling) for spelling in sorted([path.0 for path in paths])]
 
 
 pub def run_all(oven: str, planned: list[Invocation], jobs: int, memory: int) -> Result[bool, str]:
@@ -882,7 +884,7 @@ def poll_active_once(
                 failed.append(item.position)
             completed = true
             continue
-        match item.child.borrow_mut().try_wait():
+        match poll_child(item.child, item.started, item.timeout_seconds):
             Err(error) =>
                 message = f"cannot poll {invocation_name(item)}: {error}"
                 report_invocation_failure(item, message)
@@ -892,14 +894,17 @@ def poll_active_once(
                     failed.append(item.position)
                 stopped = true
                 completed = true
-            Ok(Some(status)) =>
+            Ok(ChildPoll.Exited(status)) =>
                 # The root has exited, so a probe now reaches nothing through it: the members observed stand.
                 succeeded = status.success()
                 if not succeeded:
                     report_invocation_failure(item, f"{invocation_name(item)} failed: {status}")
-                ended = match status.code():
-                    Some(code) => settle_invocation(oven, item, trace, false, "exited", Some(int(code)))
-                    None => settle_invocation(oven, item, trace, false, "signaled", None)
+                mut disposition = "signaled"
+                mut code: Option[int] = None
+                if let Some(exited) = status.code():
+                    code = Some(int(exited))
+                    disposition = exit_disposition(int(exited))
+                ended = settle_invocation(oven, item, trace, false, disposition, code)
                 errors += ended.errors
                 if succeeded and not ended.leaked and len(ended.errors) == 0:
                     errors += give_back_execution(item.execution)
@@ -909,42 +914,41 @@ def poll_active_once(
                         stopped = true
                 stopped = stopped or len(errors) > 0
                 completed = true
-            Ok(None) =>
-                if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
-                    message = f"{TIMEOUT_LOG_PREFIX}{invocation_name(item)} after {item.timeout_seconds}s"
-                    report_invocation_failure(item, message)
-                    errors += settle_invocation(oven, item, trace, true, "timeout", None).errors
-                    if let Err(error) = record_timeout(item, message):
-                        errors.append(error)
-                    failed.append(item.position)
-                    stopped = len(errors) > 0 or item.position >= ignored_prefix
-                    completed = true
-                else:
-                    elapsed_ms = int(item.started.elapsed().as_millis())
-                    probe = custody_due(item.probed_ms, elapsed_ms)
-                    custody = running_custody(item, probe)
-                    mut probed_ms = item.probed_ms.clone()
-                    if probe:
-                        probed_ms = Some(elapsed_ms)
-                    running.append(
-                        Running(
-                            position=item.position,
-                            reservation=item.reservation,
-                            timeout_seconds=item.timeout_seconds,
-                            name=item.name,
-                            log=item.log,
-                            started=item.started,
-                            child=item.child,
-                            members=custody.members,
-                            census_error=custody.census_error,
-                            worker=item.worker,
-                            probed_ms=probed_ms,
-                            trace_span=item.trace_span,
-                            shared=item.shared,
-                            scratch=item.scratch,
-                            execution=item.execution,
-                        ),
-                    )
+            Ok(ChildPoll.Expired) =>
+                message = f"{TIMEOUT_LOG_PREFIX}{invocation_name(item)} after {item.timeout_seconds}s"
+                report_invocation_failure(item, message)
+                errors += settle_invocation(oven, item, trace, true, "timeout", None).errors
+                if let Err(error) = record_timeout(item, message):
+                    errors.append(error)
+                failed.append(item.position)
+                stopped = len(errors) > 0 or item.position >= ignored_prefix
+                completed = true
+            Ok(ChildPoll.Running) =>
+                elapsed_ms = int(item.started.elapsed().as_millis())
+                probe = custody_due(item.probed_ms, elapsed_ms)
+                custody = running_custody(item, probe)
+                mut probed_ms = item.probed_ms.clone()
+                if probe:
+                    probed_ms = Some(elapsed_ms)
+                running.append(
+                    Running(
+                        position=item.position,
+                        reservation=item.reservation,
+                        timeout_seconds=item.timeout_seconds,
+                        name=item.name,
+                        log=item.log,
+                        started=item.started,
+                        child=item.child,
+                        members=custody.members,
+                        census_error=custody.census_error,
+                        worker=item.worker,
+                        probed_ms=probed_ms,
+                        trace_span=item.trace_span,
+                        shared=item.shared,
+                        scratch=item.scratch,
+                        execution=item.execution,
+                    ),
+                )
     if stopped or len(errors) > 0:
         errors += stop_owned_children(oven, running, trace)
         failed += [item.position for item in running if item.scratch != ""]
@@ -1074,7 +1078,7 @@ def settle_invocation(
         Some(message) =>
             name = invocation_name(item)
             outcome = match exit_code:
-                Some(code) => f"exit status {code}"
+                Some(code) => exit_description(code)
                 None => disposition
             cleanup = f"{name} process cleanup failed after {outcome}; log: {item.log.0}"
             if disposition != "cancelled":
@@ -1090,7 +1094,7 @@ def settle_invocation(
             None => JsonValue.null()
         terminal = match exit_code:
             Some(0) => "passed"
-            Some(_) => "refused"
+            Some(value) => exit_terminal(value)
             None => disposition
         outcome = match leaked or len(errors) > 0:
             true => "drain-error"
@@ -1246,24 +1250,17 @@ pub def summarize(log: str, expected: list[str]) -> Result[Summary, str]:
 
 
 def report(evidence: Path, summary: Summary, succeeded: bool) -> Result[str, str]:
-    """Write the id lists, counts and their difference, then state the step's outcome."""
+    """Write the id lists, totals and their difference, then state the step's outcome."""
     passed = evidence.joinpath("oven-passed-ids.txt")
     expected = evidence.joinpath("oven-expected-ids.txt")
     write_lines(passed, summary.passed_ids)?
     write_lines(expected, summary.expected_ids)?
-    counts = evidence.joinpath("oven-tests.json")
-    write(counts, summary_document(summary))?
-    identical = unified_diff(expected, passed, evidence.joinpath("oven-test-diff.txt"))?
+    summary.totals().write(evidence.joinpath(OVEN_TEST_TOTALS))?
+    identical = unified_diff(expected, passed, evidence.joinpath("oven-test-diff.txt"), summary)?
     outcome = f"Oven tests: {summary.passed} PASS, {summary.failed} FAIL"
     if not succeeded or not identical or summary.failed != 0:
         return Err(f"{outcome}; test ids differ or an invocation failed")
     return Ok(outcome)
-
-
-pub def summary_document(summary: Summary) -> str:
-    """The counts document, spelled as `jq` prints it."""
-    expected = len(summary.expected_ids)
-    return f"{{\n  \"passed\": {summary.passed},\n  \"failed\": {summary.failed},\n  \"expected\": {expected}\n}}\n"
 
 
 def write_lines(path: Path, lines: list[str]) -> Result[None, str]:
@@ -1274,18 +1271,18 @@ def write_lines(path: Path, lines: list[str]) -> Result[None, str]:
     return write(path, text)
 
 
-def unified_diff(expected: Path, passed: Path, output: Path) -> Result[bool, str]:
-    """Write `diff -u` of the two lists to `output`, and report whether they are identical."""
-    written = File.create(output.0).map_err((error) => f"{output.0}: {error}")?
-    status = Command
-        .new("diff")
-        .arg("-u")
-        .arg(expected.0)
-        .arg(passed.0)
-        .stdout(written)
-        .status()
-        .map_err((error) => f"cannot run diff: {error}")?
-    return Ok(status.success())
+
+def unified_diff(expected: Path, passed: Path, output: Path, summary: Summary) -> Result[bool, str]:
+    """
+    Write the difference of the two sorted lists to `output`, headed by the files that hold them, and report whether
+    they are identical. Both lists are sorted, so one merge pass finds every difference without another program.
+    """
+    difference = list_difference(summary.expected_ids, summary.passed_ids)
+    if len(difference) == 0:
+        write(output, "")?
+        return Ok(true)
+    write_lines(output, [f"--- {expected.0}", f"+++ {passed.0}"] + difference)?
+    return Ok(false)
 
 
 pub def host_memory() -> int:

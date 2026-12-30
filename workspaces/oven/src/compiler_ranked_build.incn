@@ -1,8 +1,14 @@
 """Execute ranked checking work for changed, independently certified project owners before native compilation."""
 
+from compiler_stored_receipts import stored_receipt, snapshot_record, RECEIPT_PREFIX, REQUEST_PREFIX
+from compiler_receipt_projections import authenticated_receipt
 from pub::incan_platform.trace import enter_producer, finish_producer
 from std.encoding.hex import hexlify
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from rust::std::ops import Deref, DerefMut
 from std.fs import Path
+from std.io import BytesIO
 from pub::internal_models.source_value_records import source_value
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_put
@@ -39,10 +45,9 @@ from store_path_conversion import snapshot
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key
-from pub::incan_platform.error_text import store_result
+from pub::incan_platform.error_text import io_result, store_result
 
 
-const RECEIPT_FAMILY: str = "incan.engine.receipt"
 const COMPLETION_FAMILY: str = "incan.compiler.completed-checking"
 
 
@@ -62,7 +67,7 @@ pub model RankedBuildProducts:
 
     pub pages: list[SelectedBodyPage] = []
     pub methods: Dict[str, list[MethodLookup]] = {}
-    pub rust_witnesses: str = ""
+    pub rust_witnesses: bytes = b""
 
 
 model BuildOwner:
@@ -79,6 +84,9 @@ model BuildOwner:
     predecessors: list[RecordKey] = []
     local: bytes = b""
     settled: bytes = b""
+    # The semantic roots of `local` and `settled`, read from the decode that admitted each.
+    local_root: str = ""
+    settled_root: str = ""
     refused: bool = false
 
 
@@ -120,11 +128,15 @@ def changed_owner(graph: Snapshot, prior: RecordKey, captured: Borrowed[Dict[str
         None => return Ok(None)
 
     root = read_checking_basis(prior, pointer)?
-    receipt_key = RECEIPT_FAMILY + "\t" + root
+    receipt_key = RECEIPT_PREFIX + root
     encoded = required(graph, receipt_key)?
     if digest(encoded) != root:
         return Err("ranked compiler receipt differs from its content root")
-    basis = decode_read_receipt(encoded)?
+    references = PreparationReceiptInputs(selected=graph)
+    basis = stored_receipt(authenticated_receipt(graph, root)?, references)?
+    mut inputs = references.take_inputs()
+    inputs[basis_key] = pointer
+    inputs[receipt_key] = encoded
     if basis.preparation.output != prior or basis.scope.profile != CHECKER_PROFILE:
         return Err("ranked compiler receipt belongs to another owner")
     certificate_key = namespace_order_key(basis.preparation.rank_certificate)
@@ -132,7 +144,7 @@ def changed_owner(graph: Snapshot, prior: RecordKey, captured: Borrowed[Dict[str
     order = decode_namespace_order(certificate, prior.origin)?
     if order.evidence != basis.preparation.rank_certificate or len(order.members) != 1:
         return Err("ranked compiler basis has inconsistent namespace authority")
-    mut inputs = {basis_key: pointer, receipt_key: encoded, certificate_key: certificate}
+    inputs[certificate_key] = certificate
     mut name = ""
     mut prior_declaration_root = ""
     mut prior_declaration = prior.clone()
@@ -244,7 +256,8 @@ def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOw
         stage_put(staging, key, owner.inputs[key])
     stage_put(staging, envelope_key(DEMAND_FAMILY, demand_root)?, demand)
     exact = store_result(commit(staging))?
-    roots = [CHECKING_BASIS, NAMESPACE_ORDER_FAMILY, RECEIPT_FAMILY, COMPLETION_FAMILY, DEMAND_FAMILY, PREPARED_FAMILY,
+    roots = [CHECKING_BASIS, NAMESPACE_ORDER_FAMILY, RECEIPT_PREFIX[:-1], REQUEST_PREFIX[:-1],
+        COMPLETION_FAMILY, DEMAND_FAMILY, PREPARED_FAMILY,
         WORK_FAMILY, "module-header", "owner-source", "owner-census", "scope-name", "prior-declaration", "declaration", "local"]
     lease = stage_selected_snapshot(compiler_home()?, Path(toolchain.console).parent(), bakery_location()?, store, exact, roots, SNAPSHOT_FORMAT_PROFILE)?
     mut stage = ProducerStage.CheckBody
@@ -344,8 +357,10 @@ def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, 
             owner.label_edit = parameter_label_edit(prior, checked)
     elif output.family == "local":
         owner.local = value
+        owner.local_root = checked.root
     elif output.family == "final":
         owner.settled = value
+        owner.settled_root = checked.root
     return Ok(owner)
 
 
@@ -361,7 +376,7 @@ pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], too
     for staged in inputs.projected.writes:
         let write: Borrowed[Write] = staged.as_ref()
         if write.kind == KIND_VALUE:
-            captured[write.key] = write.copy_payload()
+            captured[write.key] = write.copy_payload()?
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(inputs.invalid))
     mut owners: Dict[str, BuildOwner] = {}
     mut ranks: set[int] = set()
@@ -411,13 +426,19 @@ pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], too
                             # The earlier producer authenticated both of this closed owner's semantic inputs.
                             # The compiler restores source locations when installing the existing final value.
                             updated.settled = old.final
+                            updated.settled_root = old.final_root
                             result.append(old)
                 elif family == "final":
                     mut frame = b""
+                    mut item = b""
                     for old in select_body_inventory_of(graph, CHECKER_PROFILE, origin, [identity])?:
                         if old.final == updated.settled:
                             frame = old.body_ir
-                    result.append(SelectedBodyRecord(identity=identity, local=updated.local, final=updated.settled, body_ir=frame))
+                            item = old.body_item
+                    result.append(SelectedBodyRecord(
+                        identity=identity, local=updated.local, final=updated.settled, local_root=updated.local_root,
+                        final_root=updated.settled_root, body_ir=frame, body_item=item,
+                    ))
                 owners[identity] = updated
     mut label_inputs: list[RecordKey] = []
     for identity in owners.keys():
@@ -439,7 +460,7 @@ def settle_readers(
     mut keyed_readers: list[str] = []
     mut refreshed = encode_body_inventory(initial)?
     mut methods: Dict[str, list[MethodLookup]] = {}
-    mut rust_witnesses: list[str] = []
+    mut rust_witnesses = BytesIO()
     mut summaries: Dict[str, list[SelectedBodyPage]] = {}
     while true:
         reader = match readers.next()?:
@@ -464,8 +485,8 @@ def settle_readers(
                 readers.defer(reader, keys)?
                 continue
         readers.settle(graph, origin, reader, products)?
-        if products.rust_witnesses != "":
-            rust_witnesses.append(products.rust_witnesses)
+        if products.rust_witnesses != b"":
+            io_result(rust_witnesses.write(products.rust_witnesses))?
         current = products.body
         if len(products.methods) > 0:
             methods[current.identity] = products.methods
@@ -482,4 +503,24 @@ def settle_readers(
             graph, origin, [], keyed_readers=Some(keyed_readers), plan_reads=plan_reads,
         )?
         refreshed.extend(inventory)
-    return Ok(RankedBuildProducts(pages=refreshed, methods=methods, rust_witnesses="".join(rust_witnesses)))
+    return Ok(RankedBuildProducts(pages=refreshed, methods=methods, rust_witnesses=rust_witnesses.getvalue()))
+
+
+model PreparationReceiptInputs with Callable[(str) -> Result[bytes, str]]:
+    """The request records that must accompany one compact receipt into its private preparation view."""
+
+    selected: Snapshot
+    inputs: Rc[RefCell[Dict[str, bytes]]] = Rc.new(RefCell.new({}))
+
+    def __call__(self, key: str) -> Result[bytes, str]:
+        """Read each referenced request once and keep its existing bytes for transfer with the receipt."""
+        mut held = self.inputs.as_ref().borrow_mut()
+        if let Some(value) = held.deref().get(key):
+            return Ok(value)
+        value = snapshot_record(self.selected, key)?
+        held.deref_mut()[key] = value
+        return Ok(value)
+
+    def take_inputs(self) -> Dict[str, bytes]:
+        """Move the transport inventory into the caller's existing preparation inputs after decoding finishes."""
+        return self.inputs.as_ref().replace({})

@@ -3,8 +3,11 @@ The shared Rust build request: unit ordering, the externs and search directories
 toolchain's libraries, and rustc invocation.
 """
 
+from rust::incan_semantics_core::generated_names import component, require_file_name
 from rust::std::env::consts import OS
+from rust::std::process import Command
 from request_environment import get_or
+from native_jobs import apply_request_jobs
 from apple_sdk import sdk_link_diagnostic_pending, sdk_paths, selected_sdk, take_sdk_link_diagnostic
 from compiler_facts import admit_fact, fact_identity
 from compiler_worker import show_compiler_warnings
@@ -28,9 +31,15 @@ from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
-from target_link import ShippedHostUnit, cross_link, shipped_host_units
-from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
+from link_policy import RECORDED_LINKER_ARGUMENT
+from target_selection import compile_only
+from target_link import ShippedHostUnit, PLAN_ARGUMENT, cross_link, shipped_host_units, target_code_options
+from target_selection import (
+    cross_target, host_program, output_profile, rustc_target_arguments, selected_target, toolchain_host,
+    toolchain_linker,
+)
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
+from pub::incan_platform.target_names import TargetNames, is_any_dynamic_library
 from retained_readings import installed_digest
 from rust_target import (
     compiler_sysroot, compiler_version, decoded, deployment_target, host_triple,
@@ -41,9 +50,10 @@ from toolchain_types import InstalledRuntime
 from unit_freshness import Key, cache_identities, compiler_fingerprint, fingerprint, sdk_content_identity
 from unit_publication import import_payload
 from rust_freshness import extern_paths
-from rust_manifest import RustFacet
+from rust_manifest import RustFacet, rust_facet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
-from rust_registry import registry_selection
+from rust_scheduler import RustWorkerProgram
+from rust_registry import registry_selection, selected_source_registry
 from pub::incan_platform.error_text import io_result
 
 
@@ -145,8 +155,9 @@ pub model RustBuild:
     pub substitutes: Dict[str, str] = {}
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
-        Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
-         ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str]) -> Result[PreparedUnitCompletion, str]]
+        Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[Tuple[str, str]],
+         list[str], Toolchain, str, ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str], str) ->
+         Result[PreparedUnitCompletion, str]]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
@@ -170,6 +181,8 @@ pub model RustBuild:
     pub rust_facet_dependencies: bool = false
     # Public Oven/Incan command surfaces may delegate ready dependency units to isolated worker processes.
     pub schedule_rust_units: bool = false
+    # Tests calling this library in process supply the engine built against their private worker codec.
+    pub worker_program: Option[RustWorkerProgram] = None
     # Unasked inspection and editor preparation may execute compile-time code only when trust evidence covers it.
     pub unattended: bool = false
     # Stable trust evidence keyed by selected Loaf package identity.
@@ -178,6 +191,12 @@ pub model RustBuild:
     # crate, so an edit to it never mixes native generations or refuses the lint (#3126).
     pub check_only: bool = false
 
+    pub def selected_worker_program(self) -> Result[RustWorkerProgram, str]:
+        """Retain an explicit engine selection or select this process, without consulting an environment override."""
+        match self.worker_program:
+            Some(selected) => return Ok(selected)
+            None => return RustWorkerProgram.current()
+
 
 pub def rust_output(project: Path, profile: str) -> Path:
     """Where a project's Rust units and the receipt of its last build are stored for a profile."""
@@ -185,8 +204,8 @@ pub def rust_output(project: Path, profile: str) -> Path:
 
 
 pub def rust_library_view(output: Path, facet: LocalFacet, declared: RustFacet, profile: str) -> Path:
-    """Locate a local Rust library's build view for both production and admission."""
-    return output.joinpath(f"{declared.crate_name}-{facet_slot(facet, profile)}")
+    """Locate a bounded view by the complete crate and facet slot, shared by production and admission."""
+    return output.joinpath(component(f"{declared.crate_name}-{facet_slot(facet, profile)}"))
 
 
 pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
@@ -195,6 +214,7 @@ pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
 
     1. Preserve a caller's loaded toolchain, or load it once.
     2. Derive the Incan-generation and actual Rust compiler fingerprints once.
+    3. Fix the worker program once for every scheduled facet in this request.
     """
     # 1. The selected generation is shared by native facets and Incan providers.
     selected = selected_toolchain(request)?
@@ -210,6 +230,9 @@ pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
     prepared.installed = native_artifacts(selected.externs)
     if prepared.native_compiler == "":
         prepared.native_compiler = native_compiler_fingerprint(prepared.rustc)?
+    # 3. Every worker must speak the codec selected by this build's engine owner.
+    if prepared.schedule_rust_units:
+        prepared.worker_program = Some(prepared.selected_worker_program()?)
     return Ok(prepared)
 
 
@@ -221,6 +244,42 @@ pub def native_artifacts(externs: list[NativeCrate]) -> Dict[str, list[str]]:
             artifacts[native.name] = []
         artifacts[native.name].append(native.path)
     return artifacts
+
+
+pub def support_producers(
+    facets: list[LocalFacet],
+    toolchain: Toolchain,
+    reader: ManifestReader = ManifestReader(),
+) -> Result[Dict[str, Path], str]:
+    """
+    The directory of the installed support artifact of each facet with registry edges that the support generation
+    built, by facet key.
+    """
+    artifacts = native_artifacts(toolchain.externs)
+    mut producers: Dict[str, Path] = {}
+    for facet in facets:
+        if len(facet.registry) == 0:
+            continue
+        declared = rust_facet(facet.project, false, reader)?
+        if declared.kind in ["", "incan"] or declared.crate_name not in artifacts:
+            continue
+        if len(artifacts[declared.crate_name]) != 1:
+            return Err(f"native support generation has no unique {declared.crate_name} artifact")
+        producers[facet.key()] = Path(artifacts[declared.crate_name][0]).parent()
+    return Ok(producers)
+
+
+pub def selected_build_registry(request: RustBuild, facets: list[LocalFacet]) -> Result[RegistryUnits, str]:
+    """
+    The registry selection of a build of `facets`: every facet the installed generation built takes the entries its
+    build recorded, as the other routes bind it, so a consumer never selects their crates again.
+    """
+    toolchain = selected_toolchain(request)?
+    producers = support_producers(facets, toolchain, request.manifests)?
+    return selected_source_registry(
+        request.registry, facets, request.profile, toolchain.native_closures, producers, request.manifests,
+        request.provider_body_work, request.unattended, request.project,
+    )
 
 
 pub def native_compiler_fingerprint(rustc: str) -> Result[str, str]:
@@ -259,6 +318,9 @@ pub model SelectedExecutableLink:
     pub inputs: list[str] = []
     pub observations: Dict[str, str] = {}
     pub refusal: str = ""
+    pub recorded: bool = false
+    pub linker: str = ""
+    pub platform: str = ""
 
     pub def require_current(self, name: str) -> Result[None, str]:
         """Reject a changed link selection before viewing or publishing the binary."""
@@ -269,7 +331,7 @@ pub model SelectedExecutableLink:
 
 
 pub def select_executable_link(
-    request: RustBuild, environment: Dict[str, str], libraries: Option[ToolchainLibraries],
+    request: RustBuild, environment: Dict[str, str], libraries: Option[ToolchainLibraries], host_domain: bool = false,
 ) -> Result[SelectedExecutableLink, str]:
     """
     Bind the system Apple compiler driver and the linker it invokes to the existing rustc executable build.
@@ -291,32 +353,73 @@ pub def select_executable_link(
                 local_identity, stamps = selected.runtime_identity()?
                 native = fingerprint([native, local_identity])?
                 observed = stamps
-    mut link = select_platform_link(compiler.0, sysroot, environment, native)?
+    mut link = select_platform_link(compiler.0, sysroot, environment, native, host_domain)?
     for path in observed.keys():
         link.observations[path] = observed[path]
+    if not host_domain and compile_only() and not link.recorded:
+        recorder = match cross_link()?:
+            Some(found) => found
+            None => return Err("a compile-only Rust carrier has no recorder")
+        replacement = ["-C", f"linker={recorder.recorder}", "-C", f"link-arg={PLAN_ARGUMENT}"]
+        mut linker = recorder.linker.clone()
+        for index in range(0, len(link.arguments), 2):
+            if link.arguments[index + 1].startswith("linker="):
+                linker = link.arguments[index + 1][len("linker="):]
+                link.arguments[index + 1] = replacement[1]
+        if replacement[1] not in link.arguments:
+            link.arguments += replacement[:2]
+        link.arguments += replacement[2:] + ["-C", f"link-arg={RECORDED_LINKER_ARGUMENT}{linker}"]
+        for index in range(0, len(recorder.arguments), 2):
+            if recorder.arguments[index + 1].startswith("linker-flavor="):
+                link.arguments += recorder.arguments[index:index + 2]
+        link.inputs += [tool.0 for tool in recorder.tools]
+        link.recorded = true
+        link.linker = linker
+        link.platform = recorder.platform
     return Ok(link)
 
 
 def select_platform_link(
-    compiler: str, sysroot: Path, environment: Dict[str, str], native: str,
+    compiler: str, sysroot: Path, environment: Dict[str, str], native: str, host_domain: bool,
 ) -> Result[SelectedExecutableLink, str]:
     """
     Frame the effective platform link, including the SDK and tools chosen by the Apple system driver, or the target's
     platform files and link tools in a cross build.
     """
-    if let Some(cross) = cross_link()?:
+    mut selected = None
+    if not host_domain and cross_target() != "":
+        selected = cross_link()?
+    if let Some(cross) = selected:
         tools = [tool.0 for tool in cross.tools]
         identity = link_tool_identity(fingerprint([native, cross.platform])?, tools)?
         return Ok(SelectedExecutableLink(
             environment=environment, identity=identity, arguments=cross.arguments, inputs=tools,
             observations=link_input_observations(tools)?,
+            recorded=cross.recorded, linker=cross.linker, platform=cross.platform,
         ))
     if OS != "macos":
-        identity = linker_compiler_identity(native, sdk_content_identity(sysroot.0)?)?
-        return Ok(SelectedExecutableLink(environment=environment, identity=identity))
+        return host_toolchain_link(sysroot, environment, native)
     if host_triple(compiler)? != "aarch64-apple-darwin":
         return Ok(unresolved_apple_link(environment, native, "the host linker is not admitted"))
     return selected_apple_link(sysroot, environment, native)
+
+
+def host_toolchain_link(sysroot: Path, environment: Dict[str, str], native: str) -> Result[SelectedExecutableLink, str]:
+    """
+    The link on a host other than macOS: the host's linker, or the linker the Rust toolchain ships when the target
+    takes it (rust-lld.exe for an MSVC Windows target), which is then named to rustc and bound to the link's identity.
+    """
+    identity = linker_compiler_identity(native, sdk_content_identity(sysroot.0)?)?
+    match toolchain_linker(sysroot.0, selected_target())?:
+        None => return Ok(SelectedExecutableLink(environment=environment, identity=identity))
+        Some(linker) =>
+            return Ok(SelectedExecutableLink(
+                environment=environment,
+                identity=link_tool_identity(identity, [linker])?,
+                arguments=["-C", f"linker={linker}"],
+                inputs=[linker],
+                observations=link_input_observations([linker])?,
+            ))
 
 
 def selected_apple_link(
@@ -467,7 +570,8 @@ pub def linking_with_profile(
     # 4. Both unit languages read their flags from one profile table.
     arguments = arguments + rust_arguments(profile)
     # 5. A cross build compiles target-domain units for its target; host-domain units run here during the build.
-    return Ok(arguments + rustc_target_arguments(facet.domain == DependencyDomain.Host))
+    host_domain = facet.domain == DependencyDomain.Host
+    return Ok(arguments + rustc_target_arguments(host_domain) + target_code_options(host_domain)?)
 
 
 def local_externs(
@@ -579,7 +683,7 @@ def with_shipped_macros(
     mut result: list[NativeCrate] = []
     for binding in bindings:
         result.append(binding)
-        if not binding.path.endswith(".dylib") and not binding.path.endswith(".so"):
+        if not is_any_dynamic_library(binding.path):
             continue
         match shipped_build(binding, built, shipped, registry)?:
             Some(path) => result.append(NativeCrate(name=binding.name, path=path))
@@ -610,8 +714,8 @@ def shipped_build(
 
 
 def admitted_shipped(unit: ShippedHostUnit) -> Result[str, str]:
-    """A shipped build, admitted under the closure entry that produced it, so units linking it keep their identity."""
-    import_payload(Path(unit.artifact), unit.entry)?
+    """Verify a shipped build against its recorded payload and producer, so links keep that admitted identity."""
+    import_payload(Path(unit.artifact), unit.entry, unit.payload_digest[7:])?
     return Ok(unit.artifact)
 
 
@@ -646,6 +750,20 @@ pub def artifact_context(facet: LocalFacet, declared: RustFacet, profile: str) -
     selection = [declared.crate_name, declared.edition, declared.kind, facet.domain.value()] + sorted(facet.features)
     digest = fingerprint(selection + rust_arguments(profile))?
     return Ok(digest[:16])
+
+
+pub def require_library_file_names(declared: RustFacet, context: str, arguments: list[str]) -> Result[None, str]:
+    """Refuse the exact target archive and its publication name before invoking their native writer."""
+    mut target = toolchain_host()
+    if "--target" in arguments:
+        target = arguments[arguments.index("--target") + 1]
+    stem = f"{declared.crate_name}-{context}"
+    mut artifact = f"lib{stem}.rlib"
+    if declared.kind not in ["lib", "rlib"]:
+        artifact = TargetNames(triple=target).dynamic_library(stem)
+    for name in [artifact, artifact + ".oven-unit"]:
+        _ = require_file_name(name).map_err((error) => error.to_string())?
+    return Ok(None)
 
 
 pub def materialized_arguments(arguments: list[str], key: Key) -> list[str]:
@@ -693,7 +811,8 @@ pub def library_arguments(declared: RustFacet) -> list[str]:
 pub def incremental_directory(request: RustBuild, facet: LocalFacet, role: str) -> Path:
     """Keep per-unit rustc scratch in the requesting build's target, even when artifacts publish into a home."""
     slot = facet_slot(facet, request.profile)
-    return rust_output(Path(request.project), request.profile).joinpath("incremental").joinpath(f"{slot}-{role}")
+    directory = rust_output(Path(request.project), request.profile).joinpath("incremental")
+    return directory.joinpath(component(f"{slot}-{role}"))
 
 
 pub model ToolchainLibraries:
@@ -744,7 +863,7 @@ def admitted_runtime_root(rustc: str, runtime: InstalledRuntime) -> Result[Tuple
     """Verify the compiler's runtime and record the root generation used for library lookup."""
     root = Path(runtime.root)
     selected = io_result(Path(rustc).resolve())?
-    if selected.0 != root.joinpath("bin/rustc").0:
+    if selected.0 != root.joinpath("bin").joinpath(host_program("rustc")).0:
         return Err(f"Rust compiler {selected.0} differs from its admitted runtime root {runtime.root}")
     stamp = link_input_stamp(root)?
     return Ok((runtime.root, stamp))
@@ -752,7 +871,7 @@ def admitted_runtime_root(rustc: str, runtime: InstalledRuntime) -> Result[Tuple
 
 pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None) -> Result[ToolchainLibraries, str]:
     """
-    The pinned toolchain's one `rustc_driver` library (in `lib`) and its identity.
+    The pinned toolchain's one `rustc_driver` library (in `lib`, or `bin` on Windows) and its identity.
 
     1. Use the admitted runtime root, or ask the bootstrap compiler for its own, and read the compiler host.
     2. The toolchain's `lib` holds exactly one `rustc_driver`. The rustc-dev component keeps a byte-identical copy in
@@ -770,34 +889,40 @@ pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None
     for line in compiler.split("\n"):
         if line.startswith("host: "):
             host = line[6:].strip()
-    relative = "lib"
+    names = TargetNames(triple=host)
+    relative = names.runtime_folder()
     directory = Path(sysroot).joinpath(relative)
     # 2. Two `rustc_driver` libraries, or none, leave it unsaid which one the binary is built against.
-    mut found: list[Path] = []
-    for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
-        name = candidate.name()
-        if name.startswith("librustc_driver-") and is_dynamic_library(name):
-            found.append(candidate)
-    if len(found) != 1:
-        holds = f"{directory.0} holds {len(found)} rustc_driver libraries"
-        return Err(f"{holds}; the rustc component gives exactly one")
+    library = compiler_library(directory, names, "rustc")?
     # 3. The identity is content, not location: the compiler's version output and the digest of the library's bytes.
-    library = found[0]
     digest = installed_digest(library)?
     environment: Dict[str, str] = {"INCAN_DRIVER_RUSTC_IDENTITY": compiler, "INCAN_DRIVER_LIBRARY": f"{relative}/{library.name()}", "INCAN_DRIVER_LIBRARY_DIGEST": digest}
-    mut origin = "$ORIGIN"
-    if host.endswith("apple-darwin"):
-        origin = "@loader_path"
     return Ok(
         ToolchainLibraries(
             directories=[relative, f"lib/rustlib/{host}/lib"],
             sysroot=sysroot,
-            origin=origin,
+            origin=names.runpath_origin(),
             environment=environment,
             admitted_runtime=runtime,
             runtime_stamp=runtime_stamp,
         ),
     )
+
+
+def compiler_library(directory: Path, names: TargetNames, component: str) -> Result[Path, str]:
+    """
+    The one Rust compiler library in `directory`, by the target's own name for it (`TargetNames.is_compiler_library`):
+    `librustc_driver-<hash>` with the dynamic suffix, or `rustc_driver-<hash>.dll` on Windows. Two, or none, leave it
+    unsaid which one a binary is built against, and are refused naming the Rust `component` that gives exactly one.
+    """
+    mut found: list[Path] = []
+    for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
+        if names.is_compiler_library(candidate.name()):
+            found.append(candidate)
+    if len(found) != 1:
+        holds = f"{directory.0} holds {len(found)} rustc_driver libraries"
+        return Err(f"{holds}; the {component} component gives exactly one")
+    return Ok(found[0])
 
 
 pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Result[ToolchainLibraries, str]:
@@ -806,33 +931,26 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
     component, for a binary built here to run on that target. The target's compiler identity is this release's version
     output for that host: the release prints the same lines on every host but its `host`.
     """
+    names = TargetNames(triple=target)
     directory = Path(sysroot).joinpath("lib").joinpath("rustlib").joinpath(target).joinpath("lib")
     if not directory.is_dir():
         return Err(f"the target sysroot holds no libraries for {target}: {directory.0}")
-    mut found: list[Path] = []
-    for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
-        if candidate.name().startswith("librustc_driver-") and is_dynamic_library(candidate.name()):
-            found.append(candidate)
-    if len(found) != 1:
-        count = len(found)
-        return Err(f"{directory.0} holds {count} rustc_driver libraries; the rustc-dev component gives exactly one")
+    library = compiler_library(directory, names, "rustc-dev")?
     mut lines: list[str] = []
     for line in compiler_version(rustc)?.split("\n"):
         if line.startswith("host: "):
             lines.append(f"host: {target}")
         else:
             lines.append(line)
-    mut origin = "$ORIGIN"
-    if target.endswith("apple-darwin"):
-        origin = "@loader_path"
     environment: Dict[str, str] = {
         "INCAN_DRIVER_RUSTC_IDENTITY": "\n".join(lines),
-        "INCAN_DRIVER_LIBRARY": f"lib/{found[0].name()}",
-        "INCAN_DRIVER_LIBRARY_DIGEST": installed_digest(found[0])?,
+        "INCAN_DRIVER_LIBRARY": f"{names.runtime_folder()}/{library.name()}",
+        "INCAN_DRIVER_LIBRARY_DIGEST": installed_digest(library)?,
     }
     return Ok(
         ToolchainLibraries(
-            directories=["lib", f"lib/rustlib/{target}/lib"], sysroot=sysroot, origin=origin, environment=environment,
+            directories=[names.runtime_folder(), f"lib/rustlib/{target}/lib"], sysroot=sysroot,
+            origin=names.runpath_origin(), environment=environment,
             target=target,
         ),
     )
@@ -877,32 +995,14 @@ pub def invoke_rustc(
     """
     Run the pinned rustc for one unit; a failure carries rustc's diagnostics.
 
-    A plain rustc compiling for another target loads each procedural macro for the host and the target, as the
-    compiler does by itself for the units it compiles (`cross_target.rs`), so the unit records the target's builds.
+    Cross builds use the ordinary host procedural macros. Their libraries are inputs to the target program's link,
+    not a compiled library supply for another host; that host builds its own supply natively.
     """
     held = read_view_locks(project_view_paths(extern_artifacts(arguments)))?
-    mut command = compiler_command(rustc)?
-    mut dual = false
-    match driver:
-        Some(toolchain) => command = driver_command(toolchain, rust_request=true)?
-        None =>
-            rust_environment(command)
-            dual = cross_target() != "" and "--target" in arguments
-    for argument in arguments:
-        command.arg(argument)
-    if dual:
-        command.arg("-Zdual-proc-macros")
-    for name in sorted([key for key in environment.keys()]):
-        value = environment[name]
-        command.env(name, value)
-    command.env_remove("RUSTC_BOOTSTRAP")
-    if unstable or dual:
-        command.env("RUSTC_BOOTSTRAP", "1")
-    invocation = match dual:
-        true => arguments + ["-Zdual-proc-macros"]
-        false => arguments
+    mut command = rust_compiler_command(rustc, arguments, environment, unstable, driver)?
+    invocation = arguments
     mut selected_environment = environment.clone()
-    if unstable or dual:
+    if unstable:
         selected_environment["RUSTC_BOOTSTRAP"] = "1"
     captured = capture_rust_compiler(
         command, rustc, invocation, selected_environment, unit, driver, receipt_path=receipt_path,
@@ -917,8 +1017,45 @@ pub def invoke_rustc(
             trace(f"Rust compile failed: unit={unit}")
             detail = decoded(result.stderr)
             # A read the admitted copy cannot answer says which file the Loaf's facets left out.
-            notes = "".join([f"{line}\n" for line in unselected_reads(detail)?])
+            notes = "".join([
+                f"{line}\n" for line in unselected_reads(detail, environment.get("CARGO_MANIFEST_DIR", ""))?
+            ])
             diagnostic = GitStore.authored_spelling(detail)? + notes
             if not result.exited():
                 return Err(f"rustc interrupted for {unit} ({result.terminal.describe()}):\n{diagnostic}")
             return Err(f"rustc failed for {unit}:\n{diagnostic}")
+
+
+pub def rust_compiler_command(
+    rustc: str,
+    arguments: list[str],
+    environment: Dict[str, str],
+    unstable: bool,
+    driver: Option[Toolchain] = None,
+) -> Result[Command, str]:
+    """
+    Prepare the exact direct compiler launch consumed by `invoke_rustc`, without starting it.
+
+    Plain units select the pinned rustc; scoped units select the installed driver with the caller's scoped argv.
+    1. Select the pinned compiler and the request's working directory.
+    2. Attach the unit's arguments and explicit environment.
+    3. Share the request's job budget and enable bootstrap only for declared unstable access.
+    """
+    # 1. A scoped unit uses the installed driver; ordinary units use rustc directly.
+    mut command = compiler_command(rustc)?
+    match driver:
+        Some(toolchain) => command = driver_command(toolchain, rust_request=true)?
+        None =>
+            rust_environment(command)
+    # 2. These are the same inputs captured in the unit's compiler receipt.
+    for argument in arguments:
+        command.arg(argument)
+    for name in sorted([key for key in environment.keys()]):
+        value = environment[name]
+        command.env(name, value)
+    # 3. Each child shares the request's LLVM jobs instead of assuming every core.
+    apply_request_jobs(command)
+    command.env_remove("RUSTC_BOOTSTRAP")
+    if unstable:
+        command.env("RUSTC_BOOTSTRAP", "1")
+    return Ok(command)

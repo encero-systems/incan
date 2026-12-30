@@ -14,6 +14,8 @@ from loaf.store.index import view_digest
 from loaf.store.path import StorePath as Path
 from loaf.store.reader_leases import ReaderLease, acquire_reader
 from loaf.store.payload_groups import acquire_group, canonical_digest
+pub from loaf.store.payload_work import PayloadWork, payload_work, record_payload_io
+from loaf.store.payload_work import record_payload_registration, record_payload_lease
 
 const REGISTRATION_BATCH: int = 64
 
@@ -36,24 +38,6 @@ pub model PayloadInput:
     pub expected: Option[str] = None
     pub length: Option[int] = None
     pub consumed: bool = false
-
-
-@derive(Clone)
-pub model PayloadWork:
-    """What storing payloads cost this process: bytes read and written, and preparation locks and leases taken."""
-
-    pub read_bytes: int = 0
-    pub written_bytes: int = 0
-    pub registrations: int = 0
-    pub leases: int = 0
-
-
-static PAYLOAD_WORK: PayloadWork = PayloadWork()
-
-
-pub def payload_work() -> PayloadWork:
-    """The payload storage work this process has done."""
-    return PAYLOAD_WORK
 
 
 model CaptureBatch:
@@ -110,6 +94,11 @@ pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreErr
     return Ok(prepared[0])
 
 
+pub def pin_payload_group(root: Path, digests: list[str]) -> Result[list[PreparedPayload], StoreError]:
+    """Protect up to 64 canonical names with one typed group lease shared by every returned owner."""
+    return register_payloads(root, digests)
+
+
 pub def payload_lease_directory(root: Path) -> Path:
     """Name the registry shared by payload preparation and collection."""
     return root.joinpath("payload-leases")
@@ -143,12 +132,12 @@ def register_payload_batch(
     """Keep earlier pins in caller-owned storage so an error releases the gate before dropping them."""
     gate = payload_registration_gate(directory)
     held = lock_payload_registrations(directory)?
-    PAYLOAD_WORK.registrations += 1
+    record_payload_registration()
     if len(digests) == 0:
         return Ok(None)
     pin = batch_lease(directory, gate, digests, singleton)?
     shared = Rc.new(pin)
-    PAYLOAD_WORK.leases += 1
+    record_payload_lease()
     for digest in digests:
         prepared.append(PreparedPayload(digest=digest, pin=shared.clone()))
     return Ok(None)
@@ -260,14 +249,14 @@ def install_chunk(
             if not checked_payload(root, candidate.digest)?:
                 return Err(failure(StoreFailure.Integrity, target.value, "a stored payload does not match its name"))
         elif let Some(temporary) = candidate.temporary:
-            install_capture(temporary, target)?
+            install_capture(root, candidate.digest, temporary, target)?
         else:
             source = sources[position]
             captured = capture_source(root, source, captures, pin)?
             if captured.digest != candidate.digest:
                 return Err(failure(StoreFailure.Integrity, source.path.value, "payload source changed during reuse"))
             if let Some(temporary) = captured.temporary:
-                install_capture(temporary, target)?
+                install_capture(root, candidate.digest, temporary, target)?
         # An intact name can belong to a writer that ended before ordering its directory entry.
         touched.add(target.parent().value)
         admitted.add(candidate.digest)
@@ -290,18 +279,27 @@ def capture_source(
     captured = source.path.store_capture_payload(temporary, source.length, source.consumed).map_err(
         (error) => io_failure(source.path, error),
     )?
-    PAYLOAD_WORK.read_bytes += captured.read_bytes
-    PAYLOAD_WORK.written_bytes += captured.written_bytes
+    record_payload_io(captured.read_bytes, captured.written_bytes)
     verify_payload_name(source, captured.digest)?
     return Ok(PayloadCandidate(digest=captured.digest, temporary=Some(temporary), generation=captured.generation))
 
 
-def install_capture(temporary: Path, target: Path) -> Result[None, StoreError]:
-    """Sync and atomically install exactly the bytes that produced the candidate digest."""
+def install_capture(root: Path, digest: str, temporary: Path, target: Path) -> Result[None, StoreError]:
+    """
+    Sync and atomically install exactly the bytes that produced the candidate digest. Two writers can capture the same
+    content at once: Unix renames the second over the first, while Windows refuses a rename over the first's read-only
+    file. A refused rename onto an intact payload of the same name is that race, so the capture is dropped.
+    """
     ensure_directory(target.parent())?
     temporary.store_chmod(true).map_err((error) => io_failure(temporary, error))?
     sync_file(temporary)?
-    temporary.store_replace(target).map_err((error) => io_failure(target, error))?
+    match temporary.store_replace(target):
+        Ok(_) => return Ok(None)
+        Err(error) =>
+            if not target.is_file() or not checked_payload(root, digest)?:
+                return Err(io_failure(target, error))
+    temporary.store_chmod(false).map_err((error) => io_failure(temporary, error))?
+    temporary.store_unlink().map_err((error) => io_failure(temporary, error))?
     return Ok(None)
 
 
@@ -322,7 +320,7 @@ pub def checked_payload(root: Path, digest: str) -> Result[bool, StoreError]:
     if not target.is_file():
         return Ok(false)
     mapped = target.store_map_read().map_err((error) => io_failure(target, error))?
-    PAYLOAD_WORK.read_bytes += mapped.len()
+    record_payload_io(read_bytes=mapped.len())
     match mapped.view(0, mapped.len()):
         None => return Ok(false)
         Some(content) => return Ok(hexlify(view_digest(content)) == digest)

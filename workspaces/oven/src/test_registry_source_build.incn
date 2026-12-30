@@ -1,0 +1,240 @@
+"""A consumer builds exactly the published source its root registry lock names, including transitive dependencies."""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.audit_feed import RevocationKind
+from files import read, read_bytes, write
+from lock_format import lock_path, read_lock
+from lowering_record_fixtures import command_proof, proof_count
+from registry_mirror import content_digest
+from registry_source_build_fixtures import (
+    BASE, ENVIRONMENT, MIDDLE, PUBLISHER, UNUSED, VERSION, SourceRegistry, output_text, refused, succeeded,
+)
+from scratch import scratch_directory
+from source_archive_codec import TarEntry, read_archive, write_archive
+from test_authored_index_fixture import authored_record
+
+
+pub def test_a_registry_consumer_builds_runs_and_tests_a_transitive_source_graph(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    1. Add and lock a published Incan library whose own dependency is an Incan facade over a published C facet.
+    2. Disable a locked optional source whose server refuses its archive; build, run and test only the active graph.
+    3. Count a second unchanged build: no source fetch, archive unpack or native compile, and an unchanged lock.
+    4. A registry Rust environment edit and a matching path edit rebuild; unchanged repetitions do no work.
+    """
+    env.set("INCAN_C_COMPILER", "host")
+    scratch = scratch_directory()?
+    fixture = SourceRegistry.create(scratch.path())?
+    # 1. Only the signed source archives and registry names cross the publication boundary.
+    base = fixture.publish(BASE, clove=true)?
+    middle = fixture.publish(MIDDLE, Some(base))?
+    unused = fixture.publish(UNUSED)?
+    consumer = fixture.consumer("consumer", MIDDLE, 42)?
+    write(consumer.joinpath("loaf.toml"), (
+        '[project]\nname = "consumer"\nversion = "0.1.0"\n'
+    ))?
+    _ = succeeded(fixture.invoke(consumer, ["add", MIDDLE, "--version", VERSION, "--key", "value"])?)?
+    manifest = consumer.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + (
+        f'unneeded = {{ loaf = "{UNUSED}", version = "{VERSION}", optional = true }}\n'
+        + '\n[project.features]\ndefault = ["extra"]\nextra = ["dep:unneeded"]\n'
+    ))?
+    _ = succeeded(fixture.invoke(consumer, ["lock", consumer.0])?)?
+    pinned = read_bytes(lock_path(consumer))?
+    selected = read_lock(lock_path(consumer))?
+    assert sorted([entry.name for entry in selected.loaves if entry.origin == "registry"]) == [BASE, MIDDLE, UNUSED]
+    for entry in selected.loaves:
+        if entry.origin == "registry":
+            assert entry.version == VERSION and entry.registry == fixture.registry.issuer()
+            assert entry.checksum in [base.checksum, middle.checksum, unused.checksum]
+    # 2. No author's path is available, and the locked but disabled source cannot be downloaded or unpacked.
+    io_result(fixture.root.joinpath("authors").remove_tree())?
+    fixture.server.answer(f"blobs/sha256/{unused.checksum[7:]}.tar", "503 Service Unavailable", b"disabled source")?
+    first_trace = fixture.root.joinpath("first-trace")
+    first = fixture.invoke(
+        consumer, ["build", consumer.0, "--no-default-features", "--engine-report"], trace=Some(first_trace),
+    )?
+    _ = succeeded(first)?
+    assert source_work(first_trace, "archive_unpack")? > 0, "the first build admitted no source archive"
+    assert source_work(first_trace, "registry source fetched ")? > 0, "the first build fetched no locked archive"
+    assert source_work(first_trace, f"registry source fetched {UNUSED} ")? == 0, "an inactive source was fetched"
+    assert source_work(first_trace, " clove default: compiled")? > 0, "the first build compiled no published C facet"
+    output = succeeded(fixture.invoke(consumer, ["run", consumer.0, "--no-default-features"])?)?
+    assert output == "42\n", output
+    _ = succeeded(fixture.invoke(consumer, [
+        "test", consumer.joinpath("tests/test_value.incn").0, "--no-default-features",
+    ])?)?
+    _ = succeeded(fixture.invoke(consumer, ["build", consumer.0, "--no-default-features", "--offline"])?)?
+    # 3. These counters observe the normal entry point, rather than a second hand-built source reader.
+    for relative in ["audit/v2/head.comic", f"index/{BASE}", f"index/{MIDDLE}"]:
+        fixture.server.answer(relative, "503 Service Unavailable", b"not available")?
+    second_trace = fixture.root.joinpath("second-trace")
+    second = fixture.invoke(
+        consumer, ["build", consumer.0, "--no-default-features", "--engine-report"], trace=Some(second_trace),
+    )?
+    assert second.status.success(), output_text(second.stderr)?
+    report = command_proof(second.stdout)?
+    for counter in ["unit_evaluations", "whole_unit_compiles", "native_bakes"]:
+        assert proof_count(report, counter)? == 0, counter
+    assert source_work(second_trace, "archive_unpack")? == 0, "the second build unpacked an archive"
+    assert source_work(second_trace, "registry source fetched ")? == 0, "the second build fetched an archive"
+    assert source_work(second_trace, " clove default: compiled")? == 0, "the second build recompiled the C facet"
+    assert read_bytes(lock_path(consumer))? == pinned, "a build rewrote the root's lock"
+    verify_registry_and_path_environment(fixture)?
+    return Ok(None)
+
+
+pub def test_offline_builds_need_the_locked_archive_and_reuse_it_without_the_server() -> Result[None, str]:
+    """
+    1. Lock a published source whose archive the empty Bakery does not hold; offline build names it and `oven fetch`.
+    2. Fetch exactly that archive, then make the server's archive unavailable; offline build and run still succeed.
+    3. An independent empty Bakery refuses the same locked source instead of selecting or fetching a replacement.
+    """
+    scratch = scratch_directory()?
+    fixture = SourceRegistry.create(scratch.path())?
+    source = fixture.publish(BASE)?
+    consumer = fixture.consumer("offline-consumer", BASE, 21)?
+    _ = succeeded(fixture.invoke(consumer, ["lock", consumer.0])?)?
+    pinned = read_bytes(lock_path(consumer))?
+    # 1. Locking a manifest has not fetched the source archive.
+    refused(fixture.invoke(consumer, ["build", consumer.0, "--offline"])?, [BASE, VERSION, "oven fetch"])?
+    # Inspection and unattended description refuse the missing tree even when an online archive is available.
+    fixture.server.answer(f"blobs/sha256/{source.checksum[7:]}.tar", "200 OK", b"not an archive")?
+    for arguments in [
+        ["inspect", "features", consumer.0],
+        ["describe-unit", consumer.joinpath("src/main.incn").0, "--unattended"],
+    ]:
+        refused(fixture.invoke(consumer, arguments)?, [
+            BASE, VERSION, "oven fetch", "the locked registry source is absent from this Bakery while offline",
+        ])?
+    fixture.server.serve(fixture.registry.root, [f"blobs/sha256/{source.checksum[7:]}.tar"])?
+    # 2. The normal fetch command admits what build consumes, by this exact lock pin.
+    _ = succeeded(fixture.invoke(consumer, ["fetch", consumer.0])?)?
+    fixture.server.answer(f"blobs/sha256/{source.checksum[7:]}.tar", "404 Not Found", b"gone")?
+    _ = succeeded(fixture.invoke(consumer, ["fetch", consumer.0, "--offline"])?)?
+    _ = succeeded(fixture.invoke(consumer, ["build", consumer.0, "--offline"])?)?
+    output = succeeded(fixture.invoke(consumer, ["run", consumer.0, "--offline"])?)?
+    assert output == "21\n", output
+    # 3. The archive's presence belongs to the Bakery, not the consumer target directory or a machine-global cache.
+    refused(fixture.invoke(
+        consumer, ["build", consumer.0, "--offline"], bakery=Some(fixture.root.joinpath("empty-bakery")),
+    )?, [BASE, VERSION, "oven fetch"])?
+    assert read_bytes(lock_path(consumer))? == pinned, "an offline command rewrote the lock"
+    return Ok(None)
+
+
+pub def test_a_source_build_refuses_changed_bytes_wrong_manifest_identity_and_revocation() -> Result[None, str]:
+    """
+    1. A changed archive is refused against the lock's digest before any manifest from those bytes is used.
+    2. A correctly hashed archive with another manifest name is refused with the locked Loaf's name.
+    3. A publisher or archive revoked after locking is refused, including after the source has been fetched.
+    """
+    scratch = scratch_directory()?
+    mut fixture = SourceRegistry.create(scratch.path())?
+    source = fixture.publish(BASE)?
+    consumer = fixture.consumer("changed-consumer", BASE, 21)?
+    _ = succeeded(fixture.invoke(consumer, ["lock", consumer.0])?)?
+    original = read_bytes(fixture.archive(source.checksum))?
+    # 1. The first bytes are not a manifest: a digest mismatch must win over parsing.
+    fixture.server.answer(f"blobs/sha256/{source.checksum[7:]}.tar", "200 OK", b"changed archive")?
+    refused(fixture.invoke(consumer, ["build", consumer.0])?, [BASE, VERSION, "digest"])?
+    fixture.server.answer(f"blobs/sha256/{source.checksum[7:]}.tar", "200 OK", original)?
+    # 2. The registry signs a row and manifest for BASE; only the archive's embedded manifest differs.
+    wrong = wrong_manifest_archive(original)?
+    digest = content_digest(wrong)
+    fixture.server.answer(f"blobs/sha256/{digest[7:]}.tar", "200 OK", wrong)?
+    fixture.registry.publish_line(authored_record(BASE, VERSION, digest, ["incan"], PUBLISHER))?
+    fixture.server.serve(fixture.registry.root, [f"index/{BASE}", f"index/{BASE}.statement"])?
+    other = fixture.consumer("wrong-manifest-consumer", BASE, 21)?
+    _ = succeeded(fixture.invoke(other, ["lock", other.0])?)?
+    refused(fixture.invoke(other, ["build", other.0])?, [BASE, VERSION, "manifest"])?
+    # 3. The source remains in the store, but the verified feed withdraws authority to use it.
+    fixture.registry.publish_line(authored_record(BASE, VERSION, source.checksum, ["incan"], PUBLISHER))?
+    fixture.server.serve(fixture.registry.root, [f"index/{BASE}", f"index/{BASE}.statement"])?
+    _ = succeeded(fixture.invoke(consumer, ["fetch", consumer.0])?)?
+    publisher_source = fixture.publish(MIDDLE)?
+    publisher_consumer = fixture.consumer("publisher-consumer", MIDDLE, 21)?
+    _ = succeeded(fixture.invoke(publisher_consumer, ["lock", publisher_consumer.0])?)?
+    _ = succeeded(fixture.invoke(publisher_consumer, ["fetch", publisher_consumer.0])?)?
+    for kind, target, project, name in [
+        (RevocationKind.Artifact, source.checksum, consumer, BASE),
+        (RevocationKind.Publisher, PUBLISHER, publisher_consumer, publisher_source.loaf),
+    ]:
+        fixture.revoke(kind, target, [BASE, MIDDLE])?
+        audited = fixture.invoke(project, ["audit", "--project", project.0])?
+        assert audited.status.code() == Some(1), output_text(audited.stderr)?
+        assert f"{name} {VERSION}: revoked" in output_text(audited.stdout)?
+        refused(fixture.invoke(project, ["build", project.0, "--offline"])?, [name, VERSION, "revoked"])?
+    return Ok(None)
+
+
+def verify_registry_and_path_environment(fixture: SourceRegistry) -> Result[None, str]:
+    """
+    1. Publish one Rust leaf and create its registry and authored path consumers.
+    2. Build each in its own Bakery before and after the compiler environment changes.
+    3. Repeat each build and require no compilation, source unpacking or transfer.
+    """
+    # 1. The source and requested output stay equal across source kinds.
+    fixture.serve_feed()?
+    _ = fixture.publish(ENVIRONMENT, environment=true)?
+    registry = fixture.consumer("registry-environment", ENVIRONMENT, 21)?
+    path = fixture.consumer("path-environment", ENVIRONMENT, 21)?
+    author = fixture.root.joinpath("authors").joinpath(ENVIRONMENT)
+    write(path.joinpath("loaf.toml"), (
+        f'[project]\nname = "path-environment"\nversion = "{VERSION}"\n\n'
+        + f'[dependencies]\nvalue = {{ path = "{author.0}" }}\n'
+    ))?
+    # 2. Independent stores prevent cross-consumer producer reuse from hiding a cold bake.
+    for project in [registry, path]:
+        bakery = Some(fixture.root.joinpath(project.name() + "-bakery"))
+        _ = succeeded(fixture.invoke(project, ["lock", project.0], bakery=bakery)?)?
+        for reading, expected in [("one", "21\n"), ("two", "22\n")]:
+            settings = {"REGSOURCE_READING": reading}
+            built = fixture.invoke(project, ["build", project.0, "--engine-report"], bakery=bakery, settings=settings)?
+            _ = succeeded(built)?
+            assert proof_count(command_proof(built.stdout)?, "native_bakes")? > 0, "native environment was not rebuilt"
+            ran = succeeded(fixture.invoke(project, ["run", project.0], bakery=bakery, settings=settings)?)?
+            assert ran == expected, f"{project.name()} environment={reading}: {ran}"
+            # 3. An unchanged build reuses the same store and environment.
+            trace = fixture.root.joinpath(f"{project.name()}-{reading}-repeat")
+            repeated = fixture.invoke(project, ["build", project.0, "--engine-report"],
+                trace=Some(trace), bakery=bakery, settings=settings)?
+            _ = succeeded(repeated)?
+            report = command_proof(repeated.stdout)?
+            for counter in ["unit_evaluations", "whole_unit_compiles", "native_bakes"]:
+                assert proof_count(report, counter)? == 0, f"{project.name()} repeated {counter}"
+            assert source_work(trace, "archive_unpack")? == 0, "an unchanged environment unpacked a source"
+            assert source_work(trace, "registry source fetched ")? == 0, "an unchanged environment fetched a source"
+    return Ok(None)
+
+
+def wrong_manifest_archive(original: bytes) -> Result[bytes, str]:
+    """Change only the archive's manifest name and re-encode canonical source bytes under a new digest."""
+    mut changed: list[TarEntry] = []
+    for entry in read_archive(original)?:
+        data = wrong_manifest_data(entry)?
+        changed.append(TarEntry(path=entry.path, executable=entry.executable, data=data))
+    return write_archive(changed)
+
+
+def wrong_manifest_data(entry: TarEntry) -> Result[bytes, str]:
+    """Preserve other members' immutable bytes and replace only the embedded manifest's package name."""
+    if entry.path != "loaf.toml":
+        return Ok(entry.data)
+    text = entry.data.decode("utf-8", "strict").map_err((error) => str(error))?
+    revised = text.replace(f'name = "{BASE}"', 'name = "incan/someone-else"')
+    assert revised != text, "the fixture did not change the embedded manifest name"
+    return Ok(revised.encode("utf-8"))
+
+
+def source_work(directory: Path, marker: str) -> Result[int, str]:
+    """Count actual source-work events from only the subprocesses traced for this one build."""
+    mut count = 0
+    for path in io_result(directory.glob("engine-oven-*.jsonl"))?:
+        for line in read(path)?.split("\n"):
+            if marker in line:
+                count += 1
+    return Ok(count)

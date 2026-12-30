@@ -1,0 +1,52 @@
+"""Upstream crates.io publications and attested authored Loaf releases."""
+
+from common import EventHeader, Location, WorkflowRun
+
+
+pub model CratesSource:
+    """The crates.io index URL and the upstream `.crate` checksum."""
+
+    pub registry: str
+    pub checksum: str
+
+
+pub model PublishEvent:
+    """A crates.io version recorded with its upstream source checksum before adoption."""
+
+    pub header: EventHeader
+    pub source: CratesSource
+    pub notes: str
+
+
+pub enum Facet(str):
+    """A language facet supplied by an authored Loaf publication."""
+
+    Incan = "incan"
+    Rust = "rust"
+    C = "c"
+
+
+pub model AuthoredSource:
+    """The authored source archive, its byte count and OCI storage locator."""
+
+    pub archive: str
+    pub bytes: int
+    pub location: Location
+
+
+pub model PublishAttestation:
+    """The stored Sigstore bundle's digest and GitHub's attestation page."""
+
+    pub bundle: str
+    pub url: str
+
+
+pub model AuthoredPublishEvent:
+    """An authored Loaf release with its manifest, facets and attested publisher."""
+
+    pub header: EventHeader
+    pub source: AuthoredSource
+    pub manifest: str
+    pub facets: list[Facet]
+    pub publisher: WorkflowRun
+    pub attestation: PublishAttestation

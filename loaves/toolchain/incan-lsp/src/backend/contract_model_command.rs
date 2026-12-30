@@ -1,5 +1,6 @@
 //! The contract model emit command.
 
+use super::live_documents::file_path;
 use super::{
     ContractModelCommandFormat, EMIT_CONTRACT_MODEL_COMMAND, EmitContractModelCommandArgs, Path, PathBuf, Url,
     engine_overlay, json,
@@ -35,16 +36,15 @@ pub(super) fn parse_emit_contract_model_command_args(
     })
 }
 
-/// Convert a file URI or raw client path into a local filesystem path.
+/// Convert a file URI or raw client path into a local filesystem path. An address of another scheme names no file, and
+/// a scheme of one letter is a Windows drive, so such a text is a path.
 pub(super) fn path_from_lsp_uri_or_path(value: &str) -> std::result::Result<PathBuf, String> {
-    if let Ok(uri) = Url::parse(value)
-        && uri.scheme() == "file"
-    {
-        return uri
-            .to_file_path()
-            .map_err(|_| format!("file URI `{value}` could not be converted to a local path"));
+    match Url::parse(value) {
+        Ok(uri) if uri.scheme().len() > 1 => {
+            file_path(&uri).ok_or_else(|| format!("URI `{value}` does not name a local file"))
+        }
+        _ => Ok(PathBuf::from(value)),
     }
-    Ok(PathBuf::from(value))
 }
 
 /// The command's response for one model the installed compiler selected through the overlay: `source` for `incan`,
@@ -91,7 +91,7 @@ pub(super) fn model_payload(
 mod tests {
     use super::{
         ContractModelCommandFormat, EMIT_CONTRACT_MODEL_COMMAND, json, model_payload,
-        parse_emit_contract_model_command_args,
+        parse_emit_contract_model_command_args, path_from_lsp_uri_or_path,
     };
 
     /// An object argument that is not a model-emit request is refused with the command it was meant for.
@@ -104,6 +104,24 @@ mod tests {
             return Err(format!("the refusal does not name the command: {refusal}"));
         }
         Ok(())
+    }
+
+    /// A client may give the project as a file's address or as a path. A Windows path is not taken for an address whose
+    /// scheme is the drive's letter.
+    #[test]
+    fn a_project_is_an_address_or_a_path() {
+        #[cfg(windows)]
+        let given = [
+            ("file:///c%3A/my%20work", r"c:\my work"),
+            (r"C:\my work", r"C:\my work"),
+            ("C:/my work", "C:/my work"),
+            (r"\\server\share\my work", r"\\server\share\my work"),
+        ];
+        #[cfg(not(windows))]
+        let given = [("file:///my%20work", "/my work"), ("/my work", "/my work")];
+        for (value, path) in given {
+            assert_eq!(path_from_lsp_uri_or_path(value), Ok(path.into()));
+        }
     }
 
     /// An overlay model answer becomes the command's response: model source for `incan`, the parsed bundle for `json`.

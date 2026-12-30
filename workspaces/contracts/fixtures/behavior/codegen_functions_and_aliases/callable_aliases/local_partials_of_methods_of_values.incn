@@ -1,4 +1,4 @@
-# Former case local_partials_of_methods_of_values: a local partial of a method of a value holds the receiver it was built with and calls the method with its presets, through a method alias, on a generic type and on self
+# Former case local_partials_of_methods_of_values: a local partial of a method of a value borrows its receiver and calls the method with its presets, through a method alias, on a generic type and on self
 
 model User:
     name: str
@@ -30,9 +30,9 @@ class Greeter:
 pub def main() -> None:
     mut user = User(name="ann")
     tag = partial user.label(prefix="x")
-    user = User(name="bob")
     println(tag(suffix="!"))
     println(tag("?", prefix="y"))
+    user = User(name="bob")
     aliased = partial user.tag(suffix=".")
     println(aliased("<"))
     b = Box(value=1)

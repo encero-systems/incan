@@ -6,12 +6,11 @@ The process is held at its descriptor limit by lowering the soft limit and openi
 
 from rust::std::fs import File
 from rust::std::io import Read
-from rust::std::os::unix::net import UnixStream
 from rust::std::process import id
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from rust::incan_platform_clock import read_nofile, set_nofile
-from ipc import Connection
+from ipc import Connection, LocalStream
 
 # Low enough to fill quickly, high enough for the runner's own descriptors.
 const TEST_LIMIT: u64 = 128
@@ -19,7 +18,7 @@ const TEST_LIMIT: u64 = 128
 
 pub def test_a_queued_read_waits_for_its_frame_with_no_descriptor_left() -> Result[None, str]:
     """An unwatched connection, as an engine holds a queued caller, receives a frame that arrives after it waits."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     client.wait_at_most(5)
     sender = Connection.from_stream(keeper)?
@@ -34,7 +33,7 @@ pub def test_a_queued_read_waits_for_its_frame_with_no_descriptor_left() -> Resu
 
 pub def test_a_watched_read_checks_its_peer_with_no_descriptor_left() -> Result[None, str]:
     """A read that outlasts its quiet poll checks the peer's process without opening anything."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     client.watch_process(int(id()), "compiler worker")?
     sender = Connection.from_stream(keeper)?
@@ -49,7 +48,7 @@ pub def test_a_watched_read_checks_its_peer_with_no_descriptor_left() -> Result[
 
 pub def test_closing_during_a_wait_ends_the_peers_blocked_read() -> Result[None, str]:
     """The close wakes the wait in flight, and the peer's blocking read sees the end of the stream at once."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     client.watch_process(int(id()), "reader fixture")?
     read_end = client.clone()
@@ -68,7 +67,7 @@ pub def test_closing_during_a_wait_ends_the_peers_blocked_read() -> Result[None,
     return Ok(None)
 
 
-def read_one(mut peer: UnixStream) -> Result[int, str]:
+def read_one(mut peer: LocalStream) -> Result[int, str]:
     """Block in one read of the peer's end; a read past its timeout fails instead of reporting the end."""
     mut byte: bytes = [0u8]
     count = peer.read(byte).map_err((error) => f"the peer saw no end of the stream: {error}")?

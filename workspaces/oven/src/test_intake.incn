@@ -1,6 +1,6 @@
 """Local intake contracts; these do not establish a selected Rust compilation plan."""
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from intake import entry_source, intake, read_project, ManifestReader
 from manifest_intent import parse_intent, parse_document
 from manifest_errors import IntakeError, IntakeErrorKind
@@ -9,6 +9,7 @@ from std.fs import Path
 from std.testing import fail, feature, skipif
 from scratch import scratch_directory
 from toml_fields import read_manifest
+from observation import file_digest
 from files import make_directory, read, write
 from git_fixtures import GitFixture, route
 from git_sources import GitRevisionKind
@@ -74,11 +75,33 @@ def snapshot_controls() -> Result[None, str]:
     assert refused(read_project(root, reader))
     assert refused(read_manifest(root, reader))
     io_result(manifest.unlink())?
-    assert refused(read_project(root, reader))
+    require_manifest_remedy(read_project(root, reader), manifest)?
     write(manifest, source)?
     restored = intake_result(read_project(root, reader))?
     assert restored.evidence.sha256_digest == first.evidence.sha256_digest
-    return Ok(None)
+    # A dependency folder without a manifest receives the same actionable read refusal.
+    consumer = root.joinpath("consumer")
+    empty = root.joinpath("empty")
+    make_directory(consumer.joinpath("src"))?
+    make_directory(empty)?
+    write(consumer.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+    write(
+        consumer.joinpath("loaf.toml"),
+        "[project]\nname='consumer'\nversion='1.0.0'\n[project.scripts]\nmain='src/main.incn'\n"
+        + "[dependencies]\nrecords={path='../empty'}\n",
+    )?
+    return require_manifest_remedy(intake(consumer), empty.joinpath("loaf.toml"))
+
+
+def require_manifest_remedy[T](result: Result[T, IntakeError], path: Path) -> Result[None, str]:
+    """Require a missing manifest to name its exact path, retain the input error and offer one concrete remedy."""
+    match result:
+        Err(error) =>
+            assert error.kind == IntakeErrorKind.Missing, error.message()
+            assert error.manifest == path.0, error.message()
+            assert "provide a readable loaf.toml at this path" in error.detail, error.message()
+            return Ok(None)
+        Ok(_) => return Err(f"the missing manifest {path.0} was admitted")
 
 
 def refused[T, E](result: Result[T, E]) -> bool:
@@ -110,6 +133,7 @@ pub def test_unsupported_intent_is_not_dropped() -> None:
 
     1. Accept implemented features, empty C intent and a workspace table.
     2. Refuse unsupported manifest sections.
+    3. Preserve a static archive's binding and origin, and refuse each invalid archive field.
     """
     # 1. Implemented intent remains accepted.
     for extra in ["[project.features]\ndefault=[]\n", "[interop.c]\n", "[workspace]\nmembers=[]\n"]:
@@ -127,6 +151,65 @@ pub def test_unsupported_intent_is_not_dropped() -> None:
             Ok(_) => fail("unsupported intent was accepted")
             Err(error) =>
                 assert error.kind == IntakeErrorKind.Unsupported
+    # 3. A declared archive's validation is part of intake, not deferred to linking (#3136).
+    static_archive_intake_controls()
+
+
+def static_archive_intake_controls() -> None:
+    """
+    Check the static-artifact intake contract (#3136).
+
+    1. Preserve an explicit binding, archive dependency and complete origin.
+    2. Refuse invalid paths and provenance at the exact authored fields.
+    """
+    # 1. The accepted control proves the complete declaration was interpreted, not ignored.
+    target = "[interop.c]\n[[interop.c.targets]]\ntarget='aarch64-apple-darwin'\n"
+    mut artifacts = "[[interop.c.targets.artifacts]]\nname='helper'\nkind='static'\npath='libhelper.a'\n"
+    artifacts += "[[interop.c.targets.artifacts]]\nname='bridge'\nkind='static'\npath='interop/lib/libbridge.a'\n"
+    artifacts += "dependencies=['helper']\n"
+    origin = "origin={source='https://example.invalid/bridge',revision='v1',license='MIT'}\n"
+    binding = "[[interop.c.targets.bindings]]\nmodule=['main']\nname='Bridge'\nartifacts=['bridge']\n"
+    source = project_manifest(target + artifacts + origin + binding)
+    match parse_intent(source, "loaf.toml"):
+        Err(error) => fail(error.message())
+        Ok(intent) =>
+            assert len(intent.c_targets) == 1
+            selected = intent.c_targets[0]
+            assert selected.artifacts[1].dependencies == ["helper"]
+            assert selected.bindings[0].artifacts == ["bridge"]
+            match selected.artifacts[1].origin:
+                None => fail("the static archive's origin was dropped")
+                Some(recorded) =>
+                    assert recorded.source == "https://example.invalid/bridge"
+                    assert recorded.revision == "v1" and recorded.license == "MIT"
+    # 2. Each invalid value retains its own location in the manifest.
+    field = ["interop", "c", "targets", "0", "artifacts", "1"]
+    for before, after, suffix in [
+        ("'interop/lib/libbridge.a'", "'/interop/lib/libbridge.a'", ["path"]),
+        ("'interop/lib/libbridge.a'", "'../libbridge.a'", ["path"]),
+        ("'interop/lib/libbridge.a'", "'interop/../libbridge.a'", ["path"]),
+        ("'https://example.invalid/bridge'", "'http://example.invalid/bridge'", ["origin", "source"]),
+        ("revision='v1'", "revision=''", ["origin", "revision"]),
+        ("license='MIT'", "license=''", ["origin", "license"]),
+    ]:
+        match parse_intent(source.replace(before, after), "loaf.toml"):
+            Ok(_) => fail(f"an invalid static archive field was accepted: {after}")
+            Err(error) =>
+                assert error.kind == IntakeErrorKind.Invalid, error.message()
+                assert error.field == field + suffix, error.message()
+
+
+pub def test_a_feature_cycle_is_accepted_in_every_package() -> None:
+    """
+    Feature inclusion cycles are finite and accepted (the project configuration reference), in an Incan package and in
+    a Rust package alike, as windows-sys 0.61 declares one.
+    """
+    cycle = "[project.features]\nWin32=['Win32_Foundation']\nWin32_Foundation=['Win32']\n"
+    package = "[rust]\nname='windows_sys'\ntype='lib'\nedition='2021'\n"
+    for source in [cycle, cycle + package]:
+        match parse_intent(project_manifest(source), "loaf.toml"):
+            Ok(intent) => assert len(intent.features) == 2
+            Err(error) => fail(error.message())
 
 
 pub def test_dependency_options_are_not_silently_ignored() -> None:
@@ -206,6 +289,7 @@ def verify_test_path_environment() -> Result[None, str]:
     write(support.joinpath("lib.incn"), source)?
     tested = describe(entry, "debug", FeatureRequest(), purpose=ActivationPurpose.Test)?
     observed = [(loaf.key, loaf.name) for loaf in tested.loaves if loaf.is_dependency()]
+    # The normal root facet keeps its own namespace instead of becoming another dependency binding.
     assert observed == [("helper", "support")], f"test unit selected local Loaves {observed}"
     features = [facet.features for facet in tested.facets if facet.package == "support"]
     assert features == [["extra"]], f"test dependency selected features {features}"
@@ -263,6 +347,34 @@ pub def test_missing_root_refuses() -> None:
         Ok(_) => fail("missing local project was accepted")
         Err(error) =>
             assert error.kind == IntakeErrorKind.Missing
+
+
+pub def test_a_standard_loaf_outside_the_selected_tree_says_how_to_select_it() -> Result[None, str]:
+    """
+    A `std/` executable outside the selected standard tree is refused by unit selection and manifest intake. The
+    refusal names the tree INCAN_STDLIB must select to read it from a toolchain checkout.
+    """
+    scratch = scratch_directory()?
+    stdlib = scratch.path().joinpath("loaves/stdlib")
+    member = stdlib.joinpath("primitives")
+    make_directory(member)?
+    manifest = member.joinpath("loaf.toml")
+    source = "[project]\nname = 'std/primitives'\nversion = '0.1.0'\n"
+    write(manifest, source)?
+    make_directory(member.joinpath("src"))?
+    write(member.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+    tree = io_result(stdlib.resolve())?
+    match describe(member.joinpath("src/main.incn"), "debug", FeatureRequest()):
+        Ok(_) => return Err("an executable standard Loaf outside the selected tree was admitted")
+        Err(reason) =>
+            assert "scope is reserved for the toolchain's standard library" in reason, reason
+    match parse_intent(source, manifest.0):
+        Ok(_) => return Err("a standard Loaf outside the selected standard library was admitted")
+        Err(error) =>
+            assert error.kind == IntakeErrorKind.Invalid, error.message()
+            assert "scope is reserved for the toolchain's standard library" in error.detail, error.detail
+            assert f"set INCAN_STDLIB to {tree.0}" in error.detail, error.detail
+    return Ok(None)
 
 
 pub def test_a_missing_entry_is_refused_by_its_path() -> Result[None, str]:
@@ -430,7 +542,10 @@ def verify_toolchain_access() -> Result[None, IntakeError]:
 
 
 pub def test_declared_incan_and_rust_sources_cannot_overlap() -> Result[None, str]:
-    """Admit separate roots and refuse a Rust root nested in the declared Incan root."""
+    """
+    Admit separate roots and refuse a Rust root nested in the declared Incan root, for a local tree and for an issued
+    manifest read without its sources.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     make_directory(root.joinpath("incan/rust"))?
@@ -444,6 +559,31 @@ pub def test_declared_incan_and_rust_sources_cannot_overlap() -> Result[None, st
     match read_project(root):
         Ok(_) => return Err("intake accepted nested source roots")
         Err(reason) => assert "source roots overlap" in reason.message(), reason.message()
+    # A lock reads a registry Loaf's issued manifest without its sources; its declared roots are compared as places.
+    issued = root.joinpath("issued")
+    make_directory(issued)?
+    issued_manifest = issued.joinpath("loaf.toml")
+    write(issued_manifest, project_manifest(incan + "root='native'\n"))?
+    reader = ManifestReader.for_issued({issued_manifest.0: file_digest(issued_manifest)?})
+    assert intake_result(read_project(issued, reader))?.intent.source_root == Some("incan")
+    write(issued_manifest, project_manifest(incan + "root='incan/rust'\n"))?
+    match read_project(issued, ManifestReader.for_issued({issued_manifest.0: file_digest(issued_manifest)?})):
+        Ok(_) => return Err("intake accepted nested issued source roots")
+        Err(reason) => assert "source roots overlap" in reason.message(), reason.message()
+    # Either root alone must stay inside the Loaf, by the rule a local Loaf's source selection applies.
+    for language, section, key in [
+        ("incan", "incan.source", "root"),
+        ("rust", "rust.source", "root"),
+        ("incan", "build", "source-root"),
+    ]:
+        for outside in ["../elsewhere", root.joinpath("native").0]:
+            write(issued_manifest, project_manifest(f"[{section}]\n{key}='{outside}'\n"))?
+            contained = ManifestReader.for_issued({issued_manifest.0: file_digest(issued_manifest)?})
+            match read_project(issued, contained):
+                Ok(_) => return Err(f"intake accepted the {language} root {outside}")
+                Err(reason) =>
+                    assert "lies outside the Loaf at" in reason.message(), reason.message()
+                    assert reason.field == section.split(".") + [key], reason.message()
     return Ok(None)
 
 
@@ -647,7 +787,9 @@ pub def test_loaf_selects_one_loaf_of_a_repository_that_holds_several(mut env: T
     assert intent.dependencies[0].rust_facet, "a Git Loaf whose library is its Rust crate was linked as Incan"
     crates = [request for request in intent.rust_inputs if request.alias == "native"]
     assert len(crates) == 1 and crates[0].loaf == Some("native") and crates[0].features == ["extra"]
-    assert crates[0].path == Some(Path(roots[0]).parent().joinpath("native").0), "the Rust crate is not the tree's"
+    native_root = crates[0].path.unwrap_or("")
+    assert native_root.endswith(f"/{commit}/native"), "the Rust crate is not in its selected commit"
+    assert not Path(native_root).parent().joinpath("printer").exists(), "an unrelated Loaf rode with the Rust crate"
     for extra, expected in [
         ("", "holds 3 Loaves (native, parser, printer); name one with `loaf`"),
         (", loaf = \"other\"", "no Loaf named `other`"),
@@ -668,4 +810,12 @@ pub def test_loaf_selects_one_loaf_of_a_repository_that_holds_several(mut env: T
         Err(error) =>
             assert "holds a Rust crate, not a Loaf" in error.detail, error.message()
             assert "crates-io/NAME" in error.detail, error.message()
+    tools.loaf("printer", "native", "", "pub def value() -> int:\n    return 0\n")?
+    duplicate = tools.commit("duplicate selected name")?
+    write(app.joinpath("loaf.toml"), project_manifest(
+        f"[dependencies]\nshown = {{ git = '{tools.url()}', rev = '{duplicate}', loaf = 'native' }}\n",
+    ))?
+    match intake(app):
+        Ok(_) => fail("two Loaves with the requested name were accepted")
+        Err(error) => assert "holds 2 Loaves named `native`" in error.detail, error.message()
     return Ok(None)

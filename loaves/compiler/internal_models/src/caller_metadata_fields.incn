@@ -1,0 +1,129 @@
+"""Scalar and canonical-anchor fields shared by concrete caller metadata models."""
+
+from std.primitives.crumb.values import IntegerValue, MapEntry, Value
+from graph_crumb_fields import items, text
+from caller_eligibility import CallerAnchor
+
+
+pub def list_str_value(value: list[str]) -> Value:
+    """Encode a declared list[str] field without text conversion."""
+    return Value.List([Value.Text(item) for item in value])
+
+
+pub def list_str_read(value: Value) -> Result[list[str], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[str] = []
+    for item in items(value)?:
+        result.append(text(item)?)
+    return Ok(result)
+
+
+pub def option_i128_value(value: Option[i128]) -> Value:
+    """Encode a declared Option[i128] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([Value.Integer(IntegerValue.Signed(item))])
+
+
+pub def option_i128_read(value: Value) -> Result[Option[i128], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(wide(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+pub def option_str_value(value: Option[str]) -> Value:
+    """Encode a declared Option[str] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([Value.Text(item)])
+
+
+pub def option_str_read(value: Value) -> Result[Option[str], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(text(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+pub def dict_str_caller_anchor_value(value: Dict[str, CallerAnchor]) -> Value:
+    """Encode a declared Dict[str, CallerAnchor] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=value[key].value()) for key in value.keys()])
+
+
+pub def dict_str_caller_anchor_read(value: Value) -> Result[Dict[str, CallerAnchor], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerAnchor] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerAnchor.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+pub def option_list_str_value(value: Option[list[str]]) -> Value:
+    """Encode a declared Option[list[str]] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([list_str_value(item)])
+
+
+pub def option_list_str_read(value: Value) -> Result[Option[list[str]], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(list_str_read(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+pub def dict_str_str_value(value: Dict[str, str]) -> Value:
+    """Encode a declared Dict[str, str] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(value[key])) for key in value.keys()])
+
+
+pub def dict_str_str_read(value: Value) -> Result[Dict[str, str], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, str] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = text(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+pub def binary(value: Value) -> Result[bytes, str]:
+    """Read an admitted byte field."""
+    if let Value.Binary(data) = value:
+        return Ok(data)
+    return Err("expected caller bytes")
+
+
+pub def wide(value: Value) -> Result[i128, str]:
+    """Preserve unsigned source coordinates in a checked wide signed carrier."""
+    if let Value.Integer(IntegerValue.Signed(found)) = value:
+        return Ok(found)
+    return Err("expected caller source coordinate")
+
+
+pub def flag(value: Value) -> Result[bool, str]:
+    """Require an admitted Boolean metadata fact."""
+    if let Value.Boolean(selected) = value:
+        return Ok(selected)
+    return Err("expected caller Boolean")

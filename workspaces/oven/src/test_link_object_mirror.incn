@@ -1,0 +1,22 @@
+"""A link object store is mirrored at the place the Platform gives it below the output's `cache/objects`."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from native_link_admission import link_object_mirror
+
+
+pub def test_a_store_is_mirrored_component_by_component_and_a_refused_store_is_the_error() -> Result[None, str]:
+    """
+    1. An absolute store lies below `cache/objects` one component at a time.
+    2. A relative store is refused with the mirror's own text, which names it.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    outputs = scratch.path()
+    mirrored = link_object_mirror(outputs, Path("/bakery/native-shared"))?
+    expected = outputs.joinpath("cache").joinpath("objects").joinpath("bakery").joinpath("native-shared")
+    assert mirrored.0 == expected.0, mirrored.0
+    match link_object_mirror(outputs, Path("bakery/native-shared")):
+        Ok(path) => assert false, f"a relative store was mirrored at {path.0}"
+        Err(reason) => assert "bakery/native-shared" in reason, reason
+    return Ok(None)

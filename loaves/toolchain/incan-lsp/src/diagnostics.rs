@@ -9,6 +9,7 @@
 //! All conversion functions translate UTF-8 byte offsets into the UTF-16 code-unit columns required by LSP.
 //! Positions are 0-based (line 0, character 0 is the first).
 
+use incan_semantics_core::native_positions::first_line_start;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -46,20 +47,14 @@ pub(crate) fn protocol_count(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// The source index of a protocol line or column.
-///
-/// Every `u32` fits a 32-bit or 64-bit `usize`; on a narrower target a position past its range maps to `usize::MAX`,
-/// an index past every line, instead of truncating onto another one.
-pub(crate) fn source_index(position: u32) -> usize {
-    usize::try_from(position).unwrap_or(usize::MAX)
-}
-
 /// Convert a byte offset to LSP Position (0-based line and character).
 ///
 /// Counts UTF-16 code units, as required by the LSP default position encoding. If the offset is beyond the end of the
-/// source, returns the position at the end of the last line.
+/// source, returns the position at the end of the last line. A line ends before its break, LF or CRLF, so an offset
+/// inside a CRLF break is the line's end. A byte-order mark, which editors neither show nor send, takes no character.
 pub fn offset_to_position(source: &str, offset: usize) -> Position {
     let offset = offset.min(source.len());
+    let first = first_line_start(source);
     let mut line = 0u32;
     let mut col = 0u32;
 
@@ -70,7 +65,7 @@ pub fn offset_to_position(source: &str, offset: usize) -> Position {
         if c == '\n' {
             line += 1;
             col = 0;
-        } else {
+        } else if i >= first && !source[i..].starts_with("\r\n") {
             col += protocol_count(c.len_utf16());
         }
     }
@@ -81,18 +76,19 @@ pub fn offset_to_position(source: &str, offset: usize) -> Position {
 /// Convert an LSP Position (0-based line and character) to a byte offset.
 ///
 /// Returns `None` if the position is beyond the end of the source. Counts UTF-16 code units, as required by the LSP
-/// default position encoding. A position beyond a line's end is clamped to that line's terminating newline (or end of
-/// file), matching [`offset_to_position`]'s bounded behavior.
+/// default position encoding. A position beyond a line's end is clamped to that line's break, LF or CRLF (or end of
+/// file), so an edit there never parts a CRLF, matching [`offset_to_position`]'s bounded behavior.
 pub fn position_to_offset(source: &str, position: Position) -> Option<usize> {
     let mut line = 0u32;
     let mut col = 0u32;
 
-    for (i, c) in source.char_indices() {
+    let first = first_line_start(source);
+    for (i, c) in source[first..].char_indices().map(|(at, c)| (first + at, c)) {
         if line == position.line {
             if col >= position.character {
                 return Some(i);
             }
-            if c == '\n' {
+            if c == '\n' || source[i..].starts_with("\r\n") {
                 return Some(i);
             }
             let next_col = col + protocol_count(c.len_utf16());
@@ -131,9 +127,9 @@ pub(crate) struct LineIndex {
 }
 
 impl LineIndex {
-    /// Index every line start in `source`.
+    /// Index every line start in `source`. The first line starts after a byte-order mark.
     pub(crate) fn new(source: &str) -> Self {
-        let mut starts = vec![0];
+        let mut starts = vec![first_line_start(source)];
         starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
         Self { starts }
     }
@@ -153,7 +149,9 @@ impl LineIndex {
         while !source.is_char_boundary(end) {
             end += 1;
         }
-        protocol_count(source[line_start..end].encode_utf16().count())
+        let before = source.get(line_start..end).unwrap_or_default();
+        let inside_break = before.ends_with('\r') && source[end..].starts_with('\n');
+        protocol_count(before.encode_utf16().count() - usize::from(inside_break))
     }
 
     /// Map a span against the indexed source using the standard LSP empty-span convention.
@@ -166,12 +164,18 @@ impl LineIndex {
         Range::new(locate(start), locate(end.max(start.saturating_add(1))))
     }
 
-    /// Byte offset one past the end of a line's content, excluding its newline.
+    /// Byte offset one past the end of a line's content, excluding its break, LF or CRLF.
     pub(crate) fn line_end(&self, source: &str, line: usize) -> usize {
-        self.starts
-            .get(line + 1)
-            .map(|next| next.saturating_sub(1))
-            .unwrap_or(source.len())
+        let Some(next) = self.starts.get(line + 1) else {
+            return source.len();
+        };
+        let end = next.saturating_sub(1);
+        if source[..end].ends_with('\r') { end - 1 } else { end }
+    }
+
+    /// Byte offset of the start of the line after `line`, or the end of the source.
+    pub(crate) fn next_line(&self, source: &str, line: usize) -> usize {
+        self.starts.get(line + 1).copied().unwrap_or(source.len())
     }
 }
 
@@ -500,6 +504,43 @@ mod tests {
             let pos = offset_to_position(source, offset);
             let back = position_to_offset(source, pos);
             assert_eq!(back, Some(offset), "roundtrip failed for offset {}", offset);
+        }
+    }
+
+    /// CRLF line breaks and a byte-order mark leave every position as it is with LF and without a mark, a position past
+    /// a line's end is before the whole break, and the two translations and the index agree.
+    #[test]
+    fn crlf_and_a_byte_order_mark_leave_positions() {
+        let lf = "a = \"é😀\"\n\n  b\nlast";
+        let crlf = lf.replace('\n', "\r\n");
+        for source in [crlf.clone(), format!("\u{FEFF}{lf}"), format!("\u{FEFF}{crlf}")] {
+            let lines = LineIndex::new(&source);
+            for (at, _) in lf.char_indices() {
+                let plain = offset_to_position(lf, at);
+                let offset = position_to_offset(&source, plain);
+                assert_eq!(
+                    offset.map(|offset| offset_to_position(&source, offset)),
+                    Some(plain),
+                    "{source:?} {at}"
+                );
+                let rest = |text: &str, at: usize| text[at..].replace("\r\n", "\n");
+                assert_eq!(
+                    offset.map(|offset| rest(&source, offset)),
+                    Some(rest(lf, at)),
+                    "{source:?} {at}"
+                );
+            }
+            for offset in 0..=source.len() {
+                assert_eq!(
+                    lines.range(&source, offset, offset),
+                    span_to_range(&source, offset, offset),
+                    "{offset}"
+                );
+            }
+            assert_eq!(
+                position_to_offset(&source, Position::new(1, 99)),
+                position_to_offset(&source, Position::new(1, 0))
+            );
         }
     }
 

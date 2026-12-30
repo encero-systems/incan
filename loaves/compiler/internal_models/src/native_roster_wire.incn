@@ -1,0 +1,271 @@
+"""Private roster carriers pool exact shapes while preserving the original native call vocabulary."""
+
+from native_handoff_models import (
+    NativeCallableRecord, NativeCallee, NativeCalleeKind, NativeSourceSpan, NativeStoredShape,
+)
+from native_roster_models import NativeRosterInjected, NativeRosterReceipt
+from native_shape_pool import ShapePool
+from rust::std::mem import take
+from std.derives.copying import Clone
+
+
+pub enum WireCallee:
+    """An unchanged nonshape callee or one exact shape selection under the request's declaration pool."""
+
+    Original(NativeCallee)
+    ShapeRef(str, int, int, NativeSourceSpan)
+
+
+pub model WireInjected:
+    """An injected environment's unchanged ABI, with its generator and open callees stored independently."""
+
+    pub base: NativeRosterInjected
+    pub generator: Option[WireCallee]
+    pub open_callees: list[WireCallee]
+
+
+pub model WireCallable:
+    """A callable's original declaration facts, with each callee field replaced by a typed private carrier."""
+
+    pub base: NativeCallableRecord
+    pub future_callee: Option[WireCallee]
+    pub injected_call: Option[WireCallee]
+    pub native_effects: list[WireCallee]
+
+
+pub model WireHeader:
+    """Version-two roster metadata; callable rows and every pooled shape remain outside its original base."""
+
+    pub version: int
+    pub base: NativeRosterReceipt
+    pub clone_bounds: list[WireCallee]
+    pub requirements_injected: list[tuple[str, WireInjected]]
+    pub shape_metadata: list[tuple[str, int, int]]
+    pub injected: list[tuple[str, WireInjected]]
+    pub shape_count: int = 0
+    pub declaration_count: int = 0
+    pub chunk_count: int = 0
+    pub callable_count: int = 0
+
+
+pub class NativeRosterWire:
+    """Own one request's shape pool while packing and restoring its finite native callee fields.
+
+    Packing shares exact declaration payloads. Restoration makes the existing interface's owning shape copies,
+    counted by the pool; the request releases this owner after its selected callable rows have been restored.
+    Entry points publish one complete value only after success and refuse any undrained output. The caller checks
+    its output list has one member, then consumes a fresh take iterable before invoking the next entry point.
+    """
+
+    pub pool: ShapePool
+    pub pending_headers: list[WireHeader] = []
+    pub pending_callables: list[WireCallable] = []
+    pub restored_headers: list[NativeRosterReceipt] = []
+    pub restored_callables: list[NativeCallableRecord] = []
+
+    pub def header(mut self, mut value: Owned[NativeRosterReceipt]) -> Result[None, str]:
+        """
+        1. Require the current semantic format and an already separated callable inventory.
+        2. Publish one header after moving every shape-bearing requirement and environment to its carrier.
+        """
+        # 1. The codec owns callable rows and must drain this builder's previous output.
+        self.require_empty_outputs()?
+        if value.format != 1 or len(value.callables) != 0:
+            return Err("native roster header has another format or embeds callables; rebuild the request")
+        # 2. Direct fresh take iterables transfer members instead of borrowing a named list.
+        clone_bounds = self.callees(take(value.requirements.clone_bounds))?
+        mut requirements_injected: list[tuple[str, WireInjected]] = []
+        self.environments(take(value.requirements.injected_bodies), requirements_injected)?
+        mut shape_metadata: list[tuple[str, int, int]] = []
+        self.shape_requirements(take(value.requirements.shape_metadata), shape_metadata)?
+        mut injected: list[tuple[str, WireInjected]] = []
+        self.environments(take(value.injected), injected)?
+        self.pending_headers.append(WireHeader(
+            version=2, base=value, clone_bounds=clone_bounds, requirements_injected=requirements_injected,
+            shape_metadata=shape_metadata, injected=injected,
+        ))
+        return Ok(None)
+
+    pub def callable(mut self, mut value: Owned[NativeCallableRecord]) -> Result[None, str]:
+        """Publish one callable after moving its three callee fields without changing the remaining ABI facts."""
+        self.require_empty_outputs()?
+        future = self.optional_callee(take(value.future_callee))?
+        injected = self.optional_callee(take(value.injected_call))?
+        effects = self.callees(take(value.native_effects))?
+        self.pending_callables.append(WireCallable(
+            base=value, future_callee=future, injected_call=injected, native_effects=effects,
+        ))
+        return Ok(None)
+
+    pub def restore_header(mut self, mut value: Owned[WireHeader]) -> Result[None, str]:
+        """
+        1. Refuse an obsolete wire header or competing facts embedded in its deferred base.
+        2. Publish one restored header with the exact requirements and environments from this request's pool.
+        """
+        # 1. Two representations of one field may never override or merge with each other.
+        self.require_empty_outputs()?
+        if value.version != 2 or not header_base_is_clear(value.base):
+            return Err("native roster wire header embeds deferred facts or has another version; rebuild the request")
+        # 2. The pool accounts for the legacy interface's owning shape copies.
+        value.base.requirements.clone_bounds = self.restore_callees(take(value.clone_bounds))?
+        self.restore_environments(take(value.requirements_injected), value.base.requirements.injected_bodies)?
+        self.restore_shape_requirements(take(value.shape_metadata), value.base.requirements.shape_metadata)?
+        self.restore_environments(take(value.injected), value.base.injected)?
+        self.restored_headers.append(value.base)
+        return Ok(None)
+
+    pub def restore_callable(mut self, mut value: Owned[WireCallable]) -> Result[None, str]:
+        """Refuse embedded fields, then publish one restored callable under the request's existing pool."""
+        self.require_empty_outputs()?
+        if not callable_base_is_clear(value.base):
+            return Err("native roster callable embeds deferred callees; rebuild the request")
+        value.base.future_callee = self.restore_optional_callee(take(value.future_callee))?
+        value.base.injected_call = self.restore_optional_callee(take(value.injected_call))?
+        value.base.native_effects = self.restore_callees(take(value.native_effects))?
+        self.restored_callables.append(value.base)
+        return Ok(None)
+
+    pub def callee(mut self, value: Owned[NativeCallee]) -> Result[WireCallee, str]:
+        """End the scalar discriminant borrow before transferring a whole nonshape callee unchanged."""
+        if is_shape(value):
+            return self.shape_callee(value)
+        return Ok(WireCallee.Original(value))
+
+    pub def restore_callee(mut self, value: Owned[WireCallee]) -> Result[NativeCallee, str]:
+        """Require the canonical nonshape branch or restore every shape-call field and its original span."""
+        match value:
+            WireCallee.Original(original) =>
+                if is_shape(original):
+                    return Err("native roster original callee embeds a shape; rebuild the request")
+                return Ok(original)
+            WireCallee.ShapeRef(accessor, carrier, index, span) =>
+                shape = self.pool.restore(index)?
+                return Ok(NativeCallee(kind=NativeCalleeKind.ShapeMetadata(accessor, carrier, shape), span=span))
+
+    def callees(mut self, mut values: Owned[list[NativeCallee]]) -> Result[list[WireCallee], str]:
+        """Consume an ordered callee list without cloning its metadata-bearing members."""
+        mut selected: list[WireCallee] = []
+        for value in take(values):
+            selected.append(self.callee(value)?)
+        return Ok(selected)
+
+    def optional_callee(mut self, value: Owned[Option[NativeCallee]]) -> Result[Option[WireCallee], str]:
+        """Preserve absence while transferring a present callee to its private carrier."""
+        match value:
+            Some(selected) => return Ok(Some(self.callee(selected)?))
+            None => return Ok(None)
+
+    def environments(
+        mut self, mut values: Owned[list[tuple[str, NativeRosterInjected]]],
+        mut output: BorrowedMut[list[tuple[str, WireInjected]]],
+    ) -> Result[None, str]:
+        """Consume named environments in their original order; duplicate-key policy stays with native restoration."""
+        for name, value in take(values):
+            self.environment(value, name, output)?
+        return Ok(None)
+
+    def environment(
+        mut self, mut value: Owned[NativeRosterInjected], name: Owned[str],
+        mut output: BorrowedMut[list[tuple[str, WireInjected]]],
+    ) -> Result[None, str]:
+        """Move generator and open callees while preserving the original closure ABI and sharing flag."""
+        generator = self.optional_callee(take(value.generator))?
+        open_callees = self.callees(take(value.open_callees))?
+        output.append((name, WireInjected(base=value, generator=generator, open_callees=open_callees)))
+        return Ok(None)
+
+    def shape_requirements(
+        mut self, mut values: Owned[list[tuple[str, int, NativeStoredShape]]],
+        mut output: BorrowedMut[list[tuple[str, int, int]]],
+    ) -> Result[None, str]:
+        """Replace each direct shape with a descriptor ordinal without copying its declaration closure."""
+        for accessor, carrier, shape in take(values):
+            index = self.pool.admit(shape)?
+            output.append((accessor, carrier, index))
+        return Ok(None)
+
+    def shape_callee(mut self, value: Borrowed[NativeCallee]) -> Result[WireCallee, str]:
+        """Borrow the selected shape; only the accessor and three-field source span cross as small owned copies."""
+        match value.kind:
+            NativeCalleeKind.ShapeMetadata(accessor, carrier, shape) =>
+                index = self.pool.admit(shape)?
+                copied_accessor = accessor.clone()
+                copied_span = value.span.clone()
+                return Ok(WireCallee.ShapeRef(copied_accessor, carrier, index, copied_span))
+            original => return Err("native roster selected a nonshape callee as a shape; rebuild the request")
+
+    def restore_callees(mut self, mut values: Owned[list[WireCallee]]) -> Result[list[NativeCallee], str]:
+        """Restore each ordered callee once while sharing the already decoded immutable declaration pool."""
+        mut selected: list[NativeCallee] = []
+        for value in take(values):
+            selected.append(self.restore_callee(value)?)
+        return Ok(selected)
+
+    def restore_optional_callee(mut self, value: Owned[Option[WireCallee]]) -> Result[Option[NativeCallee], str]:
+        """Preserve optional callee presence without inventing a default call target."""
+        match value:
+            Some(selected) => return Ok(Some(self.restore_callee(selected)?))
+            None => return Ok(None)
+
+    def restore_environments(
+        mut self, mut values: Owned[list[tuple[str, WireInjected]]],
+        mut output: BorrowedMut[list[tuple[str, NativeRosterInjected]]],
+    ) -> Result[None, str]:
+        """Restore named environments in the issued order without changing their duplicate-key evidence."""
+        for name, value in take(values):
+            self.restore_environment(value, name, output)?
+        return Ok(None)
+
+    def restore_environment(
+        mut self, mut value: Owned[WireInjected], name: Owned[str],
+        mut output: BorrowedMut[list[tuple[str, NativeRosterInjected]]],
+    ) -> Result[None, str]:
+        """Reject competing embedded callees before restoring the environment's exact selected call fields."""
+        if not environment_base_is_clear(value.base):
+            return Err("native roster environment embeds deferred callees; rebuild the request")
+        value.base.generator = self.restore_optional_callee(take(value.generator))?
+        value.base.open_callees = self.restore_callees(take(value.open_callees))?
+        output.append((name, value.base))
+        return Ok(None)
+
+    def restore_shape_requirements(
+        mut self, mut values: Owned[list[tuple[str, int, int]]],
+        mut output: BorrowedMut[list[tuple[str, int, NativeStoredShape]]],
+    ) -> Result[None, str]:
+        """Restore direct shape facts with the exact accessor/carrier order and explicit owning-copy accounting."""
+        for accessor, carrier, index in take(values):
+            shape = self.pool.restore(index)?
+            output.append((accessor, carrier, shape))
+        return Ok(None)
+
+    def require_empty_outputs(self) -> Result[None, str]:
+        """Refuse to replace an undrained result; failed operations publish no partially restored output."""
+        if len(self.pending_headers) != 0 or len(self.pending_callables) != 0 or (
+            len(self.restored_headers) != 0 or len(self.restored_callables) != 0
+        ):
+            return Err("native roster wire output is still pending; drain it before the next operation")
+        return Ok(None)
+
+
+def is_shape(value: Borrowed[NativeCallee]) -> bool:
+    """Inspect only the top-level alternative; NativeOperand and the type vocabulary contain no nested callee."""
+    match value.kind:
+        NativeCalleeKind.ShapeMetadata(accessor, carrier, shape) => return true
+        original => return false
+
+
+def header_base_is_clear(value: Borrowed[NativeRosterReceipt]) -> bool:
+    """Require semantic format one and empty collections whose only authority is the wire header's side fields."""
+    return value.format == 1 and len(value.callables) == 0 and len(value.requirements.clone_bounds) == 0 and (
+        len(value.requirements.injected_bodies) == 0 and len(value.requirements.shape_metadata) == 0
+    ) and len(value.injected) == 0
+
+
+def callable_base_is_clear(value: Borrowed[NativeCallableRecord]) -> bool:
+    """Reject a callable that carries a second representation of any deferred callee field."""
+    return value.future_callee.is_none() and value.injected_call.is_none() and len(value.native_effects) == 0
+
+
+def environment_base_is_clear(value: Borrowed[NativeRosterInjected]) -> bool:
+    """Reject an injected environment with generator or open-call facts outside its typed side fields."""
+    return value.generator.is_none() and len(value.open_callees) == 0

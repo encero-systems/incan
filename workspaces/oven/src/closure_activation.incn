@@ -2,7 +2,6 @@
 
 from std.fs import Path
 from closure_compile import ActivatedUnit, Binding, LockedUnit, SelectedEdge, publisher_roots
-from closure_installed import InstalledClosureEdge
 from closure_sources import ClosureLock, coordinates
 from intake import ManifestReader, read_project
 from loaf_local_graph import (
@@ -71,13 +70,7 @@ def locked_resolver(
         IssuedSourceCandidate(loaf=unit.source.source.loaf, version=unit.source.source.version, root=unit.source.root)
         for unit in expected
     ]
-    mut installed_target_edges: Dict[str, list[str]] = {}
-    for unit in expected:
-        if len(unit.installed_edges) > 0:
-            installed_target_edges[unit.source.root.0] = [edge.alias for edge in unit.installed_edges]
-    state = IssuedSourceSelection(
-        project="", mode="", candidates=candidates, edges=edges, installed_target_edges=installed_target_edges,
-    )
+    state = IssuedSourceSelection(project="", mode="", candidates=candidates, edges=edges)
     return Ok(IssuedSourceResolver(selection=state, select=select_locked_source))
 
 
@@ -117,7 +110,8 @@ def observed_unit(
     binding = observed_binding(facet, target, indexed)?
     root = Path(facet.project)
     selected = indexed[coordinates([facet.project, facet.domain.value()])]
-    installed_edges = observed_installed_edges(facet, selected.installed_edges)?
+    if len(facet.registry) > 0:
+        return Err(f"{facet.project}: the resolved dependency graph retains an unselected compiled dependency")
     mut edges: list[SelectedEdge] = []
     for edge in facet.local:
         key = coordinates([edge.project, edge.domain.value()])
@@ -128,18 +122,11 @@ def observed_unit(
     manifest = read_manifest(root, reader)?
     return Ok(
         ActivatedUnit(
-            binding=binding, source_root=root, edges=edges, installed_edges=installed_edges, facet=facet,
+            binding=binding, source_root=root, edges=edges, facet=facet,
             source=selected.source, reader=reader,
             build_script=optional_flag(manifest, "rust.build-script", false)?, facts=recorded_facts(manifest)?,
         ),
     )
-
-
-def observed_installed_edges(facet: LocalFacet, expected: list[InstalledClosureEdge]) -> Result[list[InstalledClosureEdge], str]:
-    """Compare actual activated registry aliases. The native callback independently resolves their published entry."""
-    if len(facet.registry) != len(expected) or facet.registry_aliases != [edge.alias for edge in expected]:
-        return Err(f"{facet.project}: the resolved dependency graph retains an unselected compiled dependency")
-    return Ok(expected)
 
 
 def observed_binding(facet: LocalFacet, target: str, indexed: Dict[str, LockedUnit]) -> Result[Binding, str]:

@@ -1,7 +1,8 @@
-# behavior: Wrapping a compiled Loaf import preserves the class and enum identities bound by separate import lines.
+# behavior: Wrapping a compiled Loaf import preserves the class and enum identities bound by separate import lines; another module’s dependency imports cannot replace local models, classes, enums, newtypes, traits, aliases, functions or constants.
 # expect-stdout:
 #   closed
 #   closed
+#   1 x
 
 from pub::provider.ipc import (
     Listener,
@@ -9,6 +10,7 @@ from pub::provider.ipc import (
     listen,
 )
 from separate import describe, opened
+from identity import check_collisions
 
 
 def describe_wrapped(listener: Listener) -> str:
@@ -23,3 +25,4 @@ def main() -> None:
     """Send each spelling's listener through its counterpart's signature."""
     println(describe(listen()))
     println(describe_wrapped(opened()))
+    check_collisions()

@@ -3,9 +3,12 @@ Atomic publication: write a complete file beside its destination, then rename it
 interrupted writer) never leaves a half-written file at the destination.
 """
 
+from rust::incan_semantics_core::generated_names import component, require_file_name
 from rust::std::fs import rename
-from rust::std::io import ErrorKind
+from rust::std::io import Error as NativeIoError, ErrorKind
+from rust::std::path import Path as RustPath
 from rust::std::process import id
+from rust::incan_std_primitives::program_files import replace_running_program
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
@@ -13,7 +16,8 @@ from pub::incan_platform.error_text import io_result
 
 pub def place(staged: Path, path: Path) -> Result[None, str]:
     """Atomically publish a complete file or directory, copying once into sibling staging across volumes."""
-    match rename(staged.0, path.0):
+    _ = require_file_name(path.name()).map_err((error) => error.to_string())?
+    match replace_entry(staged, path):
         Ok(_) => return Ok(None)
         Err(error) =>
             if error.kind() != ErrorKind.CrossesDevices:
@@ -21,6 +25,14 @@ pub def place(staged: Path, path: Path) -> Result[None, str]:
     return place_across_volumes(staged, path).map_err(
         (error) => f"cannot publish {staged.0} at {path.0}: {error}",
     )
+
+
+pub def replace_entry(staged: Path, path: Path) -> Result[None, NativeIoError]:
+    """
+    Publish a completed file through the host-neutral replacement primitive. Unix uses one rename; Windows moves a
+    running or read-only destination aside without changing the attributes shared with any other name.
+    """
+    return replace_running_program(RustPath.new(staged.0), RustPath.new(path.0))
 
 
 def place_across_volumes(source: Path, target: Path) -> Result[None, str]:
@@ -36,13 +48,17 @@ def place_across_volumes(source: Path, target: Path) -> Result[None, str]:
 
 pub def publish(path: Path, text: str) -> Result[None, str]:
     """Publish a completed document by atomic rename, allowing concurrent readers to see only complete files."""
-    temporary = Path(f"{path.0}.{id()}.tmp")
+    name = path.name()
+    _ = require_file_name(name).map_err((error) => error.to_string())?
+    temporary = path.parent().joinpath(component(f"{name}.{id()}.tmp"))
     temporary.write_text(text, "utf-8", "strict", None).map_err((error) => f"cannot {error.message()}")?
     return place(temporary, path)
 
 
 pub def publish_binary(path: Path, content: bytes) -> Result[None, str]:
     """Publish a complete binary file by atomic rename; graph cache files never contain JSON."""
-    temporary = Path(f"{path.0}.{id()}.tmp")
+    name = path.name()
+    _ = require_file_name(name).map_err((error) => error.to_string())?
+    temporary = path.parent().joinpath(component(f"{name}.{id()}.tmp"))
     temporary.write_bytes(content).map_err((error) => f"cannot {error.message()}")?
     return place(temporary, path)

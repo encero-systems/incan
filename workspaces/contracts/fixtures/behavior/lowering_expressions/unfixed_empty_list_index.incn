@@ -1,6 +1,18 @@
-# behavior: An empty list with no determining write needs a type annotation at its declaration (#4147)
-# expect-diagnostic: INCAN-T0001
+# behavior: an empty list or an observed optional payload with no determining use needs an annotation (#4147)
+# expect-diagnostic: INCAN-T0156
+
+"""Refuse reads whose empty initializer has no determined payload type."""
 
 def main() -> None:
+    """Read an undetermined list element and check the optional refusal beside it."""
+    observe_optional()
     mut gates = []
     println(gates[0])
+
+
+def observe_optional() -> None:
+    """A pattern read observes the payload even though the value was constructed absent."""
+    value = None
+    match value:
+        Some(item) => println(item)
+        None => println("none")

@@ -1,0 +1,22 @@
+"""Give module-selection fixtures the scalar evaluations a real folded module accompanies."""
+
+from compiler_body_keys import body_key
+from compiler_graph_records import publish_evaluation
+from compiler_plan_reads import LOWERING_PROFILE
+from compiler_prepared_records import PreparedBodyRecordSource
+from pub::incan_mir_plan import PlanModuleFunction
+from pub::incan_platform.store import Snapshot
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import ReadScope
+
+
+pub def publish_fixture_plan_member(
+    graph: Snapshot, origin: str, member: PlanModuleFunction, product: bytes = b"product",
+) -> Result[Snapshot, str]:
+    """Publish the fixture's independent scalar authority before a module lends that member."""
+    key = body_key("plan-function", origin, member.identity, "body:" + member.function, member.key)
+    scope = ReadScope(snapshot=graph.digest, profile=LOWERING_PROFILE)
+    mut source = PreparedBodyRecordSource.open(scope)
+    receipt = source.receipt(scope, key, [])?
+    rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=0)
+    return Ok(publish_evaluation(graph, member.function, rank, product, receipt)?.snapshot)

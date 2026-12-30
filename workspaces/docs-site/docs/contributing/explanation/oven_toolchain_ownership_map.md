@@ -1,6 +1,6 @@
 # Oven and compiler ownership
 
-Oven is authored in Incan under `workspaces/oven`. It owns manifest intake, feature selection, local dependency preparation, unit descriptions, retained project owners, executable reuse, graph retrieval, MCP and toolchain archives.
+Oven is authored in Incan under `workspaces/oven`. It owns manifest intake, feature selection, local dependency preparation, unit descriptions, the engine, executable reuse, graph retrieval, MCP and toolchain archives.
 
 The Rust frontend owns parsing, checking and Body IR. Incan lowering owns translation of checked bodies into native plans. The Rust compiler adapter owns the pinned rustc integration and Rust metadata extraction. The Incan runtime and standard packages own runtime behavior.
 

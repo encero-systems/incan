@@ -1,0 +1,70 @@
+"""Select a Loaf's closure lock for its canonical source archive, without changing the workspace lock."""
+
+from rust::std::fs import symlink_metadata
+from rust::std::str import from_utf8
+from std.fs import Path
+from error_text import intake_result
+from lock_format import OvenLock, lock_path, lock_text, read_lock_text, source_lock_closure
+from source_archive_codec import TarEntry
+from workspace_inheritance import WorkspaceMembers, root_members
+from pub::incan_platform.error_text import io_result
+
+
+pub model SourceLock:
+    """One checked closure and its generated archive entry; retain the parsed graph without decoding it again."""
+
+    pub entry: TarEntry
+    pub closure: OvenLock
+
+
+pub def source_lock_entry(
+    root: Path, name: str, version: str, workspace_root: bool, membership: Option[WorkspaceMembers],
+    supplied: Option[Path] = None, publishing: bool = false,
+) -> Result[Option[SourceLock], str]:
+    """
+    Select the authoritative lock and retain exactly the bytes the source archive will carry.
+
+    1. Find the workspace that owns a member's lock, reusing already resolved membership when available.
+    2. Require a regular lock file before its one read; an absent lock creates no closure.
+    3. Generate the selected Loaf's closure through the existing publication rule.
+    """
+    # 1. The caller already parsed the manifest, so workspace discovery starts at the parent.
+    path = match supplied:
+        Some(selected) => selected
+        None => lock_path(source_lock_owner(root, workspace_root, membership)?)
+    # 2. Inspect links before following them, including dangling links that is_file would miss.
+    if not path.exists() and not path.is_symlink():
+        if supplied is not None:
+            return Err(f"{name}: {path.0}: source archive lock is missing; run `oven lock`")
+        return Ok(None)
+    info = symlink_metadata(path.0).map_err((error) => f"{name}: {path.0}: {error}")?
+    if info.file_type().is_symlink() or not info.is_file():
+        return Err(f"{name}: {path.0}: source archive lock must be a regular file without links")
+    data = io_result(path.read_bytes())?
+    # 3. A stale member-local lock never replaces the workspace's canonical lock.
+    text = from_utf8(data).map_err((error) => f"{name}: {path.0}: {error}")?
+    lock = read_lock_text(text, path.0).map_err((reason) => f"{name}: {path.0}: {reason}; run `oven lock`")?
+    return Ok(Some(source_lock_from(lock, name, version, path.0, publishing)?))
+
+
+pub def source_lock_from(
+    lock: OvenLock, name: str, version: str, provenance: str, publishing: bool = false,
+) -> Result[SourceLock, str]:
+    """Slice an already decoded authoritative lock, sharing one workspace read across selected Git Loaves."""
+    sliced = source_lock_closure(lock, name, version, publishing=publishing).map_err(
+        (reason) => f"{name}: {provenance}: {reason}; run `oven lock` for the Loaf's project",
+    )?
+    entry = TarEntry(path="oven.lock", executable=false, data=lock_text(sliced)?.encode())
+    return Ok(SourceLock(entry=entry, closure=sliced))
+
+
+def source_lock_owner(root: Path, workspace_root: bool, membership: Option[WorkspaceMembers]) -> Result[Path, str]:
+    """Use the already resolved owner or discover a non-root member's workspace without mutating its path."""
+    if workspace_root:
+        return Ok(root)
+    selected = match membership:
+        Some(found) => Some(found)
+        None => intake_result(root_members(root, include_root=false))?
+    if let Some(found) = selected:
+        return Ok(found.root)
+    return Ok(root)

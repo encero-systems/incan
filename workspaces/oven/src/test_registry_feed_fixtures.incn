@@ -1,0 +1,289 @@
+"""Independent test keys and canonical publications written by the contract Loaf's fixture writer."""
+
+from rust::std::process import Command
+from std.fs import Path
+from std.encoding.base64 import b64encode
+from std.encoding.hex import hexlify, unhexlify
+from std.hash import sha256
+from pub::registry_fixtures import FeedWriter
+from pub::incan_registry_contract import FileStatement, RecordCodec, Event, EventFile
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from pub::incan_registry_contract.common import EventHeader, RecordedUnder, Subject
+from pub::incan_registry_contract.event_yank import YankEvent
+from pub::incan_registry_contract.audit_feed import (
+    Advisory, AdvisoryAction, Checkpoint, Delegation, Envelope, EventKind, FeedHead, FeedSegment, KeyKind,
+    KeyRevocation, Revocation, RevocationKind as WireRevocationKind, SEGMENT_SIZE, SegmentSummary,
+    Statement, Transition,
+)
+from closure_sources import IndexTrust
+from registry_feed import FeedReader
+from registry_feed_lines import FeedEnvelope, FeedTransition, transition_seed
+from registry_trust import (
+    Key, KeyKind as TrustKeyKind, Root, StatementKind, delegation_payload, pin,
+    root_revocation_payload, statement_payload,
+)
+from files import make_directory, read_bytes
+from error_text import encoding_result
+from pub::incan_platform.error_text import io_result
+
+# The artifact the fixture's own revocation names.
+pub const REVOKED_ARTIFACT: str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+
+pub class TestKey:
+    """An ephemeral Ed25519 test key; only public bytes enter generated publication fixtures."""
+
+    pub file: Path
+    pub public: bytes
+
+    @staticmethod
+    pub def create(directory: Path, name: str) -> Result[TestKey, str]:
+        """Create a fresh key in the test's owned scratch directory with the local signing tool."""
+        key = directory.joinpath(name + ".pem")
+        public = directory.joinpath(name + ".der")
+        openssl(["genpkey", "-algorithm", "ED25519", "-out", key.0])?
+        openssl(["pkey", "-in", key.0, "-pubout", "-outform", "DER", "-out", public.0])?
+        der = read_bytes(public)?
+        if len(der) != 44:
+            return Err("the test signer did not produce an Ed25519 SPKI key")
+        return Ok(TestKey(file=key, public=der[12:]))
+
+    pub def identity(self) -> str:
+        """Use the production identity definition, the public key's SHA-256 digest."""
+        return hexlify(sha256.digest(self.public))
+
+    pub def sign(self, payload: bytes) -> Result[str, str]:
+        """Sign only generated test material; no fixture ever contains the ephemeral secret key."""
+        input = Path(self.file.0 + ".input")
+        output = Path(self.file.0 + ".signature")
+        _ = input.write_bytes(payload).map_err((error) => error.message())?
+        openssl(["pkeyutl", "-sign", "-inkey", self.file.0, "-rawin", "-in", input.0, "-out", output.0])?
+        return Ok(hexlify(read_bytes(output)?))
+
+
+pub class FeedFixture:
+    """Own test signing keys and a served-base directory independently of the reader."""
+
+    pub directory: Path
+    pub root: Root
+    pub root_key: TestKey
+    pub online: TestKey
+    pub replacement: TestKey
+    pub transition: Option[Transition]
+    pub events: list[Envelope]
+    pub payload: bytes
+    pub now: int = 1800000000
+
+    @staticmethod
+    pub def create(directory: Path) -> Result[FeedFixture, str]:
+        """Build all five envelope alternatives and rotate the checkpoint signer after an advisory."""
+        make_directory(directory)?
+        root_key = TestKey.create(directory, "root")?
+        online = TestKey.create(directory, "online")?
+        replacement = TestKey.create(directory, "replacement")?
+        root = pin(root_key.identity(), Key(kind=TrustKeyKind.Ed25519, material=root_key.public))?
+        mut transition = Transition(previous_feed="audit/v1.json", previous_head="".join(list.repeat("a", 64)),
+            previous_length=1, previous_timestamp=1799999999, key=online.identity(), signature=None)
+        migration = FeedTransition(registry=root.registry, value=transition).preimage()?
+        transition.signature = Some(online.sign(migration)?)
+        header = EventHeader(at="2026-12-27T00:00:00Z", actor="fixture", subject=subject(),
+            recorded_under=RecordedUnder.LoavesPub)
+        payload = EventFile.comic(Event.Yank(YankEvent(header=header, reason="fixture", request=None)))?
+        mut fixture = FeedFixture(directory=directory, root=root, root_key=root_key, online=online,
+            replacement=replacement, transition=Some(transition), events=[], payload=payload)
+        fixture.events = [fixture.delegation(1, online)?, fixture.statement(2)?,
+            fixture.advisory(3, AdvisoryAction.Publish, "fixture vulnerability")?, fixture.revocation(4)?,
+            fixture.delegation(5, replacement)?, fixture.key_revocation(6, online)?]
+        _ = fixture.publish(fixture.events, fixture.now)?
+        return Ok(fixture)
+
+    pub def before_revocation(mut self) -> Result[None, str]:
+        """Serve the feed without its last envelope, which revokes the online key that signs the file statements."""
+        self.events = self.events[:5]
+        _ = self.publish(self.events, self.now)?
+        return Ok(None)
+
+    pub def encoded_root(self) -> Result[str, str]:
+        """The root key as operator configuration and a projection's root record spell it, `ed25519:` and base64 DER."""
+        header = encoding_result(unhexlify("302a300506032b6570032100"))?
+        return Ok("ed25519:" + b64encode(header + self.root_key.public))
+
+    pub def delegation(self, sequence: int, signer: TestKey) -> Result[Envelope, str]:
+        """Authorize a test online key directly under the independent root."""
+        key = Key(kind=TrustKeyKind.Ed25519, material=signer.public)
+        return Ok(Envelope.Delegate(Delegation(sequence=sequence, key=hexlify(signer.public), key_kind=KeyKind.Ed25519,
+            signature=self.root_key.sign(delegation_payload(self.root.registry, key))?)))
+
+    pub def statement(self, sequence: int, position: int = 0) -> Result[Envelope, str]:
+        """
+        Sign the actual typed event file digest and its subject, with no embedded payload in the envelope.
+
+        `position` is the event's place in the log; zero means the one delegation before it is the only key envelope.
+        """
+        digest = hexlify(sha256.digest(self.payload))
+        # The documented spelling, written out here rather than taken from the reader.
+        signed = ("incan-registry-statement-v1\nregistry=" + self.root.registry + "\nkey=" + self.online.identity()
+            + "\nkind=event\nsequence=" + str(sequence) + "\npackage=example/loaf\nversion=1.2.3\npayload-sha256="
+            + digest + "\n").encode("utf-8")
+        return Ok(Envelope.Statement(Statement(sequence=sequence, key=self.online.identity(), kind=EventKind.Yank,
+            file=event_name(sequence, position, "yank"), event_id="sha256:" + digest, subject=subject(),
+            signature=self.online.sign(signed)?)))
+
+    pub def advisory(
+        self, sequence: int, action: AdvisoryAction, reason: str, position: int = 0,
+        withdraws: Option[str] = None, target: Option[Subject] = None,
+    ) -> Result[Envelope, str]:
+        """
+        Sign the established advisory preimage about one package version, by default the fixture's; a withdrawal is
+        its own event naming the advisory it clears.
+        """
+        mut letter = "b"
+        if withdraws is not None:
+            letter = "d"
+        identifier = "".join(list.repeat(letter, 64))
+        about = target.unwrap_or(subject())
+        package = f"{about.scope}/{about.name}"
+        mut text = ("incan-registry-advisory-v1\nid=" + identifier + "\npackage=" + package + "\nversion="
+            + about.version + "\naction=" + action.value() + "\nreason=" + reason + "\n")
+        if let Some(withdrawn) = withdraws:
+            text += "withdraws=" + withdrawn[7:] + "\n"
+        signed = statement_payload(self.root.registry, self.online.identity(), StatementKind.Event, sequence,
+            hexlify(sha256.digest(text.encode("utf-8"))))?
+        return Ok(Envelope.Advisory(Advisory(sequence=sequence, key=self.online.identity(),
+            file=event_name(sequence, position, "advisory", Some(about.clone())), event_id="sha256:" + identifier,
+            subject=about, action=action, reason=reason, signature=self.online.sign(signed)?,
+            withdraws=withdraws)))
+
+    pub def revocation(
+        self, sequence: int, kind: WireRevocationKind = WireRevocationKind.Artifact, target: str = REVOKED_ARTIFACT,
+    ) -> Result[Envelope, str]:
+        """Authenticate a publisher or artifact withdrawal of `target` with the unchanged delegated preimage."""
+        payload = ("incan-registry-revocation-v1\nkind=" + kind.value()
+            + "\ntarget=" + target + "\nreason=fixture removal\n").encode("utf-8")
+        signed = statement_payload(self.root.registry, self.online.identity(), StatementKind.Event, sequence,
+            hexlify(sha256.digest(payload)))?
+        return Ok(Envelope.Revoke(Revocation(sequence=sequence, key=self.online.identity(),
+            kind=kind, target=target, reason="fixture removal",
+            signature=self.online.sign(signed)?)))
+
+    pub def key_revocation(self, sequence: int, target: TestKey) -> Result[Envelope, str]:
+        """Revoke a signer under the root, never under an online key."""
+        signed = root_revocation_payload(self.root.registry, target.identity(), sequence, "fixture rotation")
+        return Ok(Envelope.RevokeKey(KeyRevocation(sequence=sequence, key=target.identity(), reason="fixture rotation",
+            signature=self.root_key.sign(signed)?)))
+
+    pub def publish(self, events: list[Envelope], timestamp: int) -> Result[FeedHead, str]:
+        """Generate bounded segments and sign the final checkpoint without going through the reader."""
+        mut summaries: list[SegmentSummary] = []
+        mut chain = transition_seed(self.root.registry, self.transition)?
+        for start in range(0, len(events), SEGMENT_SIZE):
+            part = events[start:min([start + SEGMENT_SIZE, len(events)])]
+            segment = FeedSegment(registry=self.root.registry, first_sequence=start + 1,
+                previous_head=chain, envelopes=part)
+            for envelope in part:
+                lines = FeedEnvelope(value=envelope).accumulator_lines(chain)?
+                chain = hexlify(sha256.digest(lines.encode("utf-8")))
+            data = FeedWriter.segment(self.directory, len(summaries) + 1, segment)?
+            summaries.append(SegmentSummary(first_sequence=start + 1, count=len(part), head=chain,
+                digest="sha256:" + hexlify(sha256.digest(data))))
+        payload = ("incan-registry-checkpoint-v1\nhead=" + chain + "\nlength=" + str(len(events))
+            + "\ntimestamp=" + str(timestamp) + "\n").encode("utf-8")
+        signed = statement_payload(self.root.registry, self.replacement.identity(), StatementKind.Checkpoint,
+            len(events), hexlify(sha256.digest(payload)))?
+        checkpoint = Checkpoint(head=chain, length=len(events), timestamp=timestamp, key=self.replacement.identity(),
+            signature=self.replacement.sign(signed)?)
+        head = FeedHead(registry=self.root.registry, transition=self.transition, checkpoint=Some(checkpoint),
+            segments=summaries)
+        _ = FeedWriter.head(self.directory, head)?
+        return Ok(head)
+
+
+pub def sign_file(
+    fixture: FeedFixture, directory: Path, relative: str, kind: FileKind, sequence: int,
+) -> Result[None, str]:
+    """Sign the file at `relative` below a served base in the registry's documented spelling; write its statement."""
+    path = directory.joinpath(relative)
+    digest = hexlify(sha256.digest(read_bytes(path)?))
+    preimage = ("incan-registry-statement-v1\nregistry=" + fixture.root.registry + "\nkey=" + fixture.online.identity()
+        + "\nkind=" + kind.value() + "\npath=" + relative + "\nsequence=" + str(sequence) + "\npayload-sha256="
+        + digest + "\n")
+    statement = FileStatement(registry=fixture.root.registry, key=fixture.online.identity(), kind=kind,
+        sequence=sequence, payload_sha256=digest, signature=fixture.online.sign(preimage.encode("utf-8"))?)
+    io_result(Path(path.0 + ".statement").write_bytes(RecordCodec.comic[FileStatement]([statement])?))?
+    return Ok(None)
+
+
+pub def signed_index(index: Path) -> Result[tuple[FeedFixture, IndexTrust], str]:
+    """
+    Serve a test-key registry feed at `index`, verified as a selected projection's feed is; its files are signed with
+    `sign_file`. The issuer a test names is its own: no fixture signs for a real registry.
+    """
+    mut fixture = FeedFixture.create(index)?
+    fixture.before_revocation()?
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(index, None, fixture.now, online=false)?
+    return Ok((fixture, IndexTrust(reader=reader, audit=audit)))
+
+
+def event_name(sequence: int, position: int, kind: str, about: Option[Subject] = None) -> str:
+    """Number an event file by its log position, by default the sequence after one leading delegation."""
+    named = match about:
+        Some(value) => f"{value.scope}-{value.name}-{value.version}"
+        None => "example-loaf-1.2.3"
+    mut number = str(sequence - 1)
+    if position > 0:
+        number = str(position)
+    return "".join(list.repeat("0", 6 - len(number))) + number + "-" + kind + "-" + named + ".comic"
+
+
+def subject() -> Subject:
+    """Use one exact immutable package target."""
+    return Subject(scope="example", name="loaf", version="1.2.3")
+
+
+def openssl(arguments: list[str]) -> Result[None, str]:
+    """Invoke the local test signer through PATH without shell interpolation or network IO."""
+    mut command = Command.new("openssl")
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err("the fixture signer failed: " + output.stderr.decode("utf-8").map_err((error) => str(error))?)
+    return Ok(None)
+
+
+pub def verify_line_form() -> Result[None, str]:
+    """Pin every declared field and its line order; these unsigned values are not trust fixtures."""
+    transition = Transition(previous_feed="audit/v1.json", previous_head="prior", previous_length=5,
+        previous_timestamp=7, key="online", signature=Some("signature"))
+    expected_transition = ("incan-registry-feed-transition-v1\nregistry=registry\nkey=online\n"
+        + "previous-feed=audit/v1.json\nprevious-head=prior\nprevious-length=5\nprevious-timestamp=7\n")
+    assert FeedTransition(registry="registry", value=transition).preimage()? == expected_transition.encode("utf-8")
+    envelopes = [
+        Envelope.Delegate(Delegation(sequence=1, key="public", key_kind=KeyKind.Ed25519, signature="root")),
+        Envelope.RevokeKey(KeyRevocation(sequence=2, key="online", reason="rotation", signature="root")),
+        Envelope.Statement(Statement(sequence=3, key="online", kind=EventKind.Yank,
+            file="event.comic", event_id="id", subject=Subject(scope="scope", name="name", version="1.0.0"),
+            signature="event")),
+        Envelope.Advisory(Advisory(sequence=4, key="online", file="advisory.comic", event_id="id",
+            subject=Subject(scope="scope", name="name", version="1.0.0"), action=AdvisoryAction.Withdraw,
+            reason="fixed", signature="advisory", withdraws=Some("published"))),
+        Envelope.Revoke(Revocation(sequence=5, key="online", kind=WireRevocationKind.Publisher, target="publisher",
+            reason="removed", signature="revocation")),
+    ]
+    expected = [
+        "envelope=delegate\nsequence=1\nkey=public\nkey-kind=ed25519\nsignature=root\n",
+        "envelope=revoke-key\nsequence=2\nkey=online\nreason=rotation\nsignature=root\n",
+        "envelope=statement\nsequence=3\nkey=online\nkind=yank\nfile=event.comic\nevent-id=id\n"
+            + "scope=scope\nname=name\nversion=1.0.0\nsignature=event\n",
+        "envelope=advisory\nsequence=4\nkey=online\nfile=advisory.comic\nevent-id=id\n"
+            + "scope=scope\nname=name\nversion=1.0.0\naction=withdraw\nreason=fixed\nsignature=advisory\n"
+            + "withdraws=published\n",
+        "envelope=revoke\nsequence=5\nkey=online\nkind=publisher\ntarget=publisher\n"
+            + "reason=removed\nsignature=revocation\n",
+    ]
+    for index in range(len(envelopes)):
+        assert FeedEnvelope(value=envelopes[index]).sequence() == index + 1
+        assert FeedEnvelope(value=envelopes[index]).accumulator_lines("previous")? == (
+            "incan-registry-log-v2\nprevious=previous\n" + expected[index])
+    return Ok(None)

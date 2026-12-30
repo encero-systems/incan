@@ -67,8 +67,8 @@ pub(crate) fn hydrate(contract: &OwnershipExport) -> Result<CheckedOwnershipCont
 
 /// Every published callable's checked contract, over the same public namespaces as [`has_contracts`], keyed by the
 /// canonical identity a consumer's call selects: a function's published identity, paired with overloads in
-/// declaration order as overload symbols pair them, and a method's own identity. A re-export carries its target's
-/// contract, so that exact target must publish it. A contract that cannot be keyed is refused, never dropped.
+/// declaration order as overload symbols pair them, and each method or property's own identity. A re-export carries its
+/// target's contract, so that exact target must publish it. A contract that cannot be keyed is refused, never dropped.
 pub(crate) fn exported_contracts(
     manifest: &super::LibraryManifest,
 ) -> Result<Vec<(incan_semantics_core::CanonicalSymbolId, CheckedOwnershipContract)>, LibraryManifestError> {
@@ -94,7 +94,7 @@ pub(crate) fn exported_contracts(
             if !crate::api_metadata::checked_api_declaration_is_public_namespace_member(declaration) {
                 continue;
             }
-            let methods = match declaration {
+            match declaration {
                 ApiDeclaration::Function(function) => {
                     let slot = overloads.entry(function.name.as_str()).or_insert(0);
                     let index = *slot;
@@ -128,22 +128,7 @@ pub(crate) fn exported_contracts(
                     );
                     continue;
                 }
-                ApiDeclaration::Model(owner) => &owner.methods,
-                ApiDeclaration::Class(owner) => &owner.methods,
-                ApiDeclaration::Trait(owner) => &owner.methods,
-                ApiDeclaration::Enum(owner) => &owner.methods,
-                ApiDeclaration::Newtype(owner) => &owner.methods,
-                _ => continue,
-            };
-            for method in methods {
-                if let Some(export) = &method.ownership {
-                    let identity = method
-                        .canonical
-                        .as_ref()
-                        .and_then(CanonicalIdentityExport::hydrate)
-                        .ok_or_else(|| invalid("ownership contract names no published method identity"))?;
-                    contracts.push((identity, hydrate(export)?));
-                }
+                _ => append_api_member_contracts(declaration, &mut contracts)?,
             }
         }
     }
@@ -178,28 +163,70 @@ pub(crate) fn exported_contracts(
     Ok(contracts)
 }
 
+/// Append each API member's stored contract once, under its checked callable identity.
+fn append_api_member_contracts(
+    declaration: &crate::api_metadata::ApiDeclaration,
+    contracts: &mut Vec<(incan_semantics_core::CanonicalSymbolId, CheckedOwnershipContract)>,
+) -> Result<(), LibraryManifestError> {
+    use crate::api_metadata::ApiDeclaration;
+    let methods = match declaration {
+        ApiDeclaration::Model(owner) => owner.methods.as_slice(),
+        ApiDeclaration::Class(owner) => owner.methods.as_slice(),
+        ApiDeclaration::Trait(owner) => owner.methods.as_slice(),
+        ApiDeclaration::Enum(owner) => owner.methods.as_slice(),
+        ApiDeclaration::Newtype(owner) => owner.methods.as_slice(),
+        _ => return Ok(()),
+    };
+    let properties = match declaration {
+        ApiDeclaration::Model(owner) => owner.properties.as_slice(),
+        ApiDeclaration::Class(owner) => owner.properties.as_slice(),
+        ApiDeclaration::Trait(owner) => owner.properties.as_slice(),
+        _ => &[],
+    };
+    for property in properties {
+        if let Some(export) = &property.ownership {
+            let identity = property
+                .canonical
+                .as_ref()
+                .and_then(CanonicalIdentityExport::hydrate)
+                .ok_or_else(|| invalid("ownership contract names no published property identity"))?;
+            contracts.push((identity, hydrate(export)?));
+        }
+    }
+    for method in methods {
+        if let Some(export) = &method.ownership {
+            let identity = method
+                .canonical
+                .as_ref()
+                .and_then(CanonicalIdentityExport::hydrate)
+                .ok_or_else(|| invalid("ownership contract names no published method identity"))?;
+            contracts.push((identity, hydrate(export)?));
+        }
+    }
+    Ok(())
+}
+
 /// Collapse contracts published more than once under one identity, refusing an identity whose contracts differ.
 fn unique_contracts(
     contracts: Vec<(incan_semantics_core::CanonicalSymbolId, CheckedOwnershipContract)>,
 ) -> Result<Vec<(incan_semantics_core::CanonicalSymbolId, CheckedOwnershipContract)>, LibraryManifestError> {
-    let mut unique_contracts: Vec<(incan_semantics_core::CanonicalSymbolId, CheckedOwnershipContract)> =
-        Vec::with_capacity(contracts.len());
+    let mut unique = std::collections::BTreeMap::new();
     for (identity, contract) in contracts {
-        if let Some((_, published)) = unique_contracts
-            .iter()
-            .find(|(published_identity, _)| published_identity == &identity)
-        {
-            if published != &contract {
+        match unique.entry(identity) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(contract);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) if entry.get() != &contract => {
                 return Err(invalid("one published ownership identity has conflicting contracts"));
             }
-        } else {
-            unique_contracts.push((identity, contract));
+            std::collections::btree_map::Entry::Occupied(_) => {}
         }
     }
-    Ok(unique_contracts)
+    Ok(unique.into_iter().collect())
 }
 
-/// Root exports: functions paired with their published identities, and the methods of every exported type.
+/// Root exports: functions paired with their published identities, and the methods and properties of every exported
+/// type.
 fn root_contracts(
     manifest: &super::LibraryManifest,
 ) -> Result<Vec<(incan_semantics_core::CanonicalSymbolId, CheckedOwnershipContract)>, LibraryManifestError> {
@@ -238,11 +265,28 @@ fn root_contracts(
             .ok_or_else(|| invalid("ownership contract names no published method identity"))?;
         contracts.push((identity, hydrate(export)?));
     }
+    for property in manifest
+        .exports
+        .models
+        .iter()
+        .flat_map(|owner| &owner.properties)
+        .chain(manifest.exports.classes.iter().flat_map(|owner| &owner.properties))
+        .chain(manifest.exports.traits.iter().flat_map(|owner| &owner.properties))
+    {
+        if let Some(export) = &property.ownership {
+            let identity = property
+                .canonical
+                .as_ref()
+                .and_then(CanonicalIdentityExport::hydrate)
+                .ok_or_else(|| invalid("ownership contract names no published property identity"))?;
+            contracts.push((identity, hydrate(export)?));
+        }
+    }
     Ok(contracts)
 }
 
 /// Validate the contract and its explicit type markers against one exact signature.
-pub(super) fn validate(
+pub(crate) fn validate(
     contract: Option<&OwnershipExport>,
     params: &[super::ParamExport],
     result: &TypeRef,
@@ -420,6 +464,16 @@ pub(super) fn has_contracts(
     if exports
         .models
         .iter()
+        .flat_map(|owner| &owner.properties)
+        .chain(exports.classes.iter().flat_map(|owner| &owner.properties))
+        .chain(exports.traits.iter().flat_map(|owner| &owner.properties))
+        .any(|property| property.ownership.is_some())
+    {
+        return true;
+    }
+    if exports
+        .models
+        .iter()
         .flat_map(|owner| &owner.methods)
         .chain(exports.classes.iter().flat_map(|owner| &owner.methods))
         .chain(exports.traits.iter().flat_map(|owner| &owner.methods))
@@ -477,6 +531,12 @@ fn api_signatures(declaration: &crate::api_metadata::ApiDeclaration) -> Vec<ApiS
         ApiDeclaration::Newtype(owner) => &owner.methods,
         _ => return Vec::new(),
     };
+    let properties = match declaration {
+        ApiDeclaration::Model(owner) => owner.properties.as_slice(),
+        ApiDeclaration::Class(owner) => owner.properties.as_slice(),
+        ApiDeclaration::Trait(owner) => owner.properties.as_slice(),
+        _ => &[],
+    };
     methods
         .iter()
         .map(|method| {
@@ -487,6 +547,11 @@ fn api_signatures(declaration: &crate::api_metadata::ApiDeclaration) -> Vec<ApiS
                 method.receiver.is_some(),
             )
         })
+        .chain(
+            properties
+                .iter()
+                .map(|property| (property.ownership.as_ref(), &[][..], &property.return_type, true)),
+        )
         .collect()
 }
 
@@ -527,7 +592,7 @@ impl super::LibraryManifest {
 mod tests {
     use super::{CheckedOwnershipContract, OwnershipExport, OwnershipMode, TypeRef, exported_contracts, project};
     use crate::library_exports::{CheckedExportKind, collect_checked_public_exports};
-    use crate::library_manifest::{CheckedExportReplay, LibraryManifest};
+    use crate::library_manifest::{CheckedExportReplay, ExportIdentityProjection, LibraryManifest};
     use crate::{lexer, parser, typechecker::TypeChecker};
 
     /// Real checked source feeds provider metadata; the provider's returned view executes in its own package.
@@ -546,14 +611,97 @@ mod tests {
             .ok_or_else(|| "missing checked export".into())
     }
 
+    /// Real package exports retain property contracts through typed replay, manifest storage and an importing checker.
+    fn property_manifest_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let provider_source = concat!(
+            "pub trait Text:\n    property text -> Borrowed[str] from self\n\n",
+            "pub model Label with Text:\n    pub label: str\n    pub count: int\n",
+            "    pub property text -> Borrowed[str] from self.label:\n        return self.label\n",
+        );
+        let tokens = lexer::lex(provider_source).map_err(|why| format!("{why:?}"))?;
+        let program = parser::parse(&tokens).map_err(|why| format!("{why:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker.set_current_package_identity(Some("viewlib".into()));
+        checker.check_test_program(&program).map_err(|why| format!("{why:?}"))?;
+        let concrete_mismatch = provider_source.replace("from self.label:", "from self:");
+        let tokens = lexer::lex(&concrete_mismatch).map_err(|why| format!("{why:?}"))?;
+        let invalid = parser::parse(&tokens).map_err(|why| format!("{why:?}"))?;
+        let mut concrete = TypeChecker::new();
+        let errors = concrete.check_test_program(&invalid).err().unwrap_or_default();
+        assert!(errors.iter().any(|error| error.stable_code() == Some("INCAN-T0124")));
+        let exports = collect_checked_public_exports(&program, &checker);
+        let replayed = exports
+            .iter()
+            .map(|export| CheckedExportReplay::from_checked("viewlib", "1.0.0", export)?.to_checked())
+            .collect::<Result<Vec<_>, _>>()?;
+        let manifest =
+            LibraryManifest::from_checked_exports("viewlib", "1.0.0", &replayed).round_trip_checked_interface()?;
+        let contracts = exported_contracts(&manifest)?;
+        assert_eq!(contracts.len(), 2, "model and abstract trait getter contracts");
+        for (identity, contract) in &contracts {
+            assert_eq!(identity.kind, incan_semantics_core::SemanticSourceTargetKind::Property);
+            assert_eq!(
+                checker.type_info().declarations.ownership_contracts.get(identity),
+                Some(contract)
+            );
+            contract.validate(0, true)?;
+        }
+        let directory = tempfile::tempdir()?;
+        manifest.write_checked_interface(&directory.path().join("viewlib.incnlib"))?;
+        let loaves = std::sync::Arc::new(crate::loaf_index::LoafIndex::new([
+            crate::loaf_index::LoafIndex::dependency("viewlib", "viewlib", directory.path())?,
+        ])?);
+        for (mutation, refused) in [
+            ("", false),
+            ("    value.count = 1\n", false),
+            ("    value.label = \"changed\"\n", true),
+        ] {
+            let source = format!(
+                "from pub::viewlib import Label\ndef main() -> None:\n    mut value = Label(label=\"hello\", count=0)\n    text = value.text\n{mutation}    println(text)\n"
+            );
+            let tokens = lexer::lex(&source).map_err(|why| format!("{why:?}"))?;
+            let program = parser::parse(&tokens).map_err(|why| format!("{why:?}"))?;
+            let mut consumer = TypeChecker::new();
+            consumer.set_loaves(std::sync::Arc::clone(&loaves));
+            let errors = consumer.check_test_program(&program).err().unwrap_or_default();
+            assert_eq!(
+                errors.iter().any(|error| error.stable_code() == Some("INCAN-T0126")),
+                refused,
+                "{errors:?}"
+            );
+            if !refused {
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+            let (_, body) = source.split_once('\n').ok_or("missing consumer body")?;
+            let local = format!("{provider_source}\n{body}");
+            let tokens = lexer::lex(&local).map_err(|why| format!("{why:?}"))?;
+            let local = parser::parse(&tokens).map_err(|why| format!("{why:?}"))?;
+            let mut checker = TypeChecker::new();
+            checker.set_current_package_identity(Some("viewlib".into()));
+            let local_errors = checker.check_test_program(&local).err().unwrap_or_default();
+            let conflict = |errors: Vec<crate::diagnostics::CompileError>| {
+                errors
+                    .into_iter()
+                    .filter(|error| error.stable_code() == Some("INCAN-T0126"))
+                    .map(|error| error.message)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                conflict(errors),
+                conflict(local_errors),
+                "local/imported conflict parity"
+            );
+        }
+        Ok(())
+    }
+
     /// Publication, replay and facade renaming retain source slots rather than reconstructing them from parameter
     /// names.
     #[test]
     fn provider_replay_preserves_ownership_and_renamed_parameters() -> Result<(), Box<dyn std::error::Error>> {
+        property_manifest_roundtrip()?;
         let export = source_export()?;
         let replay = CheckedExportReplay::from_checked("provider", "1.0.0", &export)?;
-        let serialized = serde_json::to_string(&replay)?;
-        let replay: CheckedExportReplay = serde_json::from_str(&serialized)?;
         let mut recovered = replay.to_checked()?.renamed("forwarded_view");
         let target = vec!["provider".to_owned(), "view".to_owned()];
         recovered.identity = crate::library_exports::CheckedExportIdentity::reexport(target.clone(), target)
@@ -731,7 +879,9 @@ mod tests {
             .identity_graph
             .exports
             .iter()
-            .find(|entry| entry.source_path == ["views", "view"])
+            .find(|entry| {
+                entry.source_path == ["views", "view"] && entry.projection == ExportIdentityProjection::Direct
+            })
             .cloned()
             .ok_or("missing target identity")?;
         root_identity.public_name = "view".into();
@@ -806,7 +956,9 @@ mod tests {
             .identity_graph
             .exports
             .iter()
-            .find(|entry| entry.source_path == ["views", "view"])
+            .find(|entry| {
+                entry.source_path == ["views", "view"] && entry.projection == ExportIdentityProjection::Direct
+            })
             .cloned()
             .ok_or("missing target identity")?;
         let canonical = duplicate.canonical.as_mut().ok_or("missing target canonical")?;

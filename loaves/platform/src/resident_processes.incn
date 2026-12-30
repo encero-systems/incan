@@ -1,5 +1,6 @@
 """Observe Oven's resident processes and stop them through the product's owner command."""
 
+from rust::std::env::consts import OS
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
@@ -8,10 +9,14 @@ from rust::std::time import Duration, Instant
 from std.fs import Path
 from directory_retention import remove_retained_tree
 from error_text import io_result
+from path_components import path_within, same_place
 
 pub const ENGINE_ROLE: str = " --internal-engine "
 pub const SETTLEMENT_ROLE: str = " --internal-engine-settlement "
 pub const SNAPSHOT_WORKER_DIRECTORY: str = "engine/console"
+# A supervising invocation's private directory, used as launch provenance and never as a reuse input.
+pub const OWNER_SCOPE: str = "INCAN_OWNER_SCOPE"
+pub const OWNER_JOIN: str = "--internal-owner-join"
 const COMPILER_ROLE: str = " --resident "
 const ENGINE_IDENTITY_WORDS: int = 5
 const SETTLEMENT_IDENTITY_WORDS: int = 3
@@ -26,6 +31,36 @@ pub model ResidentProcess:
 
     pub pid: str
     pub command: str
+
+
+pub def scoped_program(program: str, scope: str, slot: str = "") -> str:
+    """Label a newly started resident in the host's process table, without changing its discovery identity."""
+    return program + scope_label(scope) + slot + "]"
+
+
+pub def scoped_residents(scope: str) -> Result[list[ResidentProcess], str]:
+    """Read the existing process census for residents whose starters assigned this scope."""
+    return Ok([row for row in process_rows()? if scope_slot(row, scope) is not None])
+
+
+pub def scope_slot(row: ResidentProcess, scope: str) -> Option[str]:
+    """Read the owned compiler slot, or the empty slot for an owned engine, from the resident's launch name."""
+    fields = row.command.split(scope_label(scope))
+    if len(fields) != 2:
+        return None
+    member = fields[1].split("] ")
+    if len(member) < 2:
+        return None
+    if member[0] == "" and member[1].startswith(ENGINE_ROLE.strip() + " "):
+        return Some("")
+    if member[0] != "" and member[1].startswith(COMPILER_ROLE.strip() + " "):
+        return Some(member[0])
+    return None
+
+
+def scope_label(scope: str) -> str:
+    """Use only the unique directory name, so launch names can be read even when the scope path contains spaces."""
+    return f" [incan-owner:{Path(scope).name()}:"
 
 
 def retire_scratch(oven: Path, directory: Path) -> Result[None, str]:
@@ -86,7 +121,7 @@ def scratch_residents(directory: Path) -> Result[list[ResidentProcess], str]:
 def stop_at_recorded_path(oven: Path, home: Path, bakery: str, owned: Path) -> Result[None, str]:
     """Keep the stop inside scratch if an owned path has been replaced with a symbolic link."""
     physical = io_result(owned.resolve())?
-    if physical.0 != owned.0:
+    if not same_place(physical.0, owned.0):
         return Err(f"resident path changed from {owned.0} to {physical.0}")
     return stop(oven, home, bakery)
 
@@ -97,7 +132,7 @@ pub def resident_within(command: str, root: str) -> bool:
         Some(store) => Some(store)
         None => worker_home(command)
     match selected:
-        Some(path) => return path == root or path.startswith(root + "/")
+        Some(path) => return path_within(path, root)
         None => return false
 
 
@@ -144,37 +179,92 @@ pub def engine_store(command: str) -> Option[str]:
 pub def snapshot_worker_bakery(command: str) -> Option[str]:
     """Read the Bakery from the compiler worker's console directory and cross-check its snapshot authority."""
     if let Some(arguments) = worker_arguments(command):
-        console = "/" + SNAPSHOT_WORKER_DIRECTORY
-        fields = arguments.split(console + " ")
-        if len(fields) == 2 and fields[1].startswith(fields[0] + console + "/snapshot-authorities/"):
-            return Some(fields[0])
+        for separator in separators():
+            console = separator + SNAPSHOT_WORKER_DIRECTORY.replace("/", separator)
+            authorities = console + separator + "snapshot-authorities" + separator
+            fields = arguments.split(console + " ")
+            if len(fields) == 2 and fields[1].startswith(fields[0] + authorities):
+                return Some(fields[0])
     return None
 
 
 pub def worker_home(command: str) -> Option[str]:
     """Read the compiler home's owners directory after the readiness socket and before the optional authority."""
     if let Some(arguments) = worker_arguments(command):
-        owners = arguments.split("/owners /")
-        if len(owners) > 1:
-            return Some(owners[0])
-        if arguments.endswith("/owners"):
-            return Some(arguments[:-len("/owners")])
+        for separator in separators():
+            owners = arguments.split(f"{separator}owners ")
+            if len(owners) > 1 and absolute_text(owners[1]):
+                return Some(owners[0])
+            if arguments.endswith(f"{separator}owners"):
+                return Some(arguments[:-len(f"{separator}owners")])
     return None
 
 
 def worker_arguments(command: str) -> Option[str]:
-    """Read the worker directory and optional snapshot authority following the readiness socket."""
+    """
+    Read the worker directory and optional snapshot authority, which follow the worker's socket, its generation and
+    its readiness socket.
+
+    The two sockets are residents of one directory and their names have one length, so the readiness socket is the
+    text of the socket's length, in the socket's directory, that follows the generation. A path may hold spaces: every
+    space is tried as the end of the socket and the first reading that fits is taken.
+    """
     role = command.split(COMPILER_ROLE)
     if len(role) != 2:
         return None
-    ready = role[1].split(".ready ")
-    if len(ready) > 1 and ready[1].startswith("/"):
-        return Some(".ready ".join(ready[1:]))
+    words = role[1].split(" ")
+    for end in range(1, len(words) - 2):
+        socket = " ".join(words[:end])
+        # The generation is one word; the readiness socket starts after it.
+        rest = " ".join(words[end + 1:])
+        width = len(socket)
+        if len(rest) > width + 1 and rest[width] == " " and same_directory(socket, rest[:width]):
+            arguments = rest[width + 1:]
+            if absolute_text(arguments):
+                return Some(arguments)
     return None
 
 
+def same_directory(left: str, right: str) -> bool:
+    """Whether two different paths name entries of one directory, by their text."""
+    if left == right:
+        return false
+    for separator in separators():
+        mine = left.split(separator)
+        theirs = right.split(separator)
+        if len(mine) > 1 and mine[:-1] == theirs[:-1]:
+            return true
+    return false
+
+
+def separators() -> list[str]:
+    """The separators a resident's paths can be spelled with in its command: on Windows `\\` as well as `/`."""
+    if OS == "windows":
+        return ["/", "\\"]
+    return ["/"]
+
+
+def absolute_text(text: str) -> bool:
+    """
+    Whether a command's text continues with an absolute path: `/`, or on Windows a drive (`C:\\` or `C:/`) or a
+    network or verbatim path (`\\\\`).
+    """
+    if text.startswith("/"):
+        return true
+    if OS != "windows":
+        return false
+    if text.startswith("\\\\"):
+        return true
+    return len(text) >= 3 and text[1] == ":" and text[2] in "\\/"
+
+
 pub def process_rows() -> Result[list[ResidentProcess], str]:
-    """Read live process commands in one sample, omitting zombies that already released their resources."""
+    """
+    Read live process commands in one sample, omitting zombies that already released their resources: from `/proc` on
+    Linux, elsewhere as `ps` reports them.
+    """
+    if OS == "linux":
+        return linux_process_rows()
     mut command = Command.new("/bin/ps")
     command.args(["-Aww", "-o", "pid=,stat=,command="]).env("LC_ALL", "C").stdin(Stdio.null())
     report = command.output().map_err((error) => f"cannot observe resident processes: {error}")?
@@ -188,3 +278,46 @@ pub def process_rows() -> Result[list[ResidentProcess], str]:
             tail = row[len(header[0]):].strip()
             rows.append(ResidentProcess(pid=header[0], command=tail[len(header[1]):].strip()))
     return Ok(rows)
+
+
+def linux_process_rows() -> Result[list[ResidentProcess], str]:
+    """Each live process with arguments in `/proc`; one that ends while the table is read has no row."""
+    entries = Path("/proc").iterdir().map_err((error) => f"cannot observe resident processes: {error.message()}")?
+    mut rows: list[ResidentProcess] = []
+    for entry in entries:
+        pid = entry.name()
+        if not decimal(pid):
+            continue
+        if let Ok(stat) = entry.joinpath("stat").read_text("utf-8", "replace"):
+            if let Ok(arguments) = entry.joinpath("cmdline").read_text("utf-8", "replace"):
+                if let Some(row) = linux_process_row(pid, stat, arguments):
+                    rows.append(row)
+    return Ok(rows)
+
+
+pub def linux_process_row(pid: str, stat: str, arguments: str) -> Option[ResidentProcess]:
+    """
+    One `/proc` entry as `ps -o command=` reports it: the NUL-separated arguments joined by spaces. A zombie, a dead
+    entry and a process without arguments, such as a kernel thread, have no row.
+    """
+    parts = stat.split(")")
+    if len(parts) < 2:
+        return None
+    state = [field for field in parts[len(parts) - 1].strip().split(" ") if field != ""]
+    if len(state) == 0 or state[0] in ["Z", "X", "x"]:
+        return None
+    separator = str(RustString.from_utf8(b"\x00").unwrap_or(RustString.new()))
+    command = " ".join([argument for argument in arguments.split(separator) if argument != ""])
+    if command == "":
+        return None
+    return Some(ResidentProcess(pid=pid, command=command))
+
+
+def decimal(text: str) -> bool:
+    """Whether a `/proc` entry name is a nonempty run of decimal digits, that is, a process."""
+    if text == "":
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true

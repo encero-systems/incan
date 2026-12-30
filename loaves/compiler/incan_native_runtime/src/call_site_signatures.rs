@@ -46,16 +46,13 @@ fn every_runtime_function_takes_its_call_site_types() {
     pin_functions_r_to_z();
 }
 
-/// Pin the runtime functions from `absolute_int` to `greater_text` to their call-site signatures.
+/// Pin the runtime functions from `add_newtype_sum` to `greater_text` to their call-site signatures.
 fn pin_functions_a_to_h() {
-    let _: fn(i64) -> i64 = crate::absolute_int;
     let _: fn(i64, i64) -> i64 = crate::add_newtype_sum;
     let _: fn(incan_std_primitives::iter::Generator<i64>, fn(i64) -> bool) -> bool = crate::all_int_generator;
     let _: fn(incan_std_primitives::iter::Generator<i64>, fn(i64) -> bool) -> bool = crate::any_int_generator;
     // Call site: assertions.incn: external_call(.., [PlanType.String], ..).
     let _: fn(String) = crate::assert_failure;
-    // Call site: assertions.incn: [pointer_type, PlanType.String, PlanType.String].
-    let _: fn(fn(), String, String) = crate::assert_raises_deferred;
     let _: fn(u64, i64) -> bool = crate::begin_unit_module_initialization;
     let _: fn(bool, bool) -> bool = crate::boolean_and;
     let _: fn(bool, bool) -> bool = crate::boolean_or;
@@ -66,10 +63,16 @@ fn pin_functions_a_to_h() {
     let _: fn(u8, u32) -> std::option::Option<u8> = crate::checked_pow_u8;
     let _: fn(u8, u8) -> std::option::Option<u8> = crate::checked_sub_u8;
     let _: for<'a> fn(&'a String) -> String = crate::clone_text;
+    // Call site: bytes_plan.rs: two byte slices, each lent from owned or frozen bytes.
+    let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> Vec<u8> = crate::concat_bytes;
+    // Call site: bytes_plan.rs: the haystack, then the needle, each lent from owned or frozen bytes.
+    let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> bool = crate::contains_bytes;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> std::string::String = crate::concat_text;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::contains_text;
     // Call site: list_values.incn: [ty], a frozen bytes value.
     let _: fn(crate::FrozenBytesCarrier) -> Vec<u8> = crate::copy_frozen_bytes;
+    // Call site: bytes_plan.rs: a shared loan of a frozen bytes value.
+    let _: for<'a> fn(&'a crate::FrozenBytesCarrier) -> &'a [u8] = crate::frozen_bytes_view;
     let _: fn(bool) -> String = crate::debug_bool;
     let _: fn(f64) -> String = crate::debug_float;
     let _: fn(i64) -> String = crate::debug_int;
@@ -148,6 +151,7 @@ fn pin_functions_i_to_o() {
     let _: fn(std::string::String, std::string::String, fn(), usize, usize, std::string::String) =
         crate::initialize_binding;
     let _: fn() = crate::initialize_panic_hook;
+    let _: fn() = crate::initialize_test_panic_hook;
     let _: fn(f32) -> i64 = crate::int_f32;
     let _: fn(f64) -> i64 = crate::int_f64;
     let _: fn(i128) -> i64 = crate::int_i128;
@@ -201,6 +205,8 @@ fn pin_functions_i_to_o() {
     let _: fn(i32) -> i32 = crate::negate_i32;
     let _: fn(i8) -> i8 = crate::negate_i8;
     let _: fn(isize) -> isize = crate::negate_isize;
+    // Call site: bytes_plan.rs: the haystack, then the needle, each lent from owned or frozen bytes.
+    let _: for<'a, 'b> fn(&'a [u8], &'b [u8]) -> bool = crate::not_contains_bytes;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::not_contains_text;
 }
 
@@ -301,9 +307,8 @@ fn pin_functions_r_to_z() {
     let _: for<'a> fn(&'a std::string::String) -> std::vec::Vec<std::string::String> = crate::split_whitespace_text;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::starts_text;
     let _: for<'a> fn(&'a std::string::String) -> std::string::String = crate::strip_text;
-    let _: for<'a> fn(&'a std::vec::Vec<bool>) -> i64 = crate::sum_bool;
-    let _: for<'a> fn(&'a std::vec::Vec<i64>) -> i64 = crate::sum_int;
     let _: fn(incan_std_primitives::iter::Generator<i64>) -> i64 = crate::sum_int_generator;
+    let _: fn(i64, i64, i64, bool) -> i64 = crate::sum_range;
     let _: fn(
         incan_std_primitives::iter::Generator<i64>,
         fn(i64) -> bool,

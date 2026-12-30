@@ -1,0 +1,268 @@
+"""
+`oven audit`: what a project's locked packages look like to the registries that issued them (RFC 076, RFC 125).
+
+The audit reads the lock and changes nothing in the project. Online it fetches each registry's signed feed and the
+signed pages of the locked packages, and the home keeps the verified feed, so a revocation learned here also holds for
+every later command. Offline it uses the feeds this home verified before.
+"""
+
+from std.fs import Path
+from pub::incan_registry_contract import IndexVersion
+from cli_help import refused_option
+from project_files import discover_project_file
+from home_paths import installation_catalog
+from lock_format import LockLoaf, OvenLock, lock_path, read_lock
+from observation import now_seconds
+from project_lock import root_project
+from registry_audit_selection import (
+    LockedRegistryAudit, PackageFinding, PackageState, audit_locked_registries, audit_text, issuing_registries,
+    revoked_findings,
+)
+from registry_client import RegistryClient, default_registration
+from registry_configuration import RegistryConfiguration, configured_registries
+from registry_default import default_registries
+from registry_feed import VerifiedAudit
+from registry_freshness import require_within_bounds, stated_bounds
+from registry_observation import observed_registries
+from registry_revocation_selection import UNNAMED_REGISTRIES
+from registry_units import RegistryUnit, RegistryUnits
+from rust_registry import installed_catalog
+from toolchain import load_toolchain
+from withdrawn_pins import recorded_units, registry_entries
+
+pub const AUDIT_USAGE: str = "oven audit [--offline] [--deny yanked|unknown]... [--project PATH]"
+# The warnings; a package no registry read here answers for is one, as a yanked version is.
+const DENIABLE: FrozenList[str] = ["yanked", "unknown"]
+
+
+pub model AuditRequest:
+    """The project whose lock is audited, where the feeds come from, and the warnings that fail the audit."""
+
+    pub project: str = "."
+    pub offline: bool = false
+    pub denied: list[str] = []
+
+
+pub def parse_audit(arguments: list[str]) -> Result[AuditRequest, str]:
+    """Parse the operands of `oven audit`."""
+    mut request = AuditRequest()
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--offline":
+            request.offline = true
+            index += 1
+            continue
+        if argument not in ["--project", "--deny"]:
+            return Err(refused_option(argument))
+        if index + 1 == len(arguments):
+            return Err(f"`{argument}` needs a value")
+        value = arguments[index + 1]
+        if argument == "--project":
+            request.project = value
+        elif value in DENIABLE:
+            request.denied.append(value)
+        else:
+            return Err(f"`--deny` must be yanked or unknown, got `{value}`: revoked and vulnerable always fail")
+        index += 2
+    return Ok(request)
+
+
+pub def audit_command(request: AuditRequest) -> Result[i32, str]:
+    """
+    Audit the project's lock and print the findings, then what was checked; the exit code is 1 when one of them fails.
+
+    A home without a registration still consults the canonical registry, about the toolchain's own units.
+    """
+    root = match root_project(Path(request.project))?:
+        Some(found) => found
+        None => return Err(f"{request.project}: no loaf.toml in this directory or above it")
+    installed = installation_units()?
+    report = audited_project(
+        root, default_registries(installed), installed.units, configured_registries(root)?, request.offline,
+        now_seconds(),
+    )?
+    println(audit_text(report))
+    if request.offline:
+        println("yanked versions, and publishers the toolchain does not record: not checked offline")
+    if refused_by(report, request.denied):
+        return Ok(1)
+    return Ok(0)
+
+
+pub def audited_project(
+    root: Path, defaults: list[str], installed: list[RegistryUnit], registrations: list[RegistryConfiguration],
+    offline: bool, now: int,
+) -> Result[LockedRegistryAudit, str]:
+    """
+    Audit the lock of the project at `root`. Without a lock the audit is refused, but online the feeds are fetched
+    first: a registry whose age an operator bounds must be read before the project can be locked at all.
+    """
+    path = lock_path(root)
+    if discover_project_file(path)?:
+        return audited_lock(read_lock(path)?, defaults, installed, registrations, offline, now)
+    if not offline:
+        for registration in audited_registries(defaults, registrations, defaults)?:
+            _ = RegistryClient.connect(registration, now)?
+    return Err(f"{path.0}: there is no lock to audit; run `oven lock`")
+
+
+pub def audited_lock(
+    lock: OvenLock, defaults: list[str], installed: list[RegistryUnit], registrations: list[RegistryConfiguration],
+    offline: bool, now: int,
+) -> Result[LockedRegistryAudit, str]:
+    """
+    Judge every package of a lock by the registries that issued it, and by `defaults`, those the toolchain pins.
+    `installed` are the toolchain's units, which name what a revocation can reach of a package it compiled.
+
+    1. Read each registry's verified feed, and online the pages of the locked packages.
+    2. Project them over the lock.
+    """
+    # 1. A registry that cannot be read is an error, never a clean result.
+    issuers = issuers_of(lock, defaults)
+    mut audits: list[VerifiedAudit] = []
+    mut judged: list[PackageFinding] = []
+    if offline:
+        audits = observed(issuers, now)?
+    else:
+        for registration in audited_registries(issuers, registrations, defaults)?:
+            mut client = RegistryClient.connect(registration, now)?
+            judged.extend(judged_rows(lock, client, defaults, installed)?)
+            audits.append(client.index.trust.audit)
+    # 2. Registries sign yanks and publishers into their pages, which are not kept. Offline, only the toolchain's own
+    # record names a publisher.
+    mut report = audit_locked_registries(lock, audits, defaults, installed)?
+    known = set([f"{item.package}@{item.version}" for item in report.findings])
+    report.findings.extend([item for item in judged if f"{item.package}@{item.version}" not in known])
+    return Ok(report)
+
+
+def installation_units() -> Result[RegistryUnits, str]:
+    """
+    The installed toolchain's units, which also name the registries it pins by itself. They are read without being
+    judged: the audit is what renews an observation that is too old to judge them by.
+    """
+    toolchain = load_toolchain()?
+    if toolchain.registry_units == "":
+        return Ok(RegistryUnits(units=[], search=[]))
+    return installed_catalog(Path(toolchain.registry_units))
+
+
+def issuers_of(lock: OvenLock, defaults: list[str]) -> list[str]:
+    """
+    The registries the locked packages can have come from, by id: the toolchain's own first. A lock without a registry
+    package is still audited against those, since a later command selects from them; one whose packages all come from
+    other registries is not.
+    """
+    mut issuers: list[str] = []
+    for entry in lock.loaves:
+        for issuer in issuing_registries(entry, defaults):
+            if issuer not in issuers:
+                issuers.append(issuer)
+    if len(issuers) == 0:
+        return defaults
+    return [issuer for issuer in defaults if issuer in issuers] + [
+        issuer for issuer in issuers if issuer not in defaults
+    ]
+
+
+def audited_registries(
+    issuers: list[str], registrations: list[RegistryConfiguration], defaults: list[str],
+) -> Result[list[RegistryConfiguration], str]:
+    """
+    Where to read `issuers`, and each registry whose age an operator bounds: this is the command that renews those. A
+    registry nobody registered here is left out, and its packages stay unknown.
+    """
+    bounded = [id for id in stated_bounds()?.keys() if id not in issuers]
+    mut reachable: list[RegistryConfiguration] = []
+    for issuer in issuers + sorted(bounded):
+        if let Some(registration) = registration_of(issuer, registrations, defaults)?:
+            reachable.append(registration)
+    return Ok(reachable)
+
+
+def observed(issuers: list[str], now: int) -> Result[list[VerifiedAudit], str]:
+    """The feeds of these registries that this home has verified before; one never read, or too old, is an error."""
+    ids = [issuer[7:] for issuer in issuers if issuer.startswith("sha256:")]
+    audits = observed_registries(installation_catalog()?, ids, now)?
+    known = [audit.registry for audit in audits]
+    for id in ids:
+        if id not in known:
+            return Err(f"registry sha256:{id}: this home has not verified a feed of it; run `oven audit` without "
+                + "`--offline`")
+    require_within_bounds(issuers, audits, now)?
+    return Ok(audits)
+
+
+def registration_of(
+    issuer: str, registrations: list[RegistryConfiguration], defaults: list[str],
+) -> Result[Option[RegistryConfiguration], str]:
+    """
+    Where to read a registry: as the operator registered it, else the canonical one from its built-in address. None
+    for another registry nobody registered here, whose packages stay unknown.
+    """
+    for registration in registrations:
+        if f"sha256:{registration.root.registry}" == issuer:
+            return Ok(Some(registration))
+    if issuer in defaults:
+        return default_registration(issuer).map((found) => Some(found))
+    return Ok(None)
+
+
+def judged_rows(
+    lock: OvenLock, mut client: BorrowedMut[RegistryClient], defaults: list[str], installed: list[RegistryUnit],
+) -> Result[list[PackageFinding], str]:
+    """
+    What the registry's signed pages say of its locked packages.
+
+    1. Read each package's row: its publisher and, for a package compiled from the archive that the registry adopted,
+       every archive it did so with. Without a row neither can be told.
+    2. Judge the packages with these facts as a build does; a revocation is reported in place of any warning.
+    """
+    recorded = registry_entries(lock)
+    issuer = client.index.issuer.clone()
+    client.read_pages([entry.name for entry in recorded if issuer in issuing_registries(entry, defaults)])?
+    mut units = recorded_units(recorded, installed)
+    mut warned: list[PackageFinding] = []
+    # 1. A taken-over package's checksum is that of the archive it came from, which no row is published under.
+    for position in range(len(recorded)):
+        entry = recorded[position]
+        if issuer not in issuing_registries(entry, defaults):
+            continue
+        mut rows: list[IndexVersion] = []
+        if let Some(row) = client.locked_row(entry)?:
+            rows.append(row)
+        elif entry.registry in UNNAMED_REGISTRIES:
+            rows = client.adopting_rows(entry)?
+            units[position].adopted_archives = sorted(list(set([row.cksum for row in rows])))
+        if len(rows) == 0:
+            warned.append(PackageFinding(
+                package=entry.name, version=entry.version, state=PackageState.Unknown,
+                reason=f"registry {issuer} has no signed index entry for this version",
+            ))
+            continue
+        mut newest = rows[0].clone()
+        for row in rows:
+            if row.revision() > newest.revision():
+                newest = row.clone()
+        units[position].publisher = newest.publisher
+        if len([row for row in rows if not row.yanked]) == 0:
+            warned.append(PackageFinding(
+                package=entry.name, version=entry.version, state=PackageState.Yanked,
+                reason="its publisher withdrew this version",
+            ))
+    # 2. The feed is the one the pages were verified under.
+    mut found = revoked_findings(units, [client.index.trust.audit], defaults)
+    revoked = set([f"{item.package}@{item.version}" for item in found])
+    found.extend([item for item in warned if f"{item.package}@{item.version}" not in revoked])
+    return Ok(found)
+
+
+pub def refused_by(report: LockedRegistryAudit, denied: list[str]) -> bool:
+    """Whether a finding fails the audit: a vulnerable or revoked package always, a warning when it is denied."""
+    if len(report.advisories) > 0:
+        return true
+    for item in report.findings:
+        if item.state == PackageState.Revoked or item.state.value() in denied:
+            return true
+    return false

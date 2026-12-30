@@ -6,9 +6,10 @@ from std.fs import Path
 from files import read
 from freshness_fixtures import write
 from home_paths import TOOLCHAIN
-from rust_macro_files import macro_receipt_name
+from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name
 from rust_target import decoded
-from toolchain_archive import ToolchainStage, admit_archive_member, require_rust_components
+from toolchain_archive import ToolchainStage, require_rust_components
+from toolchain_members import admit_archive_member
 from unit_publication import record_payload
 from pub::incan_platform.directory_retention import remove_retained_tree
 from pub::incan_platform.error_text import io_result
@@ -24,17 +25,23 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
     4. Remove the home with the Rust runtime the installer retained in it read-only, which the scratch cannot remove.
     """
     # 1. A nested C sysroot stays ordinary content; no root-link or staging escape spelling is admitted.
-    for member in ["c/sysroot", "./c/sysroot", "c/sysroot/usr/include/stdio.h"]:
+    # The listing's own spellings are read once: the root `./`, a leading `./` and a directory's trailing `/`.
+    for member in ["c/sysroot", "./c/sysroot", "c/sysroot/usr/include/stdio.h", "./", "./bin/", "bin/incan-link-a1"]:
         admit_archive_member(member)?
+    # Every host reads a member one way, so drive, backslash, colon, Windows-dropped and device spellings are refused
+    # here as well, and a reserved entry is found in any case.
     for member in [
         "sysroot", "./sysroot", "sysroot/lib/rustlib", "../outside", "c/../../outside", "/outside",
-        "bin/incan", "./bin/./incan", ".admitted/release-signer.json",
+        "bin/incan", "./bin/./incan", ".admitted/release-signer.json", "a/./b", "a//b", "./../x", ".//", "/",
+        "C:\\x", "C:x", "D:x", "\\x", "..\\x", "a\\..\\..\\x", "sysroot\\x", "bin\\incan", "c/file:stream",
+        "Sysroot/x", "BIN/incan", ".Admitted/key", "x.", "a/x /b", "NUL", "c/com1.h",
     ]:
         match admit_archive_member(member):
             Ok(_) =>
                 assert false, f"unsafe archive member was admitted: {member}"
             Err(reason) =>
-                assert reason == f"unsafe toolchain archive member: {member}", reason
+                # The refusal names the member, then why it is refused.
+                assert reason.startswith(f"unsafe toolchain archive member: {member}: "), reason
     # 2. The deliberate name mismatch proves an allowed member was unpacked and reached manifest verification.
     root = scratch.joinpath("archive-members")
     write(root.joinpath("c/sysroot/include/payload"), "nested C sysroot")?
@@ -93,6 +100,7 @@ def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
         write(original.joinpath("build.log"), f"warning INCAN-T0145 at {scratch.0}/private/source.incn:1")?
         write(original.joinpath("example.unit.json"), "builder unit")?
         write(original.joinpath(macro_receipt_name()), "builder macro process receipt")?
+        write(original.joinpath(EARLIER_MACRO_RECEIPT), "earlier builder macro process receipt")?
     mut contents = ToolchainStage(path=stage)
     contents.standard_loaves(source)?
     for profile in ["debug", "release"]:
@@ -105,6 +113,7 @@ def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
         assert not packed.joinpath("example.unit.json").exists()
         assert original.joinpath("build.log").is_file()
         assert not packed.joinpath(macro_receipt_name()).exists()
+        assert not packed.joinpath(EARLIER_MACRO_RECEIPT).exists()
         assert original.joinpath(macro_receipt_name()).is_file()
     return Ok(None)
 

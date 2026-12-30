@@ -8,7 +8,7 @@ from std.environ import get_optional
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import names_no_entry, path_below, place_below
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store.view_layers import layer_name
 from bakery import bakery
@@ -20,9 +20,8 @@ from engine_overlay import (
     editor_view_name,
     OverlayMirror,
     mirror_into,
-    overlay_entry,
+    overlay_program,
     place_overlay_project,
-    program_root,
     report_diagnostics,
     report_document,
 )
@@ -34,6 +33,7 @@ from home_views import selected_home_view
 from overlay_location import editor_directory, mirrors_entry
 from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits, rust_definition_query
 from overlay_loaves import loaf_index
+from editor_loaf_reports import editor_loaves_report
 from overlay_hover import overlay_hover
 from checked_metadata import caller_for_document, select_model
 from overlay_request import ModelAsk, OverlayDocuments, OverlayRequest, parse_document_changes, parse_served
@@ -170,13 +170,12 @@ def answer_overlay(
     # 1. The overlay has the program's logical names, so its unit key is the one a build of these bytes has.
     absolute = Path(request.source).absolute().map_err((error) => f"cannot {error.message()}")?
     text = requested_text(request, documents)?
-    entry = overlay_entry(absolute, Some(text))?
+    program, entry = overlay_program(absolute, Some(text))?
     bound = selected_home_view()?
     project = project_view_name(view_scope(bound)?, entry.0, request.profile, get_optional("OVEN_BODY_REFUSALS"))?
     editor = editor_view_name(project)?
-    program = program_root(absolute)
     document = absolute.0[len(program.0) + 1:]
-    if not entry.0.startswith(program.0 + "/"):
+    if not path_below(entry.0, program.0):
         return Err(f"the program entry {entry.0} lies outside {program.0}")
     owners.include(store, editor)?
     # A hover reads records and the buffer; it needs no mirror and no engine request.
@@ -240,11 +239,12 @@ def document_siblings(
     mut siblings: Dict[str, str] = {}
     if request.build or request.documents_generation.is_none():
         return Ok(siblings)
-    prefix = program.0 + "/"
     for path in documents.sources.keys():
-        if not path.startswith(prefix) or path == absolute.0:
+        if path == absolute.0:
             continue
-        relative = path[len(prefix):]
+        relative = match place_below(path, program.0):
+            Some(place) => place
+            None => continue
         if editable_sibling(path, relative)?:
             siblings[relative] = documents.sources[path]
     return Ok(siblings)
@@ -324,7 +324,7 @@ def loaves_answer(editor: str, root: Path, request: OverlayRequest) -> Result[st
     """Answer a Loaf index request with the index of the program the overlay's document belongs to."""
     answer = {"schema": JsonValue.string(OVERLAY_LOAVES_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
         layer_name(editor),
-    ), "loaves": loaf_index(root, request.profile)?}
+    ), "loaves": editor_loaves_report(loaf_index(root, request.profile)?)}
     return json_text(JsonValue.object(answer))
 
 
@@ -366,14 +366,19 @@ def hover_answer(
 
 
 def built_overlay(editor: str, target: Path, request: OverlayRequest) -> Result[str, str]:
-    """Build a saved overlay in its editor view and answer whether the build passed."""
-    code = build_overlay(editor, target, request.profile)?
+    """Build a saved overlay and include a failed build's compiler console in the answer."""
+    code, output, errors = build_overlay(editor, target, request.profile)?
     none: list[JsonValue] = []
-    answer = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
-        code == 0,
-    ), "editor_view": JsonValue.string(layer_name(editor)), "built": JsonValue.bool(true), "diagnostics": JsonValue.array(
-        none,
-    )}
+    mut answer = {
+        "schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA),
+        "version": JsonValue.int(request.version),
+        "ok": JsonValue.bool(code == 0),
+        "editor_view": JsonValue.string(layer_name(editor)),
+        "built": JsonValue.bool(true),
+        "diagnostics": JsonValue.array(none),
+    }
+    if code != 0:
+        answer["error"] = JsonValue.string(f"saved document build failed (exit {code}):\n{errors}{output}")
     return json_text(JsonValue.object(answer))
 
 

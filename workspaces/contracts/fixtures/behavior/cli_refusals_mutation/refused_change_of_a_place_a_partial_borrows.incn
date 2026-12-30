@@ -1,0 +1,12 @@
+# behavior: a local partial borrows a place preset until its last call, so a change of the place while the partial may still be called is refused at check time
+# expect-diagnostic: INCAN-T0126
+
+def count(items: list[str]) -> int:
+    return len(items)
+
+
+def main() -> None:
+    mut items = ["a"]
+    counted = partial count(items=items)
+    items.append("b")
+    println(counted())

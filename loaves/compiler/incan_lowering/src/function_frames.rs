@@ -17,6 +17,7 @@ use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
 use crate::closures::{function_pointer_storage, return_representation, validate_callable_representation};
 use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
+use crate::declared_content::DeclaredContent;
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
@@ -56,6 +57,8 @@ pub struct FrameRequests {
     /// The carriers its generated callbacks return. Only the frame's own lowering selects those callbacks, so no
     /// declaration of the unit has to name their carriers.
     pub carriers: Vec<IncanType>,
+    /// The content of other declarations it holds, which has to be current for the product to serve.
+    pub taken: DeclaredContent,
 }
 
 /// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
@@ -72,6 +75,8 @@ pub(crate) struct FrameDeclaration {
     span: SourceSpan,
     is_async: bool,
     program_entry: bool,
+    /// A collected test's entry installs the panic hook, as a program's entry does, and makes no other entry call.
+    test_entry: bool,
     integer_entry: Option<IntegerEntry>,
     attributes: Vec<NativeAttribute>,
     retained_result_source: i64,
@@ -80,9 +85,12 @@ pub(crate) struct FrameDeclaration {
 
 /// The entry setup calls one frame declaration selected, in the order its entry block makes them.
 struct FramePrologue {
-    /// The program entry loads its invocation's authority first.
+    /// The program entry, or a collected test's entry, loads its invocation's authority first, before authored code
+    /// can change the environment the launcher's channel arrives in.
     invocation: Option<ExternalFunction>,
-    /// The program entry then installs its panic hook.
+    /// Whether the frame is the checked program entry.
+    program_entry: bool,
+    /// The program entry, or a collected test's entry, then installs its panic hook.
     panic_hook: Option<ExternalFunction>,
     /// Every `f32` parameter is validated finite on entry through this one call.
     float_ingress: Option<ExternalFunction>,
@@ -342,7 +350,6 @@ impl FrameDeclaration {
 
     /// Select the calls that the frame's entry block makes before its checked body.
     fn prologue(&self, module: &BodyIrModule, file: &str) -> FramePrologue {
-        let entry = |call: FrameRuntimeCall| self.program_entry.then(|| call.declare(&self.span));
         let effects = if self.program_entry && !self.is_async && !self.has_generator_constructor() {
             module
                 .entrypoint_effects
@@ -360,8 +367,14 @@ impl FrameDeclaration {
             Vec::new()
         };
         FramePrologue {
-            invocation: entry(FrameRuntimeCall::InitializeInvocation),
-            panic_hook: entry(FrameRuntimeCall::InitializePanicHook),
+            invocation: (self.program_entry || self.test_entry)
+                .then(|| FrameRuntimeCall::InitializeInvocation.declare(&self.span)),
+            program_entry: self.program_entry,
+            panic_hook: match (self.program_entry, self.test_entry) {
+                (true, _) => Some(FrameRuntimeCall::InitializePanicHook.declare(&self.span)),
+                (false, true) => Some(FrameRuntimeCall::InitializeTestPanicHook.declare(&self.span)),
+                (false, false) => None,
+            },
             float_ingress: self
                 .parameters
                 .iter()
@@ -393,7 +406,8 @@ impl FrameDeclaration {
 }
 
 /// Determine an ordinary or instantiated frame's ABI from the checked callable facts and shared layouts.
-/// A generator producer's executable return slot is unit, independently of the declared generator type.
+/// A generator producer's executable return slot is unit, independently of the declared generator type. Frozen
+/// declarations bind their producer's admitted file index here; the consumer's text never supplies their coordinates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_frame_declaration(
     module: &BodyIrModule,
@@ -407,6 +421,19 @@ pub(crate) fn prepare_frame_declaration(
     role: DecoratorFrame,
     generator: bool,
 ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
+    // A frozen declaration's offsets belong to its producer, including when a consumer closes its type parameters.
+    // Lifted frames inherit this same file and shared index from the builder.
+    let published = body.canonical.as_ref().and_then(|identity| {
+        program.dependency_diagnostics.sources.get(identity).and_then(|source| {
+            let incan_semantics_core::SymbolOrigin::Package { library, .. } = &identity.origin else {
+                return None;
+            };
+            Some((source, source.native_file(library)))
+        })
+    });
+    let (starts, file) = published.as_ref().map_or((starts, file), |(source, file)| {
+        (Arc::clone(&source.index.starts), file.as_str())
+    });
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
@@ -443,11 +470,25 @@ pub(crate) fn prepare_frame_declaration(
     } else {
         (declared_type, Ok(None))
     };
-    let program_entry = is_program_entry(module, body);
+    // The test unit leaves process setup to its harness, even when it has not collected its first test yet.
+    let program_entry = !program.test_unit && is_program_entry(module, body);
+    // An async test's executor runner installs the same hook, which keeps the capture this entry selects; a generator
+    // body is never a test's entry.
+    let test_entry = !program_entry
+        && !generator
+        && matches!(role, DecoratorFrame::Normal)
+        && program.collected_tests.contains(file, &body.name);
     validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
     let parameters = frame_parameters_at(constructors, module, body, &starts, file, intrinsics, generator)?;
-    let integer_entry = (program_entry && return_type == PlanType::Int)
-        .then(|| IntegerEntry::new(function_name(module, body), selected_name.clone(), span.clone()));
+    let integer_entry =
+        (program_entry && !body.is_async && crate::entry_frames::integer_output(&return_type, intrinsics)).then(|| {
+            IntegerEntry::new(
+                function_name(module, body),
+                selected_name.clone(),
+                return_type.clone(),
+                span.clone(),
+            )
+        });
     let module_identity = body_module_identity(body);
     let module_initializer = if enters_module_initialization(body) {
         module_identity
@@ -481,6 +522,7 @@ pub(crate) fn prepare_frame_declaration(
         span,
         is_async: body.is_async,
         program_entry,
+        test_entry,
         integer_entry,
         attributes: native_attributes(body),
         retained_result_source: retained_result_source(body),
@@ -527,7 +569,7 @@ fn lower_frame_body(
         emit("lowering", LOWERING_TRACE, &line);
     }
     let declared = intrinsics.len();
-    let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, &abi)?;
+    let mut builder = body_builder(module, program, body, unions, intrinsics, type_arguments, &abi)?;
     let lowered = emit_frame_body(module, body, file, callable_defaults, abi, &mut builder);
     *intrinsics = builder.intrinsics;
     if lowered.is_err() {
@@ -609,11 +651,13 @@ fn emit_frame_body(
         function.name = producer.name;
     }
     if let Some(entry) = integer_entry {
-        builder.synthesized.push(entry.lower());
+        builder.externals.push(entry.external().clone());
+        builder.synthesized.push(entry.lower()?);
     }
     let requests = FrameRequests {
         instances: std::mem::take(&mut builder.instances),
         carriers: std::mem::take(&mut builder.callback_carriers),
+        taken: DeclaredContent::settle(module, &builder.program)?,
     };
     let externals = std::mem::take(&mut builder.externals);
     Ok((function, externals, requests, std::mem::take(&mut builder.synthesized)))
@@ -716,7 +760,7 @@ fn validate_entry_signature(
     program_entry: bool,
 ) -> Result<(), String> {
     if program_entry && *return_type != PlanType::Unit {
-        if (body.is_async || *return_type != PlanType::Int) && !entry_result(module, return_type, intrinsics) {
+        if *return_type != PlanType::Int && !entry_result(module, return_type, intrinsics) {
             return Err("unsupported Body IR non-unit native main".into());
         }
         if !body.params.is_empty() {
@@ -771,11 +815,11 @@ fn body_builder(
     program: &ProgramContext,
     body: &Body,
     unions: &[IncanType],
-    file: &str,
     intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     abi: &FrameDeclaration,
 ) -> Result<Builder, String> {
+    let file = abi.span.file.as_str();
     let (names, bindings) = frame_type_bindings(module, program, body, type_arguments, &abi.parameters)?;
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
@@ -800,7 +844,7 @@ fn body_builder(
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
     Ok(Builder {
-        program: program.clone(),
+        program: program.lowering_frame(),
         locals,
         parameter_count: plan_index(abi.parameters.len()),
         blocks: Vec::new(),
@@ -821,7 +865,6 @@ fn body_builder(
         iterators: Vec::new(),
         borrowed_items: Vec::new(),
         in_place_items: Vec::new(),
-        partial_callables: Vec::new(),
         item_defaults: std::collections::BTreeMap::new(),
         forwarded_callable_defaults: Vec::new(),
         optional_adapters: Vec::new(),
@@ -848,9 +891,11 @@ fn body_builder(
         step_element: None,
         anchor: None,
         iteration_locals: storage.polls,
+        walked_entries: Vec::new(),
         static_loop_candidates: Default::default(),
         static_loop_elided: Default::default(),
         static_loop_owners: Vec::new(),
+        range_values: storage.ranges.values,
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -861,6 +906,7 @@ fn body_builder(
         forbidden_reads: Vec::new(),
         moved_tuple_fields: Vec::new(),
         body_identity: body.canonical.clone(),
+        checked_block: Some(Arc::clone(&body.block)),
         checked_local_types: body.locals.iter().map(|local| local.ty.clone()).collect(),
         initializing_decorator: abi.initializing_decorator.clone(),
         cached_decorator: abi.cached_decorator,
@@ -923,7 +969,7 @@ fn initialize_body_frame(
             builder.owned.push(plan_index(index) + 1);
         }
     }
-    let program_entry = prologue.invocation.is_some();
+    let program_entry = prologue.program_entry;
     if let Some(invocation) = prologue.invocation {
         let initialized = temporary(builder, PlanType::Unit, span);
         let invocation = builder.claim_declared(invocation, span)?;
@@ -933,7 +979,8 @@ fn initialize_body_frame(
     if let Some(initializer) = module_initializer {
         initializer.emit(builder, span)?;
     }
-    // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
+    // Only the checked program entry and collected tests request panic initialization; other functions named main
+    // remain ordinary calls.
     if let Some(panic_hook) = prologue.panic_hook {
         let initialized = temporary(builder, PlanType::Unit, span);
         let panic_hook = builder.claim_declared(panic_hook, span)?;

@@ -1,5 +1,7 @@
 """Verify example discovery, declared modes, project roots, receipts and unexpected failure propagation."""
 
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_test_support import write
@@ -51,6 +53,15 @@ def test_unexpected_compiler_failure_fails_the_gate_and_stays_in_the_receipt() -
     assert not run_gate(root, settings)?
     receipt = read(output.joinpath("examples.tsv"))?
     assert "examples/simple/hello.incn\trun\tFAIL\t1\t" in receipt
+    # The same receipt keeps an expired compiler distinct from its ordinary refusal.
+    write(root, "compiler", "#!/bin/sh\necho stalled\ntrap '' TERM\nexec /bin/sleep 30\n")?
+    compiler = root.joinpath("compiler").0
+    set_permissions(compiler, Permissions.from_mode(493)).map_err((error) => str(error))?
+    timed = Settings(compiler=compiler, seconds="1", selected=settings.selected, output=output)
+    assert not run_gate(root, timed)?
+    timed_receipt = read(output.joinpath("examples.tsv"))?
+    assert "examples/simple/hello.incn\trun\tFAIL\t124\t" in timed_receipt
+    assert "stalled" in read(output.joinpath("examples_simple_hello.incn.log"))?
     return Ok(None)
 
 
@@ -81,8 +92,8 @@ def test_an_unknown_selection_fails_closed() -> Result[None, str]:
 
 
 def configured(compiler: str, choices: list[str], output: Path) -> Settings:
-    """Create deterministic test settings around the host's qualified GNU timeout executable."""
-    return Settings(compiler=compiler, timeout="timeout", seconds="5", selected=choices, output=output)
+    """Create deterministic settings with a script-owned deadline."""
+    return Settings(compiler=compiler, seconds="5", selected=choices, output=output)
 
 
 def fixture() -> Result[TemporaryDirectory, str]:

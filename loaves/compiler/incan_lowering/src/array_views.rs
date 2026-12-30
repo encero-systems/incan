@@ -83,6 +83,7 @@ pub(crate) fn array_slice_declaration(
         )
     };
     ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: vec![
             PlanType::NativeArray(items.to_vec(), count),

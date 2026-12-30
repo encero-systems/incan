@@ -1,0 +1,11 @@
+# behavior: integer entry status follows the returned value after normal cleanup
+# expect-exit: 0
+# expect-stdout:
+# expect-stderr:
+
+"""An integer entry preserves its status and error reporting."""
+
+
+def main() -> int:
+    """Finish the entry with its authored result."""
+    return 0

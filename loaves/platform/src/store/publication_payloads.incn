@@ -1,0 +1,116 @@
+"""One retained lease protects all immutable member pages appended by an early publication."""
+
+from rust::std::rc import Rc
+from std.primitives.hex import hexlify
+from std.primitives.hash import sha256
+from loaf.entropy import fresh_identity
+from loaf.store.collection_names import CollectionNames
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure
+from loaf.store.path import StorePath as Path
+from loaf.store.payload_groups import canonical_digest, group_name, place_group, retain_group_page
+from loaf.store.payload_owner import PreparedPayload
+from loaf.store.segment_data import PENDING_PAYLOAD_CODE
+from loaf.store.payload_work import record_payload_lease, record_payload_registration
+from loaf.store.payloads import lock_payload_registrations, payload_lease_directory, payload_registration_gate
+from loaf.store.reader_leases import ReaderLease, ReaderStatus, acquire_reader, lock_entry, probe_reader
+from loaf.store.work_budget import WorkBudget
+
+const PUBLICATION_PREFIX: str = "publication-"
+static lease_probes: int = 0
+
+
+pub def publication_lease_probes() -> int:
+    """Count publication lock probes; immutable page marks keep this constant across payload prefixes."""
+    return lease_probes
+
+
+pub model PublicationPayloads:
+    """Append-only member pages and one shared descriptor retained through every prepared extent alias."""
+
+    pub directory: Path
+    pub pin: Rc[ReaderLease]
+
+    @staticmethod
+    pub def create(root: Path) -> Result[PublicationPayloads, StoreError]:
+        """Enroll before private writes; the unique directory and its pages retire after the last alias departs."""
+        registry = payload_lease_directory(root)
+        ensure_directory(registry)?
+        nonce = hexlify(sha256.digest(fresh_identity().map_err(
+            (detail) => publication_failure(StoreFailure.Io, root, detail),
+        )?))
+        directory = registry.joinpath(PUBLICATION_PREFIX + nonce)
+        held = lock_payload_registrations(registry)?
+        record_payload_registration()
+        ensure_directory(directory)?
+        lease = acquire_reader(directory, payload_registration_gate(registry)).map_err(
+            (error) => io_failure(directory, error),
+        )?
+        record_payload_lease()
+        return Ok(PublicationPayloads(directory=directory, pin=Rc.new(lease)))
+
+    pub def enroll(self, digests: list[str]) -> Result[None, StoreError]:
+        """Publish one bounded immutable page under the gate, before its member files may need protection."""
+        held = lock_payload_registrations(self.directory.parent())?
+        record_payload_registration()
+        _ = place_group(self.directory, digests)?
+        return Ok(None)
+
+    pub def owner(self, digest: str) -> PreparedPayload:
+        """Lend the one descriptor without opening or enrolling another lease."""
+        return PreparedPayload(digest=digest, pin=self.pin.clone())
+
+
+pub def retain_publication_payloads(
+    directory: Path, marked: CollectionNames, work: WorkBudget, retire: bool,
+) -> Result[None, StoreError]:
+    """Under the registration gate, rescan append-only page names even after this marking saw the publication."""
+    mut entries = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+    while let Some(entry) = entries.next().map_err((error) => io_failure(directory, error))?:
+        name = entry.name()
+        if not name.startswith(PUBLICATION_PREFIX):
+            continue
+        if not canonical_digest(name[len(PUBLICATION_PREFIX):]) or not entry.is_dir():
+            return Err(invalid(entry, "invalid publication member directory"))
+        retain_publication(entry, marked, work, retire)?
+    return Ok(None)
+
+
+def retain_publication(
+    directory: Path, marked: CollectionNames, work: WorkBudget, retire: bool,
+) -> Result[None, StoreError]:
+    """Probe once per marking and admit immutable pages; unfinished atomic-write siblings carry no membership."""
+    name = directory.name()
+    if not marked.contains(name):
+        lease_probes += 1
+        match probe_reader(directory).map_err((error) => io_failure(directory, error))?:
+            ReaderStatus.Live => marked.add(name)?
+            ReaderStatus.Ended(held) =>
+                if retire:
+                    directory.store_remove_tree().map_err((error) => io_failure(directory, error))?
+                    lock_entry(directory).store_unlink().map_err((error) => io_failure(directory, error))?
+                return Ok(None)
+            ReaderStatus.Absent =>
+                if retire:
+                    directory.store_remove_tree().map_err((error) => io_failure(directory, error))?
+                return Ok(None)
+    # The token proves only that a lease was live. New pages must be observed on every gated sweep.
+    mut pages = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+    while let Some(page) = pages.next().map_err((error) => io_failure(directory, error))?:
+        filename = page.name()
+        if filename.endswith(".tmp"):
+            continue
+        if not filename.endswith(".crumb") or not group_name(filename[:len(filename) - 6]):
+            return Err(invalid(page, "invalid publication member page"))
+        retain_group_page(page, filename[:len(filename) - 6], marked, work)?
+    return Ok(None)
+
+
+def invalid(path: Path, detail: str) -> StoreError:
+    """Use the store integrity diagnostic before collecting any payload with untrusted custody evidence."""
+    return publication_failure(StoreFailure.Integrity, path, detail)
+
+
+def publication_failure(kind: StoreFailure, path: Path, detail: str) -> StoreError:
+    """Keep publication custody diagnostics coded, located and actionable without introducing another error identity."""
+    return failure(kind, path.value, f"{PENDING_PAYLOAD_CODE}: {detail}; retain the store and retry the producer")

@@ -108,20 +108,20 @@ pub struct DerivationArtifacts {
     pub trait_rust_derive_paths: HashMap<String, Vec<String>>,
 }
 
-/// Transient requirements for one exact empty collection initializer, closed by successful checked writes.
+/// Transient requirements for one exact empty local initializer, closed by checked body constraints.
 #[derive(Debug, Clone)]
 pub(crate) struct BodyIrEmptyCollectionRequirement {
     /// Source span of the syntactically empty initializer whose type arguments are still unknown.
     pub(crate) initializer: crate::ast::Span,
-    /// The declaration's only authorized write; any additional write prevents publication for this initializer.
+    /// The declaration write that introduced this candidate's canonical identity.
     pub(crate) declaration_write: crate::ast::Span,
-    /// The checked builtin collection name whose representation takes these arguments.
+    /// The checked builtin collection or Option name whose representation takes these arguments.
     pub(crate) collection_name: String,
-    /// Closed type arguments supplied by the collection's validated writes, in storage order.
+    /// Closed type arguments supplied by validated writes or expected destinations, in storage order.
     pub(crate) arguments: Option<Vec<ResolvedType>>,
-    /// A conflict, reassignment or unproven method prevents later appends from reinstating a grant.
+    /// Conflicting element evidence prevents later writes from reinstating a storage type.
     pub(crate) invalidated: bool,
-    /// Exact receiver and length-argument reads whose checked contracts do not escape the candidate binding.
+    /// Unresolved reads and initializer wrappers to settle, preserving narrowed payload views.
     pub(crate) permitted_reads: HashSet<crate::ast::Span>,
 }
 
@@ -138,7 +138,7 @@ pub struct ExpressionArtifacts {
     pub(crate) body_ir_open_values: HashMap<crate::ast::Span, BodyIrOpenValue>,
     /// Lexical aliases of a symbolic result; spelling never joins independent factory calls.
     pub(crate) body_ir_open_bindings: HashMap<CanonicalSymbolId, BodyIrOpenValue>,
-    /// Candidate empty collection constraints collected during checking and consumed at body settlement.
+    /// Candidate empty local constraints collected during checking and consumed at body settlement.
     /// Legacy never reads this state; overload transactions preserve it with the rest of TypeCheckInfo.
     pub(crate) body_ir_empty_collection_requirements: HashMap<CanonicalSymbolId, BodyIrEmptyCollectionRequirement>,
     /// Body IR-only callable-name reads selected by checking the receiver, keyed by the full field expression span.
@@ -226,11 +226,39 @@ pub struct ExpressionArtifacts {
     ///
     /// Lowering evaluates the target's receiver once, when the partial is built, and calls this method on it.
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
+    /// How a local partial holds each preset, or its receiver, that it does not hold by value, keyed by the preset
+    /// expression's span (RFC 154, presets are captures). A preset absent here is a Copy value, a fresh value the
+    /// partial owns, or a place read by value.
+    pub local_partial_presets: HashMap<crate::ast::Span, PresetHold>,
     /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
     pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
     /// Callable descriptions selected by compiler-known signature queries.
     pub(crate) signature_reflections:
         HashMap<crate::ast::Span, crate::typechecker::signature_reflection::CheckedSignatureReflection>,
+}
+
+/// How a local partial holds one preset of a place, by the access its target's parameter declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresetHold {
+    /// The partial borrows the place through its last call and lends it to each call: the target's parameter is an
+    /// explicit borrow (`Borrowed[T]`, a native `&T`) or the receiver of a `self` method.
+    Lent,
+    /// The partial borrows the place through its last call for a plain `T` input. Each call lends it on, or copies it
+    /// once when the target turns out to keep it, as a direct call does. A partial that is returned moves the place
+    /// in instead.
+    LentPlain,
+    /// The partial borrows the place exclusively through its last call (`BorrowedMut[T]`, a `mut self` receiver).
+    LentExclusive,
+    /// The target keeps the value (`Owned[T]`): the partial gives it to its one call, so it is callable once. The
+    /// preset of a place moves the place in.
+    Kept,
+}
+
+impl PresetHold {
+    /// Whether the partial holds a loan of the preset's place.
+    pub fn lends(self) -> bool {
+        matches!(self, Self::Lent | Self::LentPlain | Self::LentExclusive)
+    }
 }
 
 /// An instance method selected at a value read. Its resolved identity is retained at the same expression span.
@@ -262,6 +290,8 @@ pub(crate) struct BodyIrOpenCall {
     /// This complete lexical group has passed explicit destination settlement.
     pub settled: bool,
     pub invalidated: bool,
+    /// A selected intrinsic retains one immutable literal spine, shared by speculative checker snapshots.
+    pub literal_input: Option<std::sync::Arc<BodyIrOpenLiteralInput>>,
 }
 
 /// A value template whose placeholders belong only to the indexed source call.
@@ -269,6 +299,25 @@ pub(crate) struct BodyIrOpenCall {
 pub(crate) struct BodyIrOpenValue {
     pub group: usize,
     pub ty: ResolvedType,
+}
+
+/// A checker-only literal input whose descendants take their types from a settled factory value.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyIrOpenLiteralInput {
+    /// Original storage kind; wrappers in a later destination do not become the literal's own storage.
+    pub observed: ResolvedType,
+    /// Parent-before-child spans and type slots; this retains no AST or runtime value.
+    pub projections: Vec<BodyIrLiteralProjection>,
+}
+
+/// One source span's storage projection from a factory value; a parent always precedes its child.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyIrLiteralProjection {
+    pub span: Span,
+    /// `None` selects the complete value; otherwise the parent is an earlier projection index.
+    pub parent: Option<usize>,
+    /// A generic or tuple slot, or the unchanged parent type for a parenthesis or spread.
+    pub slot: Option<usize>,
 }
 
 /// Source-reference resolution facts keyed by source spans.
@@ -302,6 +351,9 @@ pub struct ReferenceArtifacts {
 /// Additive Body IR values do not replace legacy's classification or scalar evaluation tables.
 #[derive(Debug, Default, Clone)]
 pub struct ConstArtifacts {
+    /// Producer-owned structural results of checked public constants, shared with namespace rows and importers.
+    pub(crate) structural_values:
+        std::collections::BTreeMap<String, super::super::structural_consts::StructuralConstValue>,
     /// Const category classification (RFC 008): const name -> kind.
     pub const_kinds: HashMap<String, const_eval::ConstKind>,
     /// Computed const values (when available), keyed by const name.

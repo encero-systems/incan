@@ -1,4 +1,5 @@
 [project]
-name = "incan_registry_contract"
-version = "0.6.0-dev.16"
+name = "incan/registry-contract"
+registry-id = "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90"
+version = "0.6.0-dev.17"
 description = "Registry request semantics shared by Oven and toolchain preparation"

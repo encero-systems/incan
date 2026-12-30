@@ -250,6 +250,7 @@ fn underlying_conversion(
 /// Describe the same checked integer parser from a direct invocation or a raw newtype chain.
 fn integer_conversion(result: &PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::parse_newtype_int".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::String],
@@ -279,6 +280,8 @@ fn conversion_result(receiver: IncanType) -> IncanType {
 }
 
 /// Dispatch only the actual selected Package trait slot at its checked closed receiver, never a method spelling.
+/// Returns None for any other call, and for a receiver that writes its own `try_from`, which the ordinary trait
+/// dispatch calls.
 pub fn string_conversion_callee(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -301,6 +304,9 @@ pub fn string_conversion_callee(
         return Err("unsupported Body IR string conversion without checked receiver".into());
     };
     let closed = substitute(receiver, &builder.type_parameters, &builder.type_arguments)?;
+    if authored_conversion(module, &closed)? {
+        return Ok(None);
+    }
     let output = conversion_result(closed.clone());
     let result = native_source_type(
         builder.constructors(),
@@ -344,4 +350,20 @@ fn conversion_callee(
         }
         _ => Err("unsupported Body IR string conversion receiver profile".into()),
     }
+}
+
+/// Whether a closed named receiver adopts the conversion trait with its own authored `try_from` rather than an
+/// automatic newtype conversion. Its call is then dispatched as any closed trait slot is, to that method.
+fn authored_conversion(module: &BodyIrModule, closed: &IncanType) -> Result<bool, String> {
+    let IncanType::Named(name) = closed else {
+        return Ok(false);
+    };
+    for declaration in &module.nominal_declarations {
+        if (declaration.name == *name || declaration.carrier_name() == *name)
+            && !conversion_name(module, declaration)?.is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

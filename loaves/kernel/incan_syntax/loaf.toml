@@ -1,17 +1,18 @@
 [dependencies]
 incan_lang = { loaf = "incan_lang", path = "../incan_lang" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../incan_semantics_core" }
-incan_vocab = { loaf = "incan_vocab", path = "../incan_vocab", version = "0.6.0-dev.16" }
+incan_vocab = { loaf = "incan_vocab", path = "../incan_vocab" }
 miette = { loaf = "crates-io/miette", version = "7.0" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 tracing = { loaf = "crates-io/tracing", version = "0.1" }
+unicode-width = { loaf = "crates-io/unicode-width", version = "0.1.14" }
 
 [project]
 description = "Shared syntax frontend (lexer, AST, parser) for the Incan compiler and tooling"
 license = "Apache-2.0"
 name = "incan_syntax"
 private = true
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 
 [rust]
 edition = "2024"
@@ -20,7 +21,11 @@ type = "lib"
 
 # The parser harness checks the repository's example sources at test time.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read"]
+allow = [
+    "host.fs.read:path=../../../examples/pro/vocab_styleforge/consumer/src",
+    "host.fs.read:path=../../../examples/pro/vocab_markform/consumer/src",
+    "host.fs.read:path=../../../examples/pro/vocab_scriptkit/consumer/src",
+]
 
 [envs.test.dependencies]
 incan_test_rows = { path = "../incan_test_rows" }

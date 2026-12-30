@@ -928,9 +928,14 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Retain a native carrier payload's physical value while attaching every result loan to its canonical match
-    /// binding. The ordinary arm binding has already established independent storage for this payload.
-    fn native_arm_binding(&mut self, name: &str, span: Span, loans: &[super::LoanId]) -> Result<(), Unavailable> {
+    /// Attach an evaluated payload's existing source loans to its checked binding. The destination owns its payload
+    /// storage; carrying the loans does not turn it into an alias of their source.
+    pub(super) fn native_arm_binding(
+        &mut self,
+        name: &str,
+        span: Span,
+        loans: &[super::LoanId],
+    ) -> Result<(), Unavailable> {
         let identity = self
             .checker
             .type_info
@@ -1072,7 +1077,8 @@ impl Builder<'_> {
             if !self.source_can_copy(ty) {
                 self.graph.pattern_reads.insert(incoming[0], span);
             }
-            if !loans.is_empty() {
+            let keeps_loan = self.value_holds_loan(ty) || super::retained_results::holds_lazy_reader(ty);
+            if !loans.is_empty() && keeps_loan {
                 let result = self.carry_result(loans.clone(), span, incoming)?;
                 self.native_arm_binding(name, span, &result.loans)?;
                 incoming = result.incoming;

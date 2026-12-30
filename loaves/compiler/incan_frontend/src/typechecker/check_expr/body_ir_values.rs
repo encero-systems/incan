@@ -103,7 +103,9 @@ impl TypeChecker {
 
     /// Give a literal aggregate or `None` the selected declaration's expected owners while checking has its scope.
     /// Aggregate elements keep their independently checked owners; contextual storage never substitutes their values. A
-    /// callable value keeps its own checked type and settles only the destination it was checked against.
+    /// callable value keeps its own checked type and settles only the destination it was checked against. An intrinsic
+    /// constructor with open carrier slots retains its settled literal type without checking or executing the call
+    /// again.
     pub(in crate::typechecker::check_expr) fn retain_contextual_literal_type(
         &mut self,
         expression: &Spanned<Expr>,
@@ -116,7 +118,7 @@ impl TypeChecker {
         }
         if let Expr::Paren(inner) = &expression.node {
             self.retain_contextual_literal_type(inner, expected, declaration, template);
-            if let Some(ty) = self.type_info.expressions.body_ir_expr_types.get(&inner.span).cloned() {
+            if let Some(ty) = self.type_info.body_ir_expression_type(inner.span).cloned() {
                 self.type_info
                     .expressions
                     .body_ir_expr_types
@@ -147,6 +149,9 @@ impl TypeChecker {
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_)
         ) && !matches!(&expression.node, Expr::Literal(Literal::None) if expected.option_inner_type().is_some())
         {
+            if observed.has_inference_hole() {
+                self.retain_literal_carrier_types(expression, expected);
+            }
             self.settle_callable_destination(expression.span, expected);
             return;
         }
@@ -244,12 +249,12 @@ impl TypeChecker {
         }
     }
 
-    /// Read an additive executable contract before the legacy contextual snapshot.
+    /// Read a source result's additive executable contract before its contextual snapshot. Native constant ABI
+    /// overrides belong to literal lowering and must not propagate into enclosing source expressions or inferred
+    /// bindings.
     pub(in crate::typechecker) fn body_ir_checked_value_type(&self, span: Span) -> Option<&ResolvedType> {
         self.type_info
-            .expressions
-            .body_ir_expr_types
-            .get(&span)
+            .body_ir_expression_type(span)
             .or_else(|| self.type_info.calls.body_ir_constructor_types.get(&span))
             .or_else(|| self.type_info.calls.body_ir_call_result_types.get(&span))
             .or_else(|| self.type_info.expr_type(span))

@@ -1,0 +1,195 @@
+"""Complete native layout facts for private receipts, including source-trait identities.
+
+These concrete alternatives preserve the native plan's current data vocabulary without a serialized layout field.
+The body and staged-product receipts share this one declaration authority.
+"""
+
+from native_checked_types import NativeRecordIdentity
+
+
+pub enum NativeReceiptType:
+    """Native value, reference, callable and open-generic carriers, with explicit typed child layouts."""
+
+    Int
+    Float
+    I8
+    I16
+    I32
+    I128
+    ISize
+    USize
+    U8
+    U16
+    U32
+    U64
+    U128
+    F32
+    F64
+    Bool
+    Unit
+    CheckedNumeric(NativeReceiptNumeric)
+    Never
+    UnitFunction
+    EnumTag
+    CheckedInt
+    Tuple(list[NativeReceiptTupleElement])
+    String
+    TupleRef(list[NativeReceiptTupleElement])
+    TupleMutRef(list[NativeReceiptTupleElement])
+    StringRef
+    ScalarRef(list[NativeReceiptType])
+    ScalarMutRef(list[NativeReceiptType])
+    StringMutRef
+    Decimal
+    FrozenStr
+    FrozenBytes
+    FrozenCollection(str, list[NativeReceiptType])
+    FrozenCollectionRef(str, list[NativeReceiptType])
+    TypeToken(list[NativeReceiptType])
+    StaticText
+    StaticBytes
+    ValidationError
+    ValidationErrorRef
+    StrRef
+    StringArray(int)
+    StrArray(int)
+    StringArrayRef(int)
+    StrArrayRef(int)
+    Enum(int, str)
+    EnumRef(int, str)
+    EnumMutRef(int, str)
+    Model(int, str)
+    ModelRef(int, str)
+    ModelMutRef(int, str)
+    StringSlice
+    StrSlice
+    List(NativeReceiptListLeaf, int)
+    ListRef(NativeReceiptListLeaf, int)
+    ListMutRef(NativeReceiptListLeaf, int)
+    ListIntoIter(NativeReceiptListLeaf, int)
+    ListIntoIterMutRef(NativeReceiptListLeaf, int)
+    Set(NativeReceiptListLeaf)
+    SetRef(NativeReceiptListLeaf)
+    SetMutRef(NativeReceiptListLeaf)
+    Dict(NativeReceiptListLeaf, NativeReceiptListLeaf)
+    DictRef(NativeReceiptListLeaf, NativeReceiptListLeaf)
+    DictMutRef(NativeReceiptListLeaf, NativeReceiptListLeaf)
+    RangeValue
+    ZipIterator(NativeReceiptTupleElement, NativeReceiptTupleElement)
+    ZipIteratorRef(NativeReceiptTupleElement, NativeReceiptTupleElement)
+    ZipIteratorMutRef(NativeReceiptTupleElement, NativeReceiptTupleElement)
+    Generator(NativeReceiptListLeaf, int)
+    GeneratorMutRef(NativeReceiptListLeaf, int)
+    GeneratorYield(NativeReceiptListLeaf, int)
+    GeneratorYieldRef(NativeReceiptListLeaf, int)
+    FunctionPointer(list[NativeReceiptType])
+    FunctionItem(str, list[NativeReceiptType])
+    Closure(list[NativeReceiptType])
+    NativeClosure(list[NativeReceiptType], bool, bool)
+    NativeTraitObject(str, bool, bool)
+    SharedCallable(list[NativeReceiptType])
+    ClosureOnce(list[NativeReceiptType])
+    ClosureRef(list[NativeReceiptType])
+    BorrowingClosure(list[NativeReceiptType])
+    BorrowingClosureRef(list[NativeReceiptType])
+    ExclusiveClosure(list[NativeReceiptType])
+    ExclusiveClosureRef(list[NativeReceiptType])
+    CallableArguments(list[NativeReceiptType])
+    Future(list[NativeReceiptType])
+    NativeStr
+    NativeSlice(list[NativeReceiptType])
+    SliceRef(list[NativeReceiptType])
+    SliceMutRef(list[NativeReceiptType])
+    NativeArray(list[NativeReceiptType], int)
+    NativeArrayRef(list[NativeReceiptType], int)
+    NativeArrayMutRef(list[NativeReceiptType], int)
+    CChar
+    RawPointer(bool, list[NativeReceiptType])
+    Boxed(list[NativeReceiptType])
+    Trait(NativeRecordIdentity)
+    HashedIterator(list[NativeReceiptType])
+    LendingClosure(list[NativeReceiptType])
+    LendingClosureRef(list[NativeReceiptType])
+    Parameter(u32, str)
+    Applied(str, list[NativeReceiptType])
+    BorrowingClosureOnce(list[NativeReceiptType])
+    NativeClosureOnce(list[NativeReceiptType], bool, bool)
+
+pub enum NativeReceiptListLeaf:
+    """The closed element carriers used by native containers, including recursive collection and reference children."""
+
+    Int
+    Float
+    Bool
+    Str
+    Tuple(list[NativeReceiptTupleElement])
+    Model(int, str)
+    Enum(int, str)
+    U8
+    Unit
+    Decimal
+    FrozenStr
+    FrozenBytes
+    FrozenCollection(str, list[NativeReceiptType])
+    FunctionPointer(list[NativeReceiptType])
+    TypeToken(list[NativeReceiptType])
+    List(list[NativeReceiptListLeaf], int)
+    Dict(list[NativeReceiptListLeaf])
+    Set(list[NativeReceiptListLeaf])
+    USize
+    Numeric(NativeReceiptNumeric)
+    Reference(list[NativeReceiptType])
+    Never
+    Closure(list[NativeReceiptType])
+    ExclusiveClosure(list[NativeReceiptType])
+    Parameter(u32, str)
+    Applied(str, list[NativeReceiptType])
+
+pub enum NativeReceiptTupleElement:
+    """The closed tuple-member carriers, preserving each member's ownership and nested layout."""
+
+    Int
+    Float
+    Numeric(NativeReceiptNumeric)
+    Bool
+    Unit
+    String
+    List(NativeReceiptListLeaf, int)
+    Dict(NativeReceiptListLeaf, NativeReceiptListLeaf)
+    Set(NativeReceiptListLeaf)
+    Model(int, str)
+    Enum(int, str)
+    Tuple(list[NativeReceiptTupleElement])
+    FunctionPointer(list[NativeReceiptType])
+    Reference(bool, list[NativeReceiptType])
+    ModelRef(int, str)
+    ModelMutRef(int, str)
+    SliceRef(list[NativeReceiptType])
+    SliceMutRef(list[NativeReceiptType])
+    FrozenStr
+    StaticText
+    StaticBytes
+    FrozenBytes
+    FrozenCollection(str, list[NativeReceiptType])
+    Never
+    Closure(list[NativeReceiptType])
+    ExclusiveClosure(list[NativeReceiptType])
+    Parameter(u32, str)
+    Applied(str, list[NativeReceiptType])
+
+pub enum NativeReceiptNumeric:
+    """Exact signed, unsigned, floating-point and pointer-sized numeric carriers retained by native signatures."""
+
+    I8
+    I16
+    I32
+    I128
+    U8
+    U16
+    U32
+    U64
+    U128
+    F32
+    F64
+    ISize
+    USize

@@ -16,7 +16,7 @@ pub fn collect_checked_api_metadata(
     checker: &TypeChecker,
     module_path: Vec<String>,
 ) -> CheckedApiMetadata {
-    collect_api(program, checker, module_path, ParameterDefaults::Public)
+    collect_api(program, checker, module_path, ParameterDefaults::Public).0
 }
 
 /// Collect a source module's callable contracts for other modules of the same unit.
@@ -24,7 +24,7 @@ pub(crate) fn collect_checked_namespace_api(
     program: &Program,
     checker: &TypeChecker,
     module_path: Vec<String>,
-) -> CheckedApiMetadata {
+) -> (CheckedApiMetadata, Vec<CheckedNamedExport>, Option<Span>) {
     collect_api(program, checker, module_path, ParameterDefaults::SourceNamespace)
 }
 
@@ -34,7 +34,7 @@ fn collect_api(
     checker: &TypeChecker,
     module_path: Vec<String>,
     defaults: ParameterDefaults,
-) -> CheckedApiMetadata {
+) -> (CheckedApiMetadata, Vec<CheckedNamedExport>, Option<Span>) {
     let checked_exports = collect_checked_public_exports(program, checker);
     let checked_by_name: HashMap<String, CheckedNamedExport> = checked_exports
         .iter()
@@ -43,7 +43,14 @@ fn collect_api(
         .collect();
 
     let mut declarations = Vec::new();
+    let mut entry = None;
     for decl in &program.declarations {
+        if matches!(defaults, ParameterDefaults::SourceNamespace)
+            && let Declaration::Function(function) = &decl.node
+            && function.name == incan_lang::lang::conventions::ENTRYPOINT_NAME
+        {
+            entry = Some(decl.span);
+        }
         if let Some(nominal) = checked_nominal_api_declaration(decl, &checked_by_name, checker, &module_path, defaults)
         {
             declarations.push(nominal);
@@ -113,7 +120,7 @@ fn collect_api(
 
     attach_checked_alias_projections(&mut declarations, &checked_by_name, checker, &module_path, defaults);
 
-    crate::library_manifest::with_checked_type_origins(
+    let api = crate::library_manifest::with_checked_type_origins(
         CheckedApiMetadata {
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
             derivable_traits: TypeChecker::derivable_traits_from_program(program),
@@ -121,7 +128,53 @@ fn collect_api(
             declarations,
         },
         &checker.checked_nominal_type_origins(),
-    )
+    );
+    (api, checked_exports, entry)
+}
+
+/// The program entry of one checked module of the library `package`: its module-level `main`, with or without `pub`,
+/// declared as the public API declares a function. None when the module declares no `main`.
+pub fn checked_program_entry(
+    program: &Program,
+    checker: &TypeChecker,
+    package: &str,
+    module_path: Vec<String>,
+) -> Option<crate::library_manifest::ProgramEntryExport> {
+    let (entry, span) = crate::library_exports::checked_program_entry(program, checker)?;
+    let Declaration::Function(function) = &program.declarations.iter().find(|decl| decl.span == span)?.node else {
+        return None;
+    };
+    let identity =
+        crate::library_manifest::CanonicalIdentityExport::from_canonical(package, entry.identity.canonical.as_ref()?)?;
+    let (export, signature) = checked_source_function(std::slice::from_ref(&entry), checker, span)?;
+    let invalid_exit_status = checker.type_info().declarations.invalid_exit_status;
+    let declaration = api_function(
+        function,
+        span,
+        export,
+        signature,
+        checker,
+        &module_path,
+        ParameterDefaults::Public,
+    );
+    let metadata = crate::library_manifest::with_checked_type_origins(
+        CheckedApiMetadata {
+            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+            derivable_traits: Vec::new(),
+            module_path: module_path.clone(),
+            declarations: vec![ApiDeclaration::Function(declaration)],
+        },
+        &checker.checked_nominal_type_origins(),
+    );
+    match metadata.declarations.into_iter().next()? {
+        ApiDeclaration::Function(function) => Some(crate::library_manifest::ProgramEntryExport {
+            module_path,
+            identity,
+            function,
+            invalid_exit_status,
+        }),
+        _ => None,
+    }
 }
 
 /// Attach checked alias targets after the source declaration list has been collected.

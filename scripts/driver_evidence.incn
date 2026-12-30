@@ -1,13 +1,22 @@
 """Retain qualified driver-unit identities and dependency scans without admitting them for reuse."""
 
+from host_programs import program_name
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from driver_units_record import (
+    DRIVER_UNITS_RECORD, DriverQualification, DriverUnits, RetainedBinary, RetainedLibraryUnit,
+)
 from release_helpers import manifest_string, read_json
-from release_support import append_bytes, digest, tree_bytes, tree_digest, write_json
+from release_support import append_bytes, digest, tree_bytes, tree_digest
 from check_support import io_result, json_result, make_directory, read, required_text
+from release_paths import placed_path
+
+
+# The compiler receipt's member name before it was a typed record (see `release_tool_protocols`).
+const SEED_ERA_MACRO_RECEIPT: str = "macro-compiler.json"
 
 
 pub model DriverEvidence:
@@ -19,21 +28,6 @@ pub model DriverEvidence:
     pub bytes: int
     pub manifest_member: str
     pub manifest_sha256: str
-
-    pub def receipt_reference(self) -> JsonValue:
-        """Name the retained diagnostic manifest by its release-relative path and content digest."""
-        return JsonValue.object(
-            {"manifest": JsonValue.string(self.manifest_member), "sha256": JsonValue.string(self.manifest_sha256)},
-        )
-
-pub model DriverQualification:
-    """The exact compiler, complete sysroot and selected SDK identities that qualify driver evidence."""
-
-    pub identity: str
-    pub compiler: str
-    pub sysroot: str
-    pub sdk: str
-
 
 pub def driver_qualification(compiler: Path, sysroot: Path, sdk_settings: Path) -> Result[DriverQualification, str]:
     """Identify the compiler executable, complete sysroot tree and selected SDK settings by content."""
@@ -49,20 +43,20 @@ pub def driver_qualification(compiler: Path, sysroot: Path, sdk_settings: Path) 
 
 
 pub def retain_driver_build_evidence(
-    toolchain: Path, source: Path, output: Path, executable: Path, companion: Path,
+    toolchain: Path, source: Path, output: Path, executable: Path, companion: Path, earlier_receipts: bool,
 ) -> Result[DriverEvidence, str]:
     """Retain the selected build's diagnostics under its compiler and sysroot identities before cleanup."""
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
-    mut sysroot_text = manifest_string(manifest, "sysroot")?
-    if not sysroot_text.startswith("/"):
-        sysroot_text = toolchain.joinpath(sysroot_text).0
-    sysroot = Path(sysroot_text)
+    sysroot = placed_path(toolchain, manifest_string(manifest, "sysroot")?)
     sdk = get_or("SDKROOT", "")
     mut sdk_settings = Path("")
     if sdk != "":
         sdk_settings = Path(sdk).joinpath("SDKSettings.json")
     target = source.joinpath("loaves/toolchain/incan-rustc-driver/target/incan/rust/release")
-    retained = retain_driver_evidence(target, executable, companion, output, sysroot.joinpath("bin/rustc"), sysroot, sdk_settings)?
+    retained = retain_driver_evidence(
+        target, executable, companion, output, sysroot.joinpath(program_name("bin/rustc")), sysroot, sdk_settings,
+        earlier_receipts,
+    )?
     append_bytes(output.joinpath("timings.tsv"), "driver-unit-evidence", retained.bytes)?
     return Ok(retained)
 
@@ -75,6 +69,7 @@ pub def retain_driver_evidence(
     compiler: Path,
     sysroot: Path,
     sdk_settings: Path,
+    earlier_receipts: bool = false,
 ) -> Result[DriverEvidence, str]:
     """
     Retain a successful driver build's local Rust-unit identities and dependency scans as qualification evidence.
@@ -84,12 +79,12 @@ pub def retain_driver_evidence(
     3. Retain the placed driver and linker scans and their selected producer identities when recorded.
     """
     qualification = driver_qualification(compiler, sysroot, sdk_settings)?
-    manifest_member = f"driver-units/{qualification.identity}/manifest.json"
+    manifest_member = f"driver-units/{qualification.identity}/{DRIVER_UNITS_RECORD}"
     manifest = output.joinpath(manifest_member)
     directory = manifest.parent()
     make_directory(directory)?
 
-    mut units: list[JsonValue] = []
+    mut units: list[RetainedLibraryUnit] = []
     for candidate in sorted([entry.0 for entry in io_result(target.iterdir())?]):
         source = Path(candidate)
         if source.is_dir() and source.joinpath("library.d").is_file():
@@ -97,16 +92,9 @@ pub def retain_driver_evidence(
     if len(units) == 0:
         return Err(f"driver build retained no Rust library dependency scans: {target.0}")
 
-    binary = retain_binary_evidence(executable, directory)?
-    linker = retain_binary_evidence(companion, directory)?
-    write_json(
-        manifest,
-        JsonValue.object(
-            {"schema": JsonValue.string("incan.release-driver-units/1"), "qualification": qualification_json(
-                qualification,
-            ), "units": JsonValue.array(units), "binary": binary, "companion": linker},
-        ),
-    )?
+    binary = retain_binary_evidence(executable, directory, earlier_receipts)?
+    linker = retain_binary_evidence(companion, directory, earlier_receipts)?
+    DriverUnits(qualification=qualification, units=units, binary=binary, companion=linker).write(manifest)?
     bytes = tree_bytes(directory)?
     return Ok(
         DriverEvidence(
@@ -116,7 +104,7 @@ pub def retain_driver_evidence(
     )
 
 
-def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
+def retain_library_unit(source: Path, evidence: Path) -> Result[RetainedLibraryUnit, str]:
     """Copy one complete library scan and native proof, and retain its published native producer identity."""
     dependencies = source.joinpath("library.d")
     portable = source.joinpath("library.portable-inputs")
@@ -140,17 +128,15 @@ def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
     make_directory(destination)?
     _ = io_result(dependencies.copy(destination.joinpath("library.d"), true, true))?
     _ = io_result(portable.copy(destination.joinpath("library.portable-inputs"), true, true))?
-    return Ok(
-        JsonValue.object(
-            {"unit": JsonValue.string(name), "native_identity": JsonValue.string(native_identity), "published_identity": JsonValue.string(
-                published_identity,
-            ), "dependency_scan": JsonValue.string(f"{name}/library.d"), "portable_proof": JsonValue.string(
-                f"{name}/library.portable-inputs",
-            ), "dependency_sha256": JsonValue.string(digest(dependencies)?), "portable_sha256": JsonValue.string(
-                digest(portable)?,
-            )},
-        ),
-    )
+    return Ok(RetainedLibraryUnit(
+        unit=name,
+        native_identity=native_identity,
+        published_identity=published_identity,
+        dependency_scan=f"{name}/library.d",
+        portable_proof=f"{name}/library.portable-inputs",
+        dependency_sha256=digest(dependencies)?,
+        portable_sha256=digest(portable)?,
+    ))
 
 
 pub def verify_driver_binary(binary: Path) -> Result[None, str]:
@@ -160,44 +146,52 @@ pub def verify_driver_binary(binary: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, str]:
+def retain_binary_evidence(binary: Path, evidence: Path, earlier_receipts: bool) -> Result[RetainedBinary, str]:
     """Retain the selected executable's scan and any governed compiler receipt."""
     scan = dependency_scan(binary)
     binary_digest = digest(binary)?
     scan_bytes = io_result(scan.read_bytes())?
     scan_digest = hexlify(sha256.digest(scan_bytes))
-    mut identity = JsonValue.null()
-    mut refusal = JsonValue.string("builder did not record a binary unit identity")
+    mut identity = ""
+    mut refusal = "builder did not record a binary unit identity"
     if let Some(selected) = driver_binary_unit(binary, scan, binary_digest, scan_digest)?:
-        identity = JsonValue.string(selected)
-        refusal = JsonValue.null()
+        identity = selected
+        refusal = ""
     destination = evidence.joinpath("binary")
     make_directory(destination)?
     scan_name = f"{binary.name()}.d"
     io_result(destination.joinpath(scan_name).write_bytes(scan_bytes))?
-    receipt = binary.parent().joinpath(driver_macro_receipt_name(binary.name()))
+    members = [entry.name() for entry in io_result(binary.parent().iterdir())?]
+    receipt = binary.parent().joinpath(retained_receipt_name(binary.name(), members, earlier_receipts))
     if receipt.is_file():
         _ = io_result(receipt.copy(destination.joinpath(receipt.name()), true, true))?
         sdk = binary.parent().joinpath(driver_sdk_receipt_name(binary.name()))
         if sdk.is_file():
             _ = io_result(sdk.copy(destination.joinpath(sdk.name()), true, true))?
-    return Ok(
-        JsonValue.object(
-            {
-                "unit": JsonValue.string(binary.name()),
-                "unit_identity": identity,
-                "identity_refusal": refusal,
-                "executable_sha256": JsonValue.string(binary_digest),
-                "dependency_scan": JsonValue.string(f"binary/{scan_name}"),
-                "dependency_sha256": JsonValue.string(scan_digest),
-            },
-        ),
-    )
+    return Ok(RetainedBinary(
+        unit=binary.name(),
+        unit_identity=identity,
+        identity_refusal=refusal,
+        executable_sha256=binary_digest,
+        dependency_scan=f"binary/{scan_name}",
+        dependency_sha256=scan_digest,
+    ))
 
 
 pub def driver_macro_receipt_name(binary: str) -> str:
     """Name the governed compiler receipt published alongside a Rust binary."""
-    return f"{binary}.macro-compiler.json"
+    return f"{binary}.macro-compiler.crumb"
+
+
+pub def retained_receipt_name(binary: str, members: list[str], earlier_receipts: bool) -> str:
+    """
+    The receipt to retain among a driver build's `members`: the typed one, or the earlier form's sealed bytes when the
+    release's seed made the build before receipts were typed (`seed_writes_earlier_receipts`).
+    """
+    earlier = f"{binary}.{SEED_ERA_MACRO_RECEIPT}"
+    if earlier_receipts and earlier in members and driver_macro_receipt_name(binary) not in members:
+        return earlier
+    return driver_macro_receipt_name(binary)
 
 
 pub def driver_sdk_receipt_name(binary: str) -> str:
@@ -247,17 +241,6 @@ def recorded_binary_unit(record: Path, expected_digest: str) -> Result[str, str]
     identity = required_text(document, "unit")?
     require_identity(identity, record)?
     return Ok(identity)
-
-
-def qualification_json(qualification: DriverQualification) -> JsonValue:
-    """Encode one path-independent driver evidence qualification."""
-    return JsonValue.object(
-        {"identity": JsonValue.string(qualification.identity), "compiler_sha256": JsonValue.string(
-            qualification.compiler,
-        ), "sysroot_tree_sha256": JsonValue.string(qualification.sysroot), "sdk_settings_sha256": JsonValue.string(
-            qualification.sdk,
-        )},
-    )
 
 
 def qualified_identity(compiler: str, sysroot: str, sdk: str) -> Result[str, str]:

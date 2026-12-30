@@ -600,6 +600,11 @@ impl MutationFacts {
         std::mem::replace(&mut self.function_values, values)
     }
 
+    /// Whether the local binding declared at `span` holds a declared callable (`f = extend`).
+    pub(in crate::typechecker) fn holds_function_value(&self, span: Span) -> bool {
+        self.function_values.contains_key(&span)
+    }
+
     /// Return whether the active callable contributes caller-visible mutation facts or argument obligations.
     /// Ordinary bodies with none of these facts do not activate ownership-graph construction.
     pub(in crate::typechecker) fn activates_graph(&self, owner: &CanonicalSymbolId) -> bool {

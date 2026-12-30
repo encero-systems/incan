@@ -1,0 +1,152 @@
+"""Enforce registry producer profiles at the same boundary that pins their exact dependency entries."""
+
+from std.fs import Path
+from rust::std::collections import HashSet
+from rust::std::rc import Rc
+from registry_units import RegistryUnit
+
+
+pub def matches_profile(unit: RegistryUnit, domain: str, requested: str) -> bool:
+    """Target registry code is always release-built; compilation-time host code retains either profile."""
+    if source_only(unit):
+        return false
+    return domain == "host" or unit.profile == "release"
+
+
+pub def producer_request(domain: str, requested: str) -> str:
+    """Normalize target requests once at selection, fact and native production boundaries."""
+    if domain == "host":
+        return requested
+    return "release"
+
+
+pub def source_only(unit: RegistryUnit) -> bool:
+    """An exact admitted source graph without a compiled artifact must produce a unit before any profile can link it."""
+    return (
+        unit.recorded and unit.profile == "" and unit.artifact == ""
+        and unit.source_archive != "" and unit.source_digest != ""
+    )
+
+
+pub def has_source(unit: RegistryUnit) -> bool:
+    """Only a located archive with its admitted digest can describe source work; baking verifies its bytes."""
+    return unit.source_digest != "" and unit.source_archive != "" and Path(unit.source_archive).is_file()
+
+
+pub def check_profile(
+    unit: RegistryUnit, domain: str, requested: str, entries: Borrowed[Dict[str, RegistryUnit]], allow_source: bool,
+) -> Result[None, str]:
+    """Refuse a profile mismatch unless the build can realize this exact source instead of its compiled artifact."""
+    if matches_profile(unit, domain, requested):
+        return Ok(None)
+    if allow_source and has_source(unit):
+        return Ok(None)
+    required = producer_request(domain, requested)
+    profiles = sorted(list(set([
+        available.profile for available in entries.values() if available.loaf == unit.loaf
+        and available.version == unit.version and available.domain == unit.domain
+        and available.features == unit.features and available.target == unit.target
+        and available.registry == unit.registry and available.source_digest == unit.source_digest
+        and available.source_revision == unit.source_revision
+    ])))
+    mut detail = "no admitted source archive is available"
+    if not allow_source:
+        detail = (
+            "the installed native producer pins this exact entry; source cannot replace it; "
+            + "install a coherent release closure"
+        )
+    return Err(
+        f"registry unit {unit.loaf} {unit.version} with features {unit.features} requires profile {required}; "
+        + f"available profiles {profiles}: {detail}",
+    )
+
+
+pub def selected_unit(unit: RegistryUnit, domain: str) -> RegistryUnit:
+    """Retain the producer under its actual use domain when a host library serves a target, or the reverse."""
+    if unit.domain == domain:
+        return unit
+    mut selected = unit.clone()
+    selected.domain = domain
+    return selected
+
+
+pub class ProfileClosure:
+    """One candidate closure's exact entries and source work, checked together during pinning."""
+
+    pub entries: Rc[Dict[str, RegistryUnit]]
+    pub chosen: Dict[str, str]
+    pub profile: str
+    pub allow_source: bool
+    needs_source: Dict[str, bool] = {}
+    visiting: set[str] = set()
+
+    pub def planned_units(self) -> list[RegistryUnit]:
+        """Expose compiled entries or artifact-free source work, never an old artifact under a new profile request."""
+        entries = self.entries.as_ref()
+        mut units: list[RegistryUnit] = []
+        for key in sorted(self.chosen.keys()):
+            mut unit = selected_unit(entries[self.chosen[key]], key.split(":")[0])
+            if self.needs_source[key]:
+                unit.profile = ""
+                unit.artifact = ""
+                unit.directory = ""
+                unit.name = ""
+                unit.crate_hash = ""
+            units.append(unit)
+        return units
+
+    pub def fork(self, allow_source: bool) -> ProfileClosure:
+        """Copy only a branch's bindings and source requirements; every branch borrows the same catalog."""
+        return ProfileClosure(
+            entries=self.entries.clone(), chosen=self.chosen.clone(), profile=self.profile,
+            allow_source=allow_source, needs_source=self.needs_source.clone(),
+        )
+
+    pub def pin(mut self, entry: str, domain: str, root: str) -> Result[bool, str]:
+        """Pin once per entry/use-domain, propagating changed child identities to the producer that linked them."""
+        # A cloned shared handle keeps immutable catalog rows alive while the branch state changes.
+        catalog = self.entries.clone()
+        entries = catalog.as_ref()
+        if entry not in entries:
+            return Err(f"registry producer {root} names absent dependency entry {entry}")
+        unit = entries[entry]
+        role = match unit.kind:
+            "proc-macro" => "host"
+            _ => domain
+        key = unit.slot(role)
+        if key in self.chosen and self.chosen[key] != entry:
+            return Err(f"{root} pins {unit.loaf} {entry}, conflicting with selected {self.chosen[key]}")
+        if key in self.needs_source:
+            self.require_source(unit, role, self.needs_source[key])?
+            return Ok(self.needs_source[key])
+        if key in self.visiting:
+            return Err(f"registry producer {root} has a dependency cycle at {entry}")
+        # A source-only row can retain an earlier absent-producer refusal; source facts are checked at production.
+        # A revoked archive stays refused on both passes.
+        if unit.refusal != "" and (unit.revoked or not (self.allow_source and source_only(unit))):
+            return Err(unit.refusal)
+        if not unit.recorded:
+            return Err(f"registry producer {unit.loaf} {entry} has no recorded dependency identities")
+        self.visiting.add(key)
+        self.chosen[key] = entry
+        mut changed = not matches_profile(unit, role, self.profile)
+        for dependency in unit.dependencies:
+            child_changed = self.pin(dependency, role, root)?
+            changed = changed or child_changed
+        self.require_source(unit, role, changed)?
+        _ = HashSet.remove(self.visiting, key)
+        self.needs_source[key] = changed
+        return Ok(changed)
+
+    def require_source(
+        self, unit: RegistryUnit, role: str, changed: bool,
+    ) -> Result[None, str]:
+        """An exact compiled parent cannot retain its identity after a child is rebuilt; source must cover both."""
+        if not changed or (self.allow_source and has_source(unit)):
+            return Ok(None)
+        check_profile(unit, role, self.profile, self.entries.as_ref(), self.allow_source)?
+        return Err(
+            f"registry unit {unit.loaf} {unit.version} with features {unit.features} requires profile "
+            + f"{producer_request(role, self.profile)}; available profiles [{unit.profile}]: "
+            + "its dependency must be rebuilt but this producer has no replaceable admitted source",
+        )

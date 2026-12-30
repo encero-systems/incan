@@ -1,6 +1,9 @@
 """Graph records in the segment store: a family selection reads its range, and edges, output index entries, listings
 and incoming entries are written in place across edits; retirement reads only the evaluation it replaces."""
 
+from compiler_graph_readers import REVERSE_EDGE
+from compiler_stored_receipts import RECEIPT_PREFIX, REQUEST_PREFIX
+from compiler_graph_rows import EVALUATION_PREFIX
 from pub::incan_platform.store.index import entries as index_entries
 from store_path_conversion import store_path
 from std.fs import Path
@@ -17,7 +20,6 @@ from pub::incan_platform.store import (
     read_counts,
     measure_frame_reads,
     finish_frame_reads,
-    keys_with_prefix,
 )
 from pub::incan_platform.store import snapshot as placed_snapshot
 from pub::incan_platform.store.memory import root as memory_root
@@ -25,9 +27,6 @@ from store_path_conversion import snapshot
 from compiler_body_keys import body_key
 from compiler_graph_record_fixtures import required
 from compiler_graph_rows import encode_pointer
-from pub::internal_models.crumb_rows import ModelField, model_description, required_value
-from pub::internal_models.graph_crumb_fields import encode_graph_row
-from std.primitives.crumb.values import Value
 from compiler_graph_records import (
     OutputSlots,
     family_outputs,
@@ -61,7 +60,7 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
     """
     scratch = scratch_directory()?
     output = "incan.engine.output/2\tp\tbody-ir\tprofile\torigin\tfunction:main\tfacet"
-    edge = "incan.engine.edge-in/3\tbody-ir\tprofile\torigin\tfunction:main\tfacet\t"
+    edge = REVERSE_EDGE + "\tbody-ir\tprofile\torigin\tfunction:main\tfacet\t"
     target = RecordKey(
         family="body-ir",
         identity="function:main",
@@ -79,7 +78,7 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
         for batch in range(scale):
             mut transaction = begin(store_result(snapshot(root))?)
             for item in range(10):
-                transaction = put(transaction, f"incan.engine.receipt\t{batch}-{item}", b"earlier edit")
+                transaction = put(transaction, f"incan.engine.receipt/2\t{batch}-{item}", b"earlier edit")
                 transaction = put(
                     transaction,
                     f"incan.engine.output/2\tp\tlocal\tprofile\torigin\tfunction:{batch}-{item}\tfacet\tchecked",
@@ -125,7 +124,7 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
         assert family_outputs(replaced, target.family, "p", Some(carried))? == [replacement]
         assert read_counts().records - prior_replaced.records == 1
         every = store_result(keys(latest))?
-        for prefix in ["incan.engine.output/2\tp\tbody-ir\t", "incan.engine.output/2\tp\t", "incan.engine.receipt\t5", edge]:
+        for prefix in ["incan.engine.output/2\tp\tbody-ir\t", "incan.engine.output/2\tp\t", RECEIPT_PREFIX + "5", edge]:
             assert store_result(keys_with_prefix(latest, prefix))? == [
                 key for key in every if key.startswith(prefix)
             ], prefix
@@ -176,7 +175,7 @@ pub def test_an_edited_declaration_s_edges_replace_their_keys_however_many_edits
         if entry.key.startswith("incan.engine.edge-"):
             edges.append(entry.key)
     assert len(edges) == 1, f"after 12 edits of one declaration the edge indexes hold {len(edges)} entries"
-    assert edges[0].startswith("incan.engine.edge-in/3\t"), f"the one edge entry is {edges[0]}"
+    assert edges[0].startswith(REVERSE_EDGE + "\t"), f"the one edge entry is {edges[0]}"
     assert readers_of(latest, [dependency], "profile")? == [reader]
     return Ok(None)
 
@@ -204,7 +203,7 @@ pub def test_an_edge_to_a_record_each_edit_replaces_is_written_in_place() -> Res
     latest = store_result(snapshot(root))?
     edges = indexed_keys(root, latest, "incan.engine.edge-")?
     assert len(edges) == 1, f"after 12 edits of a replaced dependency the edge indexes hold {len(edges)} entries"
-    assert edges[0].startswith("incan.engine.edge-in/3\t"), f"the one edge entry is {edges[0]}"
+    assert edges[0].startswith(REVERSE_EDGE + "\t"), f"the one edge entry is {edges[0]}"
     assert readers_of(latest, [dependency], "profile")? == [reader]
     assert readers_of(latest, [earlier], "profile")? == []
     return Ok(None)
@@ -229,14 +228,15 @@ pub def test_a_reader_of_two_contexts_of_one_record_is_found_from_each() -> Resu
     ]
     publish_reader(selected, reader, both)?
     latest = store_result(snapshot(root))?
-    indexed = indexed_keys(root, latest, "incan.engine.edge-in/3\t")?
+    indexed = indexed_keys(root, latest, REVERSE_EDGE + "\t")?
     assert len(indexed) == 2
-    full_target = encode_record_key(first)?
-    older = full_target_edge(reader, full_target)?
-    assert len(required(latest, indexed[0])?) < len(older), "the index still writes the complete target twice"
-    mixed = store_result(commit(put(begin(latest), indexed[0], older)))?
-    assert readers_of(mixed, [first], "profile")? == [reader], "the predecessor context lost its reader"
-    assert readers_of(mixed, [second], "profile")? == [reader], "the current context lost its reader"
+    assert readers_of(latest, [first], "profile")? == [reader]
+    assert readers_of(latest, [second], "profile")? == [reader]
+    # Earlier families are absent to the current selector; there is no predecessor row decoder.
+    older_key = indexed[0].replace(REVERSE_EDGE, "incan.engine.edge-in/3")
+    mixed = store_result(commit(put(begin(latest), older_key, b"earlier form")))?
+    assert readers_of(mixed, [first], "profile")? == [reader]
+    assert readers_of(mixed, [second], "profile")? == [reader]
     edited = graph_key("body-ir", "function:main", "edit 1")
     publish_reader(mixed, edited, [both[1]])?
     current = store_result(snapshot(root))?
@@ -244,26 +244,11 @@ pub def test_a_reader_of_two_contexts_of_one_record_is_found_from_each() -> Resu
     assert readers_of(current, [second], "profile")? == [edited], "the context still read lost its reader"
     # The one current reverse entry and the retired one's tombstone; no read keeps a forward copy.
     edges = indexed_keys(root, current, "incan.engine.edge-")?
-    assert len(edges) == 2, f"the edge indexes hold {edges}"
-    reverse = [key for key in edges if key.startswith("incan.engine.edge-in/3\t")]
+    reverse = [key for key in edges if key.startswith(REVERSE_EDGE + "\t")]
     assert len(reverse) == 2, f"the edge indexes hold {edges}"
+    corrupted = store_result(commit(put(begin(current), reverse[0], b"malformed current edge")))?
+    assert readers_of(corrupted, [second], "profile").is_err()
     return Ok(None)
-
-
-def full_target_edge(reader: RecordKey, target: str) -> Result[bytes, str]:
-    """Write a predecessor reverse row so the current range and retirement can read a mixed store."""
-    selector = b"edginc\x00"
-    reader_slot = "\t".join(encode_record_key(reader)?.split("\t")[:5])
-    description = model_description(selector, "incan.engine.incoming-edge/3", [
-        ModelField(identity=b"profil", name="profile", storage="string"),
-        ModelField(identity=b"reader", name="reader", storage="string"),
-        ModelField(identity=b"target", name="target", storage="string"),
-    ])
-    return encode_graph_row(selector, description, [
-        required_value(b"profil", Value.Text("profile")),
-        required_value(b"reader", Value.Text(reader_slot)),
-        required_value(b"target", Value.Text(target)),
-    ])
 
 
 pub def test_an_edited_declaration_s_output_index_entry_is_written_in_place() -> Result[None, str]:
@@ -317,6 +302,11 @@ pub def test_a_family_s_listing_changes_with_each_evaluation_of_a_slot_and_with_
     joined = graph_key("body-ir", "function:other", "edit 0")
     publish_reader(store_result(snapshot(root))?, joined, [read])?
     assert body_listing(root)? != before, "a slot joined the family and the listing stayed the same"
+    latest = store_result(snapshot(root))?
+    main_only = family_listing(latest, "body-ir", "profile", excluded=["function:other"])?
+    other_only = family_listing(latest, "body-ir", "profile", excluded=["function:main"])?
+    assert len(main_only) == 1 and len(other_only) == 1 and main_only != other_only
+    assert family_listing(latest, "body-ir", "profile", excluded=["function:main", "function:other"])? == []
     return Ok(None)
 
 
@@ -357,7 +347,7 @@ pub def test_an_edit_leaves_the_incoming_entry_of_an_unchanged_read_as_it_is() -
 pub def test_retirement_reads_only_the_evaluation_it_replaces() -> Result[None, str]:
     """
     Retiring a slot opens its earlier evaluation's output pointer, evaluation and receipt once each, whichever of its
-    reads changed, and no edge frame. A same-width changed read still retires its old reader.
+    reads changed, and each referenced request once, with no edge frame. A changed read still retires its old reader.
     """
     before = store_result(placed_snapshot(memory_root()))?
     reader = graph_key("body-ir", "function:main", "checked")
@@ -377,9 +367,13 @@ pub def test_retirement_reads_only_the_evaluation_it_replaces() -> Result[None, 
     supersede_outputs(selected, next)?
     opened = finish_frame_reads()
     families = sorted([read.key.split("\t")[0] for read in opened])
-    expected = ["incan.engine.evaluation", "incan.engine.output/2", "incan.engine.receipt"]
+    expected = [
+        EVALUATION_PREFIX[:-1], "incan.engine.output/2", RECEIPT_PREFIX[:-1],
+        REQUEST_PREFIX[:-1], REQUEST_PREFIX[:-1],
+    ]
     assert families == expected, f"retirement opened {families}"
-    assert len([read for read in opened if read.reads != 1]) == 0, "retirement read a frame twice"
+    twice = [f"{read.key} {read.reads}" for read in opened if read.reads != 1]
+    assert len(twice) == 0, f"retirement read a frame twice: {twice}"
     latest = store_result(commit(next))?
     assert readers_of(latest, [requests[0].key], "profile")? == [reader]
     assert len(readers_of(latest, [requests[1].key], "profile")?) == 0
@@ -392,7 +386,7 @@ def incoming_segments(root: Path) -> Result[list[str], str]:
     latest = store_result(snapshot(root))?
     mut found: list[str] = []
     for entry in index_entries(store_path(root), latest.index).map_err((error) => error.detail)?:
-        if entry.key.startswith("incan.engine.edge-in/3\t"):
+        if entry.key.startswith(REVERSE_EDGE + "\t"):
             if let Some(location) = entry.location:
                 found.append(location.segment)
     return Ok(found)

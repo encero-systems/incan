@@ -1,0 +1,76 @@
+# behavior: sum and abs return each numeric type's own value, sum reads every numeric source in place, exact-width integer overflow raises ValueError as int's does, range takes lossless integer bounds and float converts a bool
+# expect-stdout:
+#  253
+#  -2
+#  3.75
+#  0.75
+#  2
+#  2
+#  5
+#  9
+#  10
+#  6
+#  6
+#  6
+#  12
+#  7
+#  100
+#  200
+#  2.5
+#  0.5
+#  1.0
+#  u8 sum overflow raised
+#  i8 abs overflow raised
+
+from std.testing import assert_raises
+
+const BAKED: FrozenList[u16] = [4u16, 5u16]
+
+
+def u8_sum_past_highest() -> None:
+    values: list[u8] = [250u8, 6u8]
+    sum(values)
+
+
+def i8_abs_of_lowest() -> None:
+    lowest: i8 = -128i8
+    abs(lowest)
+
+
+pub def main() -> None:
+    small: list[u8] = [1u8, 2u8, 250u8]
+    println(sum(small))
+    wide: list[i128] = [5i128, -7i128]
+    println(sum(wide))
+    reals: list[float] = [1.5, 2.25]
+    println(sum(reals))
+    halves: list[f32] = [0.5f32, 0.25f32]
+    println(sum(halves))
+    flags: list[bool] = [true, false, true]
+    println(sum(flags))
+    counts: set[i16] = {-3i16, 5i16}
+    println(sum(counts))
+    keyed: dict[u32, str] = {2u32: "a", 3u32: "b"}
+    println(sum(keyed))
+    println(sum(BAKED))
+    println(sum(range(5)))
+    stop: u8 = 4u8
+    println(sum(range(stop)))
+    mut counted = 0
+    for step in range(stop):
+        counted += step
+    println(counted)
+    span = 1..4
+    println(sum(span))
+    println(sum((value * 2 for value in [1, 2, 3])))
+    println(abs(-7))
+    lowish: i8 = -100i8
+    println(abs(lowish))
+    println(abs(200u8))
+    println(abs(-2.5))
+    println(abs(-0.5f32))
+    println(float(true))
+    assert_raises[ValueError](u8_sum_past_highest)
+    println("u8 sum overflow raised")
+    assert_raises[ValueError](i8_abs_of_lowest)
+    println("i8 abs overflow raised")

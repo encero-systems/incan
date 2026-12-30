@@ -2,3 +2,10 @@
 name = "reflection-protocol"
 version = "0.1.0"
 description = "Handwritten typed-value protocol acceptance"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+incan_semantics_core = { path = "../../loaves/kernel/incan_semantics_core" }
+postcard = { loaf = "crates-io/postcard", version = "1.1", default-features = false, features = ["use-std"] }

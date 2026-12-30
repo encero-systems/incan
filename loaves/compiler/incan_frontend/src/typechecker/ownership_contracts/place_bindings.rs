@@ -2,48 +2,11 @@
 
 use incan_semantics_core::SemanticSourceTargetKind;
 
-use super::{Expr, Span, Spanned, TypeCheckInfo, TypeChecker};
+use super::{Expr, Span, Spanned, TypeCheckInfo};
 
 mod call_inputs;
 pub(in crate::typechecker) use call_inputs::{PendingAccess, PendingSlot};
 pub(super) use call_inputs::{required_alias_accesses, settle_builtin_stores};
-
-impl TypeChecker {
-    /// Check a computed property that declares a place binding using its implicit receiver.
-    pub(in crate::typechecker) fn record_property_place_bindings(
-        &mut self,
-        body: &[Spanned<super::Statement>],
-        span: Span,
-    ) {
-        let Some(identity) = self.current_body_identity().cloned() else {
-            return;
-        };
-        if self.type_info.place_mode_span(&identity).is_some() {
-            let body_span = body.first().zip(body.last()).map(|(first, last)| Span {
-                end: last.span.end,
-                ..first.span
-            });
-            if body_span.is_some() {
-                super::native::retain_native_input_calls(
-                    &mut self.type_info.protocols,
-                    &self.type_info.rust,
-                    &identity,
-                    body_span,
-                );
-            }
-            let mut reports = super::source::GraphReports::default();
-            let graph = super::source::build_property(self, body, span, &mut reports);
-            let output = self.settled_input_flow(graph, &reports.call_alias_overlaps, false, false, span);
-            for (site, pairs) in reports.call_alias_overlaps {
-                self.retain_overlap_pairs(site, pairs);
-            }
-            self.remove_prospective_call_headers(&identity);
-            self.retain_local_input_flow(&identity, output);
-        } else {
-            self.drop_ordinary_input_calls(&identity);
-        }
-    }
-}
 
 /// Follow checked storage identities. A field selected as a property or an index selected as a value-producing
 /// operation does not name storage, even if the expression underneath it does.

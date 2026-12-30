@@ -1,0 +1,38 @@
+"""A request's environment reaches the engine as its host's text, and an entry no host can hold is refused."""
+
+from rust::incan_std_primitives import os_string_from_bytes
+from rust::std::ffi import OsString
+from engine_environment import decode_entries, encode_entries
+from request_environment import EnvironmentEntry
+
+
+def test_an_entry_with_a_nul_in_its_text_is_refused_on_every_host() -> None:
+    """A NUL in a value, or in a name, refuses the request."""
+    assert decode_entries(encode_entries([EnvironmentEntry.text("KEY", "a\u{0}b")])).is_err()
+    assert decode_entries(encode_entries([EnvironmentEntry.text("K\u{0}EY", "value")])).is_err()
+
+
+def test_an_entry_that_is_no_text_of_this_host_is_refused_with_its_name() -> None:
+    """
+    Windows text is UTF-16, so a value of an odd count of bytes is no text there and refuses the request, naming the
+    variable. Every byte string is Unix text, so there the same entry is kept as it is.
+    """
+    name = EnvironmentEntry.text("ODD_VALUE", "").name
+    decoded = decode_entries(encode_entries([EnvironmentEntry(name=name, value=b"A")]))
+    if os_string_from_bytes(b"A").is_err():
+        match decoded:
+            Ok(_) => assert false, "an odd count of bytes was read as Windows text"
+            Err(refusal) => assert "ODD_VALUE" in refusal.detail, refusal.detail
+    else:
+        assert decoded.is_ok()
+
+
+def test_a_non_ascii_name_and_value_survive_the_round_trip() -> Result[None, str]:
+    """A name and a value beyond ASCII come back as the same host text."""
+    decoded = decode_entries(encode_entries([EnvironmentEntry.text("NAMÉ", "välue λ")])).map_err(
+        (refusal) => refusal.detail,
+    )?
+    assert len(decoded) == 1
+    assert decoded[0].os_name()? == OsString.from("NAMÉ")
+    assert decoded[0].os_value()? == OsString.from("välue λ")
+    return Ok(None)

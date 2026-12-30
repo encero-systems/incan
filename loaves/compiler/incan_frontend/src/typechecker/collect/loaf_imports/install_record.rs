@@ -51,13 +51,13 @@ impl TypeChecker {
         let SymbolOrigin::Package { library, .. } = &canonical.origin else {
             return None;
         };
-        self.loaves
-            .package_names()
-            .filter(|(_, name)| *name == library.as_str())
-            .find_map(|(key, _)| {
-                let record = self.prepared_install_record(key)?;
-                record.identity_graph.publishes(canonical).then_some((key, record))
-            })
+        self.loaves.package_keys(library).iter().find_map(|key| {
+            let record = self.prepared_install_record(key)?;
+            record
+                .identity_graph
+                .publishes(canonical)
+                .then_some((key.as_str(), record))
+        })
     }
 
     /// Resolve the exact imported function's source signature from the install record already used for its Loaf.
@@ -80,11 +80,7 @@ impl TypeChecker {
             .entry(canonical.clone())
             .or_insert_with(|| {
                 let mut selected = None;
-                for (key, _) in self
-                    .loaves
-                    .package_names()
-                    .filter(|(_, package)| *package == library.as_str())
-                {
+                for key in self.loaves.package_keys(library) {
                     let Some(record) = self.prepared_install_record(key) else {
                         continue;
                     };
@@ -265,7 +261,7 @@ fn install_nested_layouts(manifest: &LibraryManifest) -> Vec<InstallNestedLayout
         .iter()
         .filter(|export| export.public_path.len() > 2 && seen.insert(export.source_path.as_slice()))
         .filter_map(|export| {
-            let kind = match TypeChecker::api_declaration_for_target_path(manifest, &export.source_path)? {
+            let kind = match TypeChecker::api_declaration_at_source_path(manifest, &export.source_path)? {
                 ApiDeclaration::Model(_)
                 | ApiDeclaration::Class(_)
                 | ApiDeclaration::Enum(_)

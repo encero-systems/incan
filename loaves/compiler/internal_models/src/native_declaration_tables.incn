@@ -1,0 +1,216 @@
+"""Complete private native declaration tables; executable functions belong to separate staged products."""
+
+from native_receipt_types import NativeReceiptType, NativeReceiptTupleElement
+from native_checked_types import NativeCheckedType
+from native_handoff_models import (
+    NativeSourceSpan, NativeParameter, NativeExternalFunction, NativeFieldMetadata,
+    NativeGenericLayoutType, NativeOpenBound,
+)
+
+
+pub enum NativeTableCarrier:
+    """The checked standard carrier role of one source enum."""
+
+    Declared
+    Option
+    Result
+
+
+pub model NativeDeclarationTables:
+    """A native request's complete declaration tables; executable functions remain separate staged products."""
+
+    pub enums: list[NativeTableEnumDeclaration]
+    pub models: list[NativeTableModelDeclaration]
+    pub externals: list[NativeExternalFunction]
+    pub span: NativeSourceSpan
+    pub statics: list[NativeTableStaticCell]
+    pub exports: list[NativeTablePlanExport]
+    pub tests: list[str]
+    pub zip_carriers: list[NativeTableZipCarrier]
+    pub programs: list[str]
+    pub generic_models: list[NativeTableGenericModelDeclaration]
+    pub generic_enums: list[NativeTableGenericEnumDeclaration]
+    pub open_traits: list[NativeTableOpenTrait]
+
+
+pub model NativeTableOpenTrait:
+    """A source trait's ordered binders, direct supertraits, callable slots, field requirements and adopters."""
+
+    pub name: str
+    pub parameters: list[str]
+    pub supertraits: list[NativeOpenBound]
+    pub methods: list[NativeTableOpenTraitMethod]
+    pub fields: list[NativeTableOpenTraitField]
+    pub implementations: list[NativeTableOpenTraitImplementation]
+
+
+pub model NativeTableOpenTraitField:
+    """An authored trait field requirement with its checked generic stored type."""
+
+    pub name: str
+    pub ty: NativeGenericLayoutType
+
+
+pub model NativeTableOpenTraitMethod:
+    """A checked trait callable with optional receiver access, ordered inputs, result and default-body identity."""
+
+    pub name: str
+    pub receiver: Option[bool]
+    pub inputs: list[NativeGenericLayoutType]
+    pub output: NativeGenericLayoutType
+    pub default_body: Option[str]
+
+
+pub model NativeTableOpenTraitImplementation:
+    """One checked adopter with its explicit trait arguments, defining methods and conformance-selected fields."""
+
+    pub owner: NativeGenericLayoutType
+    pub arguments: list[NativeGenericLayoutType]
+    pub methods: list[tuple[str, str]]
+    pub fields: list[str]
+
+
+pub model NativeTableGenericLayoutField:
+    """A declaration-order generic field with its checked layout and visibility."""
+
+    pub name: str
+    pub ty: NativeGenericLayoutType
+    pub public: bool
+
+
+pub model NativeTableGenericModelDeclaration:
+    """One generic model template with source identity, ordered binders and fields, derives and authored position."""
+
+    pub name: str
+    pub source_name: str
+    pub parameters: list[str]
+    pub fields: list[NativeTableGenericLayoutField]
+    pub derives: list[str]
+    pub span: NativeSourceSpan
+
+
+pub model NativeTableGenericEnumVariant:
+    """One generic enum variant and its ordered payload layouts."""
+
+    pub name: str
+    pub fields: list[NativeGenericLayoutType]
+
+
+pub model NativeTableGenericEnumDeclaration:
+    """One generic enum template with ordered binders, variants, derives and authored position."""
+
+    pub name: str
+    pub parameters: list[str]
+    pub variants: list[NativeTableGenericEnumVariant]
+    pub derives: list[str]
+    pub span: NativeSourceSpan
+
+
+pub model NativeTableZipCarrier:
+    """The checked left/right element layouts and consumer-local result carrier of a native zip operation."""
+
+    pub left: NativeReceiptTupleElement
+    pub right: NativeReceiptTupleElement
+    pub target: NativeReceiptType
+
+
+pub model NativeTablePlanExport:
+    """An exported name and its resolved crate-relative path; the current-compilation witness is not transported."""
+
+    pub name: str
+    pub path: str
+
+
+pub model NativeTableStaticCell:
+    """A computed static slot with its carrier, initializer identity, source position and module-completion role."""
+
+    pub slot: int
+    pub ty: NativeReceiptType
+    pub initializer: str
+    pub span: NativeSourceSpan
+    pub module_completion: bool
+
+
+pub model NativeTableIteratorMethods:
+    """A checked native iterator's item carrier and defining next-method identity."""
+
+    pub item: NativeReceiptType
+    pub next: str
+
+
+pub model NativeTableFallibleIteratorMethods:
+    """A fallible native iterator's item and error carriers with its defining next-method identity."""
+
+    pub item: NativeReceiptType
+    pub error: NativeReceiptType
+    pub next: str
+
+
+pub model NativeTableNativeTraitMethod:
+    """One selected native trait slot and the function that implements it."""
+
+    pub name: str
+    pub function: str
+
+
+pub model NativeTableNativeTraitAdoption:
+    """An adopted native trait path and its checked defining methods."""
+
+    pub path: str
+    pub methods: list[NativeTableNativeTraitMethod]
+
+
+pub model NativeTableModelDeclaration:
+    """A concrete model's field layout, visibility, reflection, derive, callable and native-trait contracts."""
+
+    pub name: str
+    pub public: bool
+    pub fields: list[NativeParameter]
+    pub field_public: list[bool]
+    pub derives: list[str]
+    pub span: NativeSourceSpan
+    pub view_lifetime_count: int
+    pub source_name: str
+    pub library_item: str
+    pub library_type_arguments: list[NativeReceiptType]
+    pub field_serde_names: list[str]
+    pub checked_deserialize: str
+    pub reflection_metadata: Option[list[NativeFieldMetadata]]
+    pub field_metadata_carrier: bool
+    pub comparison_methods: list[str]
+    pub fallible_iterator: Option[NativeTableFallibleIteratorMethods]
+    pub iterator: Option[NativeTableIteratorMethods]
+    pub callable_method: str
+    pub callable_signature: list[NativeReceiptType]
+    pub string_conversion_root: str
+    pub string_conversion_trait: str
+    pub native_trait_adoptions: list[NativeTableNativeTraitAdoption]
+    pub unavailable_native_fields: list[int]
+
+
+pub model NativeTableEnumDeclaration:
+    """A concrete enum's ordered payloads, carrier role, checked semantic identity and native behavior contracts."""
+
+    pub name: str
+    pub public: bool
+    pub variants: list[NativeTableEnumVariant]
+    pub derives: list[str]
+    pub span: NativeSourceSpan
+    pub view_lifetime_count: int
+    pub carrier: NativeTableCarrier
+    pub semantic_key: Option[NativeCheckedType]
+    pub source_type: str
+    pub member_debug: bool
+    pub library_item: str
+    pub library_type_arguments: list[NativeReceiptType]
+    pub raw_kind: str
+    pub raw_values: list[str]
+    pub comparison_methods: list[str]
+    pub closure_items: list[str]
+
+
+pub model NativeTableEnumVariant:
+    """A concrete enum variant with its declaration-order native payload carriers."""
+
+    pub name: str
+    pub fields: list[NativeReceiptType]

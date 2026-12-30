@@ -1,0 +1,17 @@
+n_7e943ccf377600.GraphRoot = Record {
+    target: string? = None
+    features: list<string>
+    name: string
+    default_features: boolean
+    req: string
+    loaf: string
+    optional: boolean
+}
+
+n_f64a9c80a45200.ResolutionGraph = Record { target: string, host: string, roots: list<n_7e943ccf377600.GraphRoot> }
+
+n_f64a9c80a45200.ResolutionGraph << (
+    target="fixture",
+    host="fixture",
+    roots=[(features=["fixture"], name="fixture", default_features=false, req="fixture", loaf="fixture", optional=false)],
+)

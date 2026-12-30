@@ -26,7 +26,7 @@ use internal_models_bindings::MappedView;
 
 use super::products::OrdinaryProducts;
 use super::settling::FrameScope;
-use super::staged_products::{ProductExtent, RecordPlacement, RetainedFrame, StagedProducts};
+use super::staged_products::{NativeProduct, RecordPlacement, RetainedFrame, StagedProducts};
 use super::{FrameAddress, OrdinaryRecipe};
 use crate::attributes::native_attributes;
 use crate::checked_values::indexed_location;
@@ -41,7 +41,7 @@ use crate::trace_channel::frame_header;
 /// The directory of a unit's stored headers, beside the incremental state they were stored with.
 const HEADERS: &str = "frame-headers";
 /// Separates a header's key from every other use of a frame's checked input.
-const HEADER_KEY: &str = "incan.native-frame-header/2";
+const HEADER_KEY: &str = "incan.native-frame-header/3";
 /// How a row names a whole product, which rustc can read, and a declaration, whose product publication holds.
 const WHOLE: &str = "product";
 const DECLARED: &str = "declaration";
@@ -146,7 +146,7 @@ impl StoredHeaders {
         }
     }
 
-    /// Declare a frame from its stored header, and stage the row that holds its whole product. A header that names a
+    /// Declare a frame from its stored header and stage its unchanged publication bytes. A header that names a
     /// declaration, an instance or a crate this unit no longer has is a miss.
     pub(super) fn read(
         &mut self,
@@ -156,7 +156,7 @@ impl StoredHeaders {
         key: &HeaderKey,
         (body, source): (&Body, usize),
         staged: &mut StagedProducts,
-    ) -> Result<Option<(LoweredFrame, Option<ProductExtent>)>, String> {
+    ) -> Result<Option<(LoweredFrame, Option<Vec<NativeProduct>>)>, String> {
         let page = self.page(source, &key.file)?;
         let Some(row) = page.stored.get(&key.digest) else {
             return Ok(None);
@@ -174,7 +174,7 @@ impl StoredHeaders {
         function.attributes = native_attributes(body);
         frame_header("read", &function.name);
         let record = whole
-            .map(|frame| staged.retain(&function.name, row.0.as_bytes(), &frame))
+            .map(|frame| staged.retain(&product.0, row.0.as_bytes(), &frame, &product.3))
             .transpose()?;
         Ok(Some((product, record)))
     }
@@ -217,7 +217,7 @@ impl StoredHeaders {
         for entry in fs::read_dir(&self.directory).map_err(failed)? {
             let path = entry.map_err(failed)?.path();
             if is_page(&path) && !written.contains(path.as_path()) {
-                match fs::remove_file(&path) {
+                match incan_std_primitives::held_files::remove_file_when_free(&path) {
                     Err(why) if why.kind() != ErrorKind::NotFound => return Err(failed(why)),
                     _ => {}
                 }

@@ -5,6 +5,7 @@ use incan_lang::interop::{RustAutoTraitImpl, RustThreadSafety, rust_thread_safet
 use rustc_middle::ty::{TypeSuperFoldable, TypeVisitableExt};
 
 use super::crate_discovery::has_selected_native_crate;
+use super::definition_paths::{DefinitionPaths, ordered_definitions};
 use super::item_descriptions::{
     recorded_impl_template, signature_display, sort_trait_implementations, type_parameters,
 };
@@ -42,28 +43,38 @@ pub(super) struct StoredField {
 pub(super) fn retain(
     tcx: TyCtxt<'_>,
     facts: &mut BTreeMap<String, RustItemMetadata>,
-    mut pending: HashSet<DefId>,
+    pending: HashSet<DefId>,
     definitions: &mut BTreeMap<String, DefId>,
     layouts: &mut HashMap<DefId, Vec<StoredField>>,
+    leaves_foreign: bool,
 ) {
     let markers = [sym::Send, sym::Sync].map(|name| tcx.get_diagnostic_item(name));
     let mut visited = HashSet::new();
-    while let Some(def) = pending.iter().next().copied() {
-        pending.remove(&def);
+    let mut pending = ordered_definitions(tcx, pending);
+    let mut addressed = DefinitionPaths::default();
+    while let Some((_, def)) = pending.pop_first() {
         if !matches!(tcx.def_kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union)
             || !visited.insert(def)
             || !has_selected_native_crate(tcx, def)
+            || (leaves_foreign && !def.is_local())
         {
             continue;
         }
         let fields = stored_fields(tcx, def);
-        pending.extend(fields.iter().flat_map(|field| field.dependencies.iter().copied()));
-        let evidence = evidence(tcx, def, &fields, markers, &mut pending);
+        let mut named = fields
+            .iter()
+            .flat_map(|field| field.dependencies.iter().copied())
+            .collect();
+        let evidence = evidence(tcx, def, &fields, markers, &mut named);
+        pending.extend(named.into_iter().map(|def| (tcx.def_path_hash(def), def)));
         layouts.insert(def, fields);
         let key = rust_thread_safety_key(&visible_path(tcx, def));
-        definitions.insert(key.clone(), def);
-        facts.insert(
+        addressed.record(
+            tcx,
+            facts,
+            definitions,
             key.clone(),
+            def,
             RustItemMetadata {
                 canonical_path: key,
                 definition_path: None,

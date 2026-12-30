@@ -17,8 +17,8 @@ use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanExport};
 use incan_semantics_core::body_ir::{loaf_crate_name, loaf_item_path};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 
-/// One checked public facade reduced to the native alias the adapter declares at the crate root. It crosses the rustc
-/// handoff, so it serializes.
+/// One checked public facade reduced to the native alias the adapter declares at the crate root. The positioned
+/// handoff carries its two declared facts.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct LibraryFacade {
     name: String,
@@ -26,6 +26,16 @@ pub(crate) struct LibraryFacade {
 }
 
 impl LibraryFacade {
+    /// Move the checked alias facts into the positioned handoff without serializing an opaque facade object.
+    pub(crate) fn into_handoff(self) -> (String, String) {
+        (self.name, self.path)
+    }
+
+    /// Restore a checked alias selected by the preparing compiler; native declarations still resolve its target.
+    pub(crate) fn from_handoff(name: String, path: String) -> Self {
+        Self { name, path }
+    }
+
     /// A facade publishing `name` as the item at `path`.
     #[cfg(test)]
     pub(crate) fn new(name: &str, path: &str) -> Self {
@@ -253,8 +263,12 @@ pub(crate) fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
             }
             continue;
         }
+        let nominal = canonical
+            .as_ref()
+            .is_some_and(|identity| nominal_declaration(&identity.kind));
         let rust_item = canonical.is_some_and(|identity| matches!(identity.origin, SymbolOrigin::RustCrate(_)));
-        if rust_item
+        if nominal
+            || rust_item
             || alias.projected_function.as_ref().is_some_and(|function| {
                 function.type_params.is_empty() || native_open(manifest, &alias.name).is_some_and(str::is_empty)
             })
@@ -264,6 +278,18 @@ pub(crate) fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
         }
     }
     names
+}
+
+/// Whether a canonical declaration supplies a nominal native item, independently of its public alias's optional
+/// spelling projection.
+fn nominal_declaration(kind: &SemanticSourceTargetKind) -> bool {
+    matches!(
+        kind,
+        SemanticSourceTargetKind::Model
+            | SemanticSourceTargetKind::Class
+            | SemanticSourceTargetKind::Enum
+            | SemanticSourceTargetKind::Newtype
+    )
 }
 
 /// Read the open item's outcome for this exact checked export, including through a public alias.
@@ -475,5 +501,43 @@ mod tests {
         assert_eq!(facade("::native::read_key").native_root(), Some("native"));
         assert_eq!(facade("::models::__incan_symbol").native_root(), Some("models"));
         assert_eq!(facade("crate::read_key").native_root(), None);
+    }
+
+    /// A reexport's declaration identity supplies its native name even without a nominal spelling projection.
+    #[test]
+    fn nominal_facade_names_follow_declaration_identity() -> Result<(), Box<dyn std::error::Error>> {
+        let mut manifest = LibraryManifest::new("facade", "0.1.0");
+        for name in ["Direct", "Middle", "Deep", "Renamed"] {
+            add_alias(
+                &mut manifest,
+                name,
+                SymbolOrigin::Package {
+                    library: "records".into(),
+                    module_path: vec!["declarations".into()],
+                },
+                SemanticSourceTargetKind::Model,
+            )?;
+        }
+        for alias in manifest.exports.aliases.iter_mut().skip(1) {
+            alias.projected_type = None;
+        }
+        assert_eq!(
+            public_names(&manifest),
+            BTreeSet::from(["Direct", "Middle", "Deep", "Renamed"])
+        );
+        let declarations = FacadeDeclarations::new(
+            NativeUnitDeclarations {
+                models: &[],
+                enums: &[],
+                externals: &[],
+                zip_carriers: &[],
+            },
+            CallableDeclarations::Headers(&[]),
+            &[],
+        );
+        let facades = resolve_facades(&declarations, Some(&manifest), &Default::default())?;
+        assert_eq!(facades.len(), 4);
+        assert!(facades.iter().all(|facade| facade.path == facades[0].path));
+        Ok(())
     }
 }

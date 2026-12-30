@@ -1,0 +1,40 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_56898177eb4d00.Attestation = Record { reference: string, asset: string, unit_identity: string }
+
+n_78257f06ffdd00.Profile = Enum { Debug, Release }
+
+n_a3787830cca400.RecordedUnder = Enum { IncanPub, LoavesPub }
+
+n_d114c8a2433200.Binding = Record {
+    toolchain: string
+    profile: n_78257f06ffdd00.Profile
+    target: string
+    features: list<string>
+}
+
+n_d8a94c170c0000.EventHeader = Record {
+    actor: string
+    subject: n_0bfb15de872000.Subject
+    at: string
+    recorded_under: n_a3787830cca400.RecordedUnder
+}
+
+n_e8df6d9f168500.AttestEvent = Record {
+    header: n_d8a94c170c0000.EventHeader
+    owners: list<string>
+    binding: n_d114c8a2433200.Binding
+    attestation: n_56898177eb4d00.Attestation
+}
+
+n_e8df6d9f168500.AttestEvent << (
+    header=(
+        actor="fixture",
+        subject=(version="fixture", scope="fixture", name="fixture"),
+        at="fixture",
+        recorded_under=IncanPub,
+    ),
+    owners=["fixture"],
+    binding=(toolchain="fixture", profile=Release, target="fixture", features=["fixture"]),
+    attestation=(reference="fixture", asset="fixture", unit_identity="fixture"),
+)

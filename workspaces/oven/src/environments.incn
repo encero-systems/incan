@@ -19,7 +19,7 @@ from files import read
 from home_paths import TOOLCHAIN, home
 from toolchain import installed_versions
 from semver_req import Version, VersionReq, parse_requirement, parse_version, requirement_matches
-from unit import project_root_of
+from unit import command_project, project_root_of
 from intake import read_project
 from workspace_inheritance import workspace_envs
 from workspace_shared import toml_json
@@ -583,10 +583,7 @@ pub def command_admission(command: str, arguments: list[str]) -> Result[None, st
             break
         index += 1
     path = Path(operand).absolute().map_err((error) => f"cannot {error.message()}")?
-    mut root = project_root_of(path)
-    if path.is_dir():
-        root = project_root_of(path.joinpath("loaf.toml"))
-    match root:
+    match command_project(path)?:
         None => return Ok(None)
         Some(project) =>
             match project_admission(project):

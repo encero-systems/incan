@@ -4,37 +4,48 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from bakery import fact_member, find, find_executable_payload
+from bakery import fact_member, find, find_earlier_executable_payload, find_executable_payload
 from bakery_records import Fact, layout_fact_text
 from bakery_roots import lease_unit
 from files import json_text, parse_json
 from home_paths import select_bakery
 from observation import FileMetadata, file_metadata, matches_recorded_digest
 from payload_types import PayloadAdmission
+from program_files import program_name
+from pub::incan_platform.host_conventions import unix_status_mode
 from rust_bakery import rust_unit_name
-from rust_macro_files import macro_receipt_name, macro_sdk_receipt
+from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name, macro_sdk_receipt
 from unit_publication import verified_payload
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import make_own_folder
 
 
 pub def retain_release_driver_facts(
-    compiler_home: Path, driver: Path, linker: Path, destination: Path,
+    compiler_home: Path, driver: Path, linker: Path, destination: Path, earlier_receipts: bool = false,
 ) -> Result[None, str]:
-    """Read the two reported release binary views through the same Bakery the compiler build selected."""
+    """
+    Read the two reported release binary views through the same Bakery the compiler build selected. The release says
+    `earlier_receipts` when its seed was built before compiler receipts were typed records.
+    """
     if driver.name() != "incan-rustc-driver" or linker.name() != "incan-link":
         return Err("release compiler evidence requires the reported driver and development linker views")
     # Readmission itself uses the candidate home. The compiler's build resolved its Bakery using the compiler home.
-    store = select_bakery(get_or("INCAN_BAKERY", ""), Ok(compiler_home))?.path
-    _ = retain_binary_pair(store, driver, linker, destination)?
+    selected = select_bakery(get_or("INCAN_BAKERY", ""), Ok(compiler_home))?
+    # The Bakery is this user's own from its creation, as every Bakery Oven creates is.
+    make_own_folder(selected.spelled().written.0, "bakery")?
+    store = selected.path
+    _ = retain_binary_pair(store, driver, linker, destination, earlier_receipts)?
     return Ok(None)
 
 
-pub def retain_binary_pair(store: Path, driver: Path, linker: Path, destination: Path) -> Result[bool, str]:
+pub def retain_binary_pair(
+    store: Path, driver: Path, linker: Path, destination: Path, earlier_receipts: bool = false,
+) -> Result[bool, str]:
     """Verify both binary and scan pairs, returning false without a report if a producing unit is absent."""
     if driver.name() == linker.name():
         return Err("a native binary pair must have two distinct binary names")
-    primary = selected_binary_fact(store, driver)?
-    companion = selected_binary_fact(store, linker)?
+    primary = selected_binary_fact(store, driver, earlier_receipts)?
+    companion = selected_binary_fact(store, linker, earlier_receipts)?
     match (primary, companion):
         (Some(driver_fact), Some(linker_fact)) =>
             write_pair_report(destination, driver_fact, linker_fact)?
@@ -56,22 +67,31 @@ def write_pair_report(destination: Path, primary: JsonValue, companion: JsonValu
     return io_result(destination.hardlink_to(pending))
 
 
-def selected_binary_fact(store: Path, binary: Path) -> Result[Option[JsonValue], str]:
-    """Select and lease the exact view's Fact, distinguishing a removed unit from a mismatched Fact."""
+def selected_binary_fact(store: Path, binary: Path, earlier_receipts: bool) -> Result[Option[JsonValue], str]:
+    """
+    Select and lease the exact view's Fact, distinguishing a removed unit from a mismatched Fact. A seed built before
+    compiler receipts were typed records seals the driver it builds with the earlier receipt; the Fact names that
+    member as sealed bytes, and nothing reads them. Once the release's seed writes typed receipts, `earlier_receipts`
+    and its branches go.
+    """
     scan = Path(f"{binary.0}.d")
     executable, executable_info = selected_view(binary)?
     dependencies, dependency_info = selected_view(scan)?
     if executable.identity != dependencies.identity:
         return Err(f"native binary and dependency scan name different producers: {binary.0}")
     held = lease_unit(store, executable.identity)?
-    fact = match find_executable_payload(store, executable.identity, binary.name(), executable.payload)?:
+    mut receipt_name = f"{binary.name()}.{macro_receipt_name()}"
+    mut found = find_executable_payload(store, executable.identity, binary.name(), executable.payload)?
+    if found is None and earlier_receipts:
+        found = find_earlier_executable_payload(store, executable.identity, binary.name(), executable.payload)?
+        receipt_name = f"{binary.name()}.{EARLIER_MACRO_RECEIPT}"
+    fact = match found:
         Some(selected) => selected
         None =>
             if find(store, executable.identity)? is not None:
                 return Err(f"the producing Bakery has no exact executable Fact for {binary.0}")
             return Ok(None)
     mut expected_members = 2
-    receipt_name = f"{binary.name()}.{macro_receipt_name()}"
     if let Some(receipt) = fact_member(fact, receipt_name):
         if receipt.program:
             return Err(f"the native macro compiler receipt is executable: {binary.0}")
@@ -89,10 +109,11 @@ def selected_binary_fact(store: Path, binary: Path) -> Result[Option[JsonValue],
         or len(fact.files) != expected_members
     ):
         return Err(f"the producing Bakery names another native binary Fact: {binary.0}")
-    require_member(fact, binary.name(), executable, executable_info, true)?
-    require_member(fact, scan.name(), dependencies, dependency_info, false)?
+    mode = member_mode(binary, executable_info)
+    require_member(fact, binary.name(), executable, executable_info, mode, true)?
+    require_member(fact, scan.name(), dependencies, dependency_info, member_mode(scan, dependency_info), false)?
     document = parse_json(layout_fact_text(fact, "rust binary")?)?
-    return Ok(Some(JsonValue.object({"fact": document, "mode": JsonValue.int(executable_info.mode % 4096)})))
+    return Ok(Some(JsonValue.object({"fact": document, "mode": JsonValue.int(mode)})))
 
 
 def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], str]:
@@ -112,14 +133,27 @@ def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], s
     return Ok((admission, info))
 
 
+def member_mode(path: Path, info: FileMetadata) -> int:
+    """
+    The permission bits of a selected member: its own on Unix. Windows has no mode bits, so there a member named as a
+    program has the mode a pack gives a program, and any other member that of a plain file.
+    """
+    match unix_status_mode(info.mode):
+        Some(mode) => return mode % 4096
+        None =>
+            if program_name(path.name()):
+                return 493
+            return 420
+
+
 def require_member(
-    fact: Fact, name: str, view: PayloadAdmission, info: FileMetadata, executable: bool,
+    fact: Fact, name: str, view: PayloadAdmission, info: FileMetadata, mode: int, executable: bool,
 ) -> Result[None, str]:
     """Require the selected view, stored payload and member role to agree exactly."""
     member = match fact_member(fact, name):
         Some(found) => found
         None => return Err(f"native binary Fact lacks its selected member: {name}")
-    owner_may_execute = info.mode // 64 % 2 == 1
+    owner_may_execute = mode // 64 % 2 == 1
     if member.digest != view.payload or member.size != info.size or member.program != executable or owner_may_execute != executable:
         return Err(f"native binary Fact disagrees with its selected member: {name}")
     return Ok(None)

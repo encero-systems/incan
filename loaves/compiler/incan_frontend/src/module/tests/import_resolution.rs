@@ -436,3 +436,34 @@ fn parent_relative_import_above_the_source_root_is_outside_it() -> Result<(), Bo
     };
     Ok(())
 }
+
+/// An import that names a module file by another case is refused at the import where the file system ignores case,
+/// and finds no file where it does not; the import spelled as the file is named resolves.
+#[test]
+fn an_import_spelled_in_another_case_than_its_file_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(src.join("Tools"))?;
+    std::fs::write(src.join("Helper.incn"), "pub def value() -> int:\n    return 1\n")?;
+    std::fs::write(
+        src.join("Tools").join("strings.incn"),
+        "pub def value() -> int:\n    return 2\n",
+    )?;
+    for (segments, named) in [(&["helper"][..], "Helper.incn"), (&["tools", "strings"][..], "Tools")] {
+        match resolve_source_module_import(&src, Some(&src), &relative_module_import(segments)) {
+            SourceModuleImportResolution::Unaddressable { message } => {
+                assert!(message.contains(&format!("names `{named}` as")), "{message}");
+            }
+            SourceModuleImportResolution::Missing(_) => {}
+            other => return Err(format!("{segments:?} resolved by another case: {other:?}").into()),
+        }
+    }
+    for segments in [&["Helper"][..], &["Tools", "strings"][..]] {
+        let SourceModuleImportResolution::Local(_) =
+            resolve_source_module_import(&src, Some(&src), &relative_module_import(segments))
+        else {
+            return Err(format!("{segments:?} spelled as its file did not resolve").into());
+        };
+    }
+    Ok(())
+}

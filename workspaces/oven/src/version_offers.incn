@@ -1,0 +1,137 @@
+"""
+What a registry's signed index offers a project, and which offers `oven update` declines (RFC 125).
+
+There is no offer record: a newer version's signed row is the offer to upgrade, and a signed withdrawal of the locked
+version is the offer to remove it. An update follows an offer by itself only while the Loaf stays what the project
+chose: published by the same repository, and with the signed build facts the locked version has for this toolchain and
+target. A version that breaks either is declined, and taking it is the developer's own edit.
+"""
+
+from pub::incan_registry_contract import IndexVersion, PackageIndex
+from closure_sources import LockedSource, SourceIndex
+from registry_index_reader import IndexRow
+from registry_units import RegistryUnit
+from revocation_targets import WORKFLOW_HOST
+
+
+pub model BuildSelection:
+    """The compiler release and target whose signed build facts a project's packages are chosen by."""
+
+    pub toolchain: str
+    pub target: str
+
+
+pub model PackageOffers:
+    """The newest revision of each version of one Loaf, as a source, with why it cannot be selected."""
+
+    pub rows: Dict[str, IndexVersion] = {}
+    pub sources: Dict[str, LockedSource] = {}
+    pub refusals: Dict[str, str] = {}
+
+    pub def units(self) -> list[RegistryUnit]:
+        """The versions as a requirement planner compares them: a withdrawn or declined one carries its refusal."""
+        mut units: list[RegistryUnit] = []
+        for version in self.rows.keys():
+            row = self.rows[version]
+            units.append(RegistryUnit(
+                loaf=row.name, version=version, domain="target", directory="", refusal=self.refusal(version),
+            ))
+        return units
+
+    pub def refusal(self, version: str) -> str:
+        """Why a new selection cannot take `version`; empty when it can."""
+        return self.refusals.get(version).unwrap_or("")
+
+
+pub def package_offers(index: SourceIndex, page: PackageIndex, pins: list[LockedSource], moves: bool) -> PackageOffers:
+    """
+    One Loaf's versions from its verified page. A version among the lock's `pins` keeps the revision it pins; every
+    other one is its newest revision. A version whose archive or publisher is revoked is refused, and so is a yanked
+    one, except a pinned one that this command does not move: a lock keeps what its publisher withdrew.
+    """
+    pinned = {pin.version: pin.revision for pin in pins}
+    mut offers = PackageOffers()
+    for key in sorted(page.records.keys()):
+        row = page.records[key]
+        revision = row.revision()
+        if pinned.get(row.version).unwrap_or(revision) != revision:
+            continue
+        if let Some(known) = offers.sources.get(row.version):
+            if known.revision > revision:
+                continue
+        source = LockedSource(
+            loaf=row.name, version=row.version, issuer=index.issuer, revision=revision, checksum=row.cksum,
+        )
+        offers.rows[row.version] = row
+        offers.sources[row.version] = source
+        mut refusal = index.refusal(source, IndexRow.from_typed(row))
+        if refusal == "" and row.yanked and (moves or row.version not in pinned):
+            refusal = f"{row.name} {row.version}: its publisher withdrew this version (registry {index.issuer})"
+        offers.refusals[row.version] = refusal
+    return offers
+
+
+pub def decline_changed_offers(
+    mut offers: BorrowedMut[PackageOffers], pins: list[LockedSource], selection: BuildSelection,
+) -> None:
+    """
+    Decline each version the lock does not hold that another repository published than each of the locked `pins`, or
+    that lacks a build profile the locked version has signed facts for. An older version is judged as a newer one is:
+    both replace what the project chose. When the registry lists none of the locked versions, there is nothing to
+    compare with, so every version is declined.
+    """
+    if len(pins) == 0:
+        return
+    current = [offers.rows[pin.version] for pin in pins if pin.version in offers.rows]
+    kept = set([row.version for row in current])
+    for version in sorted(offers.rows.keys()):
+        if version in kept or offers.refusal(version) != "":
+            continue
+        mut reason = ""
+        if len(current) == 0:
+            reason = (f"unknown publisher of the locked {pins[0].version}, which the registry's signed index no longer "
+                + "lists")
+        for row in current:
+            reason = changed_offer(row, offers.rows[version], selection)
+            if reason == "":
+                break
+        if reason != "":
+            name = offers.rows[version].name
+            offers.refusals[version] = (f"{name} {version}: {reason}; to take it, write version "
+                + f"`{version}` for {name} in loaf.toml and run `oven lock`")
+
+
+def changed_offer(locked: IndexVersion, offered: IndexVersion, selection: BuildSelection) -> str:
+    """What an offered version changes about the Loaf the project chose; empty when it changes nothing of that kind."""
+    chosen = publisher_repository(locked.publisher)
+    publisher = publisher_repository(offered.publisher)
+    if chosen != publisher:
+        return f"untrusted publisher {publisher}: the locked {locked.version} was published by {chosen}"
+    missing = sorted([
+        profile for profile in fact_profiles(locked, selection) if profile not in fact_profiles(offered, selection)
+    ])
+    if len(missing) > 0:
+        return (f"wrong profile: it has no signed build facts for {", ".join(missing)} on {selection.target}, which "
+            + f"the locked {locked.version} has")
+    return ""
+
+
+def fact_profiles(row: IndexVersion, selection: BuildSelection) -> set[str]:
+    """The build profiles a version has signed facts for with this toolchain and target."""
+    return set([
+        fact.profile for fact in row.facts
+        if fact.toolchain == selection.toolchain and fact.target == selection.target
+    ])
+
+
+pub def publisher_repository(publisher: str) -> str:
+    """
+    The OWNER/REPOSITORY behind a recorded publisher, whichever workflow file or ref of it published. An adopted
+    version names the maintainers of the repository that adopted it, who are not that repository's own workflow.
+    """
+    if not publisher.startswith(WORKFLOW_HOST):
+        return publisher
+    parts = publisher[len(WORKFLOW_HOST):].split("/")
+    if len(parts) < 2:
+        return publisher
+    return f"{parts[0]}/{parts[1]}"

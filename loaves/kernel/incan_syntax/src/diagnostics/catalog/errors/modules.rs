@@ -323,6 +323,20 @@ pub fn rust_crate_not_declared(crate_name: &str, span: Span) -> CompileError {
     .with_note("Cached Rust metadata does not grant a project dependency authority")
 }
 
+/// A `rust::` import spells a Rust path an earlier release documented and this release removed; `current` is the path
+/// that replaced it.
+pub fn retired_rust_import_path(retired: &str, current: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("`rust::{retired}` has been removed; import from `rust::{current}` instead"),
+        span,
+    )
+    .with_stable_code("INCAN-T0150")
+    .with_primary_label("removed import path")
+    .with_hint(format!(
+        "Replace `rust::{retired}` with `rust::{current}` in this import"
+    ))
+}
+
 /// Soft keyword usage requires importing its stdlib namespace.
 pub fn soft_keyword_requires_import(keyword: &str, namespace: &str, span: Span) -> CompileError {
     CompileError::new(
@@ -476,6 +490,19 @@ pub fn unknown_pub_library(library: &str, known_libraries: &[String], span: Span
         .with_hint(format!("Known libraries: {known}"))
 }
 
+/// A program's entry module is held by its project's shared library, but that library was built before it listed the
+/// program entries of its modules, so the program cannot bind its entry's `main`.
+pub fn project_library_lists_no_program_entries(library: &str, module_path: &[String], span: Span) -> CompileError {
+    CompileError::new(
+        format!(
+            "the project library `{library}` lists no program entries, so the program cannot run `main` of module `{}`",
+            module_path.join(".")
+        ),
+        span,
+    )
+    .with_hint("Rebuild the project library: it was built before it listed the program entry of each module")
+}
+
 /// A symbol was requested from a known `pub::` library but is not part of its manifest exports.
 pub fn pub_library_symbol_not_exported(
     symbol: &str,
@@ -495,24 +522,39 @@ pub fn pub_library_symbol_not_exported(
         .with_hint(format!("Available exports from `pub::{library}`: {exports}"))
 }
 
-/// A nested public module namespace does not exist in the checked package artifact.
+/// A nested public module namespace does not exist in the checked package artifact. The hint lists the public
+/// modules the artifact has, or says it has none.
+///
+/// `admitted_copy` names the Loaf's package when the unit reads it from a copy Oven admitted from a local directory:
+/// a module added there after the admission reaches the unit only through `oven update`, so the refusal says so.
 pub fn pub_library_module_not_found(
     library: &str,
     module_path: &[String],
     available_modules: &[String],
+    admitted_copy: Option<&str>,
     span: Span,
 ) -> CompileError {
     let requested = module_path.join(".");
-    let available = if available_modules.is_empty() {
-        "<none>".to_string()
+    let hint = if available_modules.is_empty() {
+        format!("`pub::{library}` exposes no public module; import from `pub::{library}` itself")
     } else {
-        available_modules.join(", ")
+        format!(
+            "Available public modules from `pub::{library}`: {}",
+            available_modules.join(", ")
+        )
     };
-    CompileError::new(
+    let error = CompileError::new(
         format!("Public module `pub::{library}.{requested}` does not exist"),
         span,
     )
-    .with_hint(format!("Available public modules from `pub::{library}`: {available}"))
+    .with_hint(hint);
+    match admitted_copy {
+        Some(name) => error.with_hint(format!(
+            "`pub::{library}` is a copy of the local Loaf `{name}`; when the module was added after that copy, \
+             run `oven update {name}` to admit it again"
+        )),
+        None => error,
+    }
 }
 
 /// More than one source declaration maps to the same derived public-module member.
@@ -618,4 +660,38 @@ pub fn pub_library_import_name_collision(name: &str, existing_kind: &str, span: 
     .with_hint(format!(
         "Use an alias to avoid the collision, e.g. `from pub::mylib import {name} as {name}FromLib`"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pub_library_module_not_found;
+    use crate::ast::Span;
+
+    /// A Loaf without public modules says so instead of listing a placeholder; one with modules lists them.
+    #[test]
+    fn missing_public_module_hint_names_what_the_loaf_exposes() {
+        let none = pub_library_module_not_found("db", &["extra".to_owned()], &[], None, Span::default());
+        assert_eq!(none.message, "Public module `pub::db.extra` does not exist");
+        assert_eq!(
+            none.hints(),
+            ["`pub::db` exposes no public module; import from `pub::db` itself"]
+        );
+        let some = pub_library_module_not_found(
+            "db",
+            &["extra".to_owned()],
+            &["tables".to_owned(), "rows.cells".to_owned()],
+            None,
+            Span::default(),
+        );
+        assert_eq!(
+            some.hints(),
+            ["Available public modules from `pub::db`: tables, rows.cells"]
+        );
+        let copied = pub_library_module_not_found("db", &["extra".to_owned()], &[], Some("local_db"), Span::default());
+        assert_eq!(
+            copied.hints()[1],
+            "`pub::db` is a copy of the local Loaf `local_db`; when the module was added after that copy, run \
+             `oven update local_db` to admit it again"
+        );
+    }
 }

@@ -427,6 +427,8 @@ Build the base outside `locks/publication`. At commit, replace only the exact in
 
 Schedule compaction by measured rewrite/index/fragmentation debt per partition, not total home size. An initial trigger may use delta bytes reaching the partition's base bytes, or the existing run-count trigger as a scheduling hint. It cannot refuse storage or silently discard roots. Keep a bounded merge buffer; external sorting and paged index construction permit inputs larger than RAM. Full canonical export is a deliberate O(retained bytes) operation, never an ordinary open.
 
+Ordinary collection rewrites a segment or index pack only when its dead bytes cover four-thirds of its counted live bytes and no retained old layout needs the file. The same cost rule governs both kinds of file: copying survivors writes their bytes once and a write-once location index adds approximately one-third in the measured workload. Relocation streams existing index key orders without temporary sorting runs. Fully live files stay in place, and wholly unreachable files are unlinked without reading their frames. Current views are retargeted together; histories, strong retaining edges and existing readers protect their original physical files. The command reports a lower bound of dead frame bytes left for later reclamation, excluding fixed segment headers; shared leaves can overstate live bytes. This changes physical debt scheduling while the root-based retention rule continues to select the same records and payloads. An immediate unchanged collection reuses the final payload-aware mark.
+
 ### 7.3 Roots, snapshot pins, and safe collection
 
 Distinguish **available derived facts** from **durably retained logical state**. The physical inventory is not itself a retention root, or collection could never free anything. A general `std.db` application retains its current logical collections and policy-required history. The bakery retains selected receipts, installed toolchains/Loaves, explicit pins, and active operations. The generic API accepts these roots without understanding their compiler meaning.
@@ -448,7 +450,7 @@ Existing snapshot reads never acquire the writer lock. Snapshot **registration**
 
 All object installation occurs through publication, so GC cannot race with an untracked file being installed by an importer. Active staging directories are excluded from object sweeping. Recovery cleans abandoned staging only after proving its owner dead. A crash after publishing a pruned root but before unlinking leaves reclaimable extra files, not a damaged committed view.
 
-If an index/schema/relationship required for tracing is corrupt, stop that collection or conservatively retain the affected set. Do not infer unreachable from unreadable. On platforms that disallow deleting mapped files, delay unlinking until leases close; mapped-reader deletion behavior is not a substitute for the lease protocol.
+If an index/schema/relationship required for tracing is corrupt, stop that collection or conservatively retain the affected set. Do not infer unreachable from unreadable. A collection finds such damage by hashing each index page it reaches that no earlier collection checked, and each page in a pack whose file stamp changed since it was checked. It does not look for damage on the storage medium that changes no file stamp. On platforms that disallow deleting mapped files, delay unlinking until leases close; mapped-reader deletion behavior is not a substitute for the lease protocol.
 
 ### 7.4 `target/` is a view
 
@@ -471,7 +473,7 @@ When Oven publishes an editable payload view, a same-filesystem witness must fol
 
 What holds today, against the architecture's [BE-01](build_engine_architecture.md#key-decisions):
 
-- **Binding.** A home binds the bakery its configuration selects (`[storage] root`, else `bakery` in the home) through `<home>/bakery.view` (`incan.store-view/1`: store id, locator, home view key). `run`, `test` and `build` bind it before building. A home's first build draws the key `home-<128 bits of OS entropy>`, makes the view's root durable under a claim, and only then publishes the descriptor; later builds read it.
+- **Binding.** A home binds the bakery its configuration selects (`[storage] root`, else `bakery` in the home) through `<home>/bakery.view` (`incan.store-view/1`: store id, locator, home view key). That is the name for store generation 4; a later generation `N` uses `bakery-gN.view`. `run`, `test` and `build` bind it before building. A home's first build draws the key `home-<128 bits of OS entropy>`, makes the view's root durable under a claim, and only then publishes the descriptor; later builds read it.
 - **Relocation and copies.** A descriptor that names the store keeps its view when the store is found at another locator, and is rewritten with that locator. Copying or moving a descriptor never forks a view. A descriptor that names another store is refused, never replaced.
 - **Invocation overrides.** A bakery that `INCAN_BAKERY` selects serves one invocation and binds no view. Such an invocation uses the store's shared `home` view and names records-engine project views from the home's path.
 - **Sharing.** Homes share a bakery only by configuring the same `[storage] root`. A new home's default is its own bakery.

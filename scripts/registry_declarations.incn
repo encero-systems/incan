@@ -10,7 +10,6 @@ const WORKSPACE_MANIFEST: str = "loaf.toml"
 const RELEASE_MANIFESTS: FrozenList[str] = [
     "scripts/archive-writer-bootstrap.toml",
     "scripts/contract-registry.toml",
-    "workspaces/oven/loaf.seed.toml",
 ]
 
 

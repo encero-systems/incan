@@ -1,4 +1,4 @@
-"""The compiler's shared record contracts, one module per contract; none names Oven, a worker or a native compiler object. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
+"""Shared compiler records and source-authored codecs, with native bindings for existing record implementations."""
 
 pub from rust::internal_models_native import (
     MappedView, PreparedWireReader,
@@ -158,6 +158,11 @@ pub from rust::internal_models_native import (
     decode_owned_namespace_view,
     decode_graph_namespace_view,
     record_root,
+    admitted_root,
+    admitted_fields,
+    admitted_reflections,
+    AdmittedCheckerRecord,
+    AdmittedCheckerRecords,
     CompiledBodyOutput,
     encode_compiled_body_rows,
     decode_compiled_body_row,
@@ -208,19 +213,32 @@ pub from rust::internal_models_native import (
     decode_callable_inventory,
     encode_search_paths,
     decode_search_paths,
+    RUST_FACT_SET_LAYOUT,
     CheckedBodyCounts,
     encode_checked_body_counts,
     decode_checked_body_counts,
     ManifestCacheValue,
     ManifestInventory,
-    encode_manifest_cache,
+    encode_manifest_identity,
+    encode_manifest_inventory_cache,
     decode_manifest_cache,
     encode_manifest_inventory,
     decode_manifest_inventory,
+    UnitAccessRecord,
+    UnitCapabilityRecord,
+    UnitCloveConfigurationRecord,
+    UnitCloveRecord,
+    UnitCoverageRecord,
+    UnitLoafRecord,
+    UnitNativeCrateRecord,
+    UnitRecord,
+    UnitRustRefusalRecord,
+    UnitTargetRecord,
     encode_unit_document,
     decode_unit_document,
+    read_unit_document_text,
+    unit_document_text,
     unit_schema,
-    unit_schema_fields,
     CompilerExportMember,
     decode_compiler_export,
     encode_compiler_export,
@@ -241,15 +259,245 @@ pub from executable_body_wire import (
     executable_graph_output_marker,
     prepare_executable_namespace_reader, prepare_executable_owner_reader, read_executable_owner_header,
     prepare_namespace_plan_roster_reader,
+    ExecutableItemReference, NamespacePages, executable_item_root,
+    read_executable_namespace_items, read_executable_namespace_pages, read_executable_namespace_scopes,
+)
+pub from executable_items import (
+    EXECUTABLE_ITEM_DIRECTORY, EXECUTABLE_ITEM_FAMILY, executable_item_key, executable_item_pack,
+    executable_item_pack_path,
 )
 pub from executable_scope import (
-    EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, ExecutableScopeFault,
+    EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, ExecutableScopeFault, ScopeValue,
     decode_executable_scope, decode_executable_scope_view,
     encode_executable_scope, executable_scope_key, prepare_executable_scope_reader,
 )
 pub from executable_snapshot import (
-    ExecutableScopeSelection, ExecutableSnapshot, executable_scope_reference, reopen_executable_snapshot,
+    ExecutableScopeSelection, ExecutableSnapshot, executable_scope_reference, hold_executable_reads,
+    release_executable_reads, reopen_executable_snapshot, reopen_selection_name, select_executable_item,
     select_executable_scope,
 )
 
 pub from compiled_body_rows import compiled_namespace_row_suffix, compiled_owner_row_suffix
+
+
+pub from namespace_auxiliary import prepare_namespace_warnings, prepare_namespace_callable_evidence
+
+pub from source_discovery_types import RustImportRequest, SourceSurface
+pub from source_discovery import (
+    RustImportRequests, SourceCollection, SourceGraphReply, SourceSurfaces, SourceFiles,
+    encode_rust_import_requests, decode_rust_import_requests, encode_source_graph_reply, decode_source_graph_reply,
+    encode_source_surfaces, decode_source_surfaces, encode_source_files, decode_source_files, source_surface_digest,
+)
+
+# Private native exchanges share source-built typed records across the matched pair.
+pub from native_handoff_records import (
+    CarrierInstalled, CarrierRecipe, CarrierRequest, CarrierProducer, CarrierSelection, CarrierProduced, CarrierIndex,
+    NativeMacroReach, NativeCheckedStage, AdmittedCarriers, MacroContainment, MacroSdk, MacroCompilerReceipt,
+    decode_carrier_request, decode_carrier_producer, decode_carrier_selection, decode_carrier_produced,
+    decode_carrier_index, decode_native_macro_reach, decode_native_checked_stage, decode_admitted_carriers,
+    decode_macro_compiler_receipt, encode_carrier_produced, encode_carrier_selection, encode_carrier_index,
+    encode_native_macro_reach, encode_native_checked_stage,
+)
+
+# The standard library declares the stored registration; the driver reads it through that declaration's own reader.
+pub from std.vocab._registration import (
+    PreparedVocabularyRegistration, PreparedVocabularyWorker, VocabularyRegistrationResult,
+    decode_prepared_registration,
+)
+pub from vocabulary_native import native_registration_metadata, native_version
+
+# Native compile requests pass between Oven and the driver as typed records.
+pub from native_compile_requests import (
+    AuthoredInputReference, EnvironmentBinding, MixedRustRequest, NativeLibraryCandidate, NativeLibraryReuseRequest,
+    decode_mixed_rust_request, decode_native_library_reuse_request,
+    encode_mixed_rust_request, encode_native_library_reuse_request,
+)
+
+# Compiler lookups and checker companions are typed records in the same pair.
+pub from compiler_lookup_records import (
+    project_source_modules_filename, rust_read_witnesses_filename, own_rust_witnesses_filename,
+    ProjectSourceModules, RustLookupDemand, RustLookupWitness, RustRecordDemandReply,
+    decode_project_source_modules, decode_rust_lookup_demand, decode_rust_lookup_witnesses,
+    decode_rust_record_demand_reply, encode_project_source_modules, encode_rust_lookup_demand,
+    encode_rust_lookup_witness, encode_rust_record_demand_reply,
+)
+
+# Native object and loader witnesses and the matched linker notes.
+pub from native_link_records import (
+    LinkPredecessor, encode_link_predecessor, decode_link_predecessor,
+    NativeObjectProduct, encode_native_object_product, decode_native_object_product,
+    NativeObjectWitness, encode_native_object_witness, decode_native_object_witness,
+    NativeLoaderLibrary, encode_native_loader_library, decode_native_loader_library,
+    NativeLoaderWitness, encode_native_loader_witness, decode_native_loader_witness,
+    LinkPreviousObject, encode_link_previous_object, decode_link_previous_object,
+    LinkCompletedObject, encode_link_completed_object, decode_link_completed_object,
+    CompletedObjects, encode_completed_objects, decode_completed_objects,
+    LinkLinkedObject, encode_link_linked_object, decode_link_linked_object,
+    LinkedObjects, encode_linked_objects, decode_linked_objects,
+)
+
+# Compiler query results and proof inputs are typed records in the same pair.
+pub from query_proofs import (
+    InstalledRecordSelection,
+    InstalledRecordObservation,
+    InstalledRecordReads,
+    NativeInterfaceCost,
+    encode_installed_record_reads,
+    decode_installed_record_reads,
+    encode_native_interface_cost,
+    decode_native_interface_cost,
+)
+
+pub from query_tests import (
+    TestCaseMetadata,
+    TestManifest,
+    TestModuleCensus,
+    TestCensus,
+    encode_test_manifest,
+    decode_test_manifest,
+    encode_test_census,
+    decode_test_census,
+)
+
+pub from query_editor import (
+    EditorMember,
+    EditorModule,
+    EditorLoaf,
+    EditorLoaves,
+    EditorSignature,
+    encode_editor_loaves,
+    decode_editor_loaves,
+    encode_editor_signature,
+    decode_editor_signature,
+)
+
+# Private native callers use these same Incan codecs as Oven.
+pub from caller_protocol import (
+    CallerNativeSelection, encode_caller_native_selection, decode_caller_native_selection,
+    CallerReferences, encode_caller_references, decode_caller_references,
+    CallerInventory, encode_caller_inventory, decode_caller_inventory,
+    CallerActivationRequest, encode_caller_activation_request, decode_caller_activation_request,
+    CallerActivationResult, encode_caller_activation_result, decode_caller_activation_result,
+)
+
+pub from caller_eligibility import (
+    CallerAnchor, CallerEligibility, encode_caller_eligibility, decode_caller_eligibility,
+)
+
+pub from caller_metadata import (
+    CallerNativeBinding,
+    CallerPackage,
+    CallerSymbol,
+    CallerNominalOrigin,
+    CallerSemanticParameter,
+    CallerSemanticType,
+    CallerNativeUnion,
+    CallerDeclarationType,
+    CallerAssociatedType,
+    CallerImplementationBound,
+    CallerImplementationParameter,
+    CallerTypeBound,
+    CallerTypeParameter,
+    CallerParameter,
+    CallerFunction,
+    CallerExport,
+    CallerEnumVariant,
+    CallerRecordShape,
+    CallerEnumShape,
+    CallerNewtypeShape,
+    CallerNominalShape,
+    LibraryCallerSurface,
+    StandardCallerSurface,
+    encode_library_caller_surface, decode_library_caller_surface,
+    encode_standard_caller_surface, decode_standard_caller_surface,
+)
+
+pub from caller_receipt_models import (
+    CallerCallee, LibraryCallerReceipt, StandardCallerReceipt, CallerReceipt,
+    encode_caller_receipt, decode_caller_receipt,
+)
+
+# Positioned native packets retain only declared receipt, source-index and publication facts.
+pub from positioned_native_records import (
+    PositionedNativePacket, PositionedSourceIndex, PositionedNativePacketCodec,
+    encode_positioned_native_packet, decode_positioned_native_packet,
+    prepare_positioned_native_codec, encode_positioned_native_packet_rows,
+    decode_positioned_native_packet_view, open_positioned_native_packet, read_positioned_native_source,
+)
+
+pub from vocabulary_response_identities import (
+    StoredVocabularyNamespace, StoredVocabularyOrigin, StoredVocabularyTarget,
+    StoredVocabularyIdentity, StoredVocabularyHelper,
+)
+
+pub from vocabulary_response_cache import (
+    VocabularyResponseCodec, DecodedVocabularyResponse, encode_vocabulary_response_cache, decode_vocabulary_response_cache,
+    prepare_vocabulary_response_codec, encode_prepared_vocabulary_response_cache,
+    decode_prepared_vocabulary_response_cache,
+)
+
+pub from native_receipt_types import (
+    NativeReceiptType, NativeReceiptListLeaf, NativeReceiptTupleElement, NativeReceiptNumeric,
+)
+
+pub from native_bodies_records import (
+    NativeProductExtent, SettledNativeProduct, SettledNativeFrame, NativeRuntimeRequirement,
+    NativeRuntimeRedirect, NativeRuntimeRedirects, NativeModuleLease, NativeSelectionScope,
+    NativeSelectedModule, NativeModuleSelection, NativeAdmittedPlacement, NativeAdmittedFunction,
+    NativeAdmittedProduct, NativeWholeAdmission, NativeSettledModule, NativePlanAdmissions,
+    NativeBodiesReceipt, NativeBodiesDirectory, NativeBodiesRowCodec,
+    encode_native_bodies_receipt, decode_native_bodies_receipt,
+    prepare_native_bodies_codec, encode_native_bodies_rows, open_native_bodies_rows,
+    read_native_bodies_frame, read_native_bodies_module,
+)
+
+pub from native_handoff_models import (
+    NativeFunction, NativeParameter, NativeLocal,
+    NativeBasicBlock, NativeStatement, NativeStatementKind,
+    NativePlace, NativeProjection, NativeFieldProjection,
+    NativeRvalue, NativeRvalueKind, NativeOperand,
+    NativeOperandKind, NativeConstant, NativeFrozenValue,
+    NativeBinaryOp, NativeUnaryOp, NativeCallee,
+    NativeCalleeKind, NativeForeignFunction, NativeStoredShape,
+    NativeShapeDeclaration, NativeFieldLifecycle, NativeFieldMetadata,
+    NativeShapeVariant, NativeTerminator, NativeTerminatorKind,
+    NativeUnwind, NativeAttributeRecord, NativeAttributeArgument,
+    NativeAttributeValue, NativeGenericLoan, NativeOpenParameter,
+    NativeOpenBound, NativeGenericLayoutType, NativeOpenOwner,
+    NativeOpenForwarder, NativeExternalFunction, NativeExternalLoanContract,
+    NativeSourceSpan, NativeCallableRecord, NativeStagedProduct,
+)
+
+pub from staged_frame_records import StagedFramePlacement, StagedRetainedFrame
+
+pub from native_staged_codec import (
+    NativeStagedProductCodec, prepare_native_staged_product_codec, native_staged_product_header,
+    encode_prepared_native_staged_product, decode_prepared_native_staged_product,
+    decode_prepared_native_staged_product_view, encode_prepared_staged_retained_frame,
+    decode_prepared_staged_retained_frame,
+)
+
+pub from native_roster_records import (
+    NativeRosterTransfer, NativeRosterGuard, NativeRosterClosure, NativeRosterInjected,
+    NativeRosterRequirements, NativeRosterReceipt, NativeRosterDirectory, NativeRosterRowCodec,
+    encode_native_roster_receipt, decode_native_roster_receipt,
+    prepare_native_roster_codec, encode_native_roster_rows, open_native_roster_rows,
+    read_native_roster_callable,
+)
+
+pub from native_checked_types import (
+    NativeCheckedNumericType, NativeCheckedPrimitiveType, NativeCheckedInputAccess,
+    NativeCheckedCallableParamKind, NativeCheckedRuntimeBuiltin, NativeCheckedCallableParam,
+    NativeCheckedType, NativeRecordOrigin, NativeRecordSpan,
+    NativeRecordIdentity,
+)
+
+pub from native_declaration_tables import (
+    NativeTableCarrier, NativeDeclarationTables, NativeTableOpenTrait,
+    NativeTableOpenTraitField, NativeTableOpenTraitMethod, NativeTableOpenTraitImplementation,
+    NativeTableGenericLayoutField, NativeTableGenericModelDeclaration, NativeTableGenericEnumVariant,
+    NativeTableGenericEnumDeclaration, NativeTableZipCarrier, NativeTablePlanExport,
+    NativeTableStaticCell, NativeTableIteratorMethods, NativeTableFallibleIteratorMethods,
+    NativeTableNativeTraitMethod, NativeTableNativeTraitAdoption, NativeTableModelDeclaration,
+    NativeTableEnumDeclaration, NativeTableEnumVariant,
+)

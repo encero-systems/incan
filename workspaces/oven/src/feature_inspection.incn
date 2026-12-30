@@ -7,8 +7,8 @@ selected closure, so it is Oven's inspection (RFC 118); `incan inspect features`
 from std.fs import Path
 from std.json import JsonValue
 from cli_help import refused_option, render
-from features import FeatureRequest, resolve_features
-from intake import LocalProject, intake
+from features import FeatureRequest, registry_intake_edges, resolve_features, select_facets
+from intake import ManifestReader, LocalProject, intake
 from unit import project_root_of
 from error_text import intake_result, json_result
 
@@ -61,9 +61,11 @@ pub def parse_features(arguments: list[str]) -> Result[FeatureInspection, str]:
 pub def inspect_features(selected: FeatureInspection) -> Result[i32, str]:
     """Resolve the selection's closure and print each reached package's active features and why."""
     root = selected_root(selected.path)?
-    graph = intake_result(intake(root))?
     canonical = root.resolve().map_err((error) => f"{root.0}: {error.message()}")?
-    active = resolve_features(graph, canonical.0, selected.request)?
+    reader = ManifestReader.for_inspection()
+    toolchain, facets = select_facets(canonical.0, selected.request, reader)?
+    graph = intake_result(intake(canonical, reader, registry_edges=registry_intake_edges(facets, reader)?))?
+    active = resolve_features(graph, canonical.0, selected.request, reader, Some(toolchain), facets)?
     mut packages: list[JsonValue] = []
     mut lines: list[str] = []
     for project in graph.projects:

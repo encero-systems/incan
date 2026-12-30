@@ -5,7 +5,7 @@ use super::{
     Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Event, Expr,
     FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
     OwnershipMode, Path, Permission, Place, Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned,
-    Statement, Unavailable, matches, view_error,
+    Statement, Unavailable, matches,
 };
 
 impl Builder<'_> {
@@ -136,7 +136,8 @@ impl Builder<'_> {
     }
 
     /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
-    /// active loan, existing owners are replaced, and new owners simply enter the graph.
+    /// active loan, and both declarations and existing owners replace storage. A declaration executes again on a
+    /// loop back edge, so its replacement must clear the previous iteration's consuming capture.
     pub(super) fn write_name(
         &mut self,
         root: CanonicalSymbolId,
@@ -157,7 +158,7 @@ impl Builder<'_> {
         }
         let previously_known = self.graph.permissions.contains_key(&Root::Binding(root.clone()));
         let place = self.root(&root, span)?;
-        if !previously_known && !matches!(binding, BindingKind::Reassign) {
+        if !previously_known && !matches!(binding, BindingKind::Reassign) && root.declaration_span != span {
             return Ok(incoming);
         }
         Ok(self.event(
@@ -171,7 +172,8 @@ impl Builder<'_> {
         ))
     }
 
-    /// Evaluate an independent tuple or chained value once, then retain each name's checked write in order.
+    /// Evaluate a tuple or chained value once, retaining lazy component loans at their checked bindings. Ordinary
+    /// independent values keep their existing evaluation and write contract.
     pub(super) fn write_multiple_names(
         &mut self,
         value: &Spanned<Expr>,
@@ -186,7 +188,29 @@ impl Builder<'_> {
                 reason: "assignment names lack target spans".into(),
             });
         }
-        let incoming = self.expression(value, incoming, true)?;
+        if !self
+            .checker
+            .type_info
+            .expr_type(value.span)
+            .is_some_and(super::retained_results::holds_lazy_reader)
+        {
+            let incoming = self.expression(value, incoming, true)?;
+            return self.write_names(names, spans, binding, incoming);
+        }
+        let result = self.evaluate_input_value(value, incoming, true)?;
+        let mut incoming = result.incoming;
+        for (name, &span) in names.iter().zip(spans) {
+            if self
+                .checker
+                .type_info
+                .resolved_write_type(span, name)
+                .is_some_and(super::retained_results::holds_lazy_reader)
+            {
+                let carried = self.carry_result(result.loans.clone(), span, incoming)?;
+                self.native_arm_binding(name, span, &carried.loans)?;
+                incoming = carried.incoming;
+            }
+        }
         self.write_names(names, spans, binding, incoming)
     }
 
@@ -346,6 +370,28 @@ impl Builder<'_> {
         }
     }
 
+    /// Bind a fresh unannotated local to a value already evaluated once, which retains no loan, as an ordinary
+    /// assignment does after its evaluation: the value's static call effects, then the name's write.
+    ///
+    /// The value is never evaluated a second time. A second evaluation would record each of its operations again,
+    /// and an operation that holds a borrowed operand would be refused as having more than one dependency binding.
+    fn bind_evaluated_local(
+        &mut self,
+        assignment: &AssignmentStmt,
+        root: &CanonicalSymbolId,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, bool), Unavailable> {
+        let value = &assignment.value;
+        let incoming = if self.retains_lazy_value(value) {
+            incoming
+        } else {
+            self.static_call_effects(value.span, incoming)
+        };
+        let incoming =
+            self.write_value_name(root.clone(), assignment.binding, assignment.name_span, value, incoming)?;
+        Ok((incoming, true))
+    }
+
     /// Bind a closure capture, direct returned view or carried view to a fresh unannotated local. The boolean
     /// distinguishes a completed binding from an ordinary assignment while returning the source-flow frontier
     /// without cloning it.
@@ -355,9 +401,12 @@ impl Builder<'_> {
         root: &CanonicalSymbolId,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
-        // A new local initialized by a closure holds the closure's captured borrow, if it has one.
-        if matches!(assignment.value.node, Expr::Closure(..)) || self.bound_method_value(&assignment.value) {
+        // A new local initialized by a closure, a bound method or a local partial holds its captured borrows.
+        if matches!(assignment.value.node, Expr::Closure(..) | Expr::Partial(_))
+            || self.bound_method_value(&assignment.value)
+        {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
+            let incoming = self.write_name(root.clone(), assignment.binding, assignment.name_span, incoming)?;
             return Ok((incoming, true));
         }
         let value = &assignment.value;
@@ -382,30 +431,23 @@ impl Builder<'_> {
             return Ok((result.incoming, true));
         }
         // A lazy builtin result owns its runtime cursor while retaining ordinary graph loans to every stored source.
-        let lazy_result = matches!(self.checker.type_info.expr_type(assignment.value.span),
-            Some(ResolvedType::Generic(name, _))
-                if incan_lang::lang::types::collections::from_str(name)
-                    == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator))
-            || self
-                .checker
-                .type_info
-                .expr_type(assignment.value.span)
-                .is_some_and(|ty| ty.iterator_item_type().is_some());
-        if (lazy_result || matches!(assignment.value.node, Expr::Try(_)))
+        let lazy_result = self
+            .checker
+            .type_info
+            .expr_type(assignment.value.span)
+            .is_some_and(super::retained_results::holds_lazy_reader);
+        let carrier = super::super::builtins::carrier_construction(&self.checker.type_info, value).is_some();
+        if (lazy_result || carrier || matches!(assignment.value.node, Expr::Try(_)))
             && let Some(result) = self.retained_result(&assignment.value, incoming.clone(), false)?
         {
             if result.loans.is_empty() {
-                return Ok((result.incoming, false));
+                return self.bind_evaluated_local(assignment, root, result.incoming);
             }
+            self.graph.copy_holder_loans.extend(result.loans.iter().copied());
             self.retain_dependent_local(assignment, root, result.loans, "retained result")?;
-            return Ok((result.incoming, true));
-        }
-        if let Some(result) = self.retained_carrier(&assignment.value, incoming.clone(), false)? {
-            if result.loans.is_empty() {
-                return Ok((result.incoming, false));
+            if matches!(value.node, Expr::List(_) | Expr::Tuple(_)) || carrier {
+                self.graph.dependent_values.insert(value.span);
             }
-            self.retain_dependent_local(assignment, root, result.loans, "lazy carrier")?;
-            self.graph.dependent_values.insert(assignment.value.span);
             return Ok((result.incoming, true));
         }
         // A user-defined or nested aggregate stores its physical reference while retaining the substituted source
@@ -419,6 +461,23 @@ impl Builder<'_> {
             }
             let (incoming, loans) = self.evaluate_aggregate_view_call(&assignment.value, relation, incoming)?;
             self.retain_dependent_local(assignment, root, loans, "aggregate view")?;
+            return Ok((incoming, true));
+        }
+        // A new local initialized by `setdefault` aliases the stored entry under the call's exclusive loan, as a local
+        // initialized by a declared returned view aliases its substituted place. A local not marked `mut` cannot
+        // change a copyable entry, so it holds the value's copy and the loan ends with the call.
+        let copies_entry = assignment.binding != BindingKind::Mutable
+            && self
+                .checker
+                .type_info
+                .expr_type(value.span)
+                .is_some_and(|ty| self.copy_value(ty));
+        if !copies_entry && let Some((path, incoming)) = self.setdefault_receiver(value, &incoming)? {
+            let loan = path.through.ok_or(Unavailable {
+                span: value.span,
+                reason: "setdefault entry has no loan".into(),
+            })?;
+            self.retain_local_loan(assignment, root, loan, path)?;
             return Ok((incoming, true));
         }
         // A new local initialized by a returned view aliases its substituted place under the call's result loan.
@@ -609,8 +668,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A builtin scalar, text or list update contains its checked read/operator
-    /// expression. A static stored projection can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar, text, bytes or list update contains its checked
+    /// read/operator expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -636,7 +695,7 @@ impl Builder<'_> {
                 Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
             );
             let text = operation == crate::ast::CompoundOp::Add
-                && target == Some(&ResolvedType::Str)
+                && matches!(target, Some(ResolvedType::Str | ResolvedType::Bytes))
                 && info.resolved_operator_call(assignment.value.span).is_none();
             let list = self.builtin_list_concat_argument(&assignment.value);
             if (!scalar && !text && !list)
@@ -736,11 +795,13 @@ impl Builder<'_> {
                 .expr_type(assignment.value.span)
                 .zip(target)
                 .is_some_and(|(value, target)| self.same_source_value_type(value, target));
-        let checked_text = target == Some(&ResolvedType::Str)
-            && assignment.op == crate::ast::CompoundOp::Add
-            && info
-                .expr_type(assignment.value.span)
-                .is_some_and(super::super::super::helpers::is_str_like);
+        // Text and bytes joins read both operands and write a fresh value, so `+=` on either has the same contract.
+        let checked_text = assignment.op == crate::ast::CompoundOp::Add
+            && info.expr_type(assignment.value.span).is_some_and(|value| match target {
+                Some(ResolvedType::Str) => super::super::super::helpers::is_str_like(value),
+                Some(ResolvedType::Bytes) => super::super::super::helpers::is_bytes_like(value),
+                _ => false,
+            });
         if info.resolved_operator_call(span).is_some() || (!scalar && !checked_local_list && !checked_text) {
             return Err(Unavailable {
                 span,
@@ -798,17 +859,25 @@ impl Builder<'_> {
         let candidate = self.checker.loop_item_candidates.get(&iter.span).cloned();
         let takes_items = self.checker.type_info.for_loop_takes_items(iter.span);
         let iterable = if takes_items { None } else { self.optional_place(iter)? };
-        let retained = if takes_items || self.uses_ordinary_iteration_access(iter.span) {
+        // A static reader written in the loop header is the loop's own lazy value: it retains its source like a
+        // bound reader, rather than taking the ordinary iteration access of a call.
+        let static_reader = self.static_effects.is_some() && self.retains_lazy_value(iter);
+        let retained = if takes_items || (self.uses_ordinary_iteration_access(iter.span) && !static_reader) {
             None
         } else {
             self.retained_result(iter, incoming.clone(), false)?
         };
-        let mut evaluated = match &retained {
+        let evaluated = match &retained {
             Some(result) => result.incoming.clone(),
             None => self.expression(iter, incoming, takes_items)?,
         };
         let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
-        let (mut item_loans, item_sources, mut evaluated) = self.iterable_holdings(iter, evaluated)?;
+        // A static reader carries its loans in the retained result, added after the poll below.
+        let (mut item_loans, item_sources, mut evaluated) = if static_reader && retained.is_some() {
+            (Default::default(), Default::default(), evaluated)
+        } else {
+            self.iterable_holdings(iter, evaluated)?
+        };
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -834,6 +903,12 @@ impl Builder<'_> {
             ),
             None => vec![header],
         };
+        let retained_loans = retained.as_ref().map(|result| result.loans.clone()).unwrap_or_else(|| {
+            super::super::checked_graph_place(iter, &self.checker.type_info)
+                .map(|place| self.graph.stored_dependencies(&place).to_vec())
+                .unwrap_or_default()
+        });
+        poll = self.poll_static_environments(&retained_loans, iter.span, poll);
         if let Some(result) = retained {
             item_loans.extend(result.loans.iter().copied());
             poll = self.poll_retained_loans(&result.loans, iter.span, poll)?;
@@ -1123,69 +1198,6 @@ impl Builder<'_> {
             self.expression(message, incoming.clone(), false)?;
         }
         Ok(incoming)
-    }
-
-    /// Evaluate a return against the body's declared result relation: a returned view, carried view or aggregate view
-    /// must return its declared source, an owned dependency must return a value, and any other returned value escapes
-    /// with its retained result loans. A return has no successors.
-    fn return_statement(
-        &mut self,
-        span: Span,
-        value: Option<&Spanned<Expr>>,
-        incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        match (value, self.view.clone(), self.owned_source.clone()) {
-            (Some(value), Some((_, source)), None) if let Some(expected) = self.returned_payload_type.clone() => {
-                self.return_payload_reference(value, &expected, &source, incoming)?;
-            }
-            (Some(value), Some((exclusive, source)), None)
-                if !self.view_component.is_empty() && self.view_carried.is_none() =>
-            {
-                self.aggregate_return(value, &self.view_component.clone(), exclusive, &source, incoming)?;
-            }
-            (Some(value), Some((exclusive, source)), None) => match self.view_carried {
-                Some(payload) => self.carried_return(value, payload, exclusive, &source, incoming)?,
-                None => {
-                    self.view_return(value, exclusive, &source, incoming)?;
-                }
-            },
-            (None, Some(_), None) => self.view_errors.push(view_error(
-                "A returned view must return its declared source place",
-                span,
-            )),
-            (Some(value), None, Some(source)) => {
-                self.owned_return(value, &source, incoming)?;
-            }
-            (None, None, Some(_)) => {
-                return Err(Unavailable {
-                    span,
-                    reason: "owned result dependency requires a returned value".into(),
-                });
-            }
-            (Some(value), None, None) => {
-                let mut expression = value;
-                while let Expr::Paren(inner) = &expression.node {
-                    expression = inner;
-                }
-                if matches!(expression.node, Expr::Closure(..)) || self.bound_method_value(expression) {
-                    self.return_closure(expression, incoming)?;
-                } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
-                    self.escape_retained_result(result, value.span)?;
-                } else if let Some(result) = self.stored_result(value, incoming.clone())? {
-                    self.escape_retained_result(result, value.span)?;
-                } else {
-                    self.expression(value, incoming, true)?;
-                }
-            }
-            (None, None, None) => {}
-            (_, Some(_), Some(_)) => {
-                return Err(Unavailable {
-                    span,
-                    reason: "result cannot be both a returned view and owned dependency".into(),
-                });
-            }
-        }
-        Ok(Vec::new())
     }
 
     /// Project an unconditional loop's common edges. A break evaluates its value before recording an exit, and

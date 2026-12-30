@@ -1,0 +1,189 @@
+"""Bound build facts and closed records of their observation and native build operations."""
+
+from common import Binding, EventHeader
+
+
+pub enum Domain(str):
+    """Whether a build fact describes the host or target compilation domain."""
+
+    Host = "host"
+    Target = "target"
+
+
+pub model OutFile:
+    """A generated input committed under the version's directory, bound by digest."""
+
+    pub name: str
+    pub path: str
+    pub digest: str
+
+
+pub enum FactValue:
+    """An environment value supplied literally or by a named generated output."""
+
+    Literal(str)
+    Out(str)
+
+
+pub model FactEnvironment:
+    """One environment variable selected by a bound build fact."""
+
+    pub name: str
+    pub value: FactValue
+
+
+pub model Executable:
+    """A build tool identified by its path, digest and owning package."""
+
+    pub name: str
+    pub path: str
+    pub digest: str
+    pub owner: str
+
+
+pub enum RecordValue:
+    """An environment value supplied by a named input or a literal."""
+
+    Input(str)
+    Literal(str)
+
+
+pub model RecordEnvironment:
+    """One environment variable recorded for a native build operation."""
+
+    pub name: str
+    pub value: RecordValue
+
+
+pub enum ArtifactKind(str):
+    """Whether an artifact is a file, a directory tree or a generated output."""
+
+    File = "file"
+    Tree = "tree"
+    Out = "out"
+
+
+pub model TreeMember:
+    """One relative tree member with the digest of its bytes."""
+
+    pub path: str
+    pub digest: str
+
+
+pub model Artifact:
+    """A named build input and its digest, with members for a directory tree."""
+
+    pub name: str
+    pub kind: ArtifactKind
+    pub path: str
+    pub digest: str
+    pub members: list[TreeMember]
+
+
+pub enum Argument:
+    """A command argument supplied literally or through an input, output or owner binding."""
+
+    Literal(str)
+    Input(str)
+    Output(str)
+    Owner(str)
+
+
+pub enum Language(str):
+    """The source language of a compiled native object."""
+
+    C = "c"
+    Cpp = "cpp"
+    Assembly = "assembly"
+
+
+pub model CompiledObject:
+    """A named native object with its language, command arguments and observed reads."""
+
+    pub name: str
+    pub language: Language
+    pub arguments: list[Argument]
+    pub reads: list[str]
+
+
+pub enum LibraryKind(str):
+    """Whether the native library is linked statically or dynamically."""
+
+    Static = "static"
+    Dynamic = "dynamic"
+
+
+pub model Library:
+    """The name and linkage of a native library produced by a build."""
+
+    pub name: str
+    pub kind: LibraryKind
+
+
+pub model LinkRecord:
+    """Native code a build script compiles and archives into a library the crate links."""
+
+    pub name: str
+    pub target: str
+    pub executable: Executable
+    pub environment: list[RecordEnvironment]
+    pub sources: list[Artifact]
+    pub objects: list[CompiledObject]
+    pub library: Library
+
+
+pub model ToolOutput:
+    """A named output path and artifact kind declared by a build tool."""
+
+    pub name: str
+    pub kind: ArtifactKind
+    pub path: str
+
+
+pub model ToolRecord:
+    """A program a build script runs, with its inputs and the outputs it declares."""
+
+    pub name: str
+    pub target: str
+    pub executable: Executable
+    pub environment: list[RecordEnvironment]
+    pub inputs: list[Artifact]
+    pub outputs: list[ToolOutput]
+    pub arguments: list[Argument]
+
+
+pub model Fact:
+    """The build selections, generated outputs and native operations for one binding."""
+
+    pub binding: Binding
+    pub cfg: list[str]
+    pub out: list[OutFile]
+    pub environment: list[FactEnvironment]
+    pub link: list[LinkRecord]
+    pub tool: list[ToolRecord]
+    pub harvested_from: Option[str]
+
+
+pub model Evidence:
+    """How the fact was observed. `domain` and `graph` come together or not at all; `hazards` is empty."""
+
+    pub method: Option[str]
+    pub receipt: Option[str]
+    pub host: Option[str]
+    pub domain: Option[Domain]
+    pub graph: Option[str]
+    pub hazards: list[str]
+    pub rustc_identity: Option[str]
+    pub cargo_version: Option[str]
+    pub cargo_lock_digest: Option[str]
+    pub cargo_manifest_digest: Option[str]
+    pub sandbox: Option[str]
+    pub compiler_probes: list[str]
+
+
+pub model FactEvent:
+    """A bound build fact paired with the evidence of its observation."""
+
+    pub header: EventHeader
+    pub fact: Fact
+    pub evidence: Evidence

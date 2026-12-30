@@ -1,7 +1,7 @@
 use super::{
-    BindingRegistration, BuiltinFnId, CallableParam, HashMap, HirSourceSpan, ModuleInfo, NumericTypeId, ParamKind,
-    ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, SemanticSourceTargetKind, Symbol, SymbolKind,
-    SymbolNamespace, SymbolOrigin, SymbolTable, TypeInfo, VariableInfo, builtins, field_surface_type_name,
+    BindingRegistration, BuiltinFnId, CallableParam, CapabilityInfo, HashMap, HirSourceSpan, ModuleInfo, NumericTypeId,
+    ParamKind, ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, SemanticSourceTargetKind, Symbol,
+    SymbolKind, SymbolNamespace, SymbolOrigin, SymbolTable, TypeInfo, VariableInfo, builtins, field_surface_type_name,
     register_binding, resolve_type,
 };
 use crate::ast::{Span, Spanned, Type};
@@ -59,6 +59,7 @@ fn record_indexes_follow_identity_changes_without_an_arena_append() -> Result<()
     Ok(())
 }
 
+/// Library declarations and standard executable capabilities keep their package owner; executable locals do not.
 #[test]
 fn compiled_package_declarations_are_minted_in_the_package_origin() -> Result<(), String> {
     let mut table = SymbolTable::new();
@@ -88,6 +89,39 @@ fn compiled_package_declarations_are_minted_in_the_package_origin() -> Result<()
     );
     assert_eq!(identity.declaration_name, "helper");
     assert_eq!(identity.kind, SemanticSourceTargetKind::Function);
+
+    // ---- Standard source executable ownership ----
+    let mut executable = SymbolTable::new();
+    let owner = incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE;
+    executable.set_capability_package_identity(owner);
+    executable.set_module_path(vec!["runtime".into(), "host".into(), "fs".into()]);
+    let capability = executable.define(Symbol {
+        name: "read".into(),
+        kind: SymbolKind::Capability(CapabilityInfo {
+            description: Some("Read files".into()),
+            scope: Vec::new(),
+            requires: Vec::new(),
+            is_public: true,
+        }),
+        span: Span::new(1, 9),
+        scope: 0,
+    });
+    let identity = executable
+        .identity_of(capability)
+        .ok_or("missing executable capability")?;
+    assert!(matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library == owner));
+    assert_eq!(executable.local_declaration_identities().count(), 1);
+    assert_eq!(
+        executable.module_declaration_identity("read", SemanticSourceTargetKind::Capability, Span::new(1, 9)),
+        *identity,
+    );
+    assert!(matches!(
+        executable
+            .module_declaration_identity("helper", SemanticSourceTargetKind::Function, Span::new(10, 20))
+            .origin,
+        SymbolOrigin::Module(_)
+    ));
+    assert_eq!(executable.package_identity(), None);
     Ok(())
 }
 

@@ -13,17 +13,20 @@ from release_memory import guarded_release_memory, release_launch_reserve, small
 from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, native_generations
 from std.fs import Path
 from release_relocation import audit_relocation
+from oven_test_step import oven_jobs, oven_test_arguments
+from rust_facet_tests import oven_test_owners, rust_facet_arguments
 from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
     Installation,
     LSP_CONTRACT_CASE,
+    VerificationPhase,
     builder_environment,
     census_jobs,
     installed_verification_failure,
-    oven_jobs,
-    oven_test_arguments,
     record_driver_identity_skip,
     require_lsp_contract,
+    rust_facet_reservation,
+    rust_facets_reservation,
     verification_gate_width,
     verification_phase_arguments,
     verification_phase_names,
@@ -48,6 +51,92 @@ def test_driver_identity_records_root_as_not_run() -> Result[None, str]:
     assert record_driver_identity_skip(log, "0\n")?
     assert read(log)? == "NOT RUN driver identity: effective user ID 0 can write to a read-only home\n"
     return Ok(None)
+
+
+def test_rust_facet_plans_reserve_builds_and_select_each_test_source_once() -> Result[None, str]:
+    """Reserve each Rust harness and omit only Incan modules whose complete project selection the Oven gate owns."""
+    assert rust_facet_reservation("loaves/compiler/incan_frontend") == 8 * GIB
+    assert rust_facet_reservation("loaves/compiler/incan_lowering") == 2 * GIB
+    assert rust_facets_reservation(1) == 8 * GIB
+    assert rust_facets_reservation(4) == 14 * GIB
+    facets = [plan for plan in verification_phase_plans(4) if plan.phase == VerificationPhase.RustFacets]
+    assert len(facets) == 1 and facets[0].reservation == 14 * GIB
+    check_facet_test_ownership()?
+    return Ok(None)
+
+
+def check_facet_test_ownership() -> Result[None, str]:
+    """Keep one harness command per fixture and combined selection for every uncovered module naming or root form."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    loaves = io_result(temporary.path().resolve())?.joinpath("loaves")
+    fixtures = [
+        ("covered", "", [
+            "tests/test_owned.incn", "tests/consumer/loaf.toml", "tests/consumer/tests/test_nested.incn",
+            "target/test_generated.incn", ".hidden/test_hidden.incn", "node_modules/test_vendored.incn",
+        ], true),
+        ("source", "", ["tests/test_owned.incn", "src/test_unowned.incn"], false),
+        ("project", "", ["tests/test_owned.incn", "test_unowned.incn"], false),
+        ("suffix", "", ["tests/test_owned.incn", "tests/unowned_test.incn"], false),
+        ("nested", "", ["tests/test_owned.incn", "tests/deep/test_unowned.incn"], false),
+        ("target", "", ["tests/test_owned.incn", "src/target/test_unowned.incn"], false),
+        ("explicit", "[incan.source]\nroot = \"tests\"\n", [
+            "tests/test_owned.incn", "src/test_unselected.incn",
+        ], true),
+        ("legacy", "[build]\nsource-root = \"tests\"\n", ["tests/test_owned.incn"], true),
+        ("outside", "[incan.source]\nroot = \"../external\"\n", [
+            "tests/test_owned.incn", "../external/test_unowned.incn",
+        ], false),
+        ("empty", "", ["src/lib.incn"], true),
+        ("alias", "", ["src/lib.incn", "tests/test_owned.incn"], false),
+        ("directory-link", "", ["src/lib.incn", "tests/test_owned.incn"], false),
+    ]
+    mut projects: list[tuple[Path, bool]] = []
+    for name, declaration, sources, rust_only in fixtures:
+        project = facet_fixture(loaves.joinpath("facets").joinpath(name), declaration, sources)?
+        if name == "alias":
+            io_result(project.joinpath("src/test_alias.incn").symlink_to(project.joinpath("tests/test_owned.incn")))?
+        if name == "directory-link":
+            io_result(project.joinpath("tests/linked").symlink_to(project.joinpath("src")))?
+        projects.append((project, rust_only))
+    owned = oven_test_owners(loaves)?
+    mut commands: list[list[str]] = []
+    for project, rust_only in projects:
+        arguments = rust_facet_arguments(project, read(project.joinpath("loaf.toml"))?, owned)?
+        mut expected = ["test", project.0, "--profile", "release"]
+        if rust_only:
+            expected.append("--rust-only")
+        assert arguments == expected, project.0
+        commands.append(arguments)
+    assert len(commands) == len(fixtures)
+    assert len([arguments for arguments in commands if "--rust-only" in arguments]) == 4
+    manifest = loaves.joinpath("facets/covered/loaf.toml")
+    invalid = [
+        "[",
+        "[incan.source]\nroot = 7\n",
+        "[incan.source]\nroot = \"tests\"\n[build]\nsource-root = \"tests\"\n",
+    ]
+    for text in invalid:
+        match rust_facet_arguments(manifest.parent(), text, owned):
+            Ok(_) => return Err("an invalid facet manifest produced a test selection")
+            Err(reason) =>
+                assert "INCAN-C0007" in reason and manifest.0 in reason, reason
+    misnamed = facet_fixture(loaves.joinpath("facets/misnamed"), "", ["tests/child/LOAF.toml"])?
+    match rust_facet_arguments(misnamed, read(misnamed.joinpath("loaf.toml"))?, owned):
+        Ok(_) => return Err("a misnamed nested manifest produced a facet test selection")
+        Err(reason) =>
+            assert "INCAN-C0007" in reason and "LOAF.toml" in reason, reason
+    return Ok(None)
+
+
+def facet_fixture(project: Path, declaration: str, sources: list[str]) -> Result[Path, str]:
+    """Write a source-discovery fixture without building any of its modules or native harnesses."""
+    make_directory(project)?
+    write(project.joinpath("loaf.toml"), "[rust]\nname = \"fixture\"\ntype = \"lib\"\n" + declaration)?
+    for relative in sources:
+        path = project.joinpath(relative)
+        make_directory(path.parent())?
+        write(path, "")?
+    return Ok(project)
 
 
 def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
@@ -90,6 +179,9 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
         Ok(_) => return Err("installed verification accepted the stock Darwin Rust standard library")
         Err(reason) => assert "missing Mach-O section __incan_alloc" in reason, reason
     build_rust_std_dispatch(repository_from_working_directory()?, toolchain)?
+    # The linked archives lie in the toolchain's sysroot; a debug map would name them in the shipped library.
+    linked = RustString.from_utf8_lossy(io_result(asset.read_bytes())?).into_owned()
+    assert toolchain.0 not in linked and sysroot.0 not in linked, "the dispatcher names the build's sysroot"
     selected = toolchain.joinpath("installed-rust").joinpath(member)
     make_directory(selected.parent())?
     _ = io_result(asset.copy(selected, true, true))?
@@ -263,6 +355,8 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
     assert arguments[6] == "4"
     assert arguments[7:] == ["--timeout", "7", "--keep-going"]
     assert oven_test_arguments(Path("/oven"), Path("/checkout"), Path("/run"), 4, 7, true)[6] == "1"
+    staged = oven_test_arguments(Path("/oven"), Path("/checkout"), Path("/run"), 2, 7, staged_feed="/lane/plan")
+    assert staged == arguments + ["--staged-feed", "/lane/plan"]
     assert small_release_host(15 * GIB)
     assert small_release_host(16 * GIB)
     assert not small_release_host(17 * GIB)
@@ -292,7 +386,9 @@ def test_the_relocation_audit_refuses_text_naming_any_builder_path() -> Result[N
         write(note, f"made in {builder}/loaves/x\n")?
         match audit_relocation(home, builders):
             Ok(_) => return Err(f"installed text naming {builder} passed the relocation audit")
-            Err(message) => assert message == f"installed records name the builder: {builder}", message
+            Err(message) =>
+                assert message.split("\n")[0] == f"installed records name the builder: {builder}", message
+                assert f"share/note.txt: {builder}/loaves/x\n" in message, message
     io_result(note.write_bytes(b"\xff\xfe/build/home/x"))?
     audit_relocation(home, builders)?
     set_permissions(note.0, Permissions.from_mode(0)).map_err((error) => str(error))?

@@ -1,6 +1,7 @@
 """Typed Crumb storage for a producer evaluation, its dependency edges and output index pointers."""
 
 from std.encoding.hex import hexlify
+from std.primitives.hash import sha256
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.hashes import value_hash
 from std.primitives.crumb.values import Projection, Value
@@ -10,12 +11,13 @@ from pub::internal_models.graph_crumb_fields import (
 )
 from pub::internal_models import ProducerRank, stage_name
 from pub::internal_models.records import RecordKey, RecordRequest
-from pub::internal_models_bindings import single_row_reference_prefix
 from error_text import crumb_result
 
-const EVALUATION: bytes = b"evalua\x00"
-const INCOMING: bytes = b"edgctx\x00"
-const FULL_TARGET_INCOMING: bytes = b"edginc\x00"
+pub const EVALUATION_PREFIX: str = "incan.engine.evaluation/2\t"
+pub const READER_IDENTITY_PREFIX: str = "incan.engine.reader-identity/1\t"
+
+const EVALUATION: bytes = b"evalv3\x00"
+const INCOMING: bytes = b"edgref\x00"
 const OUTGOING: bytes = b"edgout\x00"
 const POINTER: bytes = b"outptr\x00"
 # Where each field of a decoded evaluation row sits that a reader selects: Crumb orders a record's fields by identity.
@@ -24,10 +26,6 @@ const EVALUATION_NAMESPACE_FIELD: int = 3
 const EVALUATION_OUTPUT_FIELD: int = 4
 const EVALUATION_PROFILE_FIELD: int = 5
 const EVALUATION_RECEIPT_FIELD: int = 6
-# Where each field of a decoded incoming edge sits.
-const INCOMING_PROFILE_FIELD: int = 0
-const INCOMING_READER_FIELD: int = 1
-const INCOMING_TARGET_FIELD: int = 2
 # Where each field of a decoded outgoing edge sits.
 const OUTGOING_EVIDENCE_FIELD: int = 0
 const OUTGOING_KIND_FIELD: int = 1
@@ -63,7 +61,7 @@ pub model OutgoingEdge:
 
 def evaluation_description() -> Description:
     """The row selector identifies a produced evaluation. Refusals have no produced evaluation row."""
-    return model_description(EVALUATION, "incan.engine.evaluation/2", [
+    return model_description(EVALUATION, "incan.engine.evaluation/3", [
         ModelField(identity=b"claim_", name="claim_key", storage="string"),
         ModelField(identity=b"dep___", name="rank_dependency", storage="i64"),
         ModelField(identity=b"digest", name="value_digest", storage="string"),
@@ -120,51 +118,65 @@ def digest_text(value: Value) -> Result[str, str]:
     return Ok(digest)
 
 
-def incoming_description(compact: bool) -> Description:
-    """Describe the current context row or the predecessor row that held the complete target key."""
-    mut selector = INCOMING
-    mut schema = "incan.engine.incoming-edge/4"
-    mut target_field = "target_context"
-    if not compact:
-        selector = FULL_TARGET_INCOMING
-        schema = "incan.engine.incoming-edge/3"
-        target_field = "target"
-    return model_description(selector, schema, [
+def reader_description() -> Description:
+    """One content-addressed slot and profile shared by all incoming edges of that reader."""
+    return model_description(b"edgrid\x00", "incan.engine.reader-identity/1", [
         ModelField(identity=b"profil", name="profile", storage="string"),
         ModelField(identity=b"reader", name="reader", storage="string"),
-        ModelField(identity=b"target", name=target_field, storage="string"),
     ])
 
 
-pub def encode_incoming(edge: IncomingEdge) -> Result[bytes, str]:
-    """Store the reader's output reference and the context the reverse-index key does not carry."""
-    return encode_graph_row(INCOMING, incoming_description(true), [
-        required_value(b"profil", Value.Text(edge.profile)),
-        required_value(b"reader", Value.Text(edge.reader)),
-        required_value(b"target", Value.Text(edge.context)),
+pub def encode_reader_identity(reader: str, profile: str) -> Result[bytes, str]:
+    """Encode a complete reader identity once, before publishing any edge that references it."""
+    return encode_graph_row(b"edgrid\x00", reader_description(), [
+        required_value(b"profil", Value.Text(profile)), required_value(b"reader", Value.Text(reader)),
     ])
 
 
-pub def read_incoming(encoded: bytes, target_slot: str) -> Result[IncomingEdge, str]:
-    """Admit either persisted row version and select the context within the authenticated target slot."""
-    compact = single_row_reference_prefix(encoded[:min([len(encoded), 32])], INCOMING)
-    selector = match compact:
-        true => INCOMING
-        false => FULL_TARGET_INCOMING
-    fields = decode_graph_row(encoded, selector, incoming_description(compact), 3)?
-    mut context = text(fields[INCOMING_TARGET_FIELD].value)?
-    if not compact:
-        prefix = target_slot + "\t"
-        if not context.startswith(prefix):
-            return Err("compiler reverse edge names another target slot")
-        context = context[len(prefix):]
+pub def read_reader_identity(encoded: bytes) -> Result[tuple[str, str], str]:
+    """Resolve an authenticated current identity; earlier incoming row forms have no decoder."""
+    fields = decode_graph_row(encoded, b"edgrid\x00", reader_description(), 2)?
+    reader = text(fields[1].value)?
+    profile = text(fields[0].value)?
+    if len(reader.split("\t")) != 5 or "\n" in reader or "\r" in reader:
+        return Err("compiler reader identity contains a malformed slot")
+    if profile == "" or "\t" in profile or "\n" in profile or "\r" in profile:
+        return Err("compiler reader identity contains a malformed profile")
+    return Ok((reader, profile))
+
+
+def incoming_description() -> Description:
+    """An edge keeps its exact target context; its authenticated reader identity already commits slot and profile."""
+    return model_description(INCOMING, "incan.engine.incoming-edge/5", [
+        ModelField(identity=b"reader", name="reader_identity", storage="binary"),
+        ModelField(identity=b"target", name="target_context", storage="string"),
+    ])
+
+
+pub def encode_incoming(identity: bytes, context: str) -> Result[bytes, str]:
+    """Bind an exact target context to the reader identity whose pointer selects the current evaluation."""
+    return encode_graph_row(INCOMING, incoming_description(), [
+        required_value(b"reader", Value.Binary(identity)),
+        required_value(b"target", Value.Text(context)),
+    ])
+
+
+pub model IncomingReference:
+    """The facts one edge owns, with its reader resolved only through the authenticated identity record."""
+    pub identity: bytes
+    pub context: str
+
+
+pub def read_incoming(encoded: bytes) -> Result[IncomingReference, str]:
+    """Read only the current incoming form; a malformed current row is an integrity refusal."""
+    fields = decode_graph_row(encoded, INCOMING, incoming_description(), 2)?
+    context = text(fields[1].value)?
     if "\t" in context or "\n" in context or "\r" in context:
         return Err("compiler reverse edge target context contains a store delimiter")
-    return Ok(IncomingEdge(
-        profile=text(fields[INCOMING_PROFILE_FIELD].value)?,
-        reader=text(fields[INCOMING_READER_FIELD].value)?,
-        context=context,
-    ))
+    if let Value.Binary(identity) = fields[0].value:
+        if len(identity) == 32:
+            return Ok(IncomingReference(identity=identity, context=context))
+    return Err("compiler reverse edge has an invalid reader reference")
 
 
 def outgoing_description() -> Description:
@@ -226,3 +238,12 @@ pub def encode_pointer(output: str) -> Result[bytes, str]:
 pub def read_pointer(encoded: bytes) -> Result[str, str]:
     """Read the exact record addressed by one current slot."""
     return text(decode_graph_field(encoded, pointer_description(), b"output")?)
+
+pub def evaluation_record_key(profile: str, output: str) -> str:
+    """Return the selected evaluation identity for one output under one exact producer profile."""
+    identity = hexlify(sha256.digest(("crumb-evaluation/3\n" + profile + "\n" + output).encode("utf-8")))
+    return EVALUATION_PREFIX + identity
+
+pub def slot_index_key(profile: str, slot: str) -> str:
+    """Where one profile's output index names the current record of `slot`."""
+    return "incan.engine.output/2\t" + profile + "\t" + slot

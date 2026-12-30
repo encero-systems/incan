@@ -3,11 +3,12 @@
 use super::{
     BinaryOp, CallArg, CollectionTypeId, ConstructorId, Expr, NumericTy, NumericTypeId, ResolvedOperatorKind,
     ResolvedType, Span, Spanned, TypeChecker, binary_operator_dunder, collection_type_id, comparison_dunders,
-    decimal_shape, errors, integer_literal_fits, is_exact_integer_type, is_str_like, is_unsuffixed_integer_literal,
-    numeric_only_operator_dunder, numeric_op_from_ast, numeric_ty_from_resolved, numeric_type_id_for_compat, numerics,
-    pow_exponent_kind_from_ast, result_numeric_type,
+    decimal_shape, errors, integer_literal_fits, is_bytes_like, is_exact_integer_type, is_str_like,
+    is_unsuffixed_integer_literal, numeric_only_operator_dunder, numeric_op_from_ast, numeric_ty_from_resolved,
+    numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
 };
 use crate::typechecker::helpers::is_none_literal;
+use crate::typechecker::receiver_change::ReceiverUse;
 use incan_lang::{NumericOp, PowExponentKind};
 
 impl TypeChecker {
@@ -196,18 +197,39 @@ impl TypeChecker {
     }
 
     /// Retain the matching concrete collection type of a comparison partner at an empty literal's own span.
-    /// Compatibility alone admits an unknown element but cannot supply its native storage. Only an empty literal or
-    /// a checker-selected empty collection constructor receives this context; user calls and populated values keep
-    /// their checked types. No element representation is invented when both operands are still open.
+    /// Compatibility alone admits an unknown element but cannot supply its native storage. Literal descendants
+    /// retain a determining partner through the shared carrier boundary; concrete leaves and ordinary calls keep
+    /// their checked types. A written None observes only an absence tag, so an otherwise unwritten payload is
+    /// uninhabited. Other collection elements still need a determining partner.
     pub(super) fn adopt_partner_type_for_empty_collection_operand(
         &mut self,
         operand: &Spanned<Expr>,
         operand_ty: ResolvedType,
         partner_ty: &ResolvedType,
     ) -> ResolvedType {
-        let kind = self.empty_collection_operand_kind(operand);
+        self.note_uninhabited_option_observation(operand, &operand_ty);
+        if operand_ty.has_inference_hole()
+            && self.collection_operand_context_is_determined(partner_ty)
+            && self.types_compatible(&operand_ty, partner_ty)
+        {
+            self.retain_literal_carrier_types(operand, partner_ty);
+            if let Some(retained) = self
+                .body_ir_checked_value_type(operand.span)
+                .filter(|ty| !ty.has_inference_hole())
+            {
+                return retained.clone();
+            }
+        }
+        let absent = is_none_literal(&operand.node);
+        let kind = self
+            .empty_collection_operand_kind(operand)
+            .or_else(|| absent.then_some(CollectionTypeId::Option));
         let ResolvedType::Generic(name, arguments) = partner_ty else {
-            return operand_ty;
+            return if absent {
+                self.settle_observed_literal(operand, operand_ty)
+            } else {
+                operand_ty
+            };
         };
         if kind.is_some()
             && kind == collection_type_id(name)
@@ -216,6 +238,9 @@ impl TypeChecker {
                 .all(|ty| self.collection_operand_context_is_determined(ty))
         {
             self.check_expr_with_expected(operand, Some(partner_ty))
+        } else if absent {
+            // An absence comparison observes a tag only; its unwritten payload is uninhabited, never guessed.
+            self.settle_observed_literal(operand, operand_ty)
         } else {
             operand_ty
         }
@@ -369,12 +394,21 @@ impl TypeChecker {
                 self.check_overload_binary((left, left_ty), op, (right, right_ty), span, expected_return_ty)
             }
             BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                    self.allow_body_ir_empty_collection_typed_read(left, &right_ty);
+                    self.allow_body_ir_empty_collection_typed_read(right, &left_ty);
+                }
                 self.check_comparison_binary((left, left_ty), op, (right, right_ty), span)
             }
             BinaryOp::In | BinaryOp::NotIn => {
-                self.check_membership_binary((left, left_ty, probe_is_shared_borrow), op, right_ty, span)
+                self.check_membership_binary((left, left_ty, probe_is_shared_borrow), op, (right, right_ty), span)
             }
-            BinaryOp::And | BinaryOp::Or | BinaryOp::Is | BinaryOp::IsNot => ResolvedType::Bool,
+            BinaryOp::Is | BinaryOp::IsNot => {
+                let left_ty = self.adopt_partner_type_for_empty_collection_operand(left, left_ty, &right_ty);
+                self.adopt_partner_type_for_empty_collection_operand(right, right_ty, &left_ty);
+                ResolvedType::Bool
+            }
+            BinaryOp::And | BinaryOp::Or => ResolvedType::Bool,
         }
     }
 
@@ -390,14 +424,20 @@ impl TypeChecker {
         let (left, left_ty) = left;
         let (right, right_ty) = right;
         if let Some(result) =
-            self.check_string_concatenation(&left_ty, op, (right, &right_ty), span, expected_return_ty)
+            self.check_bytes_concatenation((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
+        {
+            return result;
+        }
+        if let Some(result) =
+            self.check_string_concatenation((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
         {
             return result;
         }
         if let Some(result) = self.check_list_concatenation(&left_ty, op, &right_ty, span) {
             return result;
         }
-        if let Some(result) = self.check_generic_arithmetic(&left_ty, op, (right, &right_ty), span, expected_return_ty)
+        if let Some(result) =
+            self.check_generic_arithmetic((left, &left_ty), op, (right, &right_ty), span, expected_return_ty)
         {
             return result;
         }
@@ -422,9 +462,16 @@ impl TypeChecker {
                 if let Some(method) = binary_operator_dunder(op) {
                     let args = vec![CallArg::Positional(right.clone())];
                     let arg_types = vec![right_ty.clone()];
-                    if let Some(ret) =
-                        self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, expected_return_ty)
-                    {
+                    if let Some(ret) = self.resolve_receiver_operator_dunder(
+                        left,
+                        &left_ty,
+                        method,
+                        ReceiverUse::Binary(op),
+                        &args,
+                        &arg_types,
+                        span,
+                        expected_return_ty,
+                    ) {
                         self.type_info
                             .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                         return ret;
@@ -453,12 +500,13 @@ impl TypeChecker {
     /// Check text addition before numeric fallback, giving a source receiver's declared operator priority on a mix.
     pub(super) fn check_string_concatenation(
         &mut self,
-        left_ty: &ResolvedType,
+        left: (&Spanned<Expr>, &ResolvedType),
         op: BinaryOp,
         right: (&Spanned<Expr>, &ResolvedType),
         span: Span,
         expected: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
+        let (left, left_ty) = left;
         if !matches!(op, BinaryOp::Add) {
             return None;
         }
@@ -471,16 +519,8 @@ impl TypeChecker {
         if !lhs_is_str && !rhs_is_str {
             return None;
         }
-        if self.is_user_operator_receiver(left_ty)
-            && let Some(method) = binary_operator_dunder(op)
-        {
-            let args = vec![CallArg::Positional(right.clone())];
-            let arg_types = vec![right_ty.clone()];
-            if let Some(result) = self.resolve_operator_dunder(left_ty, method, &args, &arg_types, span, expected) {
-                self.type_info
-                    .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
-                return Some(result);
-            }
+        if let Some(result) = self.user_receiver_addition((left, left_ty), op, (right, right_ty), span, expected) {
+            return Some(result);
         }
         self.errors.push(errors::type_mismatch(
             "str",
@@ -493,6 +533,84 @@ impl TypeChecker {
             span,
         ));
         Some(ResolvedType::Unknown)
+    }
+
+    /// Check bytes addition before text addition: two bytes operands, owned or frozen in any combination, join into a
+    /// new `bytes`, exactly as two text operands join into a new `str`.
+    ///
+    /// Returns `None` when neither operand is bytes. Bytes beside text is refused with the encode-or-decode remedy,
+    /// since neither converts into the other implicitly; bytes beside any other type is refused as a mismatch unless a
+    /// source receiver on the left declares the operator. A refusal is recorded and yields `Unknown`.
+    pub(super) fn check_bytes_concatenation(
+        &mut self,
+        left: (&Spanned<Expr>, &ResolvedType),
+        op: BinaryOp,
+        right: (&Spanned<Expr>, &ResolvedType),
+        span: Span,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        if !matches!(op, BinaryOp::Add) {
+            return None;
+        }
+        let (left_ty, right_ty) = (left.1, right.1);
+        let lhs_is_bytes = is_bytes_like(left_ty);
+        let rhs_is_bytes = is_bytes_like(right_ty);
+        if lhs_is_bytes && rhs_is_bytes {
+            return Some(ResolvedType::Bytes);
+        }
+        if !lhs_is_bytes && !rhs_is_bytes {
+            return None;
+        }
+        let (left_name, right_name) = (self.diagnostic_type(left_ty), self.diagnostic_type(right_ty));
+        if is_str_like(left_ty) || is_str_like(right_ty) {
+            self.errors.push(errors::bytes_and_text_operands(
+                &left_name,
+                &op.to_string(),
+                &right_name,
+                span,
+            ));
+            return Some(ResolvedType::Unknown);
+        }
+        if let Some(result) = self.user_receiver_addition(left, op, right, span, expected) {
+            return Some(result);
+        }
+        self.errors.push(errors::type_mismatch(
+            "bytes",
+            &format!("{left_name} {op} {right_name}"),
+            span,
+        ));
+        Some(ResolvedType::Unknown)
+    }
+
+    /// Resolve `left + right` through the operator a source receiver on the left declares, recording the selected
+    /// call. Returns `None` when the left operand is not such a receiver or declares no matching operator.
+    fn user_receiver_addition(
+        &mut self,
+        (left, left_ty): (&Spanned<Expr>, &ResolvedType),
+        op: BinaryOp,
+        (right, right_ty): (&Spanned<Expr>, &ResolvedType),
+        span: Span,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        if !self.is_user_operator_receiver(left_ty) {
+            return None;
+        }
+        let method = binary_operator_dunder(op)?;
+        let args = vec![CallArg::Positional(right.clone())];
+        let arg_types = vec![right_ty.clone()];
+        let result = self.resolve_receiver_operator_dunder(
+            left,
+            left_ty,
+            method,
+            ReceiverUse::Binary(op),
+            &args,
+            &arg_types,
+            span,
+            expected,
+        )?;
+        self.type_info
+            .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
+        Some(result)
     }
 
     /// Admit same-type runtime list addition only when its elements can be copied or cloned.
@@ -524,19 +642,29 @@ impl TypeChecker {
     /// Unknown operands keep the known generic partner's type; other shapes reach numeric or nominal resolution.
     pub(super) fn check_generic_arithmetic(
         &mut self,
-        left_ty: &ResolvedType,
+        left: (&Spanned<Expr>, &ResolvedType),
         op: BinaryOp,
         right: (&Spanned<Expr>, &ResolvedType),
         span: Span,
         expected: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
+        let (left, left_ty) = left;
         let (right, right_ty) = right;
         if self.is_generic_placeholder_type(left_ty)
             && let Some(method) = binary_operator_dunder(op)
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(result) = self.resolve_operator_dunder(left_ty, method, &args, &arg_types, span, expected) {
+            if let Some(result) = self.resolve_receiver_operator_dunder(
+                left,
+                left_ty,
+                method,
+                ReceiverUse::Binary(op),
+                &args,
+                &arg_types,
+                span,
+                expected,
+            ) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 return Some(result);
@@ -606,7 +734,16 @@ impl TypeChecker {
         };
         let args = vec![CallArg::Positional(right.clone())];
         let arg_types = vec![right_ty.clone()];
-        if let Some(ret) = self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, expected_return_ty) {
+        if let Some(ret) = self.resolve_receiver_operator_dunder(
+            left,
+            &left_ty,
+            method,
+            ReceiverUse::Binary(op),
+            &args,
+            &arg_types,
+            span,
+            expected_return_ty,
+        ) {
             self.type_info
                 .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
             return ret;
@@ -629,6 +766,28 @@ impl TypeChecker {
         ResolvedType::Unknown
     }
 
+    /// Share a comparison's determined literal slots before completing an unobserved constructor side. Only
+    /// checked literal spines retain this context; arbitrary calls and identifiers cannot supply absence evidence.
+    fn settle_compared_literal_carriers(
+        &mut self,
+        (left, left_ty): (&Spanned<Expr>, ResolvedType),
+        (right, right_ty): (&Spanned<Expr>, ResolvedType),
+    ) -> (ResolvedType, ResolvedType) {
+        if !left_ty.has_inference_hole() && !right_ty.has_inference_hole() {
+            return (left_ty, right_ty);
+        }
+        let mut context = left_ty.clone();
+        super::super::fill_open_result_parts(&mut context, &right_ty, false);
+        self.retain_literal_carrier_types(left, &context);
+        self.retain_literal_carrier_types(right, &context);
+        let left_ty = self.body_ir_checked_value_type(left.span).cloned().unwrap_or(left_ty);
+        let right_ty = self.body_ir_checked_value_type(right.span).cloned().unwrap_or(right_ty);
+        (
+            self.settle_open_constructor_sides_in_place(left, left_ty),
+            self.settle_open_constructor_sides_in_place(right, right_ty),
+        )
+    }
+
     /// Adopt literal and constructor context before checking numeric, derived and explicit comparison contracts.
     pub(super) fn check_comparison_binary(
         &mut self,
@@ -644,6 +803,11 @@ impl TypeChecker {
         let left_ty = self.adopt_partner_type_for_open_result_constructor_operand(left, left_ty, &right_ty);
         let right_ty = self.adopt_partner_type_for_open_result_constructor_operand(right, right_ty, &left_ty);
         let equality = matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+        let (left_ty, right_ty) = if equality {
+            self.settle_compared_literal_carriers((left, left_ty), (right, right_ty))
+        } else {
+            (left_ty, right_ty)
+        };
         if equality
             && let Some(kind) = self.empty_collection_operand_kind(left)
             && self.empty_collection_operand_kind(right) == Some(kind)
@@ -693,6 +857,19 @@ impl TypeChecker {
             ResolvedType::Bool
         } else if (is_str_like)(&left_ty) && (is_str_like)(&right_ty) {
             ResolvedType::Bool
+        } else if is_bytes_like(&left_ty) && is_bytes_like(&right_ty) {
+            // Bytes compare as text does: owned and frozen in any combination, ordering byte by byte.
+            ResolvedType::Bool
+        } else if (is_bytes_like(&left_ty) && is_str_like(&right_ty))
+            || (is_str_like(&left_ty) && is_bytes_like(&right_ty))
+        {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(&left_ty),
+                &op.to_string(),
+                &self.diagnostic_type(&right_ty),
+                span,
+            ));
+            ResolvedType::Bool
         } else if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
             && left_ty.option_inner_type().is_some_and(is_str_like)
             && right_ty.option_inner_type().is_some_and(is_str_like)
@@ -717,7 +894,16 @@ impl TypeChecker {
         {
             let args = vec![CallArg::Positional(right.clone())];
             let arg_types = vec![right_ty.clone()];
-            if let Some(ret) = self.resolve_operator_dunder(&left_ty, method, &args, &arg_types, span, None) {
+            if let Some(ret) = self.resolve_receiver_operator_dunder(
+                left,
+                &left_ty,
+                method,
+                ReceiverUse::Binary(op),
+                &args,
+                &arg_types,
+                span,
+                None,
+            ) {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 ret
@@ -733,9 +919,10 @@ impl TypeChecker {
             } else if left_ty == right_ty || self.types_compatible(&left_ty, &right_ty) {
                 ResolvedType::Bool
             } else {
+                let (expected, actual) = self.diagnostic_argument_types(&left_ty, &right_ty, None);
                 self.errors.push(errors::type_mismatch(
-                    &format!("comparable to {}", self.diagnostic_type(&left_ty)),
-                    &self.diagnostic_type(&right_ty),
+                    &format!("comparable to {expected}"),
+                    &actual,
                     span,
                 ));
                 ResolvedType::Bool
@@ -749,9 +936,10 @@ impl TypeChecker {
             ResolvedType::Bool
         } else {
             // Different non-numeric types
+            let (expected, actual) = self.diagnostic_argument_types(&left_ty, &right_ty, None);
             self.errors.push(errors::type_mismatch(
-                &format!("comparable to {}", self.diagnostic_type(&left_ty)),
-                &self.diagnostic_type(&right_ty),
+                &format!("comparable to {expected}"),
+                &actual,
                 span,
             ));
             ResolvedType::Bool
@@ -763,15 +951,32 @@ impl TypeChecker {
         &mut self,
         left: (&Spanned<Expr>, ResolvedType, bool),
         op: BinaryOp,
-        right_ty: ResolvedType,
+        right: (&Spanned<Expr>, ResolvedType),
         span: Span,
     ) -> ResolvedType {
         let (left, left_ty, probe_is_shared_borrow) = left;
+        let (right, right_ty) = right;
         let lhs_is_str = is_str_like(&left_ty);
         let rhs_is_str = is_str_like(&right_ty);
 
         // str in str
         if lhs_is_str && rhs_is_str {
+            return ResolvedType::Bool;
+        }
+        // bytes in bytes asks, as text in text does, whether the needle occurs in the haystack; bytes has no
+        // single-element probe, as text has none, and bytes beside text is refused with both conversions.
+        let lhs_is_bytes = is_bytes_like(&left_ty);
+        let rhs_is_bytes = is_bytes_like(&right_ty);
+        if lhs_is_bytes && rhs_is_bytes {
+            return ResolvedType::Bool;
+        }
+        if (lhs_is_bytes && rhs_is_str) || (lhs_is_str && rhs_is_bytes) {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(&left_ty),
+                &op.to_string(),
+                &self.diagnostic_type(&right_ty),
+                span,
+            ));
             return ResolvedType::Bool;
         }
 
@@ -795,11 +1000,7 @@ impl TypeChecker {
                 );
                 self.note_membership_operand(member_ty, span);
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(member_ty),
-                    &self.diagnostic_type(&left_ty),
-                    span,
-                ));
+                self.errors.push(self.type_mismatch(member_ty, &left_ty, span));
             }
             return ResolvedType::Bool;
         }
@@ -827,11 +1028,7 @@ impl TypeChecker {
                         }
                         return ResolvedType::Bool;
                     }
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(elem_ty),
-                        &self.diagnostic_type(&left_ty),
-                        span,
-                    ));
+                    self.errors.push(self.type_mismatch(elem_ty, &left_ty, span));
                     return ResolvedType::Bool;
                 }
                 Some(CollectionTypeId::Dict) if args.len() >= 2 => {
@@ -840,11 +1037,7 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(left.span, &left_ty, key_ty);
                         return ResolvedType::Bool;
                     }
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(key_ty),
-                        &self.diagnostic_type(&left_ty),
-                        span,
-                    ));
+                    self.errors.push(self.type_mismatch(key_ty, &left_ty, span));
                     return ResolvedType::Bool;
                 }
                 _ => {}
@@ -852,13 +1045,13 @@ impl TypeChecker {
         }
 
         if self.is_user_operator_receiver(&right_ty) {
-            let _ = self.resolve_contains_dunder(&right_ty, left, &left_ty, span);
+            let _ = self.resolve_contains_dunder(right, &right_ty, left, &left_ty, span);
             return ResolvedType::Bool;
         }
 
         // Fallback: keep previous permissive behavior but note mismatch.
         self.errors.push(errors::type_mismatch(
-            "supported membership (str, list, set, dict)",
+            "supported membership (str, bytes, list, set, dict)",
             &format!(
                 "{} {} {}",
                 self.diagnostic_type(&left_ty),
@@ -948,3 +1141,11 @@ mod optional_text_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "bytes_join_tests.rs"]
+mod bytes_join_tests;
+
+#[cfg(test)]
+#[path = "bytes_operator_tests.rs"]
+mod bytes_operator_tests;

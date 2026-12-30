@@ -70,11 +70,14 @@ impl TypeChecker {
         if !introduces_binding {
             self.record_write_target_identity(target_span, &assign.name);
             self.note_iteration_binding_replacement(&assign.name, target_span);
+            self.note_hashed_binding_write(&assign.name, target_span);
         }
         let reassignment_ty = (!introduces_binding)
             .then(|| {
-                self.lookup_variable_info_in_scope_chain(&assign.name)
-                    .map(|var_info| var_info.ty.clone())
+                self.empty_local_write_type(target_span, &assign.name).or_else(|| {
+                    self.lookup_variable_info_in_scope_chain(&assign.name)
+                        .map(|var_info| var_info.ty.clone())
+                })
             })
             .flatten();
         let (value_ty, collection) = self.check_stored_collection_value(
@@ -96,6 +99,9 @@ impl TypeChecker {
         let place_mode = (new_local && explicit_mode.is_none())
             .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
+        if new_local && assign.ty.is_none() {
+            self.note_entry_view_binding(&assign.value);
+        }
         // A fresh reference borrows an owned place. A shared alias of an existing reference keeps that type.
         let declared_reference = place_mode.is_some()
             && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
@@ -127,7 +133,7 @@ impl TypeChecker {
             return;
         }
 
-        self.check_local_element_borrow(
+        self.check_local_borrow_source(
             &assign.value,
             annotated_ty.as_ref(),
             place_mode.or_else(|| explicit_mode.as_ref().map(|mode| mode.mode)),
@@ -307,8 +313,8 @@ impl TypeChecker {
         }
     }
 
-    /// An element loan must reach existing storage of its referent type without a value conversion.
-    fn check_local_element_borrow(
+    /// An explicit local loan must reach existing storage or an existing reference, without a value conversion.
+    fn check_local_borrow_source(
         &mut self,
         initializer: &Spanned<Expr>,
         annotation: Option<&ResolvedType>,
@@ -320,6 +326,17 @@ impl TypeChecker {
             Some(ty) if matches!(access, Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)) => ty,
             _ => return,
         };
+        if let Some(span) = self.type_info.computed_match_borrow(initializer) {
+            self.errors.push(
+                CompileError::type_error(
+                    "This match produces a value. A local borrow needs a stored place".into(),
+                    span,
+                )
+                .with_stable_code("INCAN-T0123")
+                .with_hint("Bind the match result to a local first, then borrow that local"),
+            );
+            return;
+        }
         let problem = match self.type_info.local_element_borrow(initializer) {
             None => return,
             Some(Err(span)) => (
@@ -370,15 +387,24 @@ impl TypeChecker {
             return true;
         }
 
+        let empty_destination = (!introduces_binding)
+            .then(|| self.constrain_empty_local_write(target_span, &assign.name, value_ty))
+            .flatten();
+
         // Check if it's a re-assignment
         if let Some(var_info) = (!introduces_binding)
             .then(|| self.lookup_variable_info_in_scope_chain(&assign.name))
             .flatten()
         {
+            let is_mutable = var_info.is_mutable;
+            let declared = var_info.ty.clone();
+            if let Some(destination) = empty_destination {
+                self.record_value_destination_if_compatible(assign.value.span, value_ty, &destination);
+            }
             self.check_local_reassignment(
                 &assign.name,
-                var_info.is_mutable,
-                &var_info.ty.clone(),
+                is_mutable,
+                &declared,
                 value_ty,
                 target_span,
                 assign.value.span,
@@ -397,11 +423,8 @@ impl TypeChecker {
             let static_ty = static_info.ty.clone();
             let value_ty = self.check_expr_with_expected(&assign.value, Some(&static_ty));
             if !self.types_compatible(&value_ty, &static_ty) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&static_ty),
-                    &self.diagnostic_type(&value_ty),
-                    assign.value.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(&static_ty, &value_ty, assign.value.span));
             }
             return true;
         }
@@ -617,15 +640,17 @@ impl TypeChecker {
                 && !self.types_compatible(&value_ty, &ann_ty)
                 && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, &assign.value)
             {
-                let expected_display = self
-                    .alias_surface_type_name(&ty_ann.node)
-                    .unwrap_or_else(|| self.diagnostic_type(&ann_ty));
-                self.errors.push(errors::assignment_type_mismatch(
+                let alias = self.alias_surface_type_name(&ty_ann.node);
+                let (expected_display, found_display) =
+                    self.diagnostic_argument_types(&ann_ty, &value_ty, alias.as_deref());
+                let error = errors::assignment_type_mismatch(
                     &assign.name,
                     &expected_display,
-                    &self.diagnostic_type(&value_ty),
+                    &found_display,
                     assign.value.span,
-                ));
+                );
+                let error = self.explain_callable_default(error, &ann_ty, &value_ty, Some(&assign.value));
+                self.errors.push(error);
             }
             if trait_typed_local {
                 value_ty
@@ -678,6 +703,9 @@ impl TypeChecker {
         self.record_write_target_identity(target_span, &assign.name);
         self.retain_body_ir_assignment_value(assign);
         self.note_function_value_binding(target_span, &assign.value);
+        if matches!(assign.value.node, Expr::Closure(..)) {
+            self.closure_bindings.insert(target_span);
+        }
         self.bind_c_abi_output_slot_assignment(&assign.name, assign.value.span);
         self.bind_c_abi_span_assignment(&assign.name, assign.value.span);
         self.bind_c_abi_raw_result_assignment(&assign.name, assign.value.span);
@@ -816,11 +844,7 @@ impl TypeChecker {
                 }
                 let static_ty = static_info.ty.clone();
                 if !self.types_compatible(&value_ty, &static_ty) {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&static_ty),
-                        &self.diagnostic_type(&value_ty),
-                        value_span,
-                    ));
+                    self.errors.push(self.type_mismatch(&static_ty, &value_ty, value_span));
                 }
                 return;
             }
@@ -905,12 +929,7 @@ impl TypeChecker {
                     span,
                 )
             }
-            _ => errors::assignment_type_mismatch(
-                name,
-                &self.diagnostic_type(declared),
-                &self.diagnostic_type(value),
-                span,
-            ),
+            _ => self.assignment_type_mismatch(name, declared, value, span),
         }
     }
 

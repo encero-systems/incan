@@ -6,9 +6,10 @@
 
 | Module | Holds |
 | --- | --- |
+| `names` | Managed names for immutable files and folders, target proofs, and repair of a relative folder name in a moved home. |
 | `store` | Versioned segment and manifest codecs, immutable payloads, snapshot/transaction publication, claims, leases, collection and repair. Store paths and I/O stay private to the substrate; owners supply policy and observation adapters. |
 | `trace` | Versioned engine spans, monotonic clocks, aggregate counters and bounded file channels. |
-| `ipc` | Bounded, length-framed transport over Unix sockets, with every frame length checked before its buffer is allocated; per-direction data credits; OS peer identity; listeners, liveness probes, fresh session identities, and a connection's descriptor lent to native code that only observes it. |
+| `ipc` | Bounded, length-framed transport over local (Unix-domain) sockets, with every frame length checked before its buffer is allocated; per-direction data credits; OS peer identity, the peer's owner compared with the owner of a file; listeners, liveness probes, fresh session identities, and a connection's descriptor lent to native code that only observes it. |
 | `capacity` | Filesystem capacity through `available_bytes(path: str) -> Result[int, str]`: the bytes an unprivileged writer can still allocate on the filesystem holding a path, in its fundamental block size. |
 | `durability` | Ordinary filesystem synchronization through `sync_ordered(path: str) -> Result[None, str]`, for a regular file or directory. Publishers flush the ordered graph before selecting it and the selection before acknowledging it; ordinary synchronization alone is not a drive-cache flush. |
 | `probes` | Current and lifetime process footprint readings plus the current user's process table and parent identities. On macOS, footprint is the kernel's memory-pressure charge; Linux retains the worker's resident-memory approximation until its separate parity work. |
@@ -31,6 +32,12 @@ incan_platform = { path = "../../loaves/platform" }
 ```incan
 from pub::incan_platform.ipc import Connection, dial, listen
 ```
+
+## Children that end with their starter
+
+A started child, alone or in a process group, outlives a starter that is ended from outside. Where it must not, start it on Windows with `ProcessGroup::spawn` of the native facet and call `end_with_owner` on the group: every process of the group then ends when the group is dropped or its owner ends, however it ends, and whether or not an interrupt reached the child. Keep the group until the child has been waited for. Linux and macOS have no such group.
+
+`children.run_program(command, wait)` starts the program a run waits for and returns its complete host exit status. The interrupt that ends its launcher ends that program on every host. On macOS and Linux this is a plain unmasked start in the inherited foreground group; a launcher ended by force leaves the program running. On Windows it retains an owner-bound job through wait, so an interrupt that misses a child still joining the console, or a launcher ended by force, also ends the program. With `wait=false`, Unix replaces the launcher; Windows always waits.
 
 ## Store substrate
 
@@ -57,3 +64,24 @@ Oven retains separate file-read, JSON-decode, parse and hash spans: the phases m
 When canonical and JEC exports are requested together, Oven completes the operation once and projects that same span into both formats, preserving identical end timestamps and byte counts. The canonical-only configuration uses the retained fixed-key emitter.
 
 `trace.WorkObserver` carries optional start and finish function pointers supplied together by the caller. Its empty default touches no clock or sink. The caller owns destination selection, compatibility exports and flushing, and configures the observer before store work begins. The store reports its six publication operations through this observer without importing Oven. Oven supplies its existing JEC adapter at process entry, preserving both canonical and legacy work channels.
+
+## Process starts and directory moves
+
+`children.spawn_detached(command: BorrowedMut[Command], errors: Option[str]) -> Result[Child, Error]` starts a service with null input and output and apart from the starter's console interrupts. The returned child is retained or waited on by its caller. On Unix the service leads its own session and process group, without a controlling terminal, and starts with an empty signal mask. On Windows it has no console connection to its starter, survives Ctrl+C, Ctrl+Break and console close, and remains in any enclosing job; a job that ends its members still ends the service. `errors` optionally names a private initial error file on Windows; Unix ignores it.
+
+`directory_moves.rename_directory(staged: str, destination: str) -> Result[None, str]` renames a complete directory. On Windows a held file in the source folder is waited for through `held_files::when_free`, with its existing two-second bound; exhaustion reports that a program holds a file and names both folders. Permanent permission errors and other failures are returned. Unix performs one rename without a clock read or wait. The operation does not replace a nonempty destination folder or change any file contents.
+
+## Managed names
+
+Consumers import these functions from `incan_platform.names`. Every path is a Unicode `str`; errors are `str` values naming the operation, path and underlying I/O failure. There are no host arguments. A file name and a directory tree are removed through the shared primitives, which never clear the read-only attribute of a sealed file to remove one of its names.
+
+| Signature | Contract |
+| --- | --- |
+| `immutable_file_name(target: str, name: str) -> Result[None, str]` | Give a sealed regular file a new name. The publisher keeps the source read-only and named for every consumer's lifetime. Relative target text is measured from the name's parent. Unix creates a symbolic link with that exact text. Windows first checks the held source is read-only and creates a hard link; only a cross-volume failure or the file's name limit selects an independently verified read-only copy. Existing names and other errors are refused. |
+| `folder_name(target: str, name: str, published_parent: str = "") -> Result[None, str]` | Give an existing folder a new name: a symbolic link with the supplied text on Unix, a junction on Windows. The name must be absent. A relative target is measured from the name's parent, or from `published_parent` when nonempty for a name staged before publication. Windows retains that text in the sibling `.<name>.incan-folder` record; Unix creates no extra entry. |
+| `name_leads_to(name: str, target: str) -> Result[bool, str]` | Prove a managed name reaches the selected object. Symbolic links and junctions are compared by their resolved targets. Windows regular files are compared by identity while both handles stay open; an independent read-only copy must have equal checked content. Missing names or targets return `false`; access and other I/O errors are returned. This does not authenticate a payload: its publisher still verifies the selected payload. |
+| `folder_name_target(name: str, home: str) -> Result[str, str]` | Resolve a folder in the ordinary path spelling. On Windows only, a dangling managed junction with saved relative text is recreated once when that text reaches an existing folder inside the home's current physical root. The name's parent must also be inside that home. Other broken folders are errors naming the folder. Unix follows its existing relative link. |
+| `retire_folder(name: str) -> Result[bool, str]` | Remove an unselected physical folder, returning `true` when absent. On Windows a held member leaves the remainder under the same name and returns `false`; a later switch retries it. The recognized held errors match running-program replacement (5, 32, 1224), including access denial that Windows does not distinguish from a held program. Other errors are returned. |
+| `remove_file_name(name: str) -> Result[None, str]` | Remove a managed file name without clearing its shared payload's read-only attribute. Unix unlinks the name. Windows requests POSIX deletion with the read-only-attribute override; unsupported hosts or volumes refuse that request. Folder links use the primitives' junction-aware removal. |
+
+A file-name proof reads copies with two fixed 64 KiB buffers and rejects a content observation whose file status changed. Identity proofs keep both files open until the comparison ends. A folder's saved relative text is a locator, not evidence that the folder's contents are trusted. These operations do not freeze writable executable views or choose an active toolchain layout.

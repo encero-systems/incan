@@ -17,8 +17,9 @@ installation again.
 from std.fs import Path
 from std.json import JsonValue
 from files import read_json
-from json_fields import required_items, required_text
+from installed_registry_record import read_installed_registry, registry_record_path, selection_record_path
 from target_link import ShippedHostUnit, located, shipped_host_units
+from pub::incan_platform.target_names import is_any_dynamic_library
 from target_selection import cross_target
 from toolchain import NativeCrate, Toolchain, toolchain_directory
 from unit_publication import import_payload
@@ -37,7 +38,7 @@ pub def target_installation(toolchain: Toolchain) -> Result[TargetInstallation, 
 
     1. Ship the target's driver and registry closure in place of the build host's.
     2. Admit the shipped registry's artifacts under their closure entries, so they are packed by identity.
-    3. Link the target's builds of the host-domain crates in place of the build host's.
+    3. Admit and link the target's builds of the host-domain crates in place of the build host's.
     """
     target = cross_target()
     directory = toolchain_directory()?
@@ -45,31 +46,31 @@ pub def target_installation(toolchain: Toolchain) -> Result[TargetInstallation, 
     # 1. The support names what its installation ships; the build host's driver stays here.
     mut shipped = toolchain.clone()
     shipped.driver = located(directory, field(document, "host_driver", target)?).0
-    shipped.registry_units = located(directory, field(document, "host_registry_units", target)?).0
-    shipped.registry_lock = located(directory, field(document, "host_registry_lock", target)?).0
+    shipped.registry_units = registry_record_path(located(directory, field(document, "host_registry_units", target)?).0)
+    shipped.registry_lock = selection_record_path(located(directory, field(document, "host_registry_lock", target)?).0)
     shipped.c_compiler = ""
     # 2. A shipped unit carries the identity its closure entry names.
     closure = Path(shipped.registry_units)
-    for row in required_items(read_json(closure)?, "units")?:
-        artifact = located(closure.parent(), required_text(row, "artifact")?)
-        import_payload(artifact, required_text(row, "entry")?)?
+    for unit in read_installed_registry(closure)?.closure.units:
+        import_payload(located(closure.parent(), unit.artifact), unit.entry, unit.payload_digest[7:])?
     # 3. Each build of a procedural macro that runs here gives way to the target's build of the same crate.
-    shipped.externs = target_externs(toolchain.externs, shipped_host_units()?)
+    shipped.externs = target_externs(toolchain.externs, shipped_host_units()?)?
     return Ok(TargetInstallation(shipped=shipped, sealing_driver=""))
 
 
-def target_externs(externs: list[NativeCrate], shipped: list[ShippedHostUnit]) -> list[NativeCrate]:
-    """The support's crates, each build host's procedural macro replaced by the target's build of the same crate."""
+def target_externs(externs: list[NativeCrate], shipped: list[ShippedHostUnit]) -> Result[list[NativeCrate], str]:
+    """Replace each host macro with the target's build only after verifying its recorded producer and payload."""
     mut result: list[NativeCrate] = []
     for native in externs:
         mut selected = native.clone()
-        if native.path.endswith(".dylib") or native.path.endswith(".dll"):
+        if is_any_dynamic_library(native.path):
             for unit in shipped:
                 if unit.crate_name == native.name:
+                    import_payload(Path(unit.artifact), unit.entry, unit.payload_digest[7:])?
                     selected = NativeCrate(name=native.name, path=unit.artifact)
                     break
         result.append(selected)
-    return result
+    return Ok(result)
 
 
 def field(document: JsonValue, name: str, target: str) -> Result[str, str]:

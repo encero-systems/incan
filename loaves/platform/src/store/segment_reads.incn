@@ -81,6 +81,13 @@ class SegmentReads:
 
 
 static segments: SegmentReads = SegmentReads()
+# Segment files this process mapped, counted where a read maps one rather than reusing a live mapping.
+static segments_mapped: int = 0
+
+
+pub def segment_maps() -> int:
+    """How many segment files this process has mapped to read values."""
+    return segments_mapped
 
 
 pub def begin_segment_reads() -> None:
@@ -100,4 +107,5 @@ pub def open_segment(path: StorePath, offset: int, length: int) -> Result[Arc[Ma
         return Ok(mapped)
     # Open outside the shared registry. An expanded extent replaces the earlier mapping for later readers.
     mapped = Arc.new(path.store_map_read()?)
+    segments_mapped += 1
     return Ok(segments.keep(key, mapped))

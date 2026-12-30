@@ -84,10 +84,10 @@ pub def test_a_scheduled_rust_worker_compiles_with_the_callers_environment() -> 
 
 
 pub def test_editing_a_scheduled_rust_workers_reported_input_rebuilds_its_unit() -> Result[None, str]:
-    """Update an unlisted input rustc discovered and keep the independent dependency reusable."""
+    """Update a declared input rustc reads and keep the independent dependency reusable."""
     scratch = scratch_directory()?
     root = scratch.path()
-    project = workspace(root)?
+    project = workspace(root, source_input=Some("extra/reading.txt"))?
     extra = root.joinpath("first").joinpath("extra")
     make_directory(extra)?
     input = extra.joinpath("reading.txt")
@@ -104,17 +104,23 @@ pub def test_editing_a_scheduled_rust_workers_reported_input_rebuilds_its_unit()
     return require_no_exchange(root, project)
 
 
-def workspace(root: Path, first_incan: bool = false) -> Result[Path, str]:
+def workspace(
+    root: Path, first_incan: bool = false, source_input: Option[str] = None,
+) -> Result[Path, str]:
     """Write two independent native dependencies and a Rust-only binary that uses both."""
     write(root.joinpath("loaf.toml"), "[workspace]\nmembers=['app','first','second']\n")?
     for member in ["first", "second"]:
         directory = root.joinpath(member)
         make_directory(directory.joinpath("src"))?
-        manifest = f"[project]\nname='scheduled_{member}'\nversion='1.0.0'\n"
+        mut manifest = f"[project]\nname='scheduled_{member}'\nversion='1.0.0'\n"
         if member == "first" and first_incan:
             write(directory.joinpath("loaf.toml"), manifest)?
         else:
-            write(directory.joinpath("loaf.toml"), manifest + "[rust]\ntype='lib'\n")?
+            manifest += "[rust]\ntype='lib'\n"
+            if member == "first":
+                if let Some(relative) = source_input:
+                    manifest += f"[rust.source]\ninputs=['{relative}']\n"
+            write(directory.joinpath("loaf.toml"), manifest)?
             write(rust_source(root, member), "pub fn value() -> &'static str { \"stable\" }\n")?
     app = root.joinpath("app")
     make_directory(app.joinpath("src"))?

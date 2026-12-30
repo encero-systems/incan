@@ -3,8 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use incan_lang::lang::stdlib;
-use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{IncanType, SymbolOrigin, substitute_type_parameters};
+use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation};
+use incan_semantics_core::{
+    CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin, substitute_type_parameters,
+};
 use internal_models_native::library_fact_archive::SignatureDocumentationRead;
 
 use crate::api_metadata::ApiDocstring;
@@ -26,6 +28,8 @@ pub(crate) struct CheckedSignatureReflection {
     pub(crate) doc: ReflectedDocumentation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) published_read: Option<SignatureDocumentationRead>,
+    /// Logical project module and source owner whose documentation this query consumes.
+    pub(crate) source_read: Option<(String, String)>,
 }
 
 /// A checked declaration's documentation comes from its source owner or an authenticated publication.
@@ -35,7 +39,7 @@ pub(crate) enum ReflectedDocumentation {
     None,
     /// Read the exact local declaration in the lowering module's current syntax.
     Source(StableDeclarationId),
-    /// The compiler has already read and validated the selected published docstring.
+    /// Checked source metadata or an authenticated publication supplies the parsed docstring.
     Published(ApiDocstring),
 }
 
@@ -74,6 +78,14 @@ impl TypeCheckInfo {
             .filter_map(|signature| signature.published_read.as_ref())
     }
 
+    /// Source documentation selectors selected by this module, including restored checked signature queries.
+    pub fn source_signature_documentation_reads(&self) -> impl Iterator<Item = &(String, String)> {
+        self.expressions
+            .signature_reflections
+            .values()
+            .filter_map(|signature| signature.source_read.as_ref())
+    }
+
     /// Render a checked type for both editor and reflected callable descriptions.
     pub(crate) fn checked_signature_type_name(&self, ty: &ResolvedType) -> String {
         ty.for_source_diagnostic(&self.declarations.named_type_identities, None)
@@ -82,8 +94,47 @@ impl TypeCheckInfo {
 }
 
 impl TypeChecker {
-    /// Leave a checked type open only when an erased view depends on the reflecting frame's own binders.
-    pub(crate) fn reflected_type(&self, ty: &ResolvedType, specialize: bool) -> ReflectedType {
+    /// Select the current local declaration's documentation owner, including the exact method within its enclosing
+    /// nominal.
+    pub(crate) fn local_signature_documentation_read(&self, identity: &CanonicalSymbolId) -> Option<(String, String)> {
+        let path = match &identity.origin {
+            SymbolOrigin::Module(path) => path,
+            SymbolOrigin::Package { library, module_path }
+                if self.symbols.package_identity() == Some(library.as_str()) =>
+            {
+                module_path
+            }
+            _ => return None,
+        };
+        if self.current_module_path.as_deref() != Some(path.as_slice()) {
+            return None;
+        }
+        let stable = self.type_info.declarations.source_identities.get(identity)?;
+        let owner = match (&stable.kind, &stable.location) {
+            (SemanticSourceTargetKind::Function, _) => stable.declaration_name.clone(),
+            (SemanticSourceTargetKind::Method, StableDeclarationLocation::Nested { owner, .. }) => {
+                format!(
+                    "method:{}:{}:{}",
+                    owner.kind.as_str(),
+                    owner.declaration_name,
+                    stable.declaration_name
+                )
+            }
+            _ => return None,
+        };
+        let module = if path.is_empty() { ".".into() } else { path.join("/") };
+        Some((module, owner))
+    }
+
+    /// Specialize an erased view against its active binders before selecting an already-checked display spelling. A
+    /// declaration's alias spelling is presentation only; open caller types retain semantic specialization instead of
+    /// freezing an unresolved binder into a display string.
+    pub(crate) fn reflected_type(
+        &self,
+        ty: &ResolvedType,
+        specialize: bool,
+        surface_name: Option<&str>,
+    ) -> ReflectedType {
         if specialize {
             let bound = map_resolved_type_leaves(ty, &|leaf| {
                 self.active_type_param_name(leaf)
@@ -94,7 +145,9 @@ impl TypeChecker {
                 return ReflectedType::Specialized(checked);
             }
         }
-        ReflectedType::Display(self.type_info.checked_signature_type_name(ty))
+        ReflectedType::Display(
+            surface_name.map_or_else(|| self.type_info.checked_signature_type_name(ty), str::to_owned),
+        )
     }
 
     /// Recognize the published standard metadata carriers through canonical nominal identity.

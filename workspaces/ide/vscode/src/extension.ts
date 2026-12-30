@@ -4,7 +4,7 @@
  * Provides:
  * - Syntax highlighting (via TextMate grammar)
  * - LSP integration for real-time diagnostics, hover, and go-to-definition
- * - Run/Check commands for Incan files
+ * - Run/Check commands for Incan files, started as tasks with an argument list
  */
 
 import * as path from 'path';
@@ -25,14 +25,6 @@ import {
 let client: LanguageClient | undefined;
 let outputChannel: vscode.OutputChannel;
 
-function workspaceFolders(): string[] {
-    const folders = vscode.workspace.workspaceFolders;
-    if (!folders || folders.length === 0) {
-        return [];
-    }
-    return folders.map(folder => folder.uri.fsPath);
-}
-
 function resolveConfiguredBinary(binaryName: string, settingName: 'compiler.path' | 'lsp.path'): BinaryResolution {
     const config = vscode.workspace.getConfiguration('incan');
     const configuredPath = config.get<string>(settingName, '').trim();
@@ -41,7 +33,6 @@ function resolveConfiguredBinary(binaryName: string, settingName: 'compiler.path
         binaryName,
         settingKey,
         configuredPath,
-        workspaceFolders: workspaceFolders(),
     });
 }
 
@@ -51,10 +42,6 @@ function getCompilerResolution(): BinaryResolution {
 
 function getLspResolution(): BinaryResolution {
     return resolveConfiguredBinary('incan-lsp', 'lsp.path');
-}
-
-function shellQuote(value: string): string {
-    return `"${value.replace(/(["\\$`])/g, '\\$1')}"`;
 }
 
 function logResolution(resolution: BinaryResolution) {
@@ -99,14 +86,18 @@ function getFileToRun(uri?: vscode.Uri): string | undefined {
     return undefined;
 }
 
-async function runIncanFile(uri?: vscode.Uri) {
+/**
+ * Starts `incan SUBCOMMAND FILE` as a task in the file's directory. The compiler and the file reach the program as an
+ * argument list, never as shell text, so a file name is one argument on every host and in every terminal shell.
+ */
+async function runCompilerTask(subcommand: 'run' | 'check', label: string, uri?: vscode.Uri) {
     const filePath = getFileToRun(uri);
     if (!filePath) {
-        vscode.window.showErrorMessage('No Incan file to run. Open an .incn file first.');
+        vscode.window.showErrorMessage(`No Incan file to ${subcommand}. Open an .incn file first.`);
         return;
     }
 
-    // Save the file before running
+    // Save the file before the compiler reads it
     const doc = vscode.workspace.textDocuments.find(d => d.fileName === filePath);
     if (doc?.isDirty) {
         await doc.save();
@@ -114,37 +105,27 @@ async function runIncanFile(uri?: vscode.Uri) {
 
     const compiler = getCompilerResolution();
     warnForResolution(compiler);
-    const terminal = vscode.window.createTerminal({
-        name: `Incan: ${path.basename(filePath)}`,
+    const execution = new vscode.ProcessExecution(compiler.command, [subcommand, filePath], {
         cwd: path.dirname(filePath),
     });
-    
-    terminal.show();
-    terminal.sendText(`${shellQuote(compiler.command)} run ${shellQuote(filePath)}`);
+    const scope = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath)) ?? vscode.TaskScope.Workspace;
+    const task = new vscode.Task(
+        { type: 'incan', command: subcommand, file: filePath },
+        scope,
+        `${label}: ${path.basename(filePath)}`,
+        'incan',
+        execution,
+    );
+    task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.New };
+    await vscode.tasks.executeTask(task);
+}
+
+async function runIncanFile(uri?: vscode.Uri) {
+    await runCompilerTask('run', 'Incan', uri);
 }
 
 async function checkIncanFile(uri?: vscode.Uri) {
-    const filePath = getFileToRun(uri);
-    if (!filePath) {
-        vscode.window.showErrorMessage('No Incan file to check. Open an .incn file first.');
-        return;
-    }
-
-    // Save the file before checking
-    const doc = vscode.workspace.textDocuments.find(d => d.fileName === filePath);
-    if (doc?.isDirty) {
-        await doc.save();
-    }
-
-    const compiler = getCompilerResolution();
-    warnForResolution(compiler);
-    const terminal = vscode.window.createTerminal({
-        name: `Incan Check: ${path.basename(filePath)}`,
-        cwd: path.dirname(filePath),
-    });
-    
-    terminal.show();
-    terminal.sendText(`${shellQuote(compiler.command)} check ${shellQuote(filePath)}`);
+    await runCompilerTask('check', 'Incan Check', uri);
 }
 
 export function activate(context: vscode.ExtensionContext) {

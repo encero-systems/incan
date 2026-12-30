@@ -1,0 +1,138 @@
+"""
+Prepare the Linux release's named compiler owner from its pinned Clang and pinned sysroot.
+
+`scripts/link-owner.comic` pins both artifacts by digest, so the owner has one identity on every x86_64 Linux host:
+the compiler, its resource directory and the sysroot are the archives' files and nothing of the host. These pins serve
+this owner only; the Clang a release ships stays pinned in `scripts/c-toolchain.json`.
+"""
+
+from rust::std::env import args
+from rust::std::process import exit
+from rust::std::time import Instant
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_registry_contract import CToolchainRelease, RecordCodec
+from pub::incan_registry_contract.pins import ImageRef
+from check_support import io_result, repository_from_working_directory, write_stderr
+from release_helpers import manifest_string, read_json
+from release_link_files import empty_owner, owner_argument, refusal, require_contained_links
+from release_pin import C_TOOLCHAIN_PINS, LINK_OWNER_PINS
+from release_run import ReleasePaths, ReleaseRun
+from release_source import unpack_pinned_archive
+from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, ReleaseOptions
+from release_trace import ReleaseTrace
+
+const TARGET: str = "x86_64-unknown-linux-gnu"
+const USAGE: str = "usage: incan run scripts/relink_start/release_link_owner.incn -- DIR\n"
+
+
+def main() -> None:
+    """Prepare one explicit owner, or report its argument failure without starting a download."""
+    arguments = [argument for argument in args()][1:]
+    match owner_argument(arguments):
+        Err(message) =>
+            write_stderr(message + "\n" + USAGE)
+            exit(2)
+        Ok(None) => println(USAGE)
+        Ok(Some(directory)) =>
+            match prepare_owner(directory):
+                Ok(_) => println(f"prepared release link owner: {directory.0}")
+                Err(message) =>
+                    write_stderr(refusal(directory.0, message) + "\n")
+                    exit(1)
+
+
+pub def prepare_owner(directory: Path) -> Result[None, str]:
+    """
+    Prepare the exact Linux owner layout.
+
+    1. Admit an empty physical owner directory and the committed pins.
+    2. Pull both artifacts by digest and unpack them in scratch beside their final places, on one filesystem.
+    3. Move the two trees into the owner and verify the places a link fact names.
+    """
+    # 1. Nothing is downloaded for an owner directory or a pin that would be refused.
+    owner = empty_owner(directory)?
+    repository = repository_from_working_directory()?
+    pins = owner_pins(repository)?
+    clang = pinned_image(pins.clang, "clang")?
+    sysroot = pinned_image(pins.sysroots, "sysroots")?
+    registry = manifest_string(read_json(repository.joinpath(C_TOOLCHAIN_PINS))?, "registry")?
+
+    # 2. The scratch is retired on every exit.
+    temporary = io_result(TemporaryDirectory.try_new_with("owner-stage-", "", Some(owner)))?
+    scratch = io_result(temporary.path().resolve())?
+    run = preparation_run(repository, scratch)?
+    clang_tree = scratch.joinpath("clang")
+    unpack_pinned_archive(
+        run, "link-owner-clang", reference(registry, clang), scratch.joinpath("clang-download"), clang_tree,
+    )?
+    sysroot_tree = scratch.joinpath("sysroot")
+    unpack_pinned_archive(
+        run, "link-owner-sysroot", reference(registry, sysroot), scratch.joinpath("sysroot-download"), sysroot_tree,
+    )?
+
+    # 3. A tree is checked before it becomes part of the owner.
+    return place_owner(owner, clang_tree, sysroot_tree)
+
+
+pub def owner_pins(repository: Path) -> Result[CToolchainRelease, str]:
+    """Read the owner's one typed pin record."""
+    path = repository.joinpath(LINK_OWNER_PINS)
+    return RecordCodec.one[CToolchainRelease](io_result(path.read_bytes())?).map_err((error) => refusal(path.0, error))
+
+
+pub def pinned_image(images: Dict[str, ImageRef], kind: str) -> Result[ImageRef, str]:
+    """This owner's target in one map of the pins."""
+    match images.get(TARGET):
+        Some(image) => return Ok(image)
+        None => return Err(refusal(LINK_OWNER_PINS, f"`{kind}` pins no artifact for {TARGET}"))
+
+
+def reference(registry: str, image: ImageRef) -> str:
+    """The artifact's locator by digest, which the pull verifies every byte against."""
+    return f"{registry}/{image.repository}@{image.digest}"
+
+
+pub def place_owner(owner: Path, clang: Path, sysroot: Path) -> Result[None, str]:
+    """Move the unpacked Clang, the archive's one top directory, and the unpacked sysroot to their recorded places."""
+    roots = io_result(clang.iterdir())?
+    if len(roots) != 1 or roots[0].is_symlink() or not roots[0].is_dir():
+        return Err(refusal(clang.0, "pinned Clang archive needs one top directory"))
+    require_contained_links(roots[0])?
+    require_contained_links(sysroot)?
+    _ = io_result(roots[0].move(owner.joinpath("clang")))?
+    _ = io_result(sysroot.move(owner.joinpath("sysroot-" + TARGET)))?
+    return require_owner_layout(owner)
+
+
+def require_owner_layout(owner: Path) -> Result[None, str]:
+    """Require every exact Linux owner place before a workflow can pass this directory to the release."""
+    compiler = owner.joinpath("clang/bin/clang-22")
+    if not compiler.is_file() or compiler.is_symlink():
+        return Err(refusal(compiler.0, "pinned compiler lacks the required regular executable"))
+    for place in ["clang/lib/clang/22", f"sysroot-{TARGET}/usr/include"]:
+        path = owner.joinpath(place)
+        if not path.is_dir() or path.is_symlink():
+            return Err(refusal(path.0, "required owner directory is missing"))
+    return Ok(None)
+
+
+def preparation_run(repository: Path, scratch: Path) -> Result[ReleaseRun, str]:
+    """Give the release's pinned download steps a private context without starting a release or installation."""
+    home = get_or("INCAN_HOME", "")
+    if home == "":
+        return Err(refusal("INCAN_HOME", "select the installed seed home before preparing a link owner"))
+    paths = ReleasePaths(
+        output=scratch, source=repository, lane=scratch.joinpath("lane"), home=scratch.joinpath("home"),
+        toolchain=scratch.joinpath("toolchain"), bundle=scratch.joinpath("bundle"),
+    )
+    return Ok(ReleaseRun(
+        root=repository, paths=paths,
+        options=ReleaseOptions(
+            source_sha="", output=scratch, keep_trees=false, prove_fixed_point=false,
+            jobs=1, timeout_seconds=DEFAULT_STEP_TIMEOUT_SECONDS,
+        ),
+        seed_home=Path(home), seed_oven=Path(home).joinpath("bin/incan"), seed_lsp=Path(""),
+        target=TARGET, started=Instant.now(), trace=ReleaseTrace.open(scratch.joinpath("trace"))?,
+    ))

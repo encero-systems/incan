@@ -1,0 +1,31 @@
+"""Build small native programs in a test-owned root instead of relying on Unix fixture utilities."""
+
+from rust::std::env::consts import EXE_SUFFIX
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
+from std.fs import Path
+from check_support import io_result, make_directory, repository_from_working_directory
+
+
+pub def fixture_program(root: Path, action: str) -> Result[Path, str]:
+    """Build one immutable fixture once within a fresh test-owned root, keeping its output until that test ends.
+
+    The caller owns `root` for one test file and keeps the fixture sources unchanged for its lifetime. Separate
+    tests never share this scratch output; repeated builds of the repository fixture reuse Oven's normal graph.
+    """
+    output = root.joinpath("fixture-programs")
+    program = output.joinpath(f"fixture-{action}{EXE_SUFFIX}")
+    if program.is_file():
+        return Ok(program)
+    project = repository_from_working_directory()?.joinpath("scripts/fixtures/host_programs")
+    make_directory(output)?
+    compiler = get_or("INCAN", "incan")
+    result = Command.new(compiler).args(["build", project.joinpath(f"{action}.incn").0, output.0]).output().map_err(
+        (error) => f"cannot build fixture {action}: {error}",
+    )?
+    if not result.status.success():
+        return Err(f"fixture {action} build failed: {RustString.from_utf8_lossy(result.stderr)}")
+    if not program.is_file():
+        return Err(f"fixture {action} build produced no program at {program.0}")
+    return io_result(program.resolve())

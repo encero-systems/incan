@@ -1,12 +1,31 @@
-# behavior: function facade aliases remain callable when provider and facade modules declare the same payload-enum name
+# behavior: facade chains retain generic mutable calls, defaults and methods alongside distinct payload-enum owners
 # expect-stdout:
 #   42
 
+from std.primitives.crumb import encode, operation_budget
 from loaf.public_api import exported_calculate as compute
-from loaf.public_api import label
+from loaf.public_api import label, retain, Holder
+from loaf.facade import retain as once
 
 
-def main() -> None:
-    """Use both distinct enum owners through a facade and preserve the original result."""
+def main() -> Result[None, str]:
+    """
+    1. Keep the two enum owners distinct through their facades.
+    2. Preserve generic mutation, defaults and a method through facade links.
+    3. Encode a value through the standard public facade.
+    """
+    # 1. Each enum belongs to the module that declares it.
     if label("ready") == "ready":
         println(compute(41))
+
+    # 2. One and two facade links select the same declarations.
+    mut values = [1]
+    assert once(values, 17) == 17
+    assert retain[int](values, 20, count=2) == 20
+    assert values == [1, 1, 2]
+    assert Holder(number=2).keep("generic") == "generic"
+
+    # 3. The generic codec retains its mutable budget parameter.
+    mut budget = operation_budget().map_err((error) => error.message())?
+    _ = encode(1, budget)
+    return Ok(None)

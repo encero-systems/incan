@@ -1,4 +1,4 @@
-"""Typed completed-read Crumb rows shared by compiler workers and the engine graph publisher. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
+"""Completed-read wire envelopes; persisted engine receipts have a distinct compact storage form."""
 
 pub from rust::internal_models_native import (
     RECEIPT_SCHEMA,

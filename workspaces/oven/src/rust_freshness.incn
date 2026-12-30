@@ -1,25 +1,33 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
 from rust::std::mem import take
+from rust::std::str import from_utf8
 from rust_macro_inputs import macro_artifacts, macro_source_reach
 pub from rust_macro_inputs import extern_paths
 from macro_policy import MacroMode
 pub from macro_policy import RELAXED_MACRO_REFUSAL
 from std.fs import Path
+from pub::incan_platform.path_places import folded_path, is_absolute_path, joined_place
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
+from build_state import read_build_state
 from observation import Ledger, PassReads, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
 from unit_publication import publication, source_origins
 from invocation_identity import invocation_facts
 from local_admission import require_admitted_reads
+from intake import ManifestReader
+from rust_source_reads import require_declared_reads
+from rust_read_evidence import read_source_inputs
+from rust_fact_out import PreparedOut
+from rust_publisher_inputs import published_input, publisher_source_inputs
 from lock_format import LOCK_NAME
-from source_identity import source_inputs
 from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
 from compiler_facts import rust_fact_files
 from request_environment import environment_value
 from target_selection import build_host
+from pub::incan_platform.path_components import path_below, path_within, place_below, same_place
 
 # A unit whose dependency scan is absent, or lists a file that no longer exists, as after a module is removed, has no
 # current scan. That is not an error: the scan names no identity, and the unit is scanned again before anything is
@@ -50,11 +58,21 @@ pub def library_key(
     source_root: str = "",
     state: Option[Path] = None,
     source_pass: PassReads = PassReads(),
+    reader: ManifestReader = ManifestReader(),
+    published: Option[PreparedOut] = None,
+    test_source: str = "",
+    prior: bool = false,
 ) -> Result[Key, str]:
-    """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
+    """
+    Identify declared Rust inputs and a selected harness's observed in-Loaf includes; refuse unproved reuse.
+
+    A prior inventory is a hint, attributed by the completed producer's source identity. An undeclared read of
+    different inputs requires a fresh scan; an undeclared read of the same inputs remains a refusal.
+    """
     match observed_library_key(
         project, directory, dependencies, arguments, environment, linked, toolchain,
-        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass,
+        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass, reader, published,
+        test_source, prior,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -76,24 +94,41 @@ def observed_library_key(
     source_root: str,
     state: Path,
     source_pass: PassReads,
+    reader: ManifestReader,
+    published: Option[PreparedOut],
+    test_source: str,
+    prior: bool,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
 
-    1. Read the files and environment keys rustc recorded; a unit without a current scan names no identity.
-    2. Reconcile their current contents, read in this checkout, and the exact linked libraries.
-    3. Bind them to the compiler, arguments and package environment, spelling the project's own paths from it.
+    1. Read rustc's inventory; a retained inventory also needs its completed producer's input attribution.
+    2. Reconcile current contents, exact linked libraries, compiler, arguments and observed environment.
+    3. Enforce the Loaf's source selection; an inventory of other inputs must be scanned again before it can refuse.
     """
     # 1. Read the files and environment keys rustc recorded, in whichever checkout it compiled.
-    if not dependencies.is_file():
-        return Err(f"{STALE_SCAN}: none is recorded")
-    text = read(dependencies)?
-    paths, variables = dependency_inputs(text)?
-    selected = source_paths(project, dependencies, arguments, paths)?
+    inventory = match retained_dependencies(dependencies)?:
+        Some(found) => found
+        None => return Err(f"{STALE_SCAN}: none is readable")
+    paths, variables = inventory
+    selected = source_paths(project, dependencies, arguments, paths, published)?
     if source_root != "":
-        require_source_root(project, Path(source_root), selected)?
+        require_source_root(
+            project, Path(source_root), [path for path in selected if not published_input(path, published)],
+        )?
     mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
     ledger.pass_reads = source_pass
+    # Every file digested from here on, the macro grant's included, is also what the request's capture watches.
+    ledger.retain_file_digests = collecting_compiler_observations()
+    ledger.captured_file_digests = captured_compiler_inputs()
+    # Earlier stored forms are absent, rather than a second route for enforcing an unattributed inventory.
+    mut prior_inputs: Option[list[str]] = None
+    if prior:
+        prior_inputs = read_source_inputs(directory)?
+        if prior_inputs is None:
+            return Err(
+                f"{STALE_SCAN}: {dependencies.0} has no current source attribution; rescan the selected Rust sources",
+            )
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
@@ -115,6 +150,7 @@ def observed_library_key(
         selected_compiler,
         ledger,
         content_symbols,
+        published,
     )?
     if let Some(macros) = macros:
         if macros.authority.mode == MacroMode.Governed and key.digest != "":
@@ -126,7 +162,17 @@ def observed_library_key(
         elif macros.authority.mode != MacroMode.Governed:
             mode = macros.authority.mode.value()
             key.refusal = f"{RELAXED_MACRO_REFUSAL} ({mode})"
-    # 3. Retain observations separately from the portable identity.
+    # 3. Only the same source and compilation context can make a prior inventory's undeclared read a refusal.
+    match require_declared_reads(project, selected, reader, published, test_source):
+        Ok(_) => pass
+        Err(reason) =>
+            if prior and prior_inputs != Some(key.parts):
+                ledger.save()?
+                return Err(
+                    f"{STALE_SCAN}: {dependencies.0} belongs to different inputs; rescan the selected Rust sources",
+                )
+            return Err(reason)
+    # Retain observations separately from the portable identity.
     ledger.save()?
     return Ok(key)
 
@@ -135,11 +181,11 @@ def require_source_root(project: Path, source_root: Path, paths: list[str]) -> R
     """Revalidate a previous dep-info hint against the same physical root as rustc's source loader."""
     project_root = project.resolve().map_err((error) => f"cannot {error.message()}")?.0
     root = source_root.resolve().map_err((error) => f"cannot {error.message()}")?.0
-    if root != project_root and not root.startswith(project_root + "/"):
+    if not path_within(root, project_root):
         return Err(f"Rust source reach is incomplete: declared root `{root}` is outside Loaf `{project_root}`")
     for path in paths:
         physical = Path(path).resolve().map_err((_error) => f"{STALE_SCAN}: {path}")?.0
-        if not physical.startswith(root + "/"):
+        if not path_below(physical, root):
             return Err(f"{STALE_SCAN}: `{path}` is outside the declared Rust source root `{root}`")
     return Ok(None)
 
@@ -149,6 +195,7 @@ pub def source_paths(
     dependencies: Path,
     arguments: list[str],
     paths: list[str],
+    published: Option[PreparedOut] = None,
 ) -> Result[list[str], str]:
     """
     Locate a producer's retained dependency inventory in the selected checkout without identifying by provenance.
@@ -157,7 +204,7 @@ pub def source_paths(
     that root require an explicit logical mapping rather than accidentally checking another checkout's files.
     """
     selected = located_source_paths(project, dependencies, arguments, paths)?
-    require_admitted_reads(project, selected)?
+    require_admitted_reads(project, [path for path in selected if not published_input(path, published)])?
     return Ok(selected)
 
 
@@ -171,24 +218,23 @@ def located_source_paths(
         return Ok(paths)
     origins = source_origins(dependencies)?
     if len(origins) == 0:
-        if len(arguments) > 0 and arguments[0].startswith(project.0 + "/"):
+        if len(arguments) > 0 and path_below(arguments[0], project.0):
             return Err("unit identity refused: relocated dependency evidence has no source provenance")
         return Ok(paths)
-    if origins[0] == project.0:
+    if same_place(origins[0], project.0):
         return Ok(paths)
-    prefix = origins[0] + "/"
     mut selected: list[str] = []
     for path in paths:
-        if not path.startswith(prefix):
-            return Err("unit identity refused: relocated external source has no logical mapping")
-        selected.append(project.joinpath(path[len(prefix):]).0)
+        match place_below(path, origins[0]):
+            Some(place) => selected.append(joined_place(project.0, place))
+            None => return Err("unit identity refused: relocated external source has no logical mapping")
     return Ok(selected)
 
 
 def relative_dependencies(paths: list[str]) -> bool:
     """Whether every dependency is already named from its source project, as transported dep-info requires."""
     for path in paths:
-        if path.startswith("/"):
+        if is_absolute_path(path):
             return false
     return true
 
@@ -204,6 +250,7 @@ pub def reconciled_rust_key(
     compiler: str,
     mut ledger: Ledger,
     content_symbols: bool = false,
+    published: Option[PreparedOut] = None,
 ) -> Result[Key, str]:
     """
     Identify one Rust unit from its observed source, invocation, environment and linked-unit facts.
@@ -214,9 +261,7 @@ pub def reconciled_rust_key(
     """
     # 1. Naming a linked artifact never hashes its bytes.
     collecting = collecting_compiler_observations()
-    ledger.retain_file_digests = collecting
-    ledger.captured_file_digests = captured_compiler_inputs()
-    sources = recorded_sources(paths, project, ledger)?
+    sources = recorded_sources(paths, project, ledger, published)?
     identities = linked_identities(linked, arguments).map_err((error) => f"artifacts: {error}")?
     # 2. Only compilation facts, not output directories or manifest publication metadata, decide identity.
     command = fingerprint(invocation_facts(arguments, project, directory))?
@@ -227,7 +272,7 @@ pub def reconciled_rust_key(
     if content_symbols or len(identities.payloads) > 0:
         native = fingerprint([native, content])?
     mut reported: Dict[str, str] = {}
-    settings = environment_inputs(variables, environment, project, collecting, reported)
+    settings = environment_inputs(variables, environment, project, collecting, reported, published)
     mut observed: Option[CompilerObservations] = None
     if collecting:
         observed = Some(CompilerObservations(files=take(ledger.file_digests), environment=reported))
@@ -272,12 +317,17 @@ def rust_codegen_target(arguments: list[str]) -> str:
     return build_host()
 
 
-pub def recorded_sources(paths: list[str], project: Path, mut ledger: Ledger) -> Result[list[str], str]:
+pub def recorded_sources(
+    paths: list[str], project: Path, mut ledger: Ledger, published: Option[PreparedOut] = None,
+) -> Result[list[str], str]:
     """
     The contents of the files a dependency scan lists. When one of them no longer exists, the scan is stale rather
-    than the unit broken: it names no identity, and the unit is scanned again.
+    than the unit broken: it names no identity, and the unit is scanned again. Keep the original inventory for source
+    validation and observations; only identity binding folds literal include spellings so parent components retain
+    their in-Loaf names and duplicate spellings identify one input.
     """
-    match source_inputs(paths, project, ledger):
+    selected = [folded_path("", path) for path in paths]
+    match publisher_source_inputs(selected, project, ledger, published):
         Ok(sources) => return Ok(sources)
         Err(reason) =>
             # Only a failed read pays for the extra status queries; an unchanged unit queries each file once.
@@ -296,9 +346,10 @@ def removed_input(paths: list[str]) -> Result[Option[str], str]:
 
 pub def recorded_rust_source_removed(project: Path, dependencies: Path, arguments: list[str]) -> Result[bool, str]:
     """Distinguish a missing source named by a retained dependency scan from a library with no scan."""
-    if not dependencies.is_file():
-        return Ok(false)
-    paths, _ = dependency_inputs(read(dependencies)?)?
+    inventory = match retained_dependencies(dependencies)?:
+        Some(found) => found
+        None => return Ok(false)
+    paths, _ = inventory
     match source_paths(project, dependencies, arguments, paths):
         Ok(selected) => return Ok(removed_input(selected)? is not None)
         Err(_) => return Ok(false)
@@ -422,16 +473,21 @@ pub def compilation_observations(
 
 def retained_dependency_sources(dependencies: Path) -> Option[list[str]]:
     """Offer prior dep-info for early observation. The final freshness check still requires every reported input."""
-    if not dependencies.is_file():
-        return None
-    match dependencies.read_text("utf-8", "strict"):
-        Err(_) => return None
-        Ok(text) =>
-            match dependency_inputs(text):
-                Err(_) => return None
-                Ok(inputs) =>
-                    sources, _ = inputs
-                    return Some(sources)
+    if let Some(inventory) = retained_dependencies(dependencies).unwrap_or(None):
+        sources, _ = inventory
+        return Some(sources)
+    return None
+
+
+def retained_dependencies(path: Path) -> Result[Option[tuple[list[str], list[str]]], str]:
+    """Admit only a readable retained scan; the source and artifact checks follow this representation boundary."""
+    return read_build_state(path, decode_dependency_scan)
+
+
+def decode_dependency_scan(data: bytes) -> Result[tuple[list[str], list[str]], str]:
+    """Decode retained rustc text once without applying any source-authority or content validation."""
+    text = from_utf8(data).map_err((error) => str(error))?
+    return dependency_inputs(text)
 
 
 pub def inputs_unchanged(
@@ -481,7 +537,7 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
     mut paths: list[str] = []
     for entry in root.iterdir().map_err((error) => f"cannot {error.message()}")?:
         name = entry.name()
-        if skipped_directory(name) or (name == LOCK_NAME and entry.is_file()):
+        if skipped_directory(entry.0) or (name == LOCK_NAME and entry.is_file()):
             continue
         paths.extend(authored_files(entry, visited)?)
     return Ok(paths)
@@ -490,6 +546,7 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
 
 def environment_inputs(
     names: list[str], environment: Dict[str, str], project: Path, collecting: bool, mut reported: Dict[str, str],
+    published: Option[PreparedOut],
 ) -> Result[list[str], str]:
     """
     Observe tracked variables with package overrides, distinguishing unset from empty Unicode values. A watching request
@@ -513,7 +570,7 @@ def environment_inputs(
         match value:
             None => inputs.append("unset")
             Some(found) =>
-                match observed_environment_value(name, found, project):
+                match observed_environment_value(name, found, project, published):
                     Ok(fields) => inputs.extend(fields)
                     Err(reason) => refused = reason
     if refused != "":
@@ -553,18 +610,21 @@ pub def relocate_dependencies(dependencies: Path, project: Path) -> Result[None,
 
 pub def dependency_location(project: Path, path: str) -> Path:
     """Where a recorded dependency is read: a relative name lies in the project that is being built."""
-    if path.startswith("/"):
+    if is_absolute_path(path):
         return Path(path)
     return project.joinpath(path)
 
 
 def project_prefixes(project: Path) -> list[str]:
-    """The spellings of a project directory a dependency path can start with, as given and as resolved."""
-    mut prefixes = [project.0 + "/"]
+    """
+    The spellings of a project directory a dependency path can start with, as given and as resolved, each ending in
+    the host's separator as a dependency rule spells a file below it.
+    """
+    mut prefixes = [project.joinpath("").0]
     match project.resolve():
         Ok(canonical) =>
-            if canonical.0 + "/" not in prefixes:
-                prefixes.append(canonical.0 + "/")
+            if canonical.joinpath("").0 not in prefixes:
+                prefixes.append(canonical.joinpath("").0)
         # A project that does not resolve has only the spelling it was given.
         Err(_) => pass
     return prefixes
@@ -592,18 +652,26 @@ def dependency_target(target: str, prefixes: list[str]) -> str:
         escaped = prefix.replace(" ", "\\ ")
         if target.startswith(escaped):
             return target[len(escaped):]
-    if target.startswith("/"):
+    if is_absolute_path(target):
         return Path(target).name()
     return target
 
 
-def observed_environment_value(name: str, value: str, project: Path) -> Result[list[str], str]:
+def observed_environment_value(
+    name: str, value: str, project: Path, published: Option[PreparedOut],
+) -> Result[list[str], str]:
     """
     Refuse an embedded physical location rather than give location-dependent programs equal identities; a location
     inside the unit's source root is the same location wherever the root is.
     """
-    if value == project.0 or value.startswith(project.0 + "/"):
-        return Ok(["source-root", value[len(project.0):]])
+    if let Some(place) = place_below(value, project.0):
+        return Ok(["source-root", "/" + place])
+    if same_place(value, project.0):
+        return Ok(["source-root", ""])
+    if name == "OUT_DIR":
+        if let Some(out) = published:
+            if same_place(value, out.root.0):
+                return Ok(["issued-out", ""])
     if value.startswith("/") or value.startswith("\\\\") or (len(value) > 2 and value[1:3] in [":/", ":\\"]):
         return Err(f"unit identity refused: Rust observes location-bearing environment {name}")
     return Ok(["set", value])

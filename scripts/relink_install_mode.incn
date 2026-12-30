@@ -1,0 +1,43 @@
+"""
+`INCAN_DRIVER_INSTALL`: whether a home relink installs what it builds, and where a relink that installs nothing stops.
+
+- `1` (the default) relinks the home: driver, Oven, support crates and standard Loaves, packed, installed and committed.
+- `0` builds the driver only, and installs nothing.
+- `oven` builds the driver, this tree's Oven and its support reader with the base pair, then qualifies the current
+  bootstrap with the new pair in a private provider home. It installs nothing into the original home. The built Oven
+  prepares the support and release-standard providers consumed by that check; `--check-compiler` keeps them for its
+  broader source checks. This route does not prove the candidate's pack, install, executable round trip or final commit.
+"""
+
+from std.environ import get_or
+
+pub const DRIVER_INSTALL_OPTION: str = "INCAN_DRIVER_INSTALL"
+
+
+pub enum DriverInstall(str):
+    """What a relink leaves installed, and where a relink that installs nothing stops."""
+
+    Home = "1"
+    DriverOnly = "0"
+    Oven = "oven"
+
+
+pub def driver_install() -> Result[DriverInstall, str]:
+    """The form `INCAN_DRIVER_INSTALL` selects."""
+    return driver_install_form(get_or(DRIVER_INSTALL_OPTION, "1"))
+
+
+pub def driver_install_form(value: str) -> Result[DriverInstall, str]:
+    """The form `value` names; a value that names none is refused rather than read as a relink that installs."""
+    match value:
+        "1" => return Ok(DriverInstall.Home)
+        "0" => return Ok(DriverInstall.DriverOnly)
+        "oven" => return Ok(DriverInstall.Oven)
+        _ =>
+            forms = "1 installs, 0 builds the driver only, oven builds the driver and this tree's Oven"
+            return Err(f"{DRIVER_INSTALL_OPTION}={value} names no relink form: {forms}")
+
+
+pub def installs() -> Result[bool, str]:
+    """Whether this relink installs what it builds."""
+    return Ok(driver_install()? == DriverInstall.Home)

@@ -5,8 +5,6 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
 use super::{
     CanonicalIdentityExport, EnumValueExport, EnumValueTypeExport, ExportIdentityKind, ExportIdentityProjection,
     FieldExport, FunctionExport, ImplementationTraitBoundOriginExport, LibraryExports, LibraryManifest,
@@ -33,10 +31,9 @@ type ReplayShape = (ExportIdentityKind, CheckedExportKind);
 const REPLAY_SCHEMA_VERSION: u32 = 5;
 
 /// Versioned checked export replay, binding each exact public shape to its original checked identity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CheckedExportReplay {
     schema_version: u32,
-    #[serde(with = "manifest_contract")]
     projection: LibraryManifest,
 }
 
@@ -192,7 +189,7 @@ fn append_nominal_replay_shapes(
                 builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
-                properties: properties(&value.properties),
+                properties: properties(&value.properties)?,
                 methods: methods(&value.methods)?,
             }),
         ));
@@ -211,7 +208,7 @@ fn append_nominal_replay_shapes(
                 builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
-                properties: properties(&value.properties),
+                properties: properties(&value.properties)?,
                 methods: methods(&value.methods)?,
             }),
         ));
@@ -222,6 +219,7 @@ fn append_nominal_replay_shapes(
             CheckedExportKind::Trait(CheckedTraitExport {
                 name: value.name.clone(),
                 source_name: value.source_name.clone().unwrap_or_else(|| value.name.clone()),
+                properties: properties(&value.properties)?,
                 type_params: type_params(&value.type_params),
                 supertraits: bounds(&value.supertraits),
                 requires: value
@@ -749,14 +747,17 @@ fn fields(values: &[FieldExport]) -> Result<Vec<CheckedField>, LibraryManifestEr
         .collect()
 }
 
-/// Retain computed properties with exact return types and member canonical identities.
-fn properties(values: &[PropertyExport]) -> Vec<CheckedProperty> {
+/// Restore computed properties with exact checked result dependencies, types, and member identities.
+fn properties(values: &[PropertyExport]) -> Result<Vec<CheckedProperty>, LibraryManifestError> {
     values
         .iter()
-        .map(|value| CheckedProperty {
-            name: value.name.clone(),
-            canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),
-            return_type: resolved_type_from_manifest_type_ref(&value.return_type),
+        .map(|value| {
+            Ok(CheckedProperty {
+                ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
+                name: value.name.clone(),
+                canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),
+                return_type: resolved_type_from_manifest_type_ref(&value.return_type),
+            })
         })
         .collect()
 }
@@ -847,27 +848,4 @@ fn preset_value(value: &PresetValueExport) -> Result<CheckedPresetValue, Library
 /// Describe a replay boundary failure through the existing typed manifest diagnostic family.
 fn invalid(message: &str) -> LibraryManifestError {
     LibraryManifestError::Invalid(message.to_string())
-}
-
-/// Carry replay's checked export in a typed Crumb value. The outer caller owns its own record framing.
-mod manifest_contract {
-    use super::super::{fact_value, validation::validate_raw_manifest, wire::RawLibraryManifest};
-    use super::LibraryManifest;
-    use serde::Deserialize;
-
-    /// Validate before writing a replay projection into its immutable payload.
-    pub fn serialize<S: serde::Serializer>(value: &LibraryManifest, serializer: S) -> Result<S::Ok, S::Error> {
-        let raw = RawLibraryManifest::from_semantic(value);
-        validate_raw_manifest(&raw).map_err(serde::ser::Error::custom)?;
-        let payload = fact_value::encode(&raw).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_bytes(&payload)
-    }
-
-    /// Validate the typed replay shape before reconstructing accepted export facts.
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<LibraryManifest, D::Error> {
-        let payload = Vec::<u8>::deserialize(deserializer)?;
-        let raw = fact_value::decode(&payload).map_err(serde::de::Error::custom)?;
-        validate_raw_manifest(&raw).map_err(serde::de::Error::custom)?;
-        raw.into_semantic().map_err(serde::de::Error::custom)
-    }
 }

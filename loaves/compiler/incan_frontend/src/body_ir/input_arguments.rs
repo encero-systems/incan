@@ -1,6 +1,7 @@
 //! Materialize explicit direct-call inputs only from their checked invocation and existing source storage.
 
 use super::args::{DeclaredSlot, plan_declared_args};
+use super::carrier_projection::is_payload_projection;
 use super::{BodyBuilder, IncanType, ast, bir, hir_span};
 use crate::typechecker::{CheckedInputInvocation, CheckedInputSource};
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
@@ -235,8 +236,11 @@ impl BodyBuilder<'_, '_> {
                     let place = self.lower_expr_to_place(expression, scope, out);
                     self.authenticate_input_place(&place, &root, &fields, &elements)?;
                     let place = self.through_borrow_local(place, argument.access);
-                    if argument.access == IncanInputAccess::Inferred && argument.copies_if_overlapping {
-                        // Keep the checked ordinary read available for call-copy settlement before its owner moves.
+                    if argument.access == IncanInputAccess::Inferred
+                        && (argument.ordinary_read || argument.copies_if_overlapping)
+                    {
+                        // Preserve the source's ordinary value settlement. A classified read does not need an
+                        // overlapping second input to retain its independent-read authority.
                         self.source_place_operand(place, &ty, hir_span(expression.span))
                     } else {
                         self.explicit_place_operand(place, &ty, argument.access, expression)?
@@ -359,7 +363,9 @@ impl BodyBuilder<'_, '_> {
 
     /// Confirm `place` is the checked source place of an explicit input: a local whose identity is `root`, entered
     /// through a whole borrow local's dereference when there is one, then exactly the checked `fields`, with an index
-    /// or the checked structural tuple field at each of the `elements` positions.
+    /// or the checked structural tuple field at each of the `elements` positions. Checker-proven union and option
+    /// payload steps retain that same source owner and add no source field or element; their typed projections stay
+    /// on the operand for native lowering to validate against the carrier layout.
     pub(super) fn authenticate_input_place(
         &self,
         place: &bir::Place,
@@ -382,11 +388,18 @@ impl BodyBuilder<'_, '_> {
             );
             (local.identity.as_deref(), through_borrow)
         };
-        if identity != Some(root) || place.projection.len() != fields.len() + elements.len() + through_borrow {
+        if identity != Some(root) {
             return Err("explicit input storage differs from its checked source owner".into());
         }
+        let expected = fields.len() + elements.len();
         let mut fields = fields.iter();
-        for (position, projection) in place.projection.iter().enumerate().skip(through_borrow) {
+        let mut projected = 0;
+        for projection in place.projection.iter().skip(through_borrow) {
+            if is_payload_projection(projection) {
+                continue;
+            }
+            let position = projected + through_borrow;
+            projected += 1;
             if let Some((_, tuple_slot)) = elements.iter().find(|(at, _)| *at == position) {
                 let expected = match (tuple_slot, projection) {
                     (None, bir::PlaceElem::Index(_)) => true,
@@ -412,6 +425,9 @@ impl BodyBuilder<'_, '_> {
                     return Err("explicit input storage differs from its checked field projection".into());
                 }
             }
+        }
+        if projected != expected {
+            return Err("explicit input storage differs from its checked source owner".into());
         }
         if fields.next().is_some() {
             return Err("explicit input did not materialize every checked field projection".into());

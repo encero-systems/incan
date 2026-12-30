@@ -1,4 +1,4 @@
-//! Retain checked computed getters and value-producing member reads without changing legacy property lowering.
+//! Retain checked getter frames and lower property reads through the shared method call boundary.
 
 use std::collections::HashMap;
 
@@ -31,18 +31,22 @@ pub(super) fn lower_getter_body(
     let parameters = binding
         .map(|binding| binding.owner_parameters.as_slice())
         .unwrap_or(&[]);
-    let returned = binding
-        .map(|binding| parameter_types::checked_semantic_type(&binding.callable.return_type, facts.type_info))
-        .map(|ty| parameter_types::retain_parameter_type(ty, parameters))
-        .unwrap_or(IncanType::Unknown);
+    let returned = super::bodies::method_return_type(binding.map(|binding| &binding.callable), parameters, facts);
     let mut builder = BodyBuilder::new(facts, returned.clone());
     if let Some(owner) = binding.and_then(|binding| binding.callable.identity.as_ref()) {
-        builder.input_body = facts.type_info.checked_input_body(owner);
+        builder.set_input_owner(owner);
+        builder.retain_property_transfer_subjects(&property.node);
     }
     builder.type_parameters = parameters.to_vec();
     let span = hir_span(property.span);
     let scope = builder.new_scope(None, span);
     let receiver = builder.declare_receiver_local(receiver_ty.clone(), false, scope, span);
+
+    let params = getter_parameters(receiver, receiver_ty, span);
+
+    let owner_identity = binding.and_then(|binding| binding.callable.identity.as_ref());
+    builder.prepare_returned_view(owner_identity, &params, true);
+    builder.prepare_retained_result_source(owner_identity, &params, true);
 
     // ---- Getter body ----
     let mut stmts = Vec::new();
@@ -65,6 +69,10 @@ pub(super) fn lower_getter_body(
         builder.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
     }
 
+    let checked_input_profile = owner_identity
+        .and_then(|owner| builder.checked_property_input_profile(owner, &property.node, &params, span, &mut stmts));
+    let returned_view = super::bodies::result_dependency(&builder);
+
     // ---- Retained callable ----
     let named_type_identities =
         builder.finish_type_identities(super::parameter_types::shared_declared_type_identities(facts.type_info));
@@ -79,9 +87,9 @@ pub(super) fn lower_getter_body(
         span,
         type_parameters: Vec::new(),
         return_type: returned,
-        checked_input_profile: None,
+        checked_input_profile,
         explicit_input_bindings: Vec::new(),
-        returned_view: None,
+        returned_view,
         callable_representation: Some(bir::CallableRepresentation {
             callable_result_dependency: Default::default(),
             function_pointer_locals: builder.function_pointer_locals,
@@ -92,18 +100,7 @@ pub(super) fn lower_getter_body(
                 .is_closure_returning_type(property.node.return_type.span),
         }),
         named_type_identities,
-        params: vec![bir::CallableParam {
-            local: receiver,
-            kind: IncanCallableParamKind::Normal,
-            name: "self".into(),
-            ty: receiver_ty.clone(),
-            span,
-            default: bir::CallableParamDefault::Required,
-            mutable: false,
-            input_access: incan_semantics_core::IncanInputAccess::Inferred,
-            native_owned: false,
-            native_vector: false,
-        }],
+        params,
         param_locals: vec![receiver],
         locals: builder.locals,
         scopes: builder.scopes,
@@ -114,6 +111,26 @@ pub(super) fn lower_getter_body(
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })
+}
+
+/// The getter has the same immutable receiver parameter as a zero-argument method.
+fn getter_parameters(
+    receiver: bir::LocalId,
+    receiver_ty: &IncanType,
+    span: incan_semantics_core::HirSourceSpan,
+) -> Vec<bir::CallableParam> {
+    vec![bir::CallableParam {
+        local: receiver,
+        kind: IncanCallableParamKind::Normal,
+        name: "self".into(),
+        ty: receiver_ty.clone(),
+        span,
+        default: bir::CallableParamDefault::Required,
+        mutable: false,
+        input_access: incan_semantics_core::IncanInputAccess::Inferred,
+        native_owned: false,
+        native_vector: false,
+    }]
 }
 
 impl BodyBuilder<'_, '_> {
@@ -162,8 +179,8 @@ impl BodyBuilder<'_, '_> {
         let receiver = self.lower_expr_to_place(base, scope, out);
 
         // ---- Getter call ----
-        Some(self.push_call_temp(
-            bir::Callee::Method(bir::MethodTarget {
+        Some(self.finish_bound_method_call(
+            bir::MethodTarget {
                 native_trait_delegation: None,
                 name,
                 canonical: Some(canonical),
@@ -173,12 +190,13 @@ impl BodyBuilder<'_, '_> {
                 trait_arguments: None,
                 type_args: Vec::new(),
                 binding: bir::ArgumentBinding::resolved_positional(0),
-            }),
+            },
             fixed_elements(vec![bir::Operand::place(receiver, bir::OwnershipFact::Borrow, false)]),
             returned,
+            false,
+            span,
             scope,
             source_span,
-            false,
             out,
         ))
     }
@@ -196,8 +214,8 @@ impl BodyBuilder<'_, '_> {
             .type_info
             .declarations
             .body_ir_property_bindings
-            .values()
-            .find(|binding| binding.callable.identity.as_ref() == Some(canonical))
+            .get(&canonical.declaration_span)
+            .filter(|binding| binding.callable.identity.as_ref() == Some(canonical))
         else {
             return Ok(self.resolve_ty(span));
         };
@@ -244,7 +262,10 @@ impl BodyBuilder<'_, '_> {
             .cloned()
             .zip(arguments.iter().cloned())
             .collect();
-        let returned = parameter_types::checked_semantic_type(&binding.callable.return_type, self.type_info);
+        let contract = self.type_info.declarations.ownership_contracts.get(canonical);
+        let returned = crate::ownership_metadata::result_expression_type(contract, &binding.callable.return_type)
+            .map_err(str::to_string)?;
+        let returned = parameter_types::checked_semantic_type(&returned, self.type_info);
         Ok(close_parameters(
             parameter_types::retain_parameter_type(returned, &binding.owner_parameters),
             &parameters,

@@ -277,6 +277,9 @@ impl TypeChecker {
                     &expected.return_type,
                 );
         }
+        if !self.result_ownership_compatible(expected.identity.as_ref(), found.identity.as_ref()) {
+            return false;
+        }
         if expected.receiver != found.receiver {
             return false;
         }
@@ -458,14 +461,13 @@ impl TypeChecker {
             supertraits: trait_info
                 .supertraits
                 .iter()
-                .map(|(name, super_args)| {
-                    (
-                        name.clone(),
-                        super_args
-                            .iter()
-                            .map(|arg| substitute_resolved_type(arg, &subst))
-                            .collect(),
-                    )
+                .map(|supertrait| TypeBoundInfo {
+                    type_args: supertrait
+                        .type_args
+                        .iter()
+                        .map(|arg| substitute_resolved_type(arg, &subst))
+                        .collect(),
+                    ..supertrait.clone()
                 })
                 .collect(),
             methods: trait_info
@@ -756,13 +758,14 @@ impl TypeChecker {
             }
         }
 
-        for (supertrait_name, supertrait_args) in &trait_info.supertraits {
-            let Some(supertrait_info) = self.lookup_semantic_trait_info(supertrait_name.as_str()) else {
+        for supertrait in &trait_info.supertraits {
+            let (supertrait_name, supertrait_args) = (self.bound_name_here(supertrait), &supertrait.type_args);
+            let Some(supertrait_info) = self.lookup_semantic_trait_info(&supertrait_name) else {
                 continue;
             };
             let instantiated = self.instantiate_trait_info(supertrait_info, supertrait_args);
             self.collect_instantiated_trait_abstract_property_entries(
-                supertrait_name,
+                &supertrait_name,
                 &instantiated,
                 supertrait_args,
                 seen,
@@ -807,13 +810,14 @@ impl TypeChecker {
             });
         }
 
-        for (supertrait_name, supertrait_args) in &trait_info.supertraits {
-            let Some(supertrait_info) = self.supertrait_info_for_methods(supertrait_name.as_str()) else {
+        for supertrait in &trait_info.supertraits {
+            let (supertrait_name, supertrait_args) = (self.bound_name_here(supertrait), &supertrait.type_args);
+            let Some(supertrait_info) = self.supertrait_info_for_methods(&supertrait_name) else {
                 continue;
             };
             let instantiated = self.instantiate_trait_info(&supertrait_info, supertrait_args);
             self.collect_instantiated_trait_method_entries(
-                supertrait_name,
+                &supertrait_name,
                 &instantiated,
                 supertrait_args,
                 origin_module_path,
@@ -905,11 +909,17 @@ impl TypeChecker {
     /// once [`Self::load_supertrait_sources`] has loaded it. An adopter of `Ord` that imports only `Ord`
     /// reaches the `__ne__` default of its `Eq` supertrait this way (#1561).
     pub(super) fn supertrait_info_for_methods(&self, name: &str) -> Option<TraitInfo> {
+        self.supertrait_info_for_methods_ref(name).cloned()
+    }
+
+    /// Borrow the same authoritative trait default table used by method lookup. Ownership contract authentication
+    /// reads the selected method identity without copying the complete trait's methods and bounds.
+    pub(in crate::typechecker) fn supertrait_info_for_methods_ref(&self, name: &str) -> Option<&TraitInfo> {
         let semantic = self.lookup_semantic_trait_info(name);
         if semantic.is_some_and(|info| !info.methods.is_empty()) {
-            return semantic.cloned();
+            return semantic;
         }
-        self.standard_traits.get(name).cloned().or_else(|| semantic.cloned())
+        self.standard_traits.get(name).or(semantic)
     }
 
     /// Admit the exact published declarations reached by the trait hierarchy for method lookup and lowering.
@@ -945,7 +955,7 @@ impl TypeChecker {
                 pending.extend(
                     info.supertraits
                         .iter()
-                        .map(|(supertrait, _)| (supertrait.clone(), module.clone())),
+                        .map(|supertrait| (self.bound_name_here(supertrait), module.clone())),
                 );
             }
         }
@@ -1027,13 +1037,14 @@ impl TypeChecker {
             out.push((property_name.clone(), trait_name.to_string(), property_info.clone()));
         }
 
-        for (supertrait_name, supertrait_args) in &trait_info.supertraits {
-            let Some(supertrait_info) = self.lookup_semantic_trait_info(supertrait_name.as_str()) else {
+        for supertrait in &trait_info.supertraits {
+            let (supertrait_name, supertrait_args) = (self.bound_name_here(supertrait), &supertrait.type_args);
+            let Some(supertrait_info) = self.lookup_semantic_trait_info(&supertrait_name) else {
                 continue;
             };
             let instantiated = self.instantiate_trait_info(supertrait_info, supertrait_args);
             self.collect_instantiated_trait_property_entries(
-                supertrait_name,
+                &supertrait_name,
                 &instantiated,
                 supertrait_args,
                 seen,

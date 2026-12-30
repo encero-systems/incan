@@ -5,30 +5,58 @@ The seed builds the release's first conductor and support reader from its own co
 built, those tools admit it and conduct its checks, so they must speak its protocols: the checker profile a conductor
 sends with each ranked compile and decodes its records by, the body-count companion, and the capability schemas the
 support reader probes the driver with. Each protocol is named by a versioned identifier such as
-`incan.checker-free-functions/32` in the sources below. When the seed's and the qualified tree's identifiers differ,
+the current `CHECKER_PROFILE` in the sources below. When the seed's and the qualified tree's identifiers differ,
 the release builds its tools of the candidate's generation before installing the driver.
 """
 
 from std.fs import Path
 from check_support import git, read
 
-# The sources that name the protocols between a conductor or support reader and the driver it admits.
+# Schema authorities, rather than a second list of family versions. Source-tree absence in a released seed is
+# ordinary absence: list its tree first and never run an earlier decoder to inspect a future model.
 pub const PROTOCOL_SOURCES: FrozenList[str] = [
-    "loaves/compiler/internal_models_native/src/checker_records.rs",
-    "loaves/compiler/internal_models/src/checked_body_counts.incn",
+    "loaves/compiler/internal_models/src",
+    "loaves/compiler/internal_models_native/src",
+    "loaves/stdlib/vocab/src/vocab/_registration.incn",
     "workspaces/oven/src/installation_capability.incn",
+    # Caller receipts, worker replies and captured option forms are owned by these declaring Oven modules.
+    "workspaces/oven/src/native_receipt_records.incn",
+    "workspaces/oven/src/native_worker_records.incn",
+    "workspaces/oven/src/native_unit_records.incn",
+    "workspaces/oven/src/native_plan_records.incn",
+    "workspaces/oven/src/rust_caller_receipt.incn",
+    "workspaces/oven/src/engine_unit_options.incn",
+    "workspaces/oven/src/engine_state.incn",
+    # Retiring an old writer is a form change even when its replacement codec already existed in the seed.
+    "loaves/toolchain/incan-rustc-driver/src/compiler_records.rs",
+    "workspaces/oven/src/search_index.incn",
+    # The code graph's control and storage forms, which Oven and the driver exchange.
+    "workspaces/oven/src/graph_control.incn",
+    "workspaces/oven/src/graph_store.incn",
 ]
 const PREFIX: str = "\"incan."
+
+
+# Where a tree declares the typed compiler receipt. A seed built from a tree without it leaves that receipt in its
+# earlier form beside the driver it builds, and a release retains those bytes as sealed evidence, never reading them.
+# Once every seed's tree has this file, `seed_writes_earlier_receipts`, its callers' argument and
+# `SEED_ERA_MACRO_RECEIPT` go, with the retention option it selects in `toolchain_native`.
+const TYPED_RECEIPT_SOURCE: str = "loaves/compiler/internal_models/src/native_handoff_records.incn"
+# This codec and the current native argument writer arrived together; keep its path until earlier seeds retire.
+const TYPED_NATIVE_REQUEST_SOURCE: str = "loaves/compiler/internal_models/src/native_compile_requests.incn"
 
 
 pub def protocol_names(text: str) -> list[str]:
     """Every quoted versioned identifier `incan.NAME/N` in one source, sorted and once each."""
     mut found: set[str] = set()
-    for part in text.split(PREFIX)[1:]:
-        quoted = part.split("\"")[0]
-        pieces = quoted.split("/")
-        if len(pieces) == 2 and digits(pieces[1]) and " " not in pieces[0]:
-            found.add("incan." + quoted)
+    for line in text.split("\n"):
+        if line.strip().startswith("#") or line.strip().startswith("//"):
+            continue
+        for part in line.split(PREFIX)[1:]:
+            quoted = part.split("\"")[0]
+            pieces = quoted.split("/")
+            if len(pieces) >= 2 and digits(pieces[1]) and " " not in pieces[0]:
+                found.add("incan." + quoted)
     return sorted([name for name in found])
 
 
@@ -51,9 +79,52 @@ pub def changed_protocols(seed: list[str], qualified: list[str]) -> list[str]:
 
 pub def tool_protocol_changes(source: Path, seed: str) -> Result[list[str], str]:
     """The protocol identifiers the qualified checkout at `source` and the seed's commit name differently."""
-    mut seed_names: list[str] = []
-    mut qualified_names: list[str] = []
-    for path in PROTOCOL_SOURCES:
-        seed_names += protocol_names(git(source, ["show", f"{seed}:{path}"])?)
-        qualified_names += protocol_names(read(source.joinpath(path))?)
-    return Ok(changed_protocols(seed_names, qualified_names))
+    seed_paths = git(source, ["ls-tree", "-r", "--name-only", seed, "--"] + [path for path in PROTOCOL_SOURCES])?
+    current_paths = git(source, ["ls-files", "--"] + [path for path in PROTOCOL_SOURCES])?
+    mut seed_names: set[str] = set()
+    mut qualified_names: set[str] = set()
+    for path in seed_paths.strip().split("\n"):
+        if schema_source(path):
+            for name in protocol_names(git(source, ["show", f"{seed}:{path}"])?):
+                seed_names.add(name)
+    for path in current_paths.strip().split("\n"):
+        if schema_source(path):
+            for name in protocol_names(read(source.joinpath(path))?):
+                qualified_names.add(name)
+    return Ok(changed_protocols(sorted([name for name in seed_names]), sorted([name for name in qualified_names])))
+
+
+pub def seed_writes_earlier_receipts(source: Path, seed: str) -> Result[bool, str]:
+    """
+    Whether the tree of the seed's commit, read in the checkout at `source`, predates the typed compiler receipt. A run
+    without a named seed retains only typed receipts.
+
+    The answer keys on that tree having `native_handoff_records.incn` at `TYPED_RECEIPT_SOURCE`: do not move or rename
+    the file while this function exists, or a seed that writes typed receipts is taken for an earlier one. It ends
+    when every seed is built from a tree that has the file. The answer is then always `false`, and this function goes
+    with everything it selects.
+    """
+    if seed == "":
+        return Ok(false)
+    return Ok(git(source, ["ls-tree", "--name-only", seed, "--", TYPED_RECEIPT_SOURCE])?.strip() == "")
+
+
+pub def seed_writes_earlier_native_arguments(source: Path, seed: str) -> Result[bool, str]:
+    """
+    Whether the seed predates typed native requests and writes the earlier native argument sidecar.
+
+    The codec at TYPED_NATIVE_REQUEST_SOURCE and the current writer arrived together. Keep that path stable while
+    earlier seeds are supported; remove this selection when every seed writes the current form. An unnamed seed
+    uses only the current form, and leftover sidecars never decide the protocol.
+    """
+    if seed == "":
+        return Ok(false)
+    return Ok(git(source, ["ls-tree", "--name-only", seed, "--", TYPED_NATIVE_REQUEST_SOURCE])?.strip() == "")
+
+
+def schema_source(path: str) -> bool:
+    """Production codec sources; fixtures and tests cannot select a release's conducting pair."""
+    name = path.split("/")[-1]
+    source = path.endswith(".rs") or path.endswith(".incn")
+    fixture = name.startswith("test_") or "_tests." in name or name == "tests.rs" or "/tests/" in path
+    return source and not fixture

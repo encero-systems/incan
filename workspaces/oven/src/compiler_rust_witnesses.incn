@@ -1,22 +1,19 @@
 """Authenticate native selectors already read by checked owners and carry their evidence into the graph."""
 
-from std.encoding.hex import unhexlify
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::incan_platform.error_text import store_result
-from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_record
+from pub::internal_models.checker_records import CanonicalField
 from pub::internal_models.records import RecordKey, encode_record_key
-from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from pub::internal_models.source_value_records import SOURCE_PROFILE as PREVIOUS_LOOKUP_PROFILE
+from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, encode_rust_lookup
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
 from graph_read_demands import note_graph_demand
-from files import json_text, parse_json
-from std.json import JsonValue
-from graph_queries import nested
-from json_fields import required_text
 
 
-pub const RUST_READ_WITNESSES: str = "rust-read-witnesses.jsonl"
+pub from pub::internal_models.compiler_lookup_records import RUST_READ_WITNESSES
+from pub::internal_models.compiler_lookup_records import decode_rust_lookup_witnesses
 
 
 pub model RustWitnessValues:
@@ -38,7 +35,7 @@ pub model RustWitnessValues:
 pub def rust_slot_key(origin: str, path: str) -> RecordKey:
     """Name the import selector independently of whether it resolves."""
     return RecordKey(
-        family=SourceFamily.DeclarationLookup.value(), identity_profile=SOURCE_PROFILE, origin=origin,
+        family=SourceFamily.DeclarationLookup.value(), identity_profile=RUST_LOOKUP_PROFILE, origin=origin,
         identity=path, facet="selected", context="",
     )
 
@@ -53,7 +50,7 @@ def rust_declaration_key(origin: str, kind: str, identity: str) -> RecordKey:
 
 def rust_selection_key(origin: str) -> str:
     """Name the native authority that last validated this origin's Rust lookup edges."""
-    return f"incan.engine.rust-record-selection/4\t{origin}"
+    return f"incan.engine.rust-record-selection/5\t{origin}"
 
 
 pub def rust_reader_keys(selected: Snapshot, origin: str, family: str, profile: str) -> Result[set[str], str]:
@@ -74,8 +71,11 @@ pub def rust_replay_demand(selected: Snapshot, origin: str, authority: str) -> R
     marker = store_result(get(selected, key))?
     if marker == Some(authority.encode("utf-8")):
         return Ok(None)
-    keys = rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), SOURCE_PROFILE)?
-    return Ok(Some(sorted([key.split("\t")[3] for key in keys])))
+    mut keys = rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), RUST_LOOKUP_PROFILE)?
+    if marker is None:
+        for key in rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), PREVIOUS_LOOKUP_PROFILE)?:
+            keys.add(key)
+    return Ok(Some(sorted(list(set([key.split("\t")[3] for key in keys])))))
 
 
 pub def stage_rust_replay(
@@ -105,17 +105,26 @@ def obsolete_rust_keys(
     """Retire the old catalog once, then consider only prior reads when this origin's authority changes."""
     legacy = f"incan.engine.rust-record-selection/3\t{origin}"
     mut retired: set[str] = set()
+    # Old lookup values are absent under the declared profile; retire their addresses without decoding their payloads.
+    previous = f"incan.engine.rust-record-selection/4\t{origin}"
+    note_graph_demand("rust-selection", selected, previous)
+    previous_present = store_result(get(selected, previous))? is not None
     note_graph_demand("rust-selection", selected, legacy)
-    if store_result(get(selected, legacy))? is not None:
-        for family, profile in [
-            (SourceFamily.DeclarationLookup, SOURCE_PROFILE),
-            (SourceFamily.LibraryDeclaration, IDENTITY_PROFILE),
-        ]:
-            prefix = f"{family.value()}\t{profile}\t{origin}\t"
-            for key in store_result(keys_with_prefix(selected, prefix))?:
-                record = decode_record_key(key)?
-                if key not in values.present and rust_evidence_key(record, origin):
-                    retired.add(key)
+    legacy_present = store_result(get(selected, legacy))? is not None
+    if previous_present or legacy_present:
+        prefix = f"{SourceFamily.DeclarationLookup.value()}\t{PREVIOUS_LOOKUP_PROFILE}\t{origin}\t"
+        for key in store_result(keys_with_prefix(selected, prefix))?:
+            record = decode_record_key(key)?
+            if record.facet == "selected" and record.context == "":
+                retired.add(key)
+        if previous_present:
+            stage_delete(transaction, previous)
+    if legacy_present:
+        prefix = f"{SourceFamily.LibraryDeclaration.value()}\t{IDENTITY_PROFILE}\t{origin}\t"
+        for key in store_result(keys_with_prefix(selected, prefix))?:
+            record = decode_record_key(key)?
+            if key not in values.present and rust_evidence_key(record, origin):
+                retired.add(key)
         stage_delete(transaction, legacy)
         return Ok(retired)
     if len(values.selectors) == 0:
@@ -140,55 +149,59 @@ pub def rust_evidence_key(key: Borrowed[RecordKey], origin: str) -> bool:
     if key.origin != origin or key.context != "":
         return False
     if key.family == SourceFamily.DeclarationLookup.value():
-        return key.identity_profile == SOURCE_PROFILE and key.facet == "selected"
+        return key.identity_profile == RUST_LOOKUP_PROFILE and key.facet == "selected"
     return key.family == SourceFamily.LibraryDeclaration.value() and key.identity_profile == IDENTITY_PROFILE
 
 
-pub def read_rust_witnesses(text: str, origin: str) -> Result[RustWitnessValues, str]:
-    """Decode one witness per native selector and its independently addressed declaration and alias."""
+pub def read_rust_witnesses(encoded: bytes, origin: str) -> Result[RustWitnessValues, str]:
+    """
+    Bind one typed witness per selector and its independently addressed declaration and alias.
+
+    1. Admit the bounded current stream and acknowledge every outcome.
+    2. Stage lookup and declaration facts, preserving conflicts and explicit absences.
+    """
     mut values = RustWitnessValues()
-    for line in text.split("\n"):
-        if line == "":
-            continue
-        slot = parse_json(line)?
-        path = required_text(slot, "path")?
+    # 1. Frozen selectors acknowledge replay without gaining mutable lookup evidence.
+    for slot in decode_rust_lookup_witnesses(encoded)?:
+        path = slot.path
         values.acknowledged.add(path)
-        if nested(slot, "frozen").as_bool() == Some(true):
+        if slot.frozen:
             continue
         values.selectors.add(path)
         key = encode_record_key(rust_slot_key(origin, path))?
-        if nested(slot, "item_digest").is_null():
-            if key in values.present:
-                return Err(f"conflicting Rust lookup outcomes for {path}")
-            values.absent.add(key)
-            continue
+        # 2. Present and absent outcomes cannot both authorize the same selector.
+        item_digest = match slot.item_digest:
+            None =>
+                if key in values.present:
+                    return Err(f"conflicting Rust lookup outcomes for {path}")
+                values.absent.add(key)
+                continue
+            Some(value) => value
         if key in values.absent:
             return Err(f"conflicting Rust lookup outcomes for {path}")
-        item_digest = required_text(slot, "item_digest")?
-        projection = JsonValue.object(
-            {"path": JsonValue.string(path), "item_digest": JsonValue.string(item_digest),
-             "identity": nested(slot, "identity"), "alias": nested(slot, "alias"),
-             "defining_library": nested(slot, "defining_library")},
-        )
-        values.add(key, encode_source_text(json_text(projection)?)?)?
-        if let Some(identity) = nested(slot, "identity").as_str():
-            definition = rust_declaration_key(origin, required_text(slot, "kind")?, identity)
-            if let Some(record) = nested(slot, "definition_digest").as_str():
-                bytes = unhexlify(record).map_err((error) => f"invalid Rust definition digest: {error:?}")?
-                values.add(encode_record_key(definition)?, bytes)?
-            if let Some(alias) = nested(slot, "alias").as_str():
+        values.add(key, encode_rust_lookup(
+            path, item_digest, slot.identity, slot.alias, slot.defining_library,
+        )?)?
+        if let Some(identity) = slot.identity:
+            kind = match slot.kind:
+                Some(value) => value
+                None => return Err("Rust declaration witness has no kind")
+            definition = rust_declaration_key(origin, kind, identity)
+            if let Some(record) = slot.definition_digest:
+                values.add(encode_record_key(definition)?, record)?
+            if let Some(alias) = slot.alias:
                 alias_key = rust_declaration_key(origin, "alias", alias)
-                record = required_text(slot, "alias_digest")?
-                bytes = unhexlify(record).map_err((error) => f"invalid Rust alias digest: {error:?}")?
-                values.add(encode_record_key(alias_key)?, bytes)?
+                record = match slot.alias_digest:
+                    Some(value) => value
+                    None => return Err("Rust alias witness has no digest")
+                values.add(encode_record_key(alias_key)?, record)?
     return Ok(values)
 
 
-pub def checked_rust_slots(value: bytes, identity: str, origin: str) -> Result[list[tuple[RecordKey, bool]], str]:
-    """Translate the owner's reported lookup selectors and declaration keys into graph reads."""
-    decoded = decode_owned_record(value, CHECKER_PROFILE, identity).map_err((error) => f"{error:?}")?
+pub def checked_rust_slots(fields: list[CanonicalField], origin: str) -> list[tuple[RecordKey, bool]]:
+    """Translate the lookup selectors and declaration keys an authenticated checker record reports into graph reads."""
     mut keys: list[tuple[RecordKey, bool]] = []
-    for field in decoded.fields:
+    for field in fields:
         if field.family != "native-read":
             continue
         keys.append((rust_slot_key(origin, field.selector), field.values[0] == "absent"))
@@ -196,4 +209,4 @@ pub def checked_rust_slots(value: bytes, identity: str, origin: str) -> Result[l
             keys.append((rust_declaration_key(origin, field.values[1], field.values[2]), false))
             if field.values[3] != "":
                 keys.append((rust_declaration_key(origin, "alias", field.values[3]), false))
-    return Ok(keys)
+    return keys

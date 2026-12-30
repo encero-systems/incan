@@ -13,10 +13,14 @@ use super::{member_read, records_nominal_frame};
 use crate::callable_parameter_uses::ParameterUses;
 use crate::carrier_reads::record_carrier_reads;
 use crate::class_inheritance::receiver_alias_edges;
+use crate::constructor_fields::ConstructorFields;
 use crate::frame_storage_inputs::visit_frame_statements;
+use crate::native_type_identity::constructor_index;
 
 /// Record one row for each unambiguous owner in `module`, ordered by owner.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
+    let index = constructor_index(&module.nominal_declarations);
+    let constructors = ConstructorFields::new(&index, &module.nominal_declarations);
     let mut declarations = BTreeMap::new();
     let mut owners = BTreeMap::new();
     for (body, role) in module.executable_roles() {
@@ -38,7 +42,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
     let declaration = |identity: &CanonicalSymbolId| declarations.get(identity).copied().flatten();
     owners
         .into_iter()
-        .filter_map(|(owner, body)| project_frame(declaration, body?, owner.into_owned()))
+        .filter_map(|(owner, body)| project_frame(declaration, body?, owner.into_owned(), &constructors))
         .collect()
 }
 
@@ -47,6 +51,7 @@ fn project_frame<'body>(
     declaration: impl Copy + Fn(&CanonicalSymbolId) -> Option<&'body Body>,
     body: &'body Body,
     owner: String,
+    constructors: &ConstructorFields<'body>,
 ) -> Option<NominalFrameFacts> {
     let mut generic_calls = Vec::new();
     let mut members = Vec::new();
@@ -68,7 +73,7 @@ fn project_frame<'body>(
         demands: FrameDemandFacts {
             generator: body.is_generator(),
             receiver_aliases: receiver_alias_edges(body),
-            carriers: record_carrier_reads(body),
+            carriers: record_carrier_reads(body, constructors),
             members,
             callable_uses: uses.finish(),
         },

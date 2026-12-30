@@ -129,6 +129,28 @@ pub def test_feature_closure_and_default_flag_are_explicit() -> None:
     assert with_defaults.effective_features == ["a", "b", "default"]
 
 
+pub def test_a_feature_cycle_enables_each_member_once() -> None:
+    """
+    Feature inclusion cycles are finite and accepted, in an Incan package and in a Rust package alike.
+
+    1. Two features that include each other enable both, from either one.
+    2. Three features in a ring enable all three, from any one.
+    3. A feature that includes itself enables only itself.
+    """
+    package = "[rust]\nname='ring'\ntype='lib'\nedition='2021'\n"
+    cases = [
+        ("a=['b']\nb=['a']\n", ["a", "b"]),
+        ("a=['b']\nb=['c']\nc=['a']\n", ["a", "b", "c"]),
+        ("a=['a']\n", ["a"]),
+    ]
+    for declared, members in cases:
+        for kind in ["", package]:
+            catalog = require_ok(loaf_catalog(kind + "[project.features]\n" + declared, "loaf.toml"))
+            for start in members:
+                selected = context([start], false, ActivationPurpose.Normal, false)
+                activation = activate_unit(catalog, selected, "loaf.toml")
+                assert require_ok(activation).effective_features == members
+
 pub def test_cfg_uses_actual_supplied_values_and_exact_target_triple() -> None:
     """Evaluate nested cfg values and exact triple selectors through the declared domain."""
     source = "\n    [dependencies]\n    yes=[{loaf='crates-io/yes', version='1', target='cfg(all(windows, target_os = \"windows\"))'},{loaf='crates-io/yes', version='1', target='x86_64-pc-windows-msvc'}]\n    "

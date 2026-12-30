@@ -1,5 +1,7 @@
 //! The checked `ResolvedType` vocabulary, its queries, and its source and descriptor display.
 
+mod inference;
+
 use incan_semantics_core::body_ir::NominalLookup;
 
 use super::{
@@ -33,11 +35,31 @@ pub(super) fn write_type_name(
         Some(id) => f.write_str(style.collection_name(id)),
         None => {
             let name = match style {
-                TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) => names.nominal(name),
+                TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) => {
+                    if let Some(module) = names.qualifier.and_then(|qualifier| qualifier(name)) {
+                        write!(f, "{module}.")?;
+                    }
+                    names.nominal(name)
+                }
                 _ => name,
             };
             write_nominal_name(f, name)
         }
+    }
+}
+
+/// Render a trait token from its retained declaration, so two imported aliases cannot hide distinct origins.
+fn write_trait_name(
+    f: &mut std::fmt::Formatter<'_>,
+    identity: &incan_semantics_core::CanonicalSymbolId,
+    style: TypeNameStyle<'_>,
+) -> std::fmt::Result {
+    if let TypeNameStyle::Diagnostic(names) | TypeNameStyle::SourceDiagnostic(names) = style
+        && let Some(origin) = names.declaration_origin.and_then(|origin| origin(identity))
+    {
+        write!(f, "{origin}.{}", identity.declaration_name)
+    } else {
+        write_type_name(f, &identity.declaration_name, style)
     }
 }
 
@@ -61,6 +83,10 @@ pub(crate) fn diagnostic_nominal_name<'a>(name: &'a str, identities: &'a dyn Nom
 pub(super) struct DiagnosticNames<'a> {
     identities: &'a dyn NominalLookup,
     provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
+    /// The module a nominal type is written with, where its name alone would name another declaration.
+    qualifier: Option<&'a dyn Fn(&str) -> Option<String>>,
+    /// A declaration held directly by a type node, such as a trait token, needs no spelling lookup.
+    declaration_origin: Option<&'a dyn Fn(&incan_semantics_core::CanonicalSymbolId) -> Option<String>>,
 }
 
 impl<'a> DiagnosticNames<'a> {
@@ -232,6 +258,7 @@ impl ResolvedType {
         match self {
             Self::Unknown | Self::CallSiteInfer => true,
             Self::TypeVar(name) => name == "_",
+            Self::RustPath(path) => inference::display_has_placeholder(path),
             Self::Generic(_, items) | Self::Tuple(items) => items.iter().any(Self::has_inference_hole),
             Self::FrozenList(inner)
             | Self::FrozenSet(inner)
@@ -273,6 +300,8 @@ impl ResolvedType {
             style: TypeNameStyle::Diagnostic(DiagnosticNames {
                 identities,
                 provider_name,
+                qualifier: None,
+                declaration_origin: None,
             }),
         }
     }
@@ -289,7 +318,37 @@ impl ResolvedType {
             style: TypeNameStyle::SourceDiagnostic(DiagnosticNames {
                 identities,
                 provider_name,
+                qualifier: None,
+                declaration_origin: None,
             }),
+        }
+    }
+
+    /// Borrow a checked type for a diagnostic of one module, as [`Self::for_diagnostic`] or, with `source`, as
+    /// [`Self::for_source_diagnostic`] shows it, with each nominal type for which `qualifier` gives a module written
+    /// as `module.Name`: a type whose name alone names another declaration in that module. A type node retaining its
+    /// declaration directly, such as a trait token, uses `declaration_origin` instead of looking up a spelling.
+    pub(crate) fn for_module_diagnostic<'a>(
+        &'a self,
+        identities: &'a dyn NominalLookup,
+        provider_name: &'a dyn Fn(&str) -> Option<&'a str>,
+        qualifier: &'a dyn Fn(&str) -> Option<String>,
+        declaration_origin: Option<&'a dyn Fn(&incan_semantics_core::CanonicalSymbolId) -> Option<String>>,
+        source: bool,
+    ) -> impl std::fmt::Display + 'a {
+        let names = DiagnosticNames {
+            identities,
+            provider_name: Some(provider_name),
+            qualifier: Some(qualifier),
+            declaration_origin,
+        };
+        DisplayType {
+            ty: self,
+            style: if source {
+                TypeNameStyle::SourceDiagnostic(names)
+            } else {
+                TypeNameStyle::Diagnostic(names)
+            },
         }
     }
 
@@ -527,7 +586,7 @@ impl std::fmt::Display for DisplayType<'_> {
             }
             ResolvedType::Unit => write!(f, "Unit"),
             ResolvedType::Named(name) => write_type_name(f, name, self.style),
-            ResolvedType::Trait(identity) => write_type_name(f, &identity.declaration_name, self.style),
+            ResolvedType::Trait(identity) => write_trait_name(f, identity, self.style),
             // A bare None has no selected Option payload. Diagnostic text can name that value without exposing
             // the inference hole; descriptor and source serialization retain their original representation.
             ResolvedType::Generic(name, args)

@@ -1,0 +1,16 @@
+# behavior: Capturing closures return frozen set handles with the ordinary function result contract
+# expect-stdout:
+#   true
+
+"""Exercise the frozen set closure result contract."""
+
+const VALUES: FrozenSet[int] = {7}
+
+
+def main() -> None:
+    """Return a captured frozen set handle on repeated calls."""
+    values = VALUES
+    result: Callable[() -> FrozenSet[int]] = () => values
+    assert len(result()) == 1
+    assert len(result()) == 1
+    println(true)

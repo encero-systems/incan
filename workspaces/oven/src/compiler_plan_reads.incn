@@ -1,4 +1,4 @@
-"""Own opaque lowering record frames for the lifetime of one pinned request."""
+"""Own authenticated graph frames and their selected addresses for the lifetime of one pinned request."""
 
 from rust::std::cell import RefCell
 from rust::std::ops import DerefMut

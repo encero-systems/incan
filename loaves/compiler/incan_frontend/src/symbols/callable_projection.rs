@@ -3,12 +3,14 @@
 use super::{CallableParam, ParamKind};
 
 /// Map each caller slot to a slot of the supplied callable. Several positional slots can select a single rest pack.
-/// The returned map preserves caller order; the adapter assembles it into the supplier's declaration order.
+/// The returned map preserves caller order; the adapter assembles it into the supplier's declaration order. A local
+/// partial's preset is overridden only by name, so a positional slot selects the partial's next slot that is not a
+/// preset, as a call through the partial binds it.
 pub(crate) fn callable_slot_projection(supplied: &[CallableParam], required: &[CallableParam]) -> Option<Vec<usize>> {
     let mut fixed_positions = supplied
         .iter()
         .enumerate()
-        .filter(|(_, param)| param.kind.accepts_position());
+        .filter(|(_, param)| param.kind.accepts_position() && !param.is_partial_preset);
     let rest_positional = supplied
         .iter()
         .position(|param| param.kind == ParamKind::RestPositional);

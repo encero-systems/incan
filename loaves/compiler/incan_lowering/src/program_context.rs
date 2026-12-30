@@ -11,6 +11,7 @@ use incan_semantics_core::executable_representation::ExecutableDiagnosticFacts;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::body_index::{BodyIndex, empty_body_index};
+use crate::declared_content::ContentLedger;
 use crate::decorator_caches::DecoratorDeclaration;
 use crate::module_initializers::ModuleInitializers;
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
@@ -33,6 +34,28 @@ pub enum DisplaySelection {
     Source(String),
     /// The SDK item's native path, entered with the shared-receiver ABI of `model_display_declaration`.
     Native(String),
+}
+
+/// The tests a test unit's session collected: their names in the unit's entry file, the only file they are read from.
+#[derive(Clone, Debug, Default)]
+pub struct CollectedTests {
+    entry_file: String,
+    names: BTreeSet<String>,
+}
+
+impl CollectedTests {
+    /// The collected names of the entry file; a program or library unit collects none.
+    pub fn new(entry_file: &str, names: &[String]) -> Self {
+        Self {
+            entry_file: entry_file.to_owned(),
+            names: names.iter().cloned().collect(),
+        }
+    }
+
+    /// Whether the frame of `name` in `file` is a collected test's entry.
+    pub(crate) fn contains(&self, file: &str, name: &str) -> bool {
+        file == self.entry_file && self.names.contains(name)
+    }
 }
 
 /// Checked tables, body positions, arithmetic policy and diagnostic policy shared across frames.
@@ -75,6 +98,13 @@ pub struct ProgramContext {
     pub recorded: Arc<RecordedLayouts>,
     /// Authenticated positions and coverage reasons for the dependencies of this request.
     pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
+    /// Whether the unit is selected for testing, independently of whether it currently contains any tests. The
+    /// producer identity includes unit kind, so main's setup role stays stable when its first test is added.
+    pub(crate) test_unit: bool,
+    /// The test entries of a test unit, which install the panic hook as a program's entry does.
+    pub collected_tests: Arc<CollectedTests>,
+    /// What the frame being lowered with this context has taken from other declarations.
+    pub(crate) declared: ContentLedger,
 }
 
 /// Share the storage roster across frames without copying any computed initializer statements.
@@ -97,6 +127,14 @@ fn static_storage_declaration(declaration: &StaticDeclaration) -> StaticDeclarat
             initial: StaticInitializer::Computed(Box::new(body.declaration_view())),
         },
         _ => declaration.clone(),
+    }
+}
+
+impl ProgramContext {
+    /// Record the tests a test unit's session collected from its entry file. Layout admission has already fixed the
+    /// unit's kind, so an empty roster cannot change main's process setup role.
+    pub fn collect_tests(&mut self, entry_file: &str, names: &[String]) {
+        self.collected_tests = Arc::new(CollectedTests::new(entry_file, names));
     }
 }
 
@@ -124,6 +162,9 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         described: Arc::default(),
         recorded: Arc::default(),
         dependency_diagnostics: Arc::default(),
+        test_unit: false,
+        collected_tests: Arc::default(),
+        declared: ContentLedger::default(),
     }
 }
 

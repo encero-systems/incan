@@ -1,5 +1,9 @@
 """
-Bakery-owned Rust ABI extractions (#2542).
+Bakery-owned Rust ABI extractions (#2542), for a seed toolchain whose driver predates Rust records.
+
+Only such a seed reaches this route (`supports_rust_records` is false for it): it writes and reads its own
+`.rustabi` extractions, a form this compiler neither writes nor reads. The route goes when no seed Oven builds with
+lacks Rust records.
 
 The compiler extracts bounded Rust facts while it checks, identified by the request: the native generation, the
 extracting executable and the requested paths. Each extraction is a bakery record of its own, keyed by that identity,

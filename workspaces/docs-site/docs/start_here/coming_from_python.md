@@ -10,7 +10,7 @@ This route is for Python developers evaluating Incan for application code, servi
 ## Choose your route
 
 <div class="inc-route-grid">
-  <a class="inc-route-card" href="../tooling/tutorials/getting_started/"><span class="inc-eyebrow">Start</span><strong>Run the first project</strong><span>Use the canonical installer and complete the run, test, and release-build loop.</span></a>
+  <a class="inc-route-card" href="../tooling/tutorials/getting_started/"><span class="inc-eyebrow">Start</span><strong>Run the first project</strong><span>Install the toolchain once, then complete the run, test, and release-build loop.</span></a>
   <a class="inc-route-card" href="../tooling/tutorials/your_first_project/"><span class="inc-eyebrow">First project</span><strong>Build a small native command</strong><span>Keep the readable function-and-module shape while adding explicit exports, tests, and a locked native build.</span></a>
   <a class="inc-route-card" href="../tooling/tutorials/pipeline_mini_project/"><span class="inc-eyebrow">Workflow</span><strong>Compose a typed processing step</strong><span>Model an input, return a typed result, split the project into modules, and test both paths.</span></a>
   <a class="inc-route-card" href="../comparisons/python/"><span class="inc-eyebrow">Evaluate</span><strong>Compare Python and Incan</strong><span>Check ecosystem, runtime, deployment, type, and error-model tradeoffs before adopting.</span></a>

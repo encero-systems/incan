@@ -1,5 +1,10 @@
 """Compile a Rust library and its checked graph with an owner-selected output boundary."""
 
+from rust::incan_semantics_core::generated_names import component
+from rust::incan_std_primitives::file_status import FileStatus
+from rust::std::path import Path as RustPath
+from pub::incan_platform.names import remove_file_name
+
 from rust::std::process import id
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -28,6 +33,7 @@ from rust_library_items import publish_rust_graph
 from rust_macro_files import macro_receipt_name, place_macro_receipt
 from rust_manifest import RustFacet
 from rust_publisher_inputs import publisher_paths
+from pub::incan_platform.target_names import is_any_dynamic_library
 from toolchain import Toolchain
 from unit_freshness import Key
 
@@ -111,9 +117,12 @@ pub def compile_rust_producer(
     context = artifact_context(facet, declared, request.profile)?
     # A previous verifier read can leave a borrowed archive where rustc will write.
     if let Some(previous) = library_artifact(output, declared.crate_name, context, declared.kind)?:
-        if previous.is_symlink():
-            io_result(previous.unlink())?
-    pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
+        previous_status = FileStatus.of_path(RustPath.new(previous.0), false).map_err(
+            (error) => f"cannot inspect compiler output {previous.0}: {error}",
+        )?
+        if previous_status.link or previous_status.readonly:
+            remove_file_name(previous.0)?
+    pending = output.joinpath(component(f"{declared.crate_name}.incngraph.{id()}.pending"))
     incremental = rust_incremental_arguments(incremental_directory(request, facet, "library"), arguments)
     session = session_environment_arguments(variables)
     scope = source_scope_arguments(declared.source_root)
@@ -170,6 +179,6 @@ pub def library_artifact(directory: Path, crate_name: str, unit: str, kind: str)
             continue
         if kind in ["lib", "rlib"] and name.endswith(".rlib"):
             return Ok(Some(candidate))
-        if kind not in ["lib", "rlib"] and (name.endswith(".dylib") or name.endswith(".so")):
+        if kind not in ["lib", "rlib"] and is_any_dynamic_library(name):
             return Ok(Some(candidate))
     return Ok(None)

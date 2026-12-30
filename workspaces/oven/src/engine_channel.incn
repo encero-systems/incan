@@ -1,9 +1,9 @@
 """Bounded engine frames, correlated sessions and data-credit back-pressure over the core Unix transport."""
 
 from pub::incan_platform.ipc import Connection, Credits
-from engine_messages import Ack, Message
+from engine_messages import Ack, Message, Refused
 from engine_wire import CONTROL, DATA_CREDITS, HEADER_SIZE, MAX_PAYLOAD, Header, Refusal, RefusalKind
-from engine_wire import decode_header, encode_header, zero_id
+from engine_wire import decode_header, encode_header, refusal_code, zero_id
 
 
 pub enum SendOutcome:
@@ -13,7 +13,7 @@ pub enum SendOutcome:
     Blocked
 
 
-pub model Envelope:
+pub model EngineFrame:
     """One validated, correlated frame; the receiver acknowledges it after consuming its body."""
 
     pub header: Header
@@ -54,7 +54,7 @@ pub class Channel:
             self.pending.spend(sequence).map_err(credit_refusal)?
         return Ok(SendOutcome.Sent(sequence))
 
-    pub def receive(mut self) -> Result[Envelope, Refusal]:
+    pub def receive(mut self) -> Result[EngineFrame, Refusal]:
         """Retire on malformed, duplicate or stale frames; payload allocation follows validated headers."""
         if self.retired:
             return Err(Refusal(kind=RefusalKind.Transport, detail="engine connection is retired"))
@@ -64,7 +64,26 @@ pub class Channel:
                 self.retired = true
                 return Err(reason)
 
-    def read_frame(mut self) -> Result[Envelope, Refusal]:
+    pub def answer_unread(mut self, reason: Refusal, command: str) -> Result[bool, Refusal]:
+        """
+        Tell the peer why its frame was not read before this retired connection closes, so it learns the reason
+        instead of meeting a closed stream. Only a body of another schema is answered: its header was valid, so the
+        peer reads frames, and a Refused body keeps schema 1 whatever the greeting schema. A refusal is a control frame
+        and needs no credit. Anything else malformed closes without an answer. The result says whether one was sent.
+        """
+        if reason.kind != RefusalKind.Version:
+            return Ok(false)
+        self.retired = false
+        answered = self.send(
+            zero_id(),
+            Message.Refused(Refused(code=refusal_code(reason.kind), command=command, detail=reason.detail)),
+        )
+        self.retired = true
+        match answered:
+            Ok(_) => return Ok(true)
+            Err(failure) => return Err(failure)
+
+    def read_frame(mut self) -> Result[EngineFrame, Refusal]:
         """Check header, session and sequence before decoding the bounded binary body."""
         raw = self.transport.read_part(HEADER_SIZE, HEADER_SIZE).map_err(short_read)?
         header = decode_header(raw)?
@@ -89,7 +108,7 @@ pub class Channel:
                     if self.incoming.exhausted():
                         return Err(Refusal(kind=RefusalKind.Credit, detail="peer exceeded data credits"))
                     self.incoming.spend(header.sequence).map_err(credit_refusal)?
-        return Ok(Envelope(header=header, message=message))
+        return Ok(EngineFrame(header=header, message=message))
 
     def credit(mut self, sequence: u64) -> Result[None, Refusal]:
         """Return one exact outstanding credit; forged or repeated acknowledgments retire the connection."""
@@ -97,7 +116,7 @@ pub class Channel:
             (_) => Refusal(kind=RefusalKind.Credit, detail="acknowledgment names no outstanding frame"),
         )
 
-    pub def acknowledge(mut self, frame: Envelope) -> Result[None, Refusal]:
+    pub def acknowledge(mut self, frame: EngineFrame) -> Result[None, Refusal]:
         """Return credit only after the caller consumes one data frame; control needs no acknowledgment."""
         if frame.header.flags == CONTROL:
             return Ok(None)

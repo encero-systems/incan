@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{IdentityBindings, ImplementedTrait, NominalLookup};
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
-use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarationContext, StableDeclarationId};
 
 use crate::ast::{Declaration, EnumDecl, FieldDecl, MethodDecl, Program, Receiver, Span, Spanned, TypeParam};
 use crate::ownership_metadata::{CheckedOwnershipContract, source_input_access};
@@ -88,6 +88,45 @@ impl TypeChecker {
             .map(|(member, identity)| (member, identity.render_compact()))
     }
 
+    /// Publish method keys while a source dependency's lexical signature scope is still active. The same projection
+    /// as its own check preserves ownership contracts, trait instantiations and nominal binders without checking
+    /// bodies.
+    pub(super) fn record_dependency_method_keys(&mut self, program: &Program, public_only: bool) {
+        let implementations = self.source_method_implementations(program);
+        let rust_items = self.imported_rust_items();
+        let mut identities = BTreeMap::new();
+        for declaration in &program.declarations {
+            if !public_only || super::is_public_decl(declaration) {
+                let Some((name, _, _)) = nominal_methods(&declaration.node) else {
+                    continue;
+                };
+                let Some(id) = self.symbols.lookup(name) else { continue };
+                let Some(owner) = self.symbols.identity_of(id) else {
+                    continue;
+                };
+                let Some(symbol) = self.symbols.get(id) else { continue };
+                let Some(scope) = self.declaration_nominal_scopes.get(owner) else {
+                    continue;
+                };
+                self.record_method_identities(
+                    declaration,
+                    owner,
+                    &symbol.kind,
+                    scope.as_ref(),
+                    &rust_items,
+                    &implementations,
+                    &mut identities,
+                );
+            }
+        }
+        self.dependency_member_keys.extend(
+            identities
+                .into_iter()
+                .filter(|(member, _)| member.kind == incan_semantics_core::SemanticSourceTargetKind::Method)
+                .map(|(member, identity)| (member, identity.render_compact())),
+        );
+    }
+
     /// Freeze source identities using settled collected signatures, before defaults, bodies or decorator rebinding.
     /// The trait instantiations each method implements are recorded first, from the same collected declarations.
     pub(super) fn record_source_declaration_identities(&mut self, program: &Program) {
@@ -96,11 +135,12 @@ impl TypeChecker {
         let rust_items = self.imported_rust_items();
         let mut identities = BTreeMap::new();
         for declaration in &program.declarations {
-            if let Some(binding) = self
-                .type_info
-                .declarations
-                .function_bindings_by_span
-                .get(&declaration.span)
+            if matches!(declaration.node, Declaration::Function(_) | Declaration::Partial(_))
+                && let Some(binding) = self
+                    .type_info
+                    .declarations
+                    .function_bindings_by_span
+                    .get(&declaration.span)
             {
                 let Some(canonical) = &binding.identity else { continue };
                 let Some(binders) = self.callable_binders(&declaration.node) else {
@@ -145,7 +185,7 @@ impl TypeChecker {
         rust_items: &BTreeMap<String, CanonicalSymbolId>,
         identities: &mut BTreeMap<CanonicalSymbolId, StableDeclarationId>,
     ) {
-        let Some((name, binders, methods)) = nominal_methods(&declaration.node) else {
+        let Some((name, _, _)) = nominal_methods(&declaration.node) else {
             return;
         };
         let Some(owner) = self
@@ -178,7 +218,36 @@ impl TypeChecker {
         let Some(symbol) = self.symbols.lookup(name).and_then(|id| self.symbols.get(id)) else {
             return;
         };
-        let Some((checked, overloads)) = checked_methods(&symbol.kind) else {
+        self.record_method_identities(
+            declaration,
+            owner,
+            &symbol.kind,
+            nominals,
+            rust_items,
+            &self.type_info.declarations.implemented_traits,
+            identities,
+        );
+    }
+
+    /// Project authored method slots through the same signature producer for own and dependency collection. The
+    /// explicit owner comes from that collection's declaration binding, never another module's colliding source span.
+    fn record_method_identities(
+        &self,
+        declaration: &Spanned<Declaration>,
+        owner: &CanonicalSymbolId,
+        symbol: &SymbolKind,
+        nominals: &dyn NominalLookup,
+        rust_items: &BTreeMap<String, CanonicalSymbolId>,
+        implementations: &BTreeMap<CanonicalSymbolId, Vec<ImplementedTrait>>,
+        identities: &mut BTreeMap<CanonicalSymbolId, StableDeclarationId>,
+    ) {
+        let Some((_, binders, methods)) = nominal_methods(&declaration.node) else {
+            return;
+        };
+        let Some(stable_owner) = StableDeclarationId::from_canonical(owner, None, None) else {
+            return;
+        };
+        let Some((checked, overloads)) = checked_methods(symbol) else {
             return;
         };
         for method in methods {
@@ -195,7 +264,18 @@ impl TypeChecker {
                 .or_else(|| checked.get(&method.node.name));
             let Some(candidate) = candidate else { continue };
             let binders = binder_names(binders);
-            if let Some(identity) = self.method_identity(candidate, &stable_owner, binders, nominals, rust_items) {
+            if let Some(identity) = self.method_identity(
+                candidate,
+                &stable_owner,
+                binders,
+                nominals,
+                rust_items,
+                candidate
+                    .identity
+                    .as_ref()
+                    .and_then(|id| implementations.get(id))
+                    .map_or(&[], Vec::as_slice),
+            ) {
                 identities.insert(identity.0.clone(), identity.1);
             }
         }
@@ -209,15 +289,10 @@ impl TypeChecker {
         mut binders: Vec<String>,
         nominals: &dyn NominalLookup,
         rust_items: &BTreeMap<String, CanonicalSymbolId>,
+        implements: &[ImplementedTrait],
     ) -> Option<(&'a CanonicalSymbolId, StableDeclarationId)> {
         let canonical = method.identity.as_ref()?;
-        let mut parameters = method.params.clone();
-        if let Some(receiver) = method.receiver {
-            let mut receiver_parameter =
-                CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
-            receiver_parameter.is_mut = receiver == Receiver::Mutable;
-            parameters.insert(0, receiver_parameter);
-        }
+        let parameters = receiver_parameters(method);
         binders.extend(method.type_params.iter().cloned());
         let declarations = &self.type_info.declarations;
         let identity = source_callable_identity(
@@ -226,10 +301,7 @@ impl TypeChecker {
                 parameters: &parameters,
                 ownership: declarations.ownership_contracts.get(canonical),
                 receiver_offset: usize::from(method.receiver.is_some()),
-                implements: declarations
-                    .implemented_traits
-                    .get(canonical)
-                    .map_or(&[], Vec::as_slice),
+                implements,
                 rust_items,
             },
             &method.return_type,
@@ -257,9 +329,67 @@ impl TypeChecker {
         let owner = StableDeclarationId::from_canonical(owner, None, None)?;
         let nominals = self.checked_nominal_type_identities();
         let rust_items = self.imported_rust_items();
-        let (_, identity) = self.method_identity(method, &owner, binders.to_vec(), &nominals, &rust_items)?;
+        let (_, identity) = self.method_identity(
+            method,
+            &owner,
+            binders.to_vec(),
+            &nominals,
+            &rust_items,
+            method
+                .identity
+                .as_ref()
+                .and_then(|id| self.type_info.declarations.implemented_traits.get(id))
+                .map_or(&[], Vec::as_slice),
+        )?;
         Some(identity.render_compact())
     }
+
+    /// The signature that tells one of a package type's overloaded methods from the others on a stable path: `method`
+    /// as the Loaf's records lay out `owner`, whose type parameters are `binders`, with the nominal names the Loaf
+    /// publishes. It reads nothing of a checker's own scope, so every checker that reads the same Loaf gives the
+    /// same signature; a method whose signature names a type outside `nominals` has none.
+    pub(crate) fn package_method_signature(
+        method: &MethodInfo,
+        owner: &CanonicalSymbolId,
+        binders: &[String],
+        nominals: &dyn NominalLookup,
+    ) -> Option<DeclarationSignature> {
+        let canonical = method.identity.as_ref()?;
+        let parameters = receiver_parameters(method);
+        let mut binders = binders.to_vec();
+        binders.extend(method.type_params.iter().cloned());
+        let identity = source_callable_identity(
+            canonical,
+            SourceInputs {
+                parameters: &parameters,
+                ownership: None,
+                receiver_offset: usize::from(method.receiver.is_some()),
+                implements: &[],
+                rust_items: &BTreeMap::new(),
+            },
+            &method.return_type,
+            method.is_async,
+            &binders,
+            nominals,
+            Some(StableDeclarationContext {
+                owner: StableDeclarationId::from_canonical(owner, None, None)?,
+                binding_ordinal: 0,
+            }),
+        )?;
+        identity.signature
+    }
+}
+
+/// A method's checked parameters with its receiver, if it has one, first.
+fn receiver_parameters(method: &MethodInfo) -> Vec<CallableParam> {
+    let mut parameters = method.params.clone();
+    if let Some(receiver) = method.receiver {
+        let mut receiver_parameter =
+            CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
+        receiver_parameter.is_mut = receiver == Receiver::Mutable;
+        parameters.insert(0, receiver_parameter);
+    }
+    parameters
 }
 
 /// Project each model or class field through its checked member identity and enclosing stable declaration.

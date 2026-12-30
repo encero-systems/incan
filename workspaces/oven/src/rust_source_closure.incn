@@ -1,0 +1,144 @@
+"""
+Refuse a Rust source closure that can only fail where it is consumed.
+
+Selection carries the files literal paths name. This check reads the same scan of the same payloads and looks at what
+selection could not carry: a literal path that names no file, and a computed path no declaration covers. It judges only
+code the crate always compiles. A condition, a macro definition and a macro call may leave their contents out, and a
+file no unconditional module reaches may never compile, so an input named there stays rustc's to report.
+"""
+
+from std.fs import Path
+from rust_source_literals import RustComputed, RustInputs, RustLiteral
+from source_file_names import SourceFileNames
+from pub::incan_platform.path_components import place_below
+from pub::incan_platform.path_places import folded_path, is_absolute_path
+
+
+pub model RustCrateRoots:
+    """The crate entries a consumer always compiles, and the files the manifest declares as Rust inputs."""
+
+    pub files: list[str] = []
+    pub declared: list[str] = []
+
+
+model ReachedFile:
+    """One Rust file the crate always compiles, and the directory its own modules are found in, when that is known."""
+
+    file: str
+    modules: str = ""
+
+
+pub class RustSourceClosure:
+    """Retain one archive operation's scans until its file selection is complete, then judge the reached ones."""
+
+    pub root: Path
+    pub crate_roots: RustCrateRoots
+    scans: Dict[str, RustInputs] = {}
+    # What a compile of the facet may read. An archive holds more: a README travels, and no compile reads it.
+    readable: set[str] = set()
+
+    pub def add(mut self, file: str, scan: RustInputs, inputs: list[str]) -> None:
+        """Keep what one selected Rust file names, with the literal inputs selected for it, never its payload."""
+        path = folded_path("", file)
+        self.readable.add(path)
+        for input in inputs:
+            self.readable.add(input)
+        self.scans[path] = scan
+
+    pub def require_inputs(mut self, names: SourceFileNames) -> Result[None, str]:
+        """
+        Refuse each input the crate always reads that its consumer cannot, naming its Rust file and line.
+
+        1. Admit the declared inputs and the manifest, which a compile may read beside the selected sources.
+        2. Start at the crate's entries and follow the modules and included files that no condition guards.
+        3. Judge every literal and computed input of a reached file.
+        """
+        # 1. The selection is complete, so what is not readable now never will be.
+        for path in self.crate_roots.declared:
+            self.readable.add(folded_path("", path))
+        self.readable.add(folded_path(self.root.0, "loaf.toml"))
+        mut refusals: list[str] = []
+        mut reached: set[str] = set()
+        # 2. An entry's modules stand beside it.
+        mut pending: list[ReachedFile] = []
+        for entry in self.crate_roots.files:
+            pending.append(ReachedFile(file=folded_path("", entry), modules=Path(entry).parent().0))
+        mut index = 0
+        while index < len(pending):
+            file = pending[index].file.clone()
+            modules = pending[index].modules.clone()
+            index += 1
+            if file in reached or file not in self.scans:
+                continue
+            reached.add(file.clone())
+            let scan: Borrowed[RustInputs] = self.scans[file]
+            # 3. The scan already marked the inputs a condition may leave out.
+            for literal in scan.literals:
+                if literal.always:
+                    places = [place for place in literal.places if names.has_file(place)]
+                    if len(places) == 0:
+                        refusals.append(
+                            f"{self.origin(file, literal.line)}: Rust input `{literal.text}` names no file; "
+                            + "add the file inside the Loaf at that path",
+                        )
+                    elif len(places) == 1:
+                        pending.extend(included(literal, places[0]))
+            for computed in scan.computed:
+                if computed.always and not computed.generated:
+                    if let Some(refusal) = self.computed_refusal(file, computed, names):
+                        refusals.append(refusal)
+            if modules != "":
+                for module in scan.modules:
+                    base = Path(modules).joinpath(module)
+                    for candidate in [base.0 + ".rs", base.joinpath("mod.rs").0]:
+                        pending.append(ReachedFile(file=folded_path("", candidate), modules=base.0))
+        if len(refusals) > 0:
+            return Err("\n".join(refusals))
+        return Ok(None)
+
+    def origin(self, file: str, line: int) -> str:
+        """The Rust file inside its Loaf, and the line that names the input."""
+        relative = place_below(file, folded_path("", self.root.0)).unwrap_or(file)
+        return f"{self.root.0}: {relative}:{line}"
+
+    def computed_refusal(self, file: str, computed: RustComputed, names: SourceFileNames) -> Option[str]:
+        """
+        Why a consumer's compile cannot read a computed path, or nothing when it can.
+
+        A path of literals and the package directory has one known file. For any other, a manifest that declares inputs
+        is taken at its word: the compile compares what it really read with the declaration.
+        """
+        origin = f"{self.origin(file, computed.line)}: `{computed.form}!` computes its path"
+        if let Some(text) = computed.path:
+            place = match computed.from_package:
+                true => self.root.0 + text
+                false => Path(file).parent().joinpath(text).0
+            path = folded_path("", place)
+            if path in self.readable:
+                return None
+            mut inside = place_below(path, folded_path("", self.root.0))
+            if is_absolute_path(text) and not computed.from_package:
+                inside = None
+            if let Some(relative) = inside:
+                if names.has_file(path):
+                    return Some(
+                        f"{origin}, and `{relative}` is not among the declared Rust inputs; "
+                        + f'write inputs = ["{relative}"] under [rust.source] in loaf.toml, keeping any other inputs',
+                    )
+                return Some(f"{origin}, and `{relative}` names no file; add the file inside the Loaf at that path")
+            return Some(f"{origin}, and `{text}` lies outside the Loaf; move the file inside the Loaf")
+        if len(self.crate_roots.declared) > 0:
+            return None
+        return Some(
+            f"{origin}, which source selection cannot read; "
+            + "list the file it names in inputs under [rust.source] in loaf.toml",
+        )
+
+
+def included(literal: RustLiteral, place: str) -> list[ReachedFile]:
+    """The Rust file a path attribute or `include!` compiles in place; text and byte inputs are not sources."""
+    if literal.form == "path":
+        return [ReachedFile(file=folded_path("", place), modules=Path(place).parent().0)]
+    if literal.form == "include":
+        return [ReachedFile(file=folded_path("", place))]
+    return []

@@ -1,0 +1,123 @@
+"""Typed index intake shared by release scripts and Oven."""
+
+from std.fs import Path
+from std.primitives.reflection import ShapeInfo
+from pub::incan_registry_contract import (
+    IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RecordTypeReader, RegistryRequest, RegistryRoot,
+)
+
+
+
+pub def index_root_member(members: list[str]) -> Result[str, str]:
+    """Select the format only from the root record the index holds; ambiguous or absent roots refuse."""
+    roots = [member for member in members if member == ROOT_FILE]
+    if len(roots) != 1:
+        return Err("the registry index must hold exactly one root record")
+    return Ok(roots[0])
+
+
+pub class IndexRow:
+    """One immutable typed row view owned by its staged package and shared by its consumers."""
+
+    version_value: str
+    revision_value: int
+    checksum_value: str
+    upstream_value: str
+    yanked_value: bool
+    name_value: str
+    manifest_value: str
+    publisher_value: str
+    authored_value: bool
+    dependencies: list[IndexDependency]
+
+    @staticmethod
+    pub def from_typed(row: IndexVersion) -> IndexRow:
+        """Retain the consumed coordinates and declarations in one stage-owned view."""
+        # An adoption states the archive of its own package and version; one that names another matches no unit.
+        mut upstream = ""
+        if let Some(origin) = row.adopted:
+            package = row.name.split("/")[-1]
+            if origin.version == row.version and origin.package.replace("-", "_") == package.replace("-", "_"):
+                upstream = origin.checksum
+        return IndexRow(
+            version_value=row.version, revision_value=row.revision(), checksum_value=row.cksum,
+            upstream_value=upstream, yanked_value=row.yanked, name_value=row.name, manifest_value=row.manifest,
+            dependencies=row.deps,
+            publisher_value=row.publisher, authored_value=row.adopted is None and row.clove is None,
+        )
+
+    pub def version(self) -> Result[str, str]:
+        """The version spelling used by exact pin and lock selection."""
+        return Ok(self.version_value)
+
+    pub def revision(self) -> Result[int, str]:
+        """The adopted revision, never a request to choose a newer one."""
+        return Ok(self.revision_value)
+
+    pub def checksum(self) -> Result[str, str]:
+        """The issued archive digest at this exact row."""
+        return Ok(self.checksum_value)
+
+    pub def upstream(self) -> str:
+        """The digest of the archive this version was adopted from, or nothing for one authored here."""
+        return self.upstream_value
+
+    pub def yanked(self) -> Result[bool, str]:
+        """The row's fresh-selection exclusion."""
+        return Ok(self.yanked_value)
+
+    pub def requests(self) -> Result[list[RegistryRequest], str]:
+        """The declared requirements used to find release version alternatives."""
+        return Ok([RegistryRequest(loaf=edge.loaf, requirement=edge.req, features=[]) for edge in self.dependencies])
+
+    pub def manifest(self) -> Result[Option[str], str]:
+        """A typed locator, retaining the optional return expected by the seed helper's source consumer."""
+        return Ok(Some(self.manifest_value))
+
+    pub def name(self) -> Result[Option[str], str]:
+        """A typed package name, retaining the seed helper's existing optional return contract."""
+        return Ok(Some(self.name_value))
+
+    pub def publisher(self) -> str:
+        """The identity the registry records as this version's publisher."""
+        return self.publisher_value
+
+    pub def authored(self) -> bool:
+        """Whether this version was authored for the registry, neither adopted from another nor derived from a Clove."""
+        return self.authored_value
+
+
+pub model IndexPackage:
+    """One package's decoded rows retained for the calling stage."""
+
+    pub records: list[IndexRow]
+
+
+pub class IndexReader:
+    """One root admission and reusable typed metadata for an immutable staged index."""
+
+    root: Path
+    pub member: str
+    pub authority: RegistryRoot
+
+    @staticmethod
+    pub def open(root: Path) -> Result[IndexReader, str]:
+        """Admit the contract root without examining package file contents."""
+        members = [member for member in [str(ROOT_FILE)] if root.joinpath(member).is_file()]
+        member = index_root_member(members)?
+        path = root.joinpath(member)
+        data = path.read_bytes().map_err((error) => error.message())?
+        authority = RegistryRoot.read(data)?
+        return Ok(IndexReader(root=root, member=member, authority=authority))
+
+    pub def packages(self, names: list[str]) -> Result[Dict[str, IndexPackage], str]:
+        """Decode each requested package once and share typed metadata work across the whole staging batch."""
+        mut admitted: Dict[str, IndexPackage] = {}
+        reader = RecordTypeReader.create([ShapeInfo.of[IndexVersion]()])?
+        for loaf in names:
+            path = self.root.joinpath(f"index/{loaf}")
+            data = path.read_bytes().map_err((error) => error.message())?
+            package = PackageIndex.from_records(reader.read[IndexVersion](data)?, Some(loaf))?
+            rows = [IndexRow.from_typed(package.records[key]) for key in sorted(package.records.keys())]
+            admitted[loaf] = IndexPackage(records=rows)
+        return Ok(admitted)

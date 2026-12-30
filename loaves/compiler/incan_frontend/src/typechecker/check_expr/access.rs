@@ -19,6 +19,7 @@ use crate::symbols::{
     MethodScope, NewtypeInfo, ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, Symbol, SymbolKind,
     TypeBoundInfo, TypeInfo, ValueEnumInfo, VariableInfo, VariantInfo, resolve_type, union_ty,
 };
+use crate::typechecker::derive_contract::HASH_DUNDER;
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{
     collection_name, collection_type_id, generator_ty, is_frozen_bytes, is_frozen_str, is_intlike_for_index,
@@ -64,7 +65,9 @@ use quote::ToTokens;
 use syn::{GenericArgument, PathArguments, ReturnType, Type as SynType, TypeParamBound};
 
 use super::{GenericPartialTarget, TypeChecker};
+use crate::typechecker::rust_signatures::RustVariantConstruction;
 
+mod bound_static_calls;
 mod builtin_helper_calls;
 mod builtin_receiver_methods;
 mod copy_and_self;
@@ -79,6 +82,7 @@ mod method_call_targets;
 mod method_calls;
 mod method_resolution;
 mod native_methods;
+mod native_variant_arguments;
 mod receiver_method_fallbacks;
 mod result_combinators;
 mod rust_callables;
@@ -97,9 +101,6 @@ mod web_extractors;
 fn surface_accepts_unknown_methods(id: SurfaceTypeId) -> bool {
     surface_types::category(id) != surface_types::SurfaceTypeCategory::Validation
 }
-
-/// The method the stdlib `Hash` trait declares, which no type meeting a `Hash` bound provides (#1822).
-const HASH_DUNDER: &str = "__hash__";
 
 /// The hook `obj[start:end:step]` calls on a user type, which `Sliceable[T]` declares.
 const SLICE_HOOK: &str = "__getslice__";
@@ -224,12 +225,25 @@ struct MethodArgumentContext {
     rust_receiver_path: Option<String>,
     enum_variant_construction: Option<EnumVariantInstantiation>,
     enum_variant_parameters: Option<Vec<CallableParam>>,
+    rust_variant_construction: Option<RustVariantConstruction>,
 }
 
 /// Canonical provenance and the closed operation selected for one compiler-owned method.
 struct CompilerBuiltinMethodSelection {
     identity: CanonicalSymbolId,
     operation: Option<BuiltinMethodId>,
+}
+
+/// Explain a member read whose union type has no active narrowing proof. References retain the same source-level
+/// suggestion; ordinary missing members keep their existing diagnostic.
+fn union_member_access_refusal(ty: &ResolvedType, error: CompileError) -> CompileError {
+    match ty {
+        ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => union_member_access_refusal(inner, error),
+        _ if ty.is_union() || ty.option_inner_type().is_some_and(ResolvedType::is_union) => {
+            error.with_hint("Use a `T(member)` type pattern in `match value` and access the bound `member`")
+        }
+        _ => error,
+    }
 }
 
 impl TypeChecker {
@@ -241,6 +255,7 @@ impl TypeChecker {
         settled: &ResolvedType,
     ) {
         if !matches!(value.node, Expr::Match(_, _) | Expr::Loop(_)) {
+            self.retain_settled_result_callback(value, settled);
             self.retain_literal_carrier_types(value, settled);
             return;
         }
@@ -261,8 +276,8 @@ impl TypeChecker {
             super::fill_open_result_parts(&mut filled, &checked, false);
             if self.type_info.expr_type(branch.span) != Some(&filled) {
                 self.record_expr_type(branch.span, filled.clone());
-                self.record_settled_branch_values(branch, &filled);
             }
+            self.record_settled_branch_values(branch, &filled);
         }
     }
 
@@ -684,12 +699,13 @@ impl TypeChecker {
     ///
     /// `list[T].append(x)` stores `x` as a `T` and `extend` takes a `list[T]`, `dict[K, V].insert(k, v)` and
     /// `set[T].add(x)` store their arguments as the key, value and element types, `list[T].contains(x)`, `count(x)`
-    /// and `index(x)`, `set[T].contains(x)`, and `dict[K, V].get(k)` and `contains_key(k)` look `x` or `k` up as an
-    /// element or a key (`get`'s default is a `V`), `Option[T].unwrap_or(x)` and `Result[T, E].unwrap_or(x)` return
-    /// `x` as the `T`, and `powf` on a `float` or `f32` takes an exponent of the receiver's own type. The argument is
-    /// checked against that type, so an integer literal there takes the float type a float slot expects, as it does in
-    /// a declaration, and a numeric argument of a narrower type is widened to it (RFC 009). An `Option` of a reference
-    /// (the `Option[&V]` of `dict.get`) and every other method give no expectation.
+    /// and `index(x)`, `set[T].contains(x)`, and `dict[K, V].get(k)`, `pop(k)`, `setdefault(k)` and `contains_key(k)`
+    /// look `x` or `k` up as an element or a key (the default of `get`, `pop` and `setdefault` is a `V`),
+    /// `Option[T].unwrap_or(x)` and `Result[T, E].unwrap_or(x)` return `x` as the `T`, and `powf` on a `float` or
+    /// `f32` takes an exponent of the receiver's own type. The argument is checked against that type, so an integer
+    /// literal there takes the float type a float slot expects, as it does in a declaration, and a numeric argument
+    /// of a narrower type is widened to it (RFC 009). An `Option` of a reference (the `Option[&V]` of `dict.get`)
+    /// and every other method give no expectation.
     fn builtin_method_argument_expectation(base_ty: &ResolvedType, method: &str, index: usize) -> Option<ResolvedType> {
         use incan_lang::lang::types::numerics::NumericTypeId;
         let base_ty = match base_ty {
@@ -709,9 +725,13 @@ impl TypeChecker {
             });
         }
         match base_ty {
-            ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32) => (index == 0
-                && float_methods::from_str(method) == Some(float_methods::FloatMethodId::Powf))
-            .then(|| base_ty.clone()),
+            ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32) if index == 0 => {
+                match float_methods::from_str(method) {
+                    Some(float_methods::FloatMethodId::Powf) => Some(base_ty.clone()),
+                    Some(float_methods::FloatMethodId::Powi) => Some(ResolvedType::Numeric(NumericTypeId::I32)),
+                    _ => None,
+                }
+            }
             ResolvedType::Generic(name, args) => match (collection_type_id(name.as_str()), args.as_slice()) {
                 (Some(CollectionTypeId::List), [element]) => match (list_methods::from_str(method)?, index) {
                     (list_methods::ListMethodId::Append, 0) => Some(element.clone()),
@@ -728,10 +748,18 @@ impl TypeChecker {
                     (
                         dict_methods::DictMethodId::Insert
                         | dict_methods::DictMethodId::Get
+                        | dict_methods::DictMethodId::Pop
+                        | dict_methods::DictMethodId::SetDefault
                         | dict_methods::DictMethodId::ContainsKey,
                         0,
                     ) => Some(key.clone()),
-                    (dict_methods::DictMethodId::Insert | dict_methods::DictMethodId::Get, 1) => Some(value.clone()),
+                    (
+                        dict_methods::DictMethodId::Insert
+                        | dict_methods::DictMethodId::Get
+                        | dict_methods::DictMethodId::Pop
+                        | dict_methods::DictMethodId::SetDefault,
+                        1,
+                    ) => Some(value.clone()),
                     _ => None,
                 },
                 (Some(CollectionTypeId::Set), [element]) => (index == 0
@@ -803,10 +831,9 @@ impl TypeChecker {
                 return ResolvedType::Unknown;
             }
         }
-        self.errors.push(errors::missing_method(
-            &self.diagnostic_type(base_ty),
-            call.method,
-            call.span,
+        self.errors.push(union_member_access_refusal(
+            base_ty,
+            errors::missing_method(&self.diagnostic_type(base_ty), call.method, call.span),
         ));
         ResolvedType::Unknown
     }

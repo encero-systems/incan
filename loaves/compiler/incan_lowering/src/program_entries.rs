@@ -55,6 +55,10 @@ pub(crate) mod modules;
 
 use modules::{ModuleContext, ModuleEffects, ModuleReuse, OrdinaryModule};
 
+/// Why a product that no longer finds what it asks of its unit is not reused.
+const REQUESTS_CHANGED: &str =
+    "a generic instance it requests is gone, or a declaration whose content it holds has changed";
+
 /// Emitted frames in the immutable checked body inventory, indexed without retaining executable snapshots.
 #[derive(Clone, Debug, Default)]
 pub struct EmittedFrames {
@@ -589,7 +593,7 @@ fn lower_ordinary_frame(
                     frame_product("reused", "ordinary", &frame_label(body));
                     return Ok((function.into(), runtime, requests, frames, None));
                 }
-                Cow::Borrowed("a generic instance it requests is gone")
+                Cow::Borrowed(REQUESTS_CHANGED)
             }
             Err(reason) => reason,
         };
@@ -922,7 +926,7 @@ fn restore_admitted(
         return Admission::Missed("its product does not restore at the resolved declarations");
     };
     let Some(requests) = restore_requests(encoded, context, Some(program)) else {
-        return Admission::Missed("a generic instance it requests is gone");
+        return Admission::Missed(REQUESTS_CHANGED);
     };
     let references: Vec<_> = resolved.iter().map(event_reference).collect();
     let moved =
@@ -933,7 +937,7 @@ fn restore_admitted(
         Err(reason) => return Admission::Missed(reason),
     };
     admission.report_product(&payload, &restored.slot, &restored.frames, &references);
-    if admission.seeding && !moved && restored.slot.future_callee.is_none() && requests.is_empty() {
+    if admission.seeding && !moved && restored.slot.future_callee.is_none() && encoded.is_empty() {
         let key = (inputs.digest(), current_identity.clone(), span.column);
         let lending = restored
             .frames
@@ -1001,6 +1005,13 @@ pub fn validate_program_entry_selection<'a>(
         }
         if !found {
             found = validate_retained_entry_body(retained, identity)?;
+        }
+        // A program links an entry its project library compiled: the entry has no body here, only a linked frame.
+        if !found {
+            found = selection::linked_program_entry(retained, identity).is_some()
+                || modules
+                    .clone()
+                    .any(|module| selection::linked_program_entry(module, identity).is_some());
         }
         if !found {
             return Err("selected program entry has no owning module body".into());
@@ -1100,16 +1111,14 @@ pub(crate) fn async_export_name(context: &BodyIrModule, body: &Body, kind: &str)
     (kind == "library" && body.is_async).then(|| function_name(context, body))
 }
 
-/// Whether a checked module's body lowers as an ordinary function, for compilation and the census alike.
+/// Whether a checked module's body lowers as an ordinary function, for compilation and the census alike. A test
+/// unit retains its main as a callable; only a program's selected entry is lowered separately.
 pub fn ordinary_body(context: &BodyIrModule, body: &Body, emitted_frames: &EmittedFrames, kind: &str) -> bool {
     if !body.type_parameters.is_empty() || is_lazy_method_body(context, body) || emitted_frames.contains(context, body)
     {
         return false;
     }
-    if kind == "test" && function_name(context, body) == "main" {
-        return false;
-    }
-    context.program_entrypoints.is_empty() || function_name(context, body) != "main"
+    kind == "test" || context.program_entrypoints.is_empty() || function_name(context, body) != "main"
 }
 
 /// Schedule the lazy method bodies that native comparison bridges call. No checked call selects them: an inherited

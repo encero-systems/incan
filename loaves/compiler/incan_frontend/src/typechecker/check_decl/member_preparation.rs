@@ -63,9 +63,7 @@ impl TypeChecker {
         self.symbols.resume_scope(prepared.scope);
         self.current_return_error_type = prepared.return_error_type;
         // Properties without a checked record still contribute their signatures and defaults during ranked work.
-        if let Some(body) = &property.node.body
-            && self.graph_body_records.ranked_owner().is_none()
-        {
+        if property.node.body.is_some() && self.graph_body_records.ranked_owner().is_none() {
             let place_body = self.enter_mut_param_body(
                 &property.node.name,
                 SemanticSourceTargetKind::Property,
@@ -73,7 +71,7 @@ impl TypeChecker {
                 &[],
                 &[],
             );
-            self.check_property_body(body, property.span);
+            self.check_property_body(&property.node, property.span);
             self.exit_mut_param_body(place_body);
         }
         self.current_return_error_type = None;
@@ -141,14 +139,16 @@ impl TypeChecker {
         {
             binding.receiver_identity = receiver_identity;
         }
-        let return_type = self.resolve_type_checked(&property.return_type);
+        let return_type =
+            self.resolve_callable_return_annotation(&property.return_type, property.result_source.is_some());
         let effective_return_type = Self::concretize_self_type_in_annotation(&return_type, &self_ty);
-        // A `Borrowed[T]` result is a receiver-tied view: the body returns the value it views, as a method's does.
-        let effective_return_type = self
-            .explicit_ownership_value_type(&effective_return_type)
-            .unwrap_or(effective_return_type);
+        self.record_property_ownership(property, property_span, &return_type, &self_ty);
+        let identity =
+            self.symbols
+                .member_declaration_identity(&property.name, SemanticSourceTargetKind::Property, property_span);
+        let effective_return_type = self.returned_value_type(&identity, &effective_return_type);
+        self.current_return_error_type = effective_return_type.result_err_type().cloned();
         self.symbols.set_return_type(effective_return_type);
-        self.current_return_error_type = return_type.result_err_type().cloned();
 
         PreparedPropertyCheck {
             scope: self.symbols.suspend_scope(),
@@ -168,6 +168,7 @@ impl TypeChecker {
     /// resolved, so Body IR lowering (#1121) can retrieve the checked callable signature for this exact declaration
     /// instead of re-resolving raw AST annotations. This revision-local span distinguishes same-name methods on
     /// different owners and same-owner overloads; persistent identity is supplied separately by the record adapter.
+    /// Parameter mutability remains part of this declaration header, matching the access its checked call sites select.
     pub(in crate::typechecker) fn prepare_method_declaration(
         &mut self,
         method: &MethodDecl,
@@ -218,6 +219,10 @@ impl TypeChecker {
         // ---- Parameter bindings and return contract ----
         // Define parameters, capturing each checked callable-parameter fact once so it can be recorded for Body IR
         // lowering below without re-resolving the annotation (and re-emitting any of its diagnostics) a second time.
+        let body_has_yield = method
+            .body
+            .as_ref()
+            .is_some_and(|body| any_expr_in_body(body, |expr| matches!(expr, Expr::Yield(_))));
         let mut checked_params = Vec::with_capacity(method.params.len());
         let mut_param_body = self.enter_mut_param_body(
             &method.name,
@@ -228,12 +233,18 @@ impl TypeChecker {
         );
         self.note_callable_return_annotation(&method.return_type);
         for (slot, (param, resolved_ty)) in method.params.iter().zip(resolved_param_types).enumerate() {
-            checked_params.push(CallableParam::named_with_default(
-                param.node.name.clone(),
-                resolved_ty.clone(),
-                param.node.kind,
-                param.node.default.is_some(),
-            ));
+            if body_has_yield && return_type.generator_element_type().is_some() {
+                self.refuse_generator_loan(&resolved_ty, param.span, "input");
+            }
+            checked_params.push(
+                CallableParam::named_with_default(
+                    param.node.name.clone(),
+                    resolved_ty.clone(),
+                    param.node.kind,
+                    param.node.default.is_some(),
+                )
+                .with_mut(param.node.is_mut),
+            );
             self.bind_checked_callable_parameter(param, resolved_ty, slot, Some(&self_ty));
         }
 
@@ -254,7 +265,7 @@ impl TypeChecker {
             self.symbols
                 .member_declaration_identity(&method.name, SemanticSourceTargetKind::Method, method_span);
         let body_return_type = self.returned_value_type(&method_identity, &return_type);
-        let yield_context = self.set_method_return_context(method, &body_return_type, &self_ty);
+        let yield_context = self.set_method_return_context(method, &body_return_type, &self_ty, body_has_yield);
 
         // Set error type for ? checking: the value type, so a view carried in the error compares as its value.
         self.current_return_error_type = body_return_type.result_err_type().cloned();
@@ -443,19 +454,17 @@ impl TypeChecker {
     }
 
     /// Set the checked method return after substituting its receiver for Self and determine the yield context.
-    /// Generator contracts require a reachable yield unless the body already returns a value; abstract methods
-    /// retain their existing no-body behavior.
+    /// The caller shares its one yield-presence analysis with parameter ownership checking. Generator contracts
+    /// require a reachable yield unless the body already returns a value; abstract methods retain their no-body
+    /// behavior.
     pub(super) fn set_method_return_context(
         &mut self,
         method: &MethodDecl,
         return_type: &ResolvedType,
         self_ty: &ResolvedType,
+        body_has_yield: bool,
     ) -> YieldContext {
         let effective_return_type = Self::concretize_self_type_in_annotation(return_type, self_ty);
-        let body_has_yield = method
-            .body
-            .as_ref()
-            .is_some_and(|body| any_expr_in_body(body, |expr| matches!(expr, Expr::Yield(_))));
         let body_has_reachable_yield = body_has_yield
             && method
                 .body
@@ -470,9 +479,12 @@ impl TypeChecker {
         }
         let yield_context = if body_has_yield {
             match effective_return_type.generator_element_type() {
-                Some(element_ty) => YieldContext::Generator {
-                    element_ty: element_ty.clone(),
-                },
+                Some(element_ty) => {
+                    self.refuse_generator_loan(element_ty, method.return_type.span, "yielded item");
+                    YieldContext::Generator {
+                        element_ty: element_ty.clone(),
+                    }
+                }
                 None => YieldContext::Disallowed,
             }
         } else {

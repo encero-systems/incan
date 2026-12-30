@@ -168,9 +168,17 @@ pub fn collect_checked_registry_metadata(
     module_path: Vec<String>,
     package_identity: &str,
 ) -> CheckedRegistryMetadataModule {
+    collect_registry_artifacts(&type_info.registry, module_path, package_identity)
+}
+
+/// Project admitted registry declaration facts without materializing a checker or copying its retained rows.
+pub(crate) fn collect_registry_artifacts(
+    registry: &crate::typechecker::RegistryArtifacts,
+    module_path: Vec<String>,
+    package_identity: &str,
+) -> CheckedRegistryMetadataModule {
     let module_identity = module_path.join("::");
-    let mut registries = type_info
-        .registry
+    let mut registries = registry
         .definitions
         .iter()
         .map(|(binding, definition)| CheckedRegistryDefinition {
@@ -186,10 +194,10 @@ pub fn collect_checked_registry_metadata(
     registries.sort_by(|left, right| left.identity.cmp(&right.identity));
 
     let mut entries = Vec::new();
-    for description in &type_info.registry.descriptions {
+    for description in &registry.descriptions {
         let (registry_identity, registry_public) = match &description.registry {
             RegistryDescriptionRegistry::Local { binding } => {
-                let Some(definition) = type_info.registry.definitions.get(binding) else {
+                let Some(definition) = registry.definitions.get(binding) else {
                     continue;
                 };
                 (format!("{module_identity}::{binding}"), definition.is_public)
@@ -229,8 +237,8 @@ pub fn collect_checked_registry_metadata(
             reexport_paths: Vec::new(),
         });
     }
-    for entry in &type_info.registry.explicit_entries {
-        let Some(definition) = type_info.registry.definitions.get(&entry.registry_name) else {
+    for entry in &registry.explicit_entries {
+        let Some(definition) = registry.definitions.get(&entry.registry_name) else {
             continue;
         };
         entries.push(checked_explicit_entry(

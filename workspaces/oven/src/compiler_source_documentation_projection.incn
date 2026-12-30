@@ -1,0 +1,87 @@
+"""Partition callable documentation using the source projector's existing logical lines and member facets."""
+
+from semantic_text import LogicalLine, is_documentation_statement, split_lines
+
+
+pub def split_owner_lines(owner: str, lines: list[LogicalLine]) -> tuple[str, list[tuple[str, str]]]:
+    """Keep the existing semantic projection while assigning each direct method its own documentation witness.
+
+    Classification uses the entire original logical slice: cutting a block first could turn its trailing string
+    into a value. Empty method witnesses distinguish absent prose without coupling siblings to their nominal.
+    """
+    if not nominal_kind(owner.split(":")[0]):
+        semantic, prose = split_lines(lines)
+        if prose == "":
+            return (semantic, [])
+        return (semantic, [(owner, prose)])
+    if len(lines) == 0:
+        return ("", [])
+    mut kept: list[str] = []
+    mut documentation: Dict[str, list[str]] = {}
+    mut selected_method: Option[str] = None
+    mut member_indent: Option[int] = None
+    header_indent = len(lines[0].indentation)
+    for index in range(len(lines)):
+        line = lines[index]
+        level = len(line.indentation)
+        if level > header_indent and member_indent is None:
+            member_indent = Some(level)
+        if member_indent == Some(level):
+            selected_method = None
+            if let Some(facet) = positioned_member_facet(owner, line.text):
+                if facet.startswith("method:"):
+                    selected_method = Some(facet)
+                    if facet not in documentation:
+                        documentation[facet] = []
+        if line.only_strings and is_documentation_statement(lines, index):
+            selected = match selected_method:
+                Some(name) => name
+                None => owner
+            if selected not in documentation:
+                documentation[selected] = []
+            documentation[selected].append(line.text)
+        else:
+            kept.append(line.text)
+    names = sorted([name for name in documentation.keys()])
+    return ("\n".join(kept), [(name, "\n".join(documentation[name])) for name in names])
+
+
+pub def positioned_member_facet(owner: str, line: str) -> Option[str]:
+    """Identify an authored variant, method or property without adding a semantic owner to the census."""
+    mut member = line.strip()
+    for modifier in ["pub ", "async "]:
+        if member.startswith(modifier):
+            member = member[len(modifier):]
+    mut kind = ""
+    if member.startswith("def "):
+        kind = "method"
+        member = member[len("def "):]
+    elif member.startswith("property "):
+        kind = "property"
+        member = member[len("property "):]
+    elif owner.startswith("enum:"):
+        kind = "variant"
+    elif " = alias " in member or " = partial " in member:
+        kind = "method"
+    if kind == "":
+        return None
+    name = identifier_prefix(member)
+    if name == "":
+        return None
+    return Some(kind + ":" + owner + ":" + name)
+
+
+
+pub def identifier_prefix(candidate: str) -> str:
+    """Read one declaration name without interpreting its following type, generic or parameter syntax."""
+    mut end = 0
+    while end < len(candidate) and candidate[end] in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789":
+        end += 1
+    if end == 0:
+        return ""
+    return candidate[:end]
+
+
+pub def nominal_kind(kind: str) -> bool:
+    """Whether a stable identity's kind names a declaration that can enclose members, as a member's `#in(...)` does."""
+    return kind in ["model", "class", "trait", "enum", "newtype", "rusttype"]

@@ -197,8 +197,8 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
     };
     let reader = |header: &CallableHeader| from_reader(header) && header.parameters.is_empty();
     let path = "incan_native_runtime::read_static_int_in_unit";
-    let resident_body = claim_fixture_body(&resident, reader)?;
-    let transferred_body = claim_fixture_body(&transferred, reader)?;
+    let resident_body = read_fixture_body(&resident, reader)?;
+    let transferred_body = read_fixture_body(&transferred, reader)?;
     assert!(**resident_body == **transferred_body);
     for native in [&resident, &transferred] {
         let declaration = native
@@ -219,8 +219,8 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
     });
     assert!(read, "sibling scalar lost the selected literal runtime read");
     let combiner = |header: &CallableHeader| from_reader(header) && header.parameters.len() == 1;
-    let resident_operands = claim_fixture_body(&resident, combiner)?;
-    let transferred_operands = claim_fixture_body(&transferred, combiner)?;
+    let resident_operands = read_fixture_body(&resident, combiner)?;
+    let transferred_operands = read_fixture_body(&transferred, combiner)?;
     assert!(**resident_operands == **transferred_operands);
     let int_reads = resident_operands
         .blocks
@@ -241,8 +241,8 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
             && matches!(header.parameters.as_slice(), [parameter] if parameter.ty == PlanType::Int)
             && header.return_type == PlanType::Unit
     };
-    let resident_write = claim_fixture_body(&resident, setter)?;
-    let transferred_write = claim_fixture_body(&transferred, setter)?;
+    let resident_write = read_fixture_body(&resident, setter)?;
+    let transferred_write = read_fixture_body(&transferred, setter)?;
     assert!(**resident_write == **transferred_write);
     let emitted = |check: fn(&CalleeKind) -> bool| {
         resident_write
@@ -263,10 +263,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     let directory = directory.path();
     let source = write_stored_operations_fixture(directory)?;
     let description = crate::adapter::tests::describe_native_fixture(&source, "release")?;
-    let bakery = match std::env::var_os("INCAN_BAKERY") {
-        Some(configured) => std::path::PathBuf::from(configured),
-        None => crate::adapter::tests::native_fixture_home()?.join("bakery"),
-    };
+    let bakery = crate::adapter::tests::native_fixture_bakery()?;
     let (native, _staging) = crate::frontend::prepare_fixture_native(
         &source,
         &description,
@@ -294,12 +291,12 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
             "typed_list_membership",
             "incan_std_primitives::collections::list_contains",
         ),
-        ("typed_borrowed_iterator", "incan_std_primitives::iter::borrowed_list"),
+        ("typed_borrowed_iterator", "incan_std_primitives::iter::lent_list"),
         ("typed_text_enumeration", "incan_native_runtime::enumerate_text"),
         ("typed_bytes_enumeration", "incan_native_runtime::enumerate_bytes"),
         ("typed_text_checkpoints", "incan_native_runtime::empty_list"),
-        ("typed_boolean_sum", "incan_native_runtime::sum_bool"),
-        ("typed_integer_sum", "incan_native_runtime::sum_int"),
+        ("typed_boolean_sum", "incan_native_runtime::sum_list"),
+        ("typed_integer_sum", "incan_native_runtime::sum_list"),
         ("typed_float_sort", "incan_native_runtime::sorted_float"),
         ("typed_slice_join", "incan_std_primitives::strings::str_join"),
     ] {
@@ -310,7 +307,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         "add_indexed_set",
         &[
             "incan_std_primitives::collections::dict_get_mut_with_key_text",
-            "incan_native_runtime::insert_set",
+            "incan_native_runtime::add_set",
         ],
     )?;
     verify_stored_operations(&native)?;
@@ -378,10 +375,21 @@ fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Res
     verify_model_clone(native, "list_indexed_fields")?;
     verify_model_clone(native, "optional_path_argument")?;
     verify_body_externals(native, "retain_workspace", &["core::clone::Clone::clone"])?;
+    // The comprehension walks the entries of `references`, and `references[key]` with the key the walk polled reads
+    // the value of that entry through the walk's own reference: no lookup hashes the key again.
     verify_body_externals(
         native,
         "retained_json_objects",
-        &["incan_std_primitives::collections::dict_get_with_key_text"],
+        &[
+            "core::iter::IntoIterator::into_iter",
+            "core::iter::Iterator::next",
+            "incan_native_runtime::insert_dict",
+        ],
+    )?;
+    verify_body_omits(
+        native,
+        "retained_json_objects",
+        "incan_std_primitives::collections::dict_get_with_key_text",
     )?;
     verify_body_externals(
         native,
@@ -416,7 +424,7 @@ fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Res
             "incan_native_runtime::replace_text",
         ],
     )?;
-    verify_body_externals(native, "square_root", &["std::primitive::f64::sqrt"])?;
+    verify_body_externals(native, "square_root", &["f64::sqrt"])?;
     verify_body_externals(
         native,
         "selected_function_default",
@@ -462,12 +470,18 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             "incan_native_runtime::frozen_dict_str_get",
         ],
     )?;
-    for (body, snapshot) in [
-        ("set_from_frozen_ints", "incan_native_runtime::frozen_set_items"),
-        ("set_from_frozen_text", "incan_native_runtime::frozen_set_text_items"),
-        ("set_from_frozen_bytes", "incan_native_runtime::frozen_set_byte_items"),
-    ] {
-        verify_body_externals(native, body, &[snapshot, "incan_native_runtime::extend_list_set"])?;
+    // `set(x)` of a frozen set collects through the loop a `for` over it lowers to: it reads each item at its
+    // position and inserts it, with no snapshot list in between.
+    for body in ["set_from_frozen_ints", "set_from_frozen_text", "set_from_frozen_bytes"] {
+        verify_body_externals(
+            native,
+            body,
+            &[
+                "incan_native_runtime::frozen_set_length_ref",
+                "incan_native_runtime::frozen_set_item",
+                "incan_native_runtime::add_set",
+            ],
+        )?;
     }
     verify_body_externals(
         native,
@@ -525,6 +539,24 @@ fn verify_body_externals(
     verify_externals(native, name, |header| header.name.ends_with(name), accessors)
 }
 
+/// Demand one checked function and verify that it never requests the native call `absent`.
+fn verify_body_omits(
+    native: &CheckedNativeCompilation,
+    name: &str,
+    absent: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let body = read_fixture_body(native, |header| header.name.ends_with(name))?;
+    let requested = body.blocks.iter().any(|block| match &block.terminator.kind {
+        TerminatorKind::Call(callee, ..) => matches!(
+            &callee.kind,
+            CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path.as_str() == absent
+        ),
+        _ => false,
+    });
+    assert!(!requested, "{name} requested {absent}");
+    Ok(())
+}
+
 /// Demand a checked function that changes a static's collection where it is stored: under the static's guard it runs
 /// an accessor of its own, and that accessor requests `operation`.
 fn verify_static_change(
@@ -533,7 +565,7 @@ fn verify_static_change(
     operation: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let accessor = format!("{name}__incan_projected_write");
-    let body = claim_fixture_body(native, |header| header.name.ends_with(name))?;
+    let body = read_fixture_body(native, |header| header.name.ends_with(name))?;
     assert!(
         body.blocks.iter().any(|block| {
             matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
@@ -551,7 +583,7 @@ fn verify_externals(
     matches_owner: impl Fn(&CallableHeader) -> bool,
     accessors: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let body = claim_fixture_body(native, matches_owner)?;
+    let body = read_fixture_body(native, matches_owner)?;
     let calls = body
         .blocks
         .iter()
@@ -570,8 +602,8 @@ fn verify_externals(
     Ok(())
 }
 
-/// Open the exact checked owner through the fixture's admitted native declaration and body provider.
-fn claim_fixture_body(
+/// Read the exact checked owner through the fixture's admitted declarations without consuming its native offer.
+fn read_fixture_body(
     native: &CheckedNativeCompilation,
     matches_owner: impl Fn(&CallableHeader) -> bool,
 ) -> Result<std::sync::Arc<incan_mir_plan_native::PositionedFunction>, Box<dyn std::error::Error>> {
@@ -588,7 +620,7 @@ fn claim_fixture_body(
         )
         .into());
     };
-    Ok(native.body_provider().claim(position, &declarations)?)
+    Ok(native.body_provider().read(position, &declarations)?)
 }
 
 /// Demand a checked body that needs to materialize an owned nominal from borrowed storage.
@@ -600,7 +632,7 @@ fn verify_model_clone(native: &CheckedNativeCompilation, name: &str) -> Result<(
         .iter()
         .position(|header| header.name.ends_with(name))
         .ok_or_else(|| format!("the native copy fixture has no declared function {name}"))?;
-    let body = native.body_provider().claim(position, &declarations)?;
+    let body = native.body_provider().read(position, &declarations)?;
     assert!(body.blocks.iter().any(|block| {
         matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
             if matches!(&callee.kind, CalleeKind::CloneModel(..)))
@@ -617,7 +649,7 @@ fn verify_optional_callable(native: &CheckedNativeCompilation) -> Result<(), Box
         .iter()
         .position(|header| header.name.ends_with("register_callback"))
         .ok_or("the optional callable fixture has no declared constructor caller")?;
-    let body = native.body_provider().claim(position, &declarations)?;
+    let body = native.body_provider().read(position, &declarations)?;
     assert!(body.blocks.iter().any(|block| {
         matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
             if matches!(&callee.kind, CalleeKind::Planned(owner)
@@ -676,7 +708,7 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             .iter()
             .position(|header| header.name.ends_with(name))
             .ok_or_else(|| format!("{name} has no checked declaration"))?;
-        let body = native.body_provider().claim(root, &declarations).map_err(|why| {
+        let body = native.body_provider().read(root, &declarations).map_err(|why| {
             let admitted = headers
                 .iter()
                 .filter(|header| authored_at(header.span.line, "field"))
@@ -706,7 +738,7 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
                 position,
                 native
                     .body_provider()
-                    .claim(position, &declarations)
+                    .read(position, &declarations)
                     .map_err(|why| format!("{name} specialization {}: {why}", headers[position].name))?,
             )
         } else {

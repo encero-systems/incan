@@ -7,22 +7,65 @@ use incan_mir_plan_native::{
 use crate::frame::read_place;
 use crate::native_calls::ClaimedCall;
 
-/// A checked integer evaluator's process entry wrapper. Its result is program metadata, so the wrapper returns unit.
+/// A checked integer evaluator's process wrapper, finishing only after its ordinary return cleanup.
 pub(crate) struct IntegerEntry {
     name: String,
     evaluator: String,
-    span: SourceSpan,
+    external: ExternalFunction,
+}
+
+/// Whether a checked output selects an integer process status, directly or through a Result success.
+pub(crate) fn integer_output(output: &PlanType, intrinsics: &[incan_mir_plan_native::EnumDeclaration]) -> bool {
+    if *output == PlanType::Int {
+        return true;
+    }
+    let PlanType::Enum(owner, _) = output else {
+        return false;
+    };
+    let position = incan_mir_plan_native::carrier_position(*owner);
+    usize::try_from(position).ok().and_then(|slot| intrinsics.get(slot)).is_some_and(|declaration| {
+        declaration.carrier == incan_mir_plan_native::Carrier::Result
+            && matches!(declaration.variants.as_slice(), [success, _] if success.fields.as_slice() == [PlanType::Int])
+    })
 }
 
 impl IntegerEntry {
-    /// Reserve the process entry symbol and its evaluator under the checked source location.
-    pub(crate) fn new(name: String, evaluator: String, span: SourceSpan) -> Self {
-        Self { name, evaluator, span }
+    /// Reserve the process symbol and the canonical runtime finisher under the checked result ABI.
+    pub(crate) fn new(name: String, evaluator: String, output: PlanType, span: SourceSpan) -> Self {
+        Self {
+            name,
+            evaluator,
+            external: ExternalFunction {
+                loan_contract: Default::default(),
+                path: "incan_native_runtime::finish_integer_entry".into(),
+                type_arguments: vec![output.clone()],
+                parameters: vec![output],
+                return_type: PlanType::Unit,
+                span,
+            },
+        }
     }
 
-    /// Emit the wrapper from its declaration without opening its checked evaluator.
-    pub(crate) fn lower(self) -> Function {
-        let Self { name, evaluator, span } = self;
+    /// Lend the same declaration the wrapper calls so native dependency admission sees its finisher.
+    pub(crate) fn external(&self) -> &ExternalFunction {
+        &self.external
+    }
+
+    /// Evaluate once, then move the returned value into the runtime after the evaluator's owners were released.
+    pub(crate) fn lower(self) -> Result<Function, String> {
+        let Self {
+            name,
+            evaluator,
+            external,
+        } = self;
+        let span = external.span.clone();
+        let finish = ClaimedCall::of(&external).terminator(
+            vec![read_place(place(1, &span), true, &span)],
+            place(0, &span),
+            2,
+            Unwind::Continue,
+            &span,
+        )?;
         let call = TerminatorKind::Call(
             Callee {
                 kind: CalleeKind::Planned(evaluator),
@@ -33,7 +76,7 @@ impl IntegerEntry {
             1,
             Unwind::Continue,
         );
-        Function::new(
+        Ok(Function::new(
             name,
             Vec::new(),
             PlanType::Unit,
@@ -43,16 +86,17 @@ impl IntegerEntry {
                     span: span.clone(),
                 },
                 Local {
-                    ty: PlanType::Int,
+                    ty: external.parameters[0].clone(),
                     span: span.clone(),
                 },
             ],
             vec![
                 block(Vec::new(), call, &span),
+                block(Vec::new(), finish, &span),
                 block(Vec::new(), TerminatorKind::Return, &span),
             ],
             span,
-        )
+        ))
     }
 }
 

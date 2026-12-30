@@ -47,21 +47,23 @@ impl TypeChecker {
             && !self.types_compatible(&return_ty, &expected)
             && !self.record_native_usize_return(expr, &return_ty, &expected)
         {
-            let expected_display = self
-                .symbols
-                .current_return_display()
-                .map_or_else(|| self.diagnostic_type(&expected), str::to_owned);
-            self.errors.push(errors::return_type_mismatch(
-                &expected_display,
-                &self.diagnostic_type(&return_ty),
-                span,
-            ));
+            let (expected_display, actual_display) =
+                self.diagnostic_argument_types(&expected, &return_ty, self.symbols.current_return_display());
+            let error = errors::return_type_mismatch(&expected_display, &actual_display, span);
+            let error = if return_ty.is_union() {
+                error.with_hint(
+                    "Handle or narrow the incompatible union member with match or isinstance before returning it",
+                )
+            } else {
+                error
+            };
+            self.errors.push(error);
         }
         if let (Some(e), Some(expected)) = (expr, self.symbols.current_return_type().cloned()) {
             if !matches!(expected, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {
                 self.require_copyable_static_value(e, &return_ty);
             }
-            self.allow_body_ir_empty_collection_return(e, &expected);
+            self.allow_body_ir_empty_collection_typed_read(e, &expected);
             self.record_value_destination_if_compatible(e.span, &return_ty, &expected);
             if matches!(expected, ResolvedType::Function(..)) {
                 self.check_capturing_return(e);
@@ -118,15 +120,18 @@ impl TypeChecker {
         })
     }
 
-    /// Return whether two union member candidates are equivalent for narrowing.
+    /// Return whether two checked union members name the same alternative.
     ///
-    /// A `str` and a `FrozenStr` are one semantic string: `isinstance(value, str)` selects a `FrozenStr` member, the
-    /// same way lowering binds that member for the branch, so the branch checks the value as the member it holds
-    /// rather than as the whole union (#1748).
+    /// A `str` and a `FrozenStr` are one semantic string: `isinstance(value, str)` selects a `FrozenStr` member, so the
+    /// branch checks the value as the member it holds rather than as the whole union (#1748).
+    ///
+    /// Native displays use their checked structural storage before exact membership comparison: permissive assignment
+    /// compatibility of an unresolved Rust path cannot prove that a type test selected or removed that member.
     pub(super) fn union_member_matches(&self, member: &ResolvedType, target: &ResolvedType) -> bool {
+        let member = self.rust_storage_resolved(member, &[]);
+        let target = self.rust_storage_resolved(target, &[]);
         let is_text = |ty: &ResolvedType| matches!(ty, ResolvedType::Str | ResolvedType::FrozenStr);
-        (is_text(member) && is_text(target))
-            || (self.types_compatible(member, target) && self.types_compatible(target, member))
+        (is_text(&member) && is_text(&target)) || self.match_union_member_matches(&member, &target)
     }
 
     /// Return the type available in the true branch of an `isinstance` check.

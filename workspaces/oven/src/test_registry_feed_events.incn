@@ -1,0 +1,95 @@
+"""Registry feed events: signed subjects, log-position file numbers and advisory withdrawal by event id."""
+
+from pub::incan_registry_contract.audit_feed import AdvisoryAction, Envelope
+from pub::incan_registry_contract.common import Subject
+from registry_advisory import audit_advisories
+from registry_feed import FeedReader
+from test_registry_feed_fixtures import FeedFixture
+from scratch import scratch_directory
+
+const PUBLISHED: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+pub def test_a_withdrawal_after_its_publication_clears_the_advisory() -> Result[None, str]:
+    """A withdrawal appended to the history that published the advisory clears it on an incremental read."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    # Delegation, statement, advisory, revocation, delegation: the online key still signs.
+    mut events = fixture.events[:5]
+    _ = fixture.publish(events, fixture.now)?
+    published = reader.read(fixture.directory, None, fixture.now)?
+    assert audit_advisories("example/loaf", "1.2.3", published.advisories).is_err()
+    # Its own event is the fourth in the log: two delegations and a revocation precede sequence 6's envelope.
+    events.append(fixture.advisory(6, AdvisoryAction.Withdraw, "fixed", 3, Some(PUBLISHED))?)
+    _ = fixture.publish(events, fixture.now)?
+    cleared = reader.read(fixture.directory, Some(published.observation), fixture.now)?
+    assert audit_advisories("example/loaf", "1.2.3", cleared.advisories).is_ok()
+    # The saved observation keeps the cleared state for an offline read.
+    assert audit_advisories("example/loaf", "1.2.3", reader.retained(cleared.observation, fixture.now)?.advisories)
+        .is_ok()
+    # A withdrawal naming another advisory leaves the published one in force.
+    unknown = Some("sha256:" + "".join(list.repeat("e", 64)))
+    events[5] = fixture.advisory(6, AdvisoryAction.Withdraw, "fixed", 3, unknown)?
+    _ = fixture.publish(events, fixture.now)?
+    other = reader.read(fixture.directory, Some(published.observation), fixture.now)?
+    assert audit_advisories("example/loaf", "1.2.3", other.advisories).is_err()
+    return Ok(None)
+
+
+pub def test_an_event_file_is_numbered_by_its_log_position() -> Result[None, str]:
+    """The six-digit number counts statement and advisory envelopes, not key envelopes or revocations."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(fixture.directory, None, fixture.now)?
+    for position in [2, 3]:
+        mut events = fixture.events.clone()
+        events[1] = fixture.statement(2, position)?
+        refused(fixture, events, "not numbered by its log position")?
+    mut advisory = fixture.events.clone()
+    advisory[2] = fixture.advisory(3, AdvisoryAction.Publish, "fixture vulnerability", 3)?
+    refused(fixture, advisory, "not numbered by its log position")?
+    # A fetched event is held to the same number.
+    _ = fixture.publish(fixture.events, fixture.now)?
+    statement = match fixture.statement(2, 4)?:
+        Envelope.Statement(value) => value
+        _ => return Err("fixture did not make a statement")
+    match reader.event(audit, statement, fixture.payload):
+        Ok(_) => return Err("an event file with another log position was admitted")
+        Err(reason) => assert "log position 1" in reason, reason
+    return Ok(None)
+
+
+pub def test_an_event_statement_signs_its_subject() -> Result[None, str]:
+    """A subject changed after signing is refused, at admission and when the event file is fetched."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(fixture.directory, None, fixture.now)?
+    mut statement = match fixture.events[1]:
+        Envelope.Statement(value) => value
+        _ => return Err("fixture did not make a statement")
+    assert reader.event(audit, statement, fixture.payload).is_ok()
+    for changed in [Subject(scope="example", name="loaf", version="1.2.4"),
+        Subject(scope="example", name="other", version="1.2.3")]:
+        statement.subject = changed
+        assert reader.event(audit, statement, fixture.payload).is_err()
+        mut events = fixture.events.clone()
+        events[1] = Envelope.Statement(statement)
+        refused(fixture, events, "statement signature does not verify")?
+    # A yank must name an exact version; only a trusted-publisher event may name its scope alone.
+    statement.subject = Subject(scope="example", name="", version="")
+    mut events = fixture.events.clone()
+    events[1] = Envelope.Statement(statement)
+    refused(fixture, events, "")?
+    return Ok(None)
+
+
+def refused(fixture: FeedFixture, events: list[Envelope], expected: str) -> Result[None, str]:
+    """Sign a fresh head over the history and require its refusal."""
+    _ = fixture.publish(events, fixture.now)?
+    match FeedReader(root=fixture.root).read(fixture.directory, None, fixture.now):
+        Ok(_) => return Err("admitted a feed that should refuse " + expected)
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)

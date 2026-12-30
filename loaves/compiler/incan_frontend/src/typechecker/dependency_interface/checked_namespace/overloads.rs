@@ -203,15 +203,16 @@ fn a_reexported_overload_set_publishes_its_facade() -> Result<(), String> {
     Ok(())
 }
 
-/// A provider whose enum declares two overloads of one method, told apart by their parameter type.
+/// A provider with overloaded and ordinary methods, whose declaration keys are the same through source and records.
 const PACES: &str = concat!(
     "pub enum Pace:\n    Slow\n    Fast\n\n",
     "    pub def grow(self, by: int) -> int:\n        return 1 + by\n\n",
     "    pub def grow(self, by: str) -> int:\n        return len(by)\n",
+    "    pub def label(self) -> str:\n        return \"pace\"\n",
 );
 
-/// Each overload of a method publishes the key its module's own check gave it, apart from the other's, and a consumer
-/// checked against the published namespace holds both keys and resolves each call to its own overload.
+/// Own, source-import and published-namespace collection agree on ordinary and overloaded method keys. Each call
+/// through the published namespace still resolves to its exact overload.
 #[test]
 fn an_overloaded_method_publishes_each_overload_s_key() -> Result<(), String> {
     let source = program(PACES)?;
@@ -254,6 +255,15 @@ fn an_overloaded_method_publishes_each_overload_s_key() -> Result<(), String> {
     warm.check_test_program_with_imports(&consumer, &[("paces", &empty)])
         .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(warm.dependency_member_keys, own, "the consumer holds other keys");
+    let mut cold = TypeChecker::new();
+    cold.set_current_module_path(Some(path("main")));
+    cold.register_dependency_module_path_segments("paces", path("paces"));
+    cold.check_test_program_with_imports(&consumer, &[("paces", &source)])
+        .map_err(|errors| format!("cold: {errors:?}"))?;
+    assert_eq!(
+        cold.dependency_member_keys, own,
+        "fresh source interfaces must publish the declaring module's signature-bearing method keys"
+    );
     let mut selected = warm
         .type_info()
         .references
@@ -333,8 +343,20 @@ fn methods_implementing_two_instantiations_of_one_trait_publish_two_keys() -> Re
     let retained = CheckedNamespaceInterface::from_checked("tags", &path("tags"), &source, &checker)?
         .ok_or("a model with two trait instantiations published no checked namespace")?;
     let installed = CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?.installable()?;
+    let consumer =
+        program("from tags import Boxed\n\ndef main() -> None:\n    value = Boxed(n=1)\n    println(value.n)\n")?;
+    let mut cold = TypeChecker::new();
+    cold.set_current_module_path(Some(path("main")));
+    cold.register_dependency_module_path_segments("tags", path("tags"));
+    cold.check_test_program_with_imports(&consumer, &[("tags", &source)])
+        .map_err(|errors| format!("cold: {errors:?}"))?;
     for (method, key) in &keys {
         assert_eq!(installed.member_keys.get(method), Some(key), "a published key differs");
+        assert_eq!(
+            cold.dependency_member_keys.get(method),
+            Some(key),
+            "a source-import key differs"
+        );
     }
     Ok(())
 }

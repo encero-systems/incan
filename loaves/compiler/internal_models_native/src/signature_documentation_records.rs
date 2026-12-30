@@ -10,17 +10,28 @@ use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::hex_text::{hexlify, unhexlify};
 use crate::library_fact_archive::{SignatureDocumentation, SignatureDocumentationRead};
 
+/// Private current-pair member carrying the typed documentation roster.
+pub const SIGNATURE_DOCUMENTATION_FILE: &str = ".incan-signature-documentation-v3.crumb";
+/// Stored module rosters selected only with current typed namespace companions.
+pub const SIGNATURE_DOCUMENTATION_MODULE_PROFILE: &str = "incan.signature-documentation-readers/3";
+
 const SELECTOR: &[u8] = b"sigdoc\0";
 const PROVIDERS: &[u8] = b"provdr";
 const REVISIONS: &[u8] = b"revson";
 const MODULES: &[u8] = b"module";
+const SOURCES: &[u8] = b"srcdoc";
 const ABSENT: &str = "absent";
 
 static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
         SELECTOR,
-        "compiler.signature-documentation/2",
+        "compiler.signature-documentation/3",
         &[
+            ModelField::new(
+                SOURCES,
+                "source_reads",
+                "list<tuple<string,list<tuple<string,string,option<binary>>>>>",
+            ),
             ModelField::new(PROVIDERS, "providers", "list<string>"),
             ModelField::new(REVISIONS, "section_revisions", "list<option<binary>>"),
             ModelField::new(MODULES, "modules", "list<tuple<string,list<tuple<u32,string,u32>>>>"),
@@ -28,8 +39,36 @@ static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     )
 });
 
-/// Encode one ordered roster whose modules share provider and section-revision slots.
+/// One source selector, with a captured revision after Oven binds the compiler's read to its input snapshot.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SourceSignatureRead {
+    /// Project-relative source file selected by the compiler's module graph.
+    pub source: String,
+    /// Callable documentation owner within that file.
+    pub owner: String,
+    /// Absent only in fresh compiler output; a native replay requires an exact digest.
+    pub revision: Option<String>,
+}
+
+/// The two independently typed kinds of documentation read by each compiled source module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureDocumentationPage {
+    /// Authenticated documentation from selected Loaves.
+    pub published: SignatureDocumentation,
+    /// Source selectors bound to captured revisions before native publication.
+    pub sources: BTreeMap<String, BTreeSet<SourceSignatureRead>>,
+}
+
+/// Carry only published witnesses when no signature queried a project source declaration.
 pub fn encode(reads: &SignatureDocumentation) -> Result<Vec<u8>, String> {
+    encode_page(reads, &BTreeMap::new())
+}
+
+/// Encode one ordered roster whose modules share provider and section-revision slots.
+pub fn encode_page(
+    reads: &SignatureDocumentation,
+    sources: &BTreeMap<String, BTreeSet<SourceSignatureRead>>,
+) -> Result<Vec<u8>, String> {
     let selected = reads.values().flatten();
     let providers = slots(selected.clone().map(|read| read.provider.as_str()))?;
     let revisions = slots(selected.map(|read| read.revision.as_str()))?;
@@ -67,20 +106,25 @@ pub fn encode(reads: &SignatureDocumentation) -> Result<Vec<u8>, String> {
                 ),
             ),
             required_value(MODULES, Value::List(module_values)),
+            required_value(SOURCES, source_values(sources)?),
         ],
     )
 }
 
-/// Decode the Crumb roster or the exact earlier file format. Both use the same checked read semantics.
-pub fn decode(bytes: &[u8]) -> Result<SignatureDocumentation, String> {
-    if !bytes.starts_with(b"CRMB") {
-        return serde_json::from_slice(bytes).map_err(|error| error.to_string());
-    }
-    let fields = decode_graph_row(bytes, SELECTOR, &DESCRIPTION, 3)?
+/// Decode only the current typed roster after its owning publication selected this form.
+pub fn decode(bytes: &[u8]) -> Result<SignatureDocumentationPage, String> {
+    let fields = decode_graph_row(bytes, SELECTOR, &DESCRIPTION, 4)?
         .into_iter()
         .map(|field| field.value)
         .collect::<Vec<_>>();
-    let Ok([Value::List(modules), Value::List(providers), Value::List(revisions)]) = <[Value; 3]>::try_from(fields)
+    let Ok(
+        [
+            Value::List(modules),
+            Value::List(providers),
+            Value::List(revisions),
+            sources,
+        ],
+    ) = <[Value; 4]>::try_from(fields)
     else {
         return Err("invalid signature documentation record".into());
     };
@@ -113,12 +157,16 @@ pub fn decode(bytes: &[u8]) -> Result<SignatureDocumentation, String> {
         }
         records.insert(path, selected);
     }
-    Ok(records)
+    Ok(SignatureDocumentationPage {
+        published: records,
+        sources: restore_sources(sources)?,
+    })
 }
 
 /// Encode an Oven roster. The tuple is used at the language boundary, while the stored shape is shared with rustc.
 pub fn encode_signature_documentation_page(
     modules: Vec<(String, Vec<(String, String, String)>)>,
+    sources: SourceDocumentationRows,
 ) -> Result<Vec<u8>, String> {
     let mut reads = SignatureDocumentation::new();
     for (module, values) in modules {
@@ -134,47 +182,150 @@ pub fn encode_signature_documentation_page(
             return Err("duplicate signature documentation module".into());
         }
     }
-    encode(&reads)
+    let mut source_reads = BTreeMap::new();
+    for (module, rows) in sources {
+        let values = rows
+            .into_iter()
+            .map(|(source, owner, revision)| SourceSignatureRead {
+                source,
+                owner,
+                revision,
+            })
+            .collect();
+        if source_reads.insert(module, values).is_some() {
+            return Err("duplicate source documentation module".into());
+        }
+    }
+    encode_page(&reads, &source_reads)
 }
 
-/// Decode an exchange page for Oven using the same validation as the native reader.
-pub fn decode_signature_documentation_page(
-    bytes: Vec<u8>,
-) -> Result<Vec<(String, Vec<(String, String, String)>)>, String> {
-    decode(&bytes).map(|modules| {
-        modules
+/// Source rows at the Incan boundary retain the selector and an optional captured revision.
+pub type SourceDocumentationRows = Vec<(String, Vec<(String, String, Option<String>)>)>;
+
+/// The published and source parts decoded together from one bounded typed page.
+pub struct SignatureDocumentationRows {
+    /// Published declaration revisions by reader module.
+    pub published: Vec<(String, Vec<(String, String, String)>)>,
+    /// Captured source revisions by reader module.
+    pub sources: SourceDocumentationRows,
+}
+
+/// Decode both witness kinds once for Oven, retaining a pending source selector until native settlement.
+pub fn decode_signature_documentation_page(bytes: Vec<u8>) -> Result<SignatureDocumentationRows, String> {
+    let page = decode(&bytes)?;
+    Ok(SignatureDocumentationRows {
+        published: page
+            .published
             .into_iter()
             .map(|(module, reads)| {
-                let reads = reads
-                    .into_iter()
-                    .map(|read| (read.provider, read.anchor, read.revision))
-                    .collect();
-                (module, reads)
+                (
+                    module,
+                    reads
+                        .into_iter()
+                        .map(|read| (read.provider, read.anchor, read.revision))
+                        .collect(),
+                )
             })
-            .collect()
+            .collect(),
+        sources: page
+            .sources
+            .into_iter()
+            .map(|(module, reads)| {
+                (
+                    module,
+                    reads
+                        .into_iter()
+                        .map(|read| (read.source, read.owner, read.revision))
+                        .collect(),
+                )
+            })
+            .collect(),
     })
 }
 
-/// Decode one Bakery row, retaining compatibility with the predecessor's per-module JSON array.
+/// Decode one current module roster, refusing any row belonging to a different reader module.
 pub fn decode_signature_documentation_module(
     module: String,
     bytes: Vec<u8>,
-) -> Result<Vec<(String, String, String)>, String> {
-    let selected = if bytes.starts_with(b"CRMB") {
-        let mut records = decode(&bytes)?;
-        if records.len() != 1 {
-            return Err("signature documentation module record contains other modules".into());
-        }
-        records
-            .remove(&module)
-            .ok_or("signature documentation module address differs from its value")?
-    } else {
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
+) -> Result<SignatureDocumentationRows, String> {
+    let rows = decode_signature_documentation_page(bytes)?;
+    if rows.published.iter().any(|(name, _)| name != &module)
+        || rows.sources.iter().any(|(name, _)| name != &module)
+        || rows.published.is_empty() && rows.sources.is_empty()
+    {
+        return Err("signature documentation module address differs from its value".into());
+    }
+    Ok(rows)
+}
+
+/// Encode source selectors in reader order and declaration order with the same bounded digest contract.
+fn source_values(sources: &BTreeMap<String, BTreeSet<SourceSignatureRead>>) -> Result<Value, String> {
+    Ok(Value::List(
+        sources
+            .iter()
+            .map(|(module, reads)| {
+                let rows = reads
+                    .iter()
+                    .map(|read| {
+                        let revision = match &read.revision {
+                            None => Value::NoneValue,
+                            Some(value) => revision_value(value)?,
+                        };
+                        Ok(Value::Tuple(vec![
+                            Value::Text(read.source.clone()),
+                            Value::Text(read.owner.clone()),
+                            revision,
+                        ]))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(Value::Tuple(vec![Value::Text(module.clone()), Value::List(rows)]))
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    ))
+}
+
+/// Restore current source witnesses, rejecting duplicate or unordered modules and declarations.
+fn restore_sources(value: Value) -> Result<BTreeMap<String, BTreeSet<SourceSignatureRead>>, String> {
+    let Value::List(modules) = value else {
+        return Err("invalid source documentation modules".into());
     };
-    Ok(selected
-        .into_iter()
-        .map(|read| (read.provider, read.anchor, read.revision))
-        .collect())
+    let mut result = BTreeMap::new();
+    for module in modules {
+        let Value::Tuple(fields) = module else {
+            return Err("invalid source documentation module".into());
+        };
+        let Ok([Value::Text(module), Value::List(rows)]) = <[Value; 2]>::try_from(fields) else {
+            return Err("invalid source documentation module fields".into());
+        };
+        if result.last_key_value().is_some_and(|(previous, _)| previous >= &module) {
+            return Err("unordered source documentation modules".into());
+        }
+        let mut reads = BTreeSet::new();
+        for row in rows {
+            let Value::Tuple(fields) = row else {
+                return Err("invalid source documentation read".into());
+            };
+            let Ok([Value::Text(source), Value::Text(owner), revision]) = <[Value; 3]>::try_from(fields) else {
+                return Err("invalid source documentation read fields".into());
+            };
+            let revision = if matches!(revision, Value::NoneValue) {
+                None
+            } else {
+                Some(revision_text(revision)?)
+            };
+            let read = SourceSignatureRead {
+                source,
+                owner,
+                revision,
+            };
+            if reads.last().is_some_and(|previous| previous >= &read) {
+                return Err("unordered source documentation reads".into());
+            }
+            reads.insert(read);
+        }
+        result.insert(module, reads);
+    }
+    Ok(result)
 }
 
 /// Assign slots using the checked order without retaining copies of the input strings.
@@ -279,29 +430,37 @@ mod tests {
             (module.clone(), [first.clone(), absent.clone()].into()),
             ("src/second.incn".into(), [first.clone()].into()),
         ]);
-        let prior = serde_json::to_vec(&reads).map_err(|error| error.to_string())?;
         let typed = encode(&reads)?;
-        assert_eq!(decode(&prior)?, reads);
-        assert_eq!(decode(&typed)?, reads);
+        assert_eq!(decode(&typed)?.published, reads);
+        let source = super::SourceSignatureRead {
+            source: "src/provider.incn".into(),
+            owner: "counted".into(),
+            revision: None,
+        };
+        let mut sources = std::collections::BTreeMap::from([(module.clone(), [source.clone()].into())]);
+        let encoded = super::encode_page(&reads, &sources)?;
+        assert_eq!(decode(&encoded)?.sources, sources);
+        sources.insert(
+            module.clone(),
+            [super::SourceSignatureRead {
+                revision: Some("b2".repeat(32)),
+                ..source
+            }]
+            .into(),
+        );
+        let encoded = super::encode_page(&reads, &sources)?;
+        assert_eq!(decode(&encoded)?.sources, sources);
+        assert!(decode(&encoded[..encoded.len() - 1]).is_err());
         assert!(decode(&typed[..typed.len() - 1]).is_err());
         let bakery = SignatureDocumentation::from([(module.clone(), [first, absent].into())]);
-        let old_bakery = serde_json::to_vec(&bakery[&module]).map_err(|error| error.to_string())?;
         let new_bakery = encode(&bakery)?;
         assert_eq!(
-            decode_signature_documentation_module(module.clone(), old_bakery.clone())?,
-            decode_signature_documentation_module(module, new_bakery.clone())?,
+            decode_signature_documentation_module(module, new_bakery.clone())?.published[0]
+                .1
+                .len(),
+            2
         );
-        assert!(decode_signature_documentation_module("wrong".to_owned(), new_bakery.clone()).is_err());
-        println!(
-            "signature documentation exchange bytes {} -> {}",
-            prior.len(),
-            typed.len()
-        );
-        println!(
-            "signature documentation Bakery bytes {} -> {}",
-            old_bakery.len(),
-            new_bakery.len()
-        );
+        assert!(decode_signature_documentation_module("wrong".to_owned(), new_bakery).is_err());
         Ok(())
     }
 }

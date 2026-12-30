@@ -1,9 +1,15 @@
 """Retired compiler graph slots: removed and replaced functions, scope names after their last reader, checked declaration
 slots, and toolchain transitions keep only what their history needs."""
 
+from compiler_graph_readers import REVERSE_EDGE
+from compiler_stored_receipts import RECEIPT_PREFIX, REQUEST_PREFIX, receipt_request_keys
+from compiler_receipt_projections import authenticated_receipt
+from compiler_shared_records import stage_receipt_references, receipt_reference_keys
+from compiler_graph_rows import EVALUATION_PREFIX
+from graph_view_moves import holding_evaluations
 from rust::std::mem import drop
 from std.datetime.runtime import Duration
-from pub::incan_platform.store import HOME_VIEW, Snapshot, begin, commit, get, keys, put, read_counts
+from pub::incan_platform.store import HOME_VIEW, Snapshot, Transaction, begin, commit, get, keys, put, read_counts
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.collection import collect_layouts
 from pub::incan_platform.store.disk import root as disk_root
@@ -14,6 +20,7 @@ from pub::incan_platform.store.path import StorePath
 from scratch import scratch_directory
 from pub::internal_models.records import (
     PreparationEvidence,
+    ReadReceipt,
     ReadScope,
     RecordRead,
     RecordKey,
@@ -24,6 +31,7 @@ from pub::internal_models.records import (
     encode_record_key,
 )
 from compiler_graph_record_fixtures import count_prefix, key, request
+from pub::incan_platform.store.codec import KIND_VALUE
 from compiler_graph_rows import OutgoingEdge, encode_evaluation, encode_outgoing, encode_pointer, read_evaluation
 from graph_read_demands import begin_graph_demands, finish_graph_demands
 from std.encoding.hex import hexlify
@@ -35,6 +43,7 @@ from pub::internal_models import (
     ProducerStage,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.namespace_references import NAMESPACE_IDENTITY_PROFILE, NAMESPACE_INTERFACE_FAMILY
 from compiler_graph_records import (
     OutputSlots,
     evaluation_record_key,
@@ -44,12 +53,14 @@ from compiler_graph_records import (
     publish_evaluation,
     readers_of,
     retire_compiler_versions,
+    retire_executable_predecessors,
     retire_output,
     reusable_evaluation,
     supersede_outputs,
 )
 from compiler_evaluation_history import READ_PREFIX, RETAINED_PREFIX, settle_view_history
 from compiler_owner_retirement import retire_missing_functions
+from compiler_publication_owners import CheckedOwnerCensus
 from graph_view_moves import settle_on_moved_view
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_body_keys import body_identity_profile, body_key, project_declaration_slot
@@ -99,7 +110,9 @@ pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_sl
     )
     changes = [after.census.key, signature_record(after.owners[0]).key, signature_record(after.owners[1]).key]
     mut next = begin(graph)
-    retire_missing_functions(graph, next, origin, changes, {module: after}, [module], current)?
+    retire_missing_functions(
+        graph, next, origin, changes, {module: after}, [module], CheckedOwnerCensus.capture(current),
+    )?
     supersede_outputs(graph, next)?
     edited = store_result(commit(next))?
     for row in before.owners:
@@ -158,13 +171,16 @@ pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result
     prepared = prepare_evaluation(transfer, owners[2].identity, rank, b"checked", receipt)?
     assert transfer.root.value == shared.root.value and transfer.root.placement == shared.root.placement
     assert transfer.base == shared.generation and transfer.view == shared.view
-    assert prepared.edge_count == 1 and len(transfer.writes) == 6
+    assert prepared.edge_count == 1 and len(transfer.writes) == 10, f"unexpected staged count {len(transfer.writes)}"
+    written_keys = set([write.as_ref().key for write in transfer.writes])
+    for key in receipt_reference_keys(prepared.receipt_key):
+        assert key in written_keys, "the receipt lost its ownership inventory during transfer"
     positions, _output_slots, _renewed_scopes = output_replacements(transfer.writes)
     mut edges = 0
     for position in range(len(transfer.writes)):
         written = transfer.writes[position].as_ref().key
         assert not written.startswith("incan.engine.edge-out/3\t"), "an evaluation stored a forward copy of its read"
-        if written.startswith("incan.engine.edge-in/3\t"):
+        if written.startswith(REVERSE_EDGE + "\t"):
             assert positions.get(written) == Some(position)
             edges += 1
     assert edges == 1
@@ -199,7 +215,7 @@ pub def test_checked_declaration_slots_separate_actual_receivers_and_signature_r
 
 
 pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_source() -> Result[None, str]:
-    """Old compiler indexes leave the current view while another program and prior snapshot keep their values."""
+    """Retire earlier compiler and namespace profiles, preserving the current form, other programs and prior views."""
     empty = store_result(store_snapshot(memory_root()))?
     projection = project_source("app", "main.incn", "def pick() -> int:\n    return 1\n")?
     mut graph = publish_source_projection(empty, projection)?.snapshot
@@ -244,7 +260,7 @@ pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_sou
     kept: set[str] = set()
     observed = settle_on_moved_view(current, moved, earlier, [], kept)?
     assert observed.profile_moved and len(observed.stale) == 1, "a displaced compiler profile could publish again"
-    return Ok(None)
+    return verify_namespace_predecessors()
 
 
 pub def test_a_reevaluated_slot_keeps_exactly_its_current_reverse_edges() -> Result[None, str]:
@@ -277,6 +293,25 @@ pub def test_a_reevaluated_slot_keeps_exactly_its_current_reverse_edges() -> Res
     assert store_result(get(migrated, leftover))? is None, "a leftover outgoing edge stayed"
     migrated_index = reverse_index(migrated)?
     assert migrated_index == reverse_index(fresh)?, f"migrated {migrated_index} fresh {reverse_index(fresh)?}"
+    return Ok(None)
+
+
+pub def test_a_slot_that_names_its_record_again_leaves_no_earlier_receipt() -> Result[None, str]:
+    """
+    A slot evaluated again to the same record under a new receipt replaces its evaluation in place. The earlier receipt
+    leaves with it: no evaluation names it any more, and collection removes only what no view reaches.
+    """
+    dependency = request("same-record-input", RecordSelection.Field("value"))
+    other = request("same-record-other", RecordSelection.Field("value"))
+    output = context_key("", "reeval-owner")
+    first = evaluate_slot(seeded(dependency, other)?, dependency)?
+    earlier = evaluation_records(first, output)?[2]
+    again = evaluate_slot(first, dependency)?
+    current = evaluation_records(again, output)?[2]
+    assert current != earlier, "the fixture's second evaluation kept its receipt"
+    assert store_result(get(again, earlier))? is None, "the replaced receipt stayed in the view"
+    receipts = count_prefix(store_result(keys(again))?, RECEIPT_PREFIX)
+    assert receipts == 1, f"the view holds {receipts} receipts for one slot"
     return Ok(None)
 
 
@@ -414,6 +449,75 @@ pub def test_a_retained_evaluation_expires_after_its_last_lease() -> Result[None
     return Ok(None)
 
 
+pub def test_retiring_a_slot_releases_its_receipt_without_a_store_scan() -> Result[None, str]:
+    """Ordinary retirement removes its known receipt; collection needs no scan to discover orphan payloads."""
+    dependency = request("retired-input", RecordSelection.Field("value"))
+    other = request("retired-other", RecordSelection.Field("value"))
+    output = context_key("", "reeval-owner")
+    evaluated = evaluate_slot(seeded(dependency, other)?, dependency)?
+    current = evaluation_records(evaluated, output)?[2]
+    mut retiring = begin(evaluated)
+    retire_output(retiring, "profile", output)?
+    supersede_outputs(evaluated, retiring)?
+    left = store_result(commit(retiring))?
+    assert store_result(get(left, current))? is None, "retirement left its known receipt current"
+    assert store_result(get(evaluated, current))? is not None, "retirement changed the pinned earlier view"
+    mut collecting = begin(left)
+    settle_view_history(left, collecting)?
+    settled = store_result(commit(collecting))?
+    assert store_result(get(settled, current))? is None
+    return Ok(None)
+
+
+pub def test_a_slot_evaluated_to_what_the_view_holds_publishes_only_its_output_entry() -> Result[None, str]:
+    """
+    1. Publish one fixture receipt.
+    2. Require an identical evaluation to renew only its output entry.
+    3. Keep a request shared with a new receipt available for independent reconciliation.
+    """
+    # 1. Seed an evaluation with one complete request identity.
+    dependency = request("held-input", RecordSelection.Field("value"))
+    other = request("held-other", RecordSelection.Field("value"))
+    seed = seeded(dependency, other)?
+    receipt = slot_receipt(seed, dependency)?
+    first = store_result(commit(staged_receipt(seed, receipt.clone())?))?
+    # 2. The identical evaluation holds all of its already selected records.
+    again = staged_receipt(first, receipt.clone())?
+    published = staged_values(again)
+    assert len(published) == 1 and published[0].startswith("incan.engine.output/2\t"), (
+        f"an unchanged slot published {published}"
+    )
+    # 3. A new receipt in the same batch still needs its shared request for independent reconciliation.
+    mut mixed = begin(first)
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
+    _ = prepare_evaluation(mixed, "claim-reeval-owner", rank, b"checked reeval-owner", receipt)?
+    fresh = slot_receipt(first, dependency, "new-owner")?
+    _ = prepare_evaluation(mixed, "claim-new-owner", rank, b"checked new-owner", fresh)?
+    supersede_outputs(first, mixed)?
+    assert count_prefix(staged_values(mixed), REQUEST_PREFIX) == 1, "a new receipt lost its shared request"
+    assert holding_evaluations(first, mixed)? is not None, "the independent new evaluation was not retained"
+    return Ok(None)
+
+
+pub def test_a_changed_slot_publishes_only_the_reverse_edges_that_change() -> Result[None, str]:
+    """
+    An edit to the record a slot reads gives the slot a new receipt and evaluation. Its read is the same one, so its
+    reverse edge keeps its bytes and is not published again.
+    """
+    dependency = request("edited-input", RecordSelection.Field("value"))
+    other = request("edited-other", RecordSelection.Field("value"))
+    first = store_result(commit(staged_slot(seeded(dependency, other)?, dependency)?))?
+    edited = write_input(first, dependency, b"edited")?
+    again = staged_slot(edited, dependency)?
+    published = staged_values(again)
+    assert count_prefix(published, EVALUATION_PREFIX) == 1, "the changed slot published no evaluation"
+    edges = count_prefix(published, REVERSE_EDGE + "\t")
+    assert edges == 0, f"{edges} unchanged reverse edges were published again"
+    committed = store_result(commit(again))?
+    assert reverse_index(committed)? == reverse_index(first)?, "the reverse index changed with the edit"
+    return Ok(None)
+
+
 def required_bytes(selected: Snapshot, record: str) -> Result[bytes, str]:
     """One record the fixture store must hold."""
     match store_result(get(selected, record))?:
@@ -451,35 +555,127 @@ def evaluation_records(selected: Snapshot, output: RecordKey) -> Result[list[str
     value_key = encode_record_key(output)?
     evaluation_key = evaluation_record_key("profile", value_key)
     evaluation = read_evaluation(required_bytes(selected, evaluation_key)?)?
-    return Ok([value_key, evaluation_key, "incan.engine.receipt\t" + evaluation.receipt_root])
+    return Ok([value_key, evaluation_key, RECEIPT_PREFIX + evaluation.receipt_root])
 
 
 def evaluate_slot(
     selected: Snapshot, dependency: RecordRequest, owner: str = "reeval-owner", context: str = "",
 ) -> Result[Snapshot, str]:
     """Evaluate one fixture slot reading `dependency` and supersede its earlier output, as a request does."""
+    return store_result(commit(staged_slot(selected, dependency, owner, context, selected.digest)?))
+
+
+def staged_slot(
+    selected: Snapshot, dependency: RecordRequest, owner: str = "reeval-owner", context: str = "", basis: str = "basis",
+) -> Result[Transaction, str]:
+    """Stage one fixture slot's evaluation under the scope `basis` names and supersede its earlier output."""
+    return staged_receipt(selected, slot_receipt(selected, dependency, owner, context, basis)?, owner)
+
+
+def slot_receipt(
+    selected: Snapshot, dependency: RecordRequest, owner: str = "reeval-owner", context: str = "", basis: str = "basis",
+) -> Result[ReadReceipt, str]:
+    """
+    The receipt of one fixture slot's read of `dependency` under the scope `basis` names. A store read's selection
+    witness is the selected index path, so it changes with any publication that rewrites the path's pages.
+    """
     output = context_key(context, owner)
-    scope = ReadScope(snapshot=selected.digest, profile="profile")
+    scope = ReadScope(snapshot=basis, profile="profile")
     preparation = PreparationEvidence(output=output, rank_certificate="rank", selector_witnesses="selectors")
     source = StoreRecordSource.open(selected, scope, [encode_record_key(dependency.key)?])
     mut reads = RecordReads.start(scope, preparation, [dependency])
     match reads.read(source, dependency):
         RecordRead.Failed(_) => return Err("fixture dependency read failed")
         _ => pass
-    receipt = reads.finish().map_err((_) => "fixture dependency receipt failed")?
+    return reads.finish().map_err((_) => "fixture dependency receipt failed")
+
+
+def staged_receipt(selected: Snapshot, receipt: ReadReceipt, owner: str = "reeval-owner") -> Result[Transaction, str]:
+    """Stage one fixture slot's evaluation with `receipt` and supersede its earlier output."""
     mut transaction = begin(selected)
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
     _ = prepare_evaluation(transaction, "claim-" + owner, rank, ("checked " + owner).encode("utf-8"), receipt)?
     supersede_outputs(selected, transaction)?
-    return store_result(commit(transaction))
+    return Ok(transaction)
 
 
 def reverse_index(selected: Snapshot) -> Result[list[str], str]:
     """Every reverse edge's key with its exact value bytes."""
     mut entries: list[str] = []
     for indexed in store_result(keys(selected))?:
-        if indexed.startswith("incan.engine.edge-in/3\t"):
+        if indexed.startswith(REVERSE_EDGE + "\t"):
             match store_result(get(selected, indexed))?:
                 Some(value) => entries.append(indexed + "\n" + hexlify(value))
                 None => return Err("a listed reverse edge has no value")
     return Ok(entries)
+
+
+def staged_values(transaction: Borrowed[Transaction]) -> list[str]:
+    """The keys of the values a transaction publishes, in order."""
+    return [write.as_ref().key for write in transaction.writes if write.as_ref().kind == KIND_VALUE]
+
+
+def verify_namespace_predecessors() -> Result[None, str]:
+    """
+    1. Publish opaque predecessors, current products and an origin with only predecessors.
+    2. Retire earlier identities while preserving current products, other origins and prior snapshots.
+    3. Publish each missing current product once, then select that evaluation repeatedly without another publication.
+    """
+    namespace = NAMESPACE_IDENTITY_PROFILE.split("/")
+    families = ["namespace", "namespace-header", NAMESPACE_INTERFACE_FAMILY, "namespace-layout"]
+    empty = store_result(store_snapshot(memory_root()))?
+    projection = project_source("namespace-input", "main.incn", "def pick() -> int:\n    return 1\n")?
+    mut graph = publish_source_projection(empty, projection)?.snapshot
+    dependency = projection.owners[0]
+    rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
+    mut outputs: list[RecordKey] = []
+    # 1. Opaque predecessor payloads cannot be consulted as a substitute for the missing current identity.
+    for origin in ["app", "other", "old-only"]:
+        for version in range(1, int(namespace[1]) + 1):
+            if origin == "old-only" and version == int(namespace[1]):
+                continue
+            for family in families:
+                output = RecordKey(
+                    family=family, identity_profile=namespace[0] + "/" + str(version),
+                    origin=origin, identity="main", facet="checked", context="context",
+                )
+                scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
+                mut source = PreparedBodyRecordSource.open(scope)
+                source.add(encode_record_key(dependency.key)?, dependency.encoded()?)
+                receipt = source.receipt(scope, output, [prepared_product_request(dependency.key)])?
+                graph = publish_evaluation(graph, encode_record_key(output)?, rank, b"namespace", receipt)?.snapshot
+                outputs.append(output)
+    # 2. Retire by identity and index, retaining both the other origin and the immutable prior view.
+    mut transaction = begin(graph)
+    for origin in ["app", "old-only"]:
+        retire_executable_predecessors(graph, transaction, origin, CHECKER_PROFILE)?
+    supersede_outputs(graph, transaction)?
+    mut retired = store_result(commit(transaction))?
+    for output in outputs:
+        encoded = encode_record_key(output)?
+        survives = output.origin == "other" or output.identity_profile == NAMESPACE_IDENTITY_PROFILE
+        assert (store_result(get(retired, encoded))? is not None) == survives, encoded
+        slots = OutputSlots(origin=output.origin, identity_profile=output.identity_profile)
+        assert (encoded in family_outputs(retired, output.family, CHECKER_PROFILE, Some(slots))?) == survives
+        assert store_result(get(graph, encoded))? == Some(b"namespace"), "the prior snapshot lost its namespace"
+    # 3. A current-key miss needs a new producer result; subsequent requests reuse that result and its receipt.
+    for family in families:
+        output = RecordKey(
+            family=family, identity_profile=NAMESPACE_IDENTITY_PROFILE,
+            origin="old-only", identity="main", facet="checked", context="context",
+        )
+        assert reusable_evaluation(retired, output, CHECKER_PROFILE)? is None, "a predecessor supplied current facts"
+        scope = ReadScope(snapshot=retired.digest, profile=CHECKER_PROFILE)
+        mut source = PreparedBodyRecordSource.open(scope)
+        source.add(encode_record_key(dependency.key)?, dependency.encoded()?)
+        receipt = source.receipt(scope, output, [prepared_product_request(dependency.key)])?
+        published = publish_evaluation(retired, encode_record_key(output)?, rank, b"current namespace", receipt)?
+        retired = published.snapshot
+        for repeat in range(2):
+            reused = match reusable_evaluation(retired, output, CHECKER_PROFILE)?:
+                Some(found) => found
+                None => return Err(f"current {family} was not reusable on request {repeat}")
+            assert reused.value == b"current namespace"
+            assert reused.value_digest == published.value_digest
+            assert reused.receipt_root == published.receipt_root
+    return Ok(None)

@@ -24,7 +24,7 @@ impl TypeChecker {
     ) -> ResolvedType {
         let name = match base_ty {
             ResolvedType::Generic(name, _) | ResolvedType::Named(name) => name,
-            _ => return self.check_method_fallback(call, base_ty, arg_types, None),
+            _ => return self.check_method_fallback(call, base_ty, surface, arg_types, None),
         };
         let Some(info) = self.lookup_semantic_type_info(name).cloned() else {
             if matches!(base_ty, ResolvedType::Named(_))
@@ -32,10 +32,10 @@ impl TypeChecker {
             {
                 return ResolvedType::Unknown;
             }
-            return self.check_method_fallback(call, base_ty, arg_types, None);
+            return self.check_method_fallback(call, base_ty, surface, arg_types, None);
         };
         self.resolve_declared_receiver_method(call, base_ty, name, &info, surface, arg_types)
-            .unwrap_or_else(|| self.check_method_fallback(call, base_ty, arg_types, Some(&info)))
+            .unwrap_or_else(|| self.check_method_fallback(call, base_ty, surface, arg_types, Some(&info)))
     }
 
     /// Select a member from the checked declaration, including newtype aliases and the generated enum message member.
@@ -158,6 +158,7 @@ impl TypeChecker {
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
+        surface: MemberBindingSurface,
         arg_types: &[ResolvedType],
         declaration: Option<&TypeInfo>,
     ) -> ResolvedType {
@@ -167,7 +168,7 @@ impl TypeChecker {
         if matches!(base_ty, ResolvedType::Generic(..)) && declaration.is_none() {
             return ResolvedType::Unknown;
         }
-        if let Some(result) = self.check_unresolved_type_parameter_method(call, base_ty) {
+        if let Some(result) = self.check_unresolved_type_parameter_method(call, base_ty, surface) {
             return result;
         }
         self.check_missing_method(call, base_ty, arg_types, declaration)
@@ -216,6 +217,7 @@ impl TypeChecker {
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
+        surface: MemberBindingSurface,
     ) -> Option<ResolvedType> {
         if !self.is_generic_placeholder_type(base_ty) {
             return None;
@@ -231,6 +233,9 @@ impl TypeChecker {
             }
             self.validate_reflection_magic_call(call.method, call.type_args, call.args, call.span);
             return Some(result);
+        }
+        if self.refuse_rust_bound_static_call(call, base_ty, surface) {
+            return Some(ResolvedType::Unknown);
         }
         if let Some(parameter) = self.rigid_type_param_name(base_ty)
             && call.method != trait_bounds::rust::CLONE_METHOD
@@ -354,6 +359,7 @@ impl TypeChecker {
         arg_types: &[ResolvedType],
     ) -> Option<ResolvedType> {
         if let Some(result) = self.runtime_primitive_method_return(base_ty, call.method) {
+            self.check_float_method_inputs(call, base_ty, arg_types);
             return Some(result);
         }
         if let Some(result) = self.check_text_method_call(call, base_ty, arg_types) {
@@ -441,11 +447,9 @@ impl TypeChecker {
         )
     }
 
-    /// Validate receiver mutation and retain the checked binding and builtin member facts before method selection.
+    /// Retain the checked builtin member facts before method selection; what the call does to its receiver is checked
+    /// after selection ([`Self::check_receiver_change`]).
     pub(super) fn check_method_receiver_use(&mut self, call: &MethodCallSite<'_>, base_ty: &ResolvedType) {
-        self.reject_mutating_call_through_immutable_self(call.base, base_ty, call.method, call.span);
-        self.refuse_mutating_call_through_read_only_binding(call.base, base_ty, call.method, call.span);
-        self.record_mutable_receiver_method_call(base_ty, call.method, call.span);
         if let Some(selection) = Self::compiler_builtin_method_selection(base_ty, call.method) {
             self.note_lazy_result_member(selection.operation);
             self.type_info.record_resolved_identity(call.span, selection.identity);

@@ -1,8 +1,9 @@
 """
 Read Git's stored source objects and validate a native seed revision.
 
-The relink launcher reads this file through its link `scripts/relink_start/release_git.incn`, so it imports nothing
-the launcher cannot have; `release_helpers` exports these definitions to the release scripts.
+The relink launcher keeps a copy of this file, `scripts/relink_start/release_git.incn`, that
+`scripts/check_launcher_copies.incn` compares with it, so it imports nothing the launcher cannot have;
+`release_helpers` exports these definitions to the release scripts.
 """
 
 from rust::std::process import Command
@@ -35,7 +36,13 @@ pub def command_text(executable: str, arguments: list[str]) -> Result[str, str]:
 
 pub def require_commit(repository: Path, commit: str, option: str) -> Result[str, str]:
     """Return `commit` when it is the full name of a commit in `repository`; refuse it under `option` otherwise."""
-    verify = ["-C", repository.0, "rev-parse", "--verify", f"{commit}^{{commit}}"]
-    if commit == "" or command_text("git", verify).unwrap_or("").strip() != commit:
+    verify = ["-C", repository.0, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"]
+    resolved = match commit == "":
+        true => ""
+        false => command_text("git", verify).unwrap_or("").strip()
+    if resolved == "":
         return Err(f"{option} does not identify a commit in this repository: {commit}")
+    # A release records the seed by its full name, so an abbreviation is named but not taken.
+    if resolved != commit:
+        return Err(f"{option} needs the full name of a commit: {commit} abbreviates {resolved}")
     return Ok(commit)

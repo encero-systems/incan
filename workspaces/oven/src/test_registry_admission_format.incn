@@ -1,0 +1,72 @@
+"""The installed registry's writer and the compiled registry reader share one typed record."""
+
+from rust::incan_std_testing import TestEnv
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import ClosureExtern, InstalledRegistry, RecordCodec, registry_document
+from files import json_text, make_directory, read, write
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_registry
+from installed_registry_record import registry_links
+from rust_registry import read_registry_units
+from scratch import scratch_directory
+
+
+pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Write a typed empty registry with the production writer's exact model and codec, and read it.
+    2. Refuse a missing record by its name, also when an earlier Oven's JSON document lies beside it, and a producer's
+       bare closure result. A record in another toolchain's form names the remedy.
+    3. Refuse a payload digest in any spelling no artifact's digest equals, naming the record, the unit and the field.
+    4. Synthetic library fixtures supply matching evidence and retain explicit payloads and mismatches.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    env.set("INCAN_BAKERY", root.joinpath("registry-bakery").0)
+    # 1. No native producer is fabricated here; the admission route test installs a real one.
+    empty = fixture_closure([], [])
+    closure = write_registry(root.joinpath("registry"), empty)?
+    registry = read_registry_units(closure, use_project_lock=false)?
+    assert len(registry.units) == 0, "an empty closure admitted a native producer"
+    # 2. Nothing stands in for the record.
+    earlier = root.joinpath("earlier")
+    make_directory(earlier)?
+    write(earlier.joinpath("closure.json"), json_text(registry_document(empty)?)?)?
+    absent = earlier.joinpath(closure.name())
+    match read_registry_units(absent, use_project_lock=false):
+        Ok(_) => return Err("a registry without its typed record was read")
+        Err(reason) => assert absent.0 in reason, reason
+    older = root.joinpath("older.comic")
+    write(older, read(closure)?.replace("refusal", "refused"))?
+    match read_registry_units(older, use_project_lock=false):
+        Ok(_) => return Err("a record in another toolchain's form was read")
+        Err(reason) => assert older.0 in reason and "relink or reinstall the toolchain" in reason, reason
+    bare = root.joinpath("bare.comic")
+    io_result(bare.write_bytes(RecordCodec.comic([empty.closure])?))?
+    assert read_registry_units(bare, use_project_lock=false).is_err(), "a producer's result was read as a registry"
+    # 3. Dropping it would admit any library under this entry.
+    digest = "".join(list.repeat("a", 64))
+    for spelling in [digest.clone(), "sha256:" + digest.upper(), "sha512:" + digest]:
+        attested = ClosureExtern(unit="sha256:one", path="entries/one/libone.rlib", payload_digest=spelling)
+        damaged = root.joinpath("damaged.comic")
+        io_result(damaged.write_bytes(RecordCodec.comic([fixture_closure([], [attested])])?))?
+        match registry_links(damaged):
+            Ok(_) => return Err(f"the payload digest {spelling} was read as one that was never recorded")
+            Err(reason) =>
+                assert damaged.0 in reason and "extern sha256:one" in reason, reason
+                assert f"payload_digest `{spelling}`" in reason, reason
+        assert read_registry_units(damaged, use_project_lock=false).is_err()
+    # 4. Fixture completion supplies only absent evidence and never repairs a supplied contradiction.
+    unit = fixture_unit("sha256:one", "entries/one/libone.rlib")
+    synthetic = fixture_closure([unit], [])
+    admitted = InstalledRegistry.read(synthetic.comic()?)?
+    assert admitted.closure.units[0].payload_digest != ""
+    assert admitted.closure.units[0].payload_digest == admitted.closure.externs[0].payload_digest
+    assert admitted.closure.externs[0].path == unit.artifact
+    supplied = ClosureExtern(unit=unit.entry, path=unit.artifact, payload_digest="sha256:" + digest)
+    provided = fixture_closure([unit], [supplied])
+    assert provided.closure.units[0].payload_digest == supplied.payload_digest
+    mut explicit = unit.clone()
+    explicit.payload_digest = "sha256:" + "".join(list.repeat("b", 64))
+    conflicting = fixture_closure([explicit], [supplied])
+    assert conflicting.closure.units[0].payload_digest == explicit.payload_digest
+    assert InstalledRegistry.read(RecordCodec.comic([conflicting])?).is_err()
+    return Ok(None)

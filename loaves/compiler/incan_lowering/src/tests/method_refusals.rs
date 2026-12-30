@@ -37,7 +37,7 @@ fn app_symbol(
 }
 
 /// Describe the test's fieldless owner without granting it extra implementation facts.
-fn point(canonical: CanonicalSymbolId) -> NominalDeclaration {
+pub(super) fn point(canonical: CanonicalSymbolId) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
@@ -237,7 +237,18 @@ fn refused_loaf_instance_names_both_sites() -> Result<(), Box<dyn std::error::Er
     let mut constructors = ConstructorIndex::default();
     constructors.package_versions.insert("provider".into(), "1.2.3".into());
     let mut program = synthetic_program_context(&module, Arc::new(constructors));
-    let source = PublishedSource::from_index("src/lib.incn", &[0, 10, 20], identity.declaration_span);
+    let source = PublishedSource {
+        file: "src/lib.incn".into(),
+        index: Arc::new(
+            incan_semantics_core::executable_representation::PublishedFile::from_source(
+                &incan_semantics_core::executable_representation::PublicationSource {
+                    file: "src/lib.incn",
+                    text: "012345678\n012345678\n01234567890123",
+                    positions: &Default::default(),
+                },
+            )?,
+        ),
+    };
     program.dependency_diagnostics = Arc::new(ExecutableDiagnosticFacts {
         sources: BTreeMap::from([(identity.clone(), source)]),
         ..Default::default()

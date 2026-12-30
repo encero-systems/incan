@@ -214,9 +214,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// Body IR must represent captures explicitly rather than deferring to a consuming backend's own closure syntax
     /// to auto-capture (see this module's docs and #1101's B4 pre-intake), so this: (1) statically determines every
-    /// free variable the closure body reads via [`free_vars_in_closure_body`]; (2) reads each one exactly once, at
-    /// this closure-creation site, through the same [`Self::ownership_fact_for_place`] path any other read in this
-    /// body uses, recording the result as this closure's `captured_operands`; (3) declares a fresh
+    /// free variable the closure body reads via [`free_vars_in_closure_body`]; (2) reads each one exactly once at this
+    /// creation site, using authenticated construction ownership in an explicit body and ordinary place ownership
+    /// otherwise, recording the result as this closure's `captured_operands`; (3) declares a fresh
     /// [`bir::LocalOrigin::Captured`] local per capture plus one [`bir::LocalOrigin::Parameter`] local per declared
     /// parameter, shadowing (and restoring afterward) any outer binding of the same name, so the closure body's own
     /// reads resolve to its own bound copy rather than silently reading through to the enclosing scope; then (4)
@@ -241,10 +241,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut captured_operands = Vec::with_capacity(free_names.len());
         let mut capture_locals = Vec::with_capacity(free_names.len());
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
+        let mut captured_aliases = Vec::new();
         let enclosing_identity_bindings = self.identity_bindings.clone();
+        let construction_moves = self
+            .input_body
+            .as_ref()
+            .ok()
+            .and_then(|proof| proof.as_ref())
+            .into_iter()
+            .flat_map(|proof| proof.closure_capture_moves(hir_span_value))
+            .collect::<std::collections::BTreeSet<_>>();
         let transfers = self
             .type_info
             .closure_transfers(expr_span)
+            .chain(
+                self.static_storage
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|storage| storage.capture_transfers(hir_span_value)),
+            )
             .collect::<std::collections::BTreeSet<_>>();
         let mut consumes_environment = false;
         for name in &free_names {
@@ -254,13 +269,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             // Body IR cannot represent.
             // A captured local alias has no storage of its own. The closure evaluates its checked field directly.
             let Some((outer_place, outer_ty, mut fact, mut last_use, identity, previous)) =
-                self.closure_capture(name, expr_span)
+                self.closure_capture(name, expr_span, &construction_moves)
             else {
                 continue;
             };
-            if identity.as_ref().is_some_and(|identity| transfers.contains(identity))
-                && let Some(local) = outer_place.local_id()
-            {
+            let takes_capture = identity.as_ref().is_some_and(|identity| transfers.contains(identity));
+            if takes_capture && let Some(local) = outer_place.local_id() {
                 self.moved_out.insert(local);
                 consumes_environment = true;
                 fact = bir::OwnershipFact::Move;
@@ -270,8 +284,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
             let capture_local = self.declare_new_local(name.clone(), outer_ty, closure_scope, hir_span_value);
             self.locals[capture_local.index()].origin = bir::LocalOrigin::Captured;
+            if takes_capture {
+                self.owned_parameters.insert(capture_local);
+            }
             if let Some(identity) = identity {
                 self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
+                // The deferred frame reads this capture slot, not the enclosing alias's base and projection.
+                if let Some(alias) = self.input_aliases.remove_entry(&identity) {
+                    captured_aliases.push(alias);
+                }
                 self.identity_bindings.insert(identity, capture_local);
             }
             capture_locals.push(capture_local);
@@ -301,18 +322,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
 
         let closure_params = self.lower_closure_callable_params(params, closure_inputs, closure_scope);
-        self.owned_parameters.extend(
-            closure_params
-                .iter()
-                .filter(|parameter| parameter.native_owned)
-                .map(|parameter| parameter.local),
-        );
 
         // ---- Lower the body under the closure's own bindings, then restore the enclosing scope's ----
         let (mut body_stmts, result) =
             self.lower_deferred_closure_expression(body_expr, expr_span, checked_owner, closure_scope);
         self.restore_local_bindings(saved_bindings);
         self.identity_bindings = enclosing_identity_bindings;
+        self.input_aliases.extend(captured_aliases);
 
         let takes_zip =
             consumes_zip_environment(&mut captured_operands, &capture_locals, &mut body_stmts, &result, out);
@@ -340,6 +356,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Lower the deferred expression under its own checked input proof and keep outer range facts intact.
+    /// Captured aliases are suspended by the caller so every read resolves to this invocation's capture slot.
     fn lower_deferred_closure_expression(
         &mut self,
         body_expr: &ast::Spanned<ast::Expr>,
@@ -370,12 +387,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     )
                 }));
         }
+        let static_storage = checked_owner.and_then(|owner| self.type_info.checked_static_storage(owner));
+        let saved_static_storage = std::mem::replace(&mut self.static_storage, static_storage);
         let saved_input_body = std::mem::replace(&mut self.input_body, checked_body);
         let result = match self.input_body {
             Err(reason) => self.unsupported_operand(reason.into(), closure_scope, hir_span_value, &mut body_stmts),
             Ok(_) => self.lower_expr_to_operand(body_expr, closure_scope, &mut body_stmts),
         };
         self.input_body = saved_input_body;
+        self.static_storage = saved_static_storage;
         self.materialized_range_locals = saved_materialized_range_locals;
         (body_stmts, result)
     }
@@ -385,6 +405,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         &mut self,
         name: &str,
         span: ast::Span,
+        construction_moves: &std::collections::BTreeSet<&CanonicalSymbolId>,
     ) -> Option<(
         bir::Place,
         IncanType,
@@ -407,7 +428,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .and_then(|proof| proof.as_ref())
                 .is_some_and(|proof| proof.closure_capture_access(hir_span(span), identity).is_some())
         });
-        let (fact, last_use) = if checked_loan {
+        let checked_move = identity
+            .as_ref()
+            .is_some_and(|identity| construction_moves.contains(identity));
+        let (fact, last_use) = if checked_move {
+            self.moved_out.insert(outer_local);
+            (bir::OwnershipFact::Move, true)
+        } else if checked_loan {
             // The checked capture borrows the binding even on its final read, so its lexical drop remains due.
             (bir::OwnershipFact::Borrow, false)
         } else {
@@ -465,7 +492,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Retain the checked closure parameter surface after its invocation-frame locals have been declared.
     ///
     /// Defaults lower in the closure scope. Native ownership is selected from the checker's parameter type rather
-    /// than inferred from a later backend representation.
+    /// than inferred from a later backend representation, and owned native inputs enter the closure's drop ledger.
     fn lower_closure_callable_params(
         &mut self,
         params: &[ast::Spanned<ast::Param>],
@@ -491,6 +518,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     .is_some_and(|ty| parameter_types::native_collection_parameter(ty, self.type_info)),
             });
         }
+        self.owned_parameters.extend(
+            parameters
+                .iter()
+                .filter(|parameter| parameter.native_owned)
+                .map(|parameter| parameter.local),
+        );
         parameters
     }
 

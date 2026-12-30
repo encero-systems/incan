@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use incan_lang::lang::conventions::ENTRYPOINT_NAME;
+
 use super::{
     AliasDecl, CanonicalSymbolId, CheckedAliasExport, CheckedExportIdentity, CheckedExportKind, CheckedFunctionExport,
     CheckedNamedExport, Declaration, DefaultPathContext, ImportDecl, ImportItem, ImportKind, Program, ResolvedType,
@@ -72,17 +74,40 @@ pub fn collect_checked_public_exports_with_origin_pool(
     let type_origins = Arc::new(checker.checked_export_type_origins(pool));
     for export in &mut exports {
         export.identity.type_origins = Arc::clone(&type_origins);
-        export.identity.source_signature = export
-            .identity
-            .canonical
-            .as_ref()
-            .filter(|canonical| canonical.kind == SemanticSourceTargetKind::Function)
-            .and_then(|canonical| checker.declaration_view().source_identity(canonical))
-            .and_then(|identity| identity.signature.clone());
-        attach_ownership_contracts(export, checker);
+        complete_export(export, checker);
     }
     exports.sort_by(|a, b| a.name.cmp(&b.name));
     exports
+}
+
+/// The checked export of a module's program entry, its module-level `def main` with or without `pub`, built as a
+/// public function's export is, and the span of its declaration. It is no public export: a project's shared library
+/// lists it in its package-internal section, for the programs of its own package alone.
+pub(crate) fn checked_program_entry(program: &Program, checker: &TypeChecker) -> Option<(CheckedNamedExport, Span)> {
+    let (function, span) = program.declarations.iter().find_map(|decl| match &decl.node {
+        Declaration::Function(function) if function.name == ENTRYPOINT_NAME => Some((function, decl.span)),
+        _ => None,
+    })?;
+    let export = checked_function_export(function, checker, span)?;
+    let mut entry = CheckedNamedExport {
+        name: export.name.clone(),
+        identity: checked_direct_identity_at_span(checker, &export.name, span),
+        kind: CheckedExportKind::Function(export),
+    };
+    complete_export(&mut entry, checker);
+    Some((entry, span))
+}
+
+/// Attach a function's checked source signature and the export's ownership contract.
+fn complete_export(export: &mut CheckedNamedExport, checker: &TypeChecker) {
+    export.identity.source_signature = export
+        .identity
+        .canonical
+        .as_ref()
+        .filter(|canonical| canonical.kind == SemanticSourceTargetKind::Function)
+        .and_then(|canonical| checker.declaration_view().source_identity(canonical))
+        .and_then(|identity| identity.signature.clone());
+    attach_ownership_contracts(export, checker);
 }
 
 /// The checked public exports one declaration contributes.
@@ -213,6 +238,19 @@ pub(super) fn attach_ownership_contracts(export: &mut CheckedNamedExport, checke
         .as_ref()
         .and_then(|identity| contracts.get(identity))
         .cloned();
+    let properties = match &mut export.kind {
+        CheckedExportKind::Model(owner) => owner.properties.as_mut_slice(),
+        CheckedExportKind::Class(owner) => owner.properties.as_mut_slice(),
+        CheckedExportKind::Trait(owner) => owner.properties.as_mut_slice(),
+        _ => &mut [],
+    };
+    for property in properties {
+        property.ownership = property
+            .canonical
+            .as_ref()
+            .and_then(|identity| contracts.get(identity))
+            .cloned();
+    }
     let methods = match &mut export.kind {
         CheckedExportKind::Function(function) => {
             function.ownership = direct;
@@ -303,12 +341,17 @@ pub(super) fn checked_alias_exports(alias: &AliasDecl, checker: &TypeChecker) ->
     }]
 }
 
-/// Return checked exports introduced by an import declaration.
+/// Return checked exports introduced by an import, keeping absolute source targets in physical declaration coordinates.
 pub(super) fn checked_import_exports(import: &ImportDecl, checker: &TypeChecker) -> Vec<CheckedNamedExport> {
     match &import.kind {
         ImportKind::From { module, items } => {
-            let base_path =
-                canonicalize_source_module_segments(&decorator_resolution::path_segments_with_prefix(module));
+            // The AST keeps the package-root qualifier separate from physical module names. Checked rows retain
+            // declaration coordinates, while API alias metadata independently retains the authored spelling.
+            let base_path = if module.is_absolute {
+                canonicalize_source_module_segments(&module.segments)
+            } else {
+                canonicalize_source_module_segments(&decorator_resolution::path_segments_with_prefix(module))
+            };
             checked_source_import_item_exports(items, module, base_path, checker)
         }
         ImportKind::RustFrom {
@@ -380,7 +423,8 @@ pub(super) fn checked_import_item_exports(
         .collect()
 }
 
-/// Convert one imported symbol kind into checked public export entries.
+/// Convert one imported symbol kind into checked public export entries. Concrete transparent aliases carry their
+/// checked target so a source facade can publish token normalization without resolving the spelling in a consumer.
 pub(super) fn checked_import_export_from_symbol_kind(
     exported_name: String,
     target_path: Vec<String>,
@@ -393,6 +437,11 @@ pub(super) fn checked_import_export_from_symbol_kind(
     }
     let projected_function = symbol_kind.and_then(|kind| checked_projected_function_export(&exported_name, kind));
     let projected_type = match symbol_kind {
+        Some(SymbolKind::Type(crate::symbols::TypeInfo::TypeAlias)) => checker
+            .declaration_view()
+            .alias(&exported_name)
+            .filter(|alias| alias.type_params.is_empty())
+            .map(|alias| alias.target.clone()),
         Some(SymbolKind::Trait(_)) => identity
             .canonical
             .clone()

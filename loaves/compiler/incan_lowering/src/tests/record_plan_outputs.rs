@@ -411,14 +411,16 @@ fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), Stri
     );
     let request = Request::new("returning-main-wrapper")?;
     main.name = "authored_main".into();
-    let wrapper = IntegerEntry::new("main".into(), main.name.clone(), main.span.clone()).lower();
+    let entry = IntegerEntry::new("main".into(), main.name.clone(), PlanType::Int, main.span.clone());
+    let externals = vec![entry.external().clone()];
+    let wrapper = entry.lower()?;
     let inputs = inputs(&main);
-    let references = product_nominals(&main, &[], std::slice::from_ref(&wrapper))?;
+    let references = product_nominals(&main, &externals, std::slice::from_ref(&wrapper))?;
     retain_scalar(
         &request.products,
         &inputs,
         &main,
-        &[],
+        &externals,
         &[],
         &[],
         std::slice::from_ref(&wrapper),
@@ -428,7 +430,8 @@ fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), Stri
         Some(&request.report),
         &event(&request, &inputs, &main.name, false, &references),
     )?;
-    let unit = plan(vec![main, wrapper], &[]);
+    let mut unit = plan(vec![main, wrapper], &[]);
+    unit.externals = externals;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
     assert!(request.entry_event()?.is_none());
@@ -449,6 +452,7 @@ fn keyed_plan_calling_a_linked_crate_publishes_the_interface() -> Result<(), Str
     let main = unit_function("main", 1);
     let mut unit = plan(vec![main.clone()], &[]);
     unit.externals = vec![ExternalFunction {
+        loan_contract: Default::default(),
         path: "rustself_native::native_len".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int],

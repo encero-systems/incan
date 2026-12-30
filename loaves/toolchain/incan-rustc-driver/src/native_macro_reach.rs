@@ -168,7 +168,7 @@ impl MetadataReader {
     fn artifacts(&self, dependency: &Dependency) -> Result<Vec<PathBuf>, String> {
         let mut selected = Vec::new();
         let dynamic = self.target.options.dll_suffix.as_ref();
-        for (prefix, suffix) in [("lib", ".rlib"), ("lib", ".rmeta"), ("lib", dynamic)] {
+        for (prefix, suffix) in artifact_forms(&self.target) {
             if dependency.macro_only && suffix != dynamic {
                 continue;
             }
@@ -282,12 +282,37 @@ fn parse_dependency(line: &str) -> Result<Dependency, String> {
     })
 }
 
+/// The prefix and suffix of each file form a dependency can have for `target`: its archive and metadata, which keep the
+/// `lib` prefix everywhere, and its dynamic library, named as the target names one (`lib<stem>.so`,
+/// `lib<stem>.dylib`, `<stem>.dll`).
+fn artifact_forms(target: &Target) -> [(&str, &str); 3] {
+    [
+        ("lib", ".rlib"),
+        ("lib", ".rmeta"),
+        (target.options.dll_prefix.as_ref(), target.options.dll_suffix.as_ref()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Metadata, SUMMARIES};
+    use super::{Metadata, SUMMARIES, artifact_forms};
+    use rustc_target::spec::{Target, TargetTuple};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    /// A Windows macro library is `<stem>.dll`, with no `lib` prefix; Unix targets keep `lib<stem>` and their suffix.
+    #[test]
+    fn a_dependency_library_is_named_as_its_target_names_one() {
+        for (tuple, expected) in [
+            ("x86_64-pc-windows-msvc", ("", ".dll")),
+            ("x86_64-unknown-linux-gnu", ("lib", ".so")),
+            ("aarch64-apple-darwin", ("lib", ".dylib")),
+        ] {
+            let target = Target::expect_builtin(&TargetTuple::from_tuple(tuple));
+            assert_eq!(artifact_forms(&target)[2], expected, "{tuple}");
+        }
+    }
 
     /// A request that panicked while holding the summaries leaves them usable for the next request once the resident
     /// driver recovers from the failure, as it does after every failed request.
@@ -347,11 +372,35 @@ mod tests {
         Ok(())
     }
 
+    /// Make `link` lead to the folder `target`.
+    #[cfg(unix)]
+    fn link_folder(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    /// Make `link` lead to the folder `target`, as a junction: a symbolic link needs a privilege on Windows.
+    #[cfg(windows)]
+    fn link_folder(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()?;
+        if made.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("mklink /J ended with {}", made.status)))
+        }
+    }
+
     /// The toolchain's own library is the one that physically lies in it: a link under the toolchain to a library
     /// elsewhere stays governed, a link to the toolchain itself does not change what is shipped, and a unit that
-    /// expands a macro is governed even when every library is the toolchain's.
+    /// expands a macro is governed even when every library is the toolchain's. Windows makes such links only with a
+    /// privilege that ordinary users lack.
+    #[cfg(unix)]
     #[test]
     fn only_a_physical_toolchain_library_is_exempt() -> Result<(), String> {
+        use std::collections::BTreeSet;
+
         let failed = |error: std::io::Error| error.to_string();
         let scratch = tempfile::tempdir().map_err(failed)?;
         let toolchain = scratch.path().join("toolchain");
@@ -364,10 +413,12 @@ mod tests {
         for library in [&shipped, &outside] {
             std::fs::write(library, b"").map_err(failed)?;
         }
-        let planted = toolchain.join("libplanted_macros.dylib");
-        std::os::unix::fs::symlink(&outside, &planted).map_err(failed)?;
+        // The links name folders, which Windows can link without a privilege, as a junction.
+        let planted_folder = toolchain.join("planted");
+        link_folder(&elsewhere, &planted_folder).map_err(failed)?;
+        let planted = planted_folder.join("libauthored_macros.dylib");
         let linked_root = scratch.path().join("selected");
-        std::os::unix::fs::symlink(&toolchain, &linked_root).map_err(failed)?;
+        link_folder(&toolchain, &linked_root).map_err(failed)?;
         let reach = |macro_library: &PathBuf| super::NativeMacroReach {
             artifacts: BTreeSet::from([macro_library.clone()]),
             macros: BTreeSet::from([macro_library.clone()]),

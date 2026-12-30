@@ -36,7 +36,7 @@ fn a_document_of_other_bytes_is_not_installed() {
 
 /// The token under the cursor takes its lowest-priority occurrence; a token without one has no identity.
 #[test]
-fn the_lowest_occurrence_priority_names_the_token() {
+fn the_lowest_occurrence_priority_names_the_token() -> Result<(), Box<dyn std::error::Error>> {
     let source = "x = helper()";
     let token = HirSourceSpan::new(4, 10);
     let occurrence = |priority: u8, name: &str| Occurrence {
@@ -53,6 +53,34 @@ fn the_lowest_occurrence_priority_names_the_token() {
         .map(|found| (found.identity.declaration_name, found.private_function));
     assert_eq!(found, Some(("helper".to_string(), false)));
     assert!(checked_identity_at_offset(source, &snapshot, 0).is_none());
+
+    // The compiler's retained label may differ from its semantic type without changing the selected identity.
+    let source = "counted(int)\nrenamed(int)";
+    let canonical = identity("counted", 30, 80);
+    let mut snapshot = CheckedIdentitySnapshot::default();
+    for (name, start) in [("counted", 0), ("renamed", 13)] {
+        let token = HirSourceSpan::new(start, start + name.len());
+        snapshot.occurrences.push(Occurrence {
+            span: token,
+            identity: canonical.clone(),
+            priority: 0,
+            private_function: false,
+        });
+        let occurrence = checked_identity_at_offset(source, &snapshot, start).ok_or("missing callable identity")?;
+        let label = format!("{name}(target: Type[Count]) -> int");
+        let hover = super::checked_identity_hover(source, &occurrence, Some(&label));
+        let tower_lsp::lsp_types::HoverContents::Markup(markdown) = hover.contents else {
+            return Err("the checked hover has no Markdown".into());
+        };
+        assert!(markdown.value.contains(&label), "{}", markdown.value);
+        assert!(
+            markdown.value.contains(&canonical.render_compact()),
+            "{}",
+            markdown.value
+        );
+        assert!(!markdown.value.contains("Type[int]"));
+    }
+    Ok(())
 }
 
 /// Import lines complete a Loaf's keys, modules and members from the engine's index, and hover a member's markdown.
@@ -116,13 +144,18 @@ fn loaf_imports_complete_and_hover_from_the_engine_index() -> Result<(), Box<dyn
 /// the document version it was prepared in.
 #[test]
 fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::error::Error>> {
-    use super::{graph_navigation::GraphRequest, live_documents::LiveDocuments};
+    use super::{
+        graph_navigation::GraphRequest,
+        live_documents::{LiveDocuments, resolved},
+    };
     use tower_lsp::lsp_types::Url;
 
     let path = std::env::temp_dir().join("incan-lsp-navigation-fixture.incn");
     let uri = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
     let sibling_path = path.with_file_name("incan-lsp-navigation-sibling.incn");
     let sibling = Url::from_file_path(&sibling_path).map_err(|()| "the sibling path is not absolute")?;
+    // A buffer is held under its resolved path, also when its file is not on disk.
+    let sibling_path = resolved(&sibling_path);
     let mut live = LiveDocuments::default();
     let buffer = live
         .update(&uri, "é = helper()\n".into(), 3, true)
@@ -166,4 +199,27 @@ fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::e
     let reopened = GraphRequest::for_document(uri, &reopened, &live.snapshot()).ok_or("missing reopened request")?;
     assert!(reopened.item_ask("incoming", &items[0]).is_none());
     Ok(())
+}
+
+/// The text before the cursor counts UTF-16 units, so a character of several bytes before the cursor is no reason to
+/// stop, and it holds neither a carriage return nor a byte-order mark.
+#[test]
+fn the_text_before_the_cursor_follows_the_editor_position() {
+    let source = "\u{FEFF}x = \"é😀\" + y\r\n@dec\r\n";
+    for (line, character, text) in [
+        (0, 1, "x"),
+        (0, 6, "x = \"é"),
+        (0, 8, "x = \"é😀"),
+        (0, 99, "x = \"é😀\" + y"),
+        (1, 4, "@dec"),
+        (1, 9, "@dec"),
+        (9, 0, ""),
+    ] {
+        let position = tower_lsp::lsp_types::Position::new(line, character);
+        assert_eq!(
+            super::line_text_before_cursor(source, position),
+            text,
+            "{line}:{character}"
+        );
+    }
 }

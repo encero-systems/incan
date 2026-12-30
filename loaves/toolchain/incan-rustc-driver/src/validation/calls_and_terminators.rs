@@ -45,6 +45,8 @@ pub(super) fn signature(
         )),
         CalleeKind::CallClosure(_)
         | CalleeKind::CallClosureOnce(_)
+        | CalleeKind::CallNativeClosureOnce(..)
+        | CalleeKind::CallBorrowingClosureOnce(_)
         | CalleeKind::CallBorrowingClosure(_)
         | CalleeKind::CallExclusiveClosure(_)
         | CalleeKind::CallLendingClosure(_)
@@ -164,6 +166,16 @@ fn callable_signature(
     match &callee.kind {
         CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
         CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
+        CalleeKind::CallNativeClosureOnce(signature, send, sync) => {
+            let (mut inputs, result) = closure_call_signature(function, signature, true)?;
+            inputs[0] = Scalar::NativeClosureOnce(signature.iter().map(scalar).collect(), *send, *sync);
+            Ok((inputs, result))
+        }
+        CalleeKind::CallBorrowingClosureOnce(signature) => {
+            let (mut inputs, result) = closure_call_signature(function, signature, true)?;
+            inputs[0] = Scalar::BorrowingClosureOnce(signature.iter().map(scalar).collect());
+            Ok((inputs, result))
+        }
         CalleeKind::CallBorrowingClosure(signature)
         | CalleeKind::CallExclusiveClosure(signature)
         | CalleeKind::CallLendingClosure(signature) => {
@@ -345,7 +357,13 @@ pub(super) fn lifted_closure_signature(
         .collect();
     object.push(scalar(lifted.return_type));
     let result = if matches!(callee.kind, CalleeKind::ClosureBodyOnce(..)) {
-        Scalar::ClosureOnce(object)
+        if let PlanType::NativeClosureOnce(_, send, sync) = &function.return_type {
+            Scalar::NativeClosureOnce(object, *send, *sync)
+        } else if matches!(function.return_type, PlanType::BorrowingClosureOnce(_)) {
+            Scalar::BorrowingClosureOnce(object)
+        } else {
+            Scalar::ClosureOnce(object)
+        }
     } else if let PlanType::NativeClosure(_, send, sync) = &function.return_type {
         Scalar::NativeClosure(object, *send, *sync)
     } else if let PlanType::BorrowingClosure(_) = &function.return_type {
@@ -364,7 +382,12 @@ pub(super) fn lifted_closure_signature(
             let owned_receiver = function.parameters.get(slot).filter(|capture| {
                 matches!(
                     crate::closures::capture_transfer(
-                        matches!(function.return_type, PlanType::ClosureOnce(_)),
+                        matches!(
+                            function.return_type,
+                            PlanType::ClosureOnce(_)
+                                | PlanType::NativeClosureOnce(..)
+                                | PlanType::BorrowingClosureOnce(_)
+                        ),
                         matches!(function.return_type, PlanType::ExclusiveClosure(_)),
                         &capture.ty,
                         Some(&parameter.ty),

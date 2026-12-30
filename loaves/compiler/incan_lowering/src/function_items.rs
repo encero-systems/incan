@@ -86,11 +86,7 @@ impl<'a> ItemDefaults<'a> {
                 Some(frame) if frame.canonical.as_ref() == Some(&provider.canonical) => frame,
                 Some(_) => return Err("invalid Body IR Loaf default frame identity".into()),
                 None => {
-                    let default = provider
-                        .parameter_defaults
-                        .get(slot)
-                        .ok_or("missing provider default slot")?;
-                    return library_default(builder, default, ty, span);
+                    return library_default(module, builder, provider, slot, ty, span);
                 }
             },
         };
@@ -136,6 +132,7 @@ pub(crate) fn item_default_arguments(
                 body: &body,
                 parameter_offset: 0,
                 owned: false,
+                partial: None,
             };
             default_arguments(module, builder, binding, arguments, types, &default, span)
         }
@@ -409,6 +406,7 @@ fn loaf_item_signature(
     signature.push(result.clone());
     let name = declaration.item.clone();
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: name.clone(),
         type_arguments: Vec::new(),
         parameters: signature[..signature.len() - 1].to_vec(),
@@ -437,6 +435,7 @@ pub(crate) fn item_declaration(
 ) -> Option<ExternalFunction> {
     let (result, parameters) = signature.split_last()?;
     registered_item(builder, name).then(|| ExternalFunction {
+        loan_contract: Default::default(),
         path: name.to_owned(),
         type_arguments: Vec::new(),
         parameters: parameters.to_vec(),

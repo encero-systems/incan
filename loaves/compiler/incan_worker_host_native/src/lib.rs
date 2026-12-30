@@ -38,7 +38,8 @@ pub use lifecycle::ActivationOutcome;
 pub use namespace_frames::{NamespaceFrameReader, namespace_frame_reader, read_namespace_frame};
 pub use protocol::{
     Admission, CompileRequest, Fault, MISMATCH, PANIC_STATUS, Reply, SCHEMA, WorkerCommand, WorkerCompletion, admit,
-    compile_frame, read_completion, read_ready, ready_frame, reply_frame,
+    compile_frame, read_completion, read_ready, read_ready_acknowledgment, ready_acknowledgment, ready_frame,
+    reply_frame,
 };
 pub use record_directory::{DirectoryAnswer, DirectoryMember, directory_member_key, read_directory};
 pub use record_protocol::{
@@ -53,6 +54,17 @@ pub use record_snapshot::{
     select_store_view, snapshot_handle_digest, snapshot_record_key, staged_key, valid_digest,
 };
 pub use worker_packets::PREFIX;
+
+/// A path that is absolute on this host, for this crate's tests: `/p/x` as written on macOS and Linux, and the same
+/// path on drive `C:` on Windows, spelled with `/` so that a JSON text holds it without an escape.
+#[cfg(test)]
+pub(crate) fn host_absolute(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_owned()
+    }
+}
 
 #[cfg(test)]
 mod activation_tests;

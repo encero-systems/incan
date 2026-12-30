@@ -42,7 +42,6 @@ impl TypeChecker {
             Expr::Call(callee, type_args, args) => {
                 let errors_before = self.errors.len();
                 let ty = self.check_call(callee, type_args, args, expr.span);
-                self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
                 self.retain_body_ir_empty_collection_use(expr, errors_before);
@@ -73,6 +72,7 @@ impl TypeChecker {
             Expr::List(elems) => self.check_list(elems),
             Expr::Dict(entries) => self.check_dict(entries),
             Expr::Set(elems) => self.check_set(elems),
+            Expr::Paren(inner) if self.discarded_value == Some(expr.span) => self.check_discarded_expr(inner),
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Constructor(name, args) => self.check_constructor(name, args, expr.span),
             Expr::FString(parts) => self.check_fstring_parts(parts),
@@ -105,10 +105,30 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
+        self.note_hashed_loop_expr(expr);
         self.note_stored_result_expression(expr, &ty);
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
+        ty
+    }
+
+    /// Check a value whose result is discarded, preserving the enclosing discard context on return.
+    /// A bare `None` is unit here; parentheses and match arms preserve this use, while operands, arguments and
+    /// callable bodies keep their own value destinations. Other expression types still need complete payloads.
+    pub(in crate::typechecker) fn check_discarded_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        let enclosing_value = self.discarded_value.replace(expr.span);
+        let enclosing_match = self.discarded_match;
+        if matches!(expr.node, Expr::Match(..)) {
+            self.discarded_match = Some(expr.span);
+        }
+        let ty = if matches!(expr.node, Expr::Literal(Literal::None)) {
+            self.check_expr_with_expected(expr, Some(&ResolvedType::Unit))
+        } else {
+            self.check_expr(expr)
+        };
+        self.discarded_match = enclosing_match;
+        self.discarded_value = enclosing_value;
         ty
     }
 
@@ -120,7 +140,9 @@ impl TypeChecker {
                 self.errors.push(errors::yield_outside_generator(span));
                 ty
             }
-            super::YieldContext::Fixture => value.map(|inner| self.check_expr(inner)).unwrap_or(ResolvedType::Unit),
+            super::YieldContext::Fixture { value_ty, .. } => value
+                .map(|inner| self.check_expr_with_expected(inner, Some(&value_ty)))
+                .unwrap_or(ResolvedType::Unit),
             super::YieldContext::Generator { element_ty } => {
                 let Some(inner) = value else {
                     self.errors.push(errors::generator_yield_requires_value(span));
@@ -131,11 +153,7 @@ impl TypeChecker {
                     // A yield writes to the declared element type, including numeric widening (RFC 009).
                     self.record_value_destination_if_compatible(inner.span, &ty, &element_ty);
                 } else {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&element_ty),
-                        &self.diagnostic_type(&ty),
-                        inner.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&element_ty, &ty, inner.span));
                 }
                 ty
             }
@@ -312,6 +330,7 @@ impl TypeChecker {
             }
             _ => return self.check_expr_destination(expr, expected, errors_before),
         };
+        self.note_hashed_loop_expr(expr);
 
         self.retain_expected_expression(expr, ty, expected, errors_before)
     }
@@ -327,7 +346,11 @@ impl TypeChecker {
         if self.errors.len() == errors_before
             && let Some(expected) = expected
         {
+            if let Some(fixed) = self.constrain_empty_local_read(expr.span, expected) {
+                ty = fixed;
+            }
             self.constrain_open_value_destination(expr.span, expected);
+            self.refuse_uninhabited_payload_destination(&ty, expected, expr.span);
             // A typed destination can fix a watched local's open owner arguments (#2481).
             if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
                 ty = fixed;
@@ -358,6 +381,9 @@ impl TypeChecker {
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
+        if let Some(expected) = expected {
+            self.refuse_uninhabited_payload_destination(&ty, expected, expr.span);
+        }
         self.refuse_capturing_callables_held_in(expr);
         if self.errors.len() == errors_before
             && let Some(expected) = expected
@@ -399,14 +425,15 @@ impl TypeChecker {
     ) -> ResolvedType {
         let errors_before = self.errors.len();
         let ty = self.check_call_with_expected(callee, type_args, args, expr.span, Some(expected));
-        self.retain_body_ir_reexport_call(expr, errors_before, &ty);
         self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
         self.retain_body_ir_empty_collection_use(expr, errors_before);
         ty
     }
 
-    /// Select the one numeric or frozen string member a literal can take from an Option or union destination.
-    /// Other expressions keep the original expected type; this hint does not broaden inference to non-literals.
+    /// Select the one member of an `Option` or union destination a literal takes: the numeric type of an integer or
+    /// unsuffixed float literal, the decimal type of a decimal literal, and the frozen storage of a string or bytes
+    /// literal. Other expressions keep the original expected type; this hint does not broaden inference to
+    /// non-literals.
     pub(super) fn contextual_literal_destination(
         &self,
         expr: &Spanned<Expr>,
@@ -421,9 +448,17 @@ impl TypeChecker {
             {
                 self.integer_literal_numeric_destination(expected_ty)
             }
+            (Expr::Literal(Literal::Float(value)), Some(expected_ty)) if value.suffix.is_none() => {
+                self.float_literal_numeric_destination(expected_ty)
+            }
+            (Expr::Unary(UnaryOp::Neg, inner), Some(expected_ty)) if matches!(&inner.node, Expr::Literal(Literal::Float(value)) if value.suffix.is_none()) => {
+                self.float_literal_numeric_destination(expected_ty)
+            }
+            (Expr::Literal(Literal::Decimal(_)), Some(expected_ty)) => self.decimal_literal_destination(expected_ty),
             (Expr::Literal(Literal::String(_)), Some(expected_ty)) => {
                 self.string_literal_frozen_destination(expected_ty)
             }
+            (Expr::Literal(Literal::Bytes(_)), Some(expected_ty)) => self.bytes_literal_frozen_destination(expected_ty),
             _ => None,
         }
     }

@@ -7,16 +7,19 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
-from bakery_records import Fact, encode_fact, layout_fact_text
-from files import read_bytes, read_json
+from bakery_records import Fact, FactFile, encode_fact, layout_fact_text
+from files import read_bytes
 from home_paths import installed
-from json_fields import required_text
 from observation import file_metadata
 from publication import publish_binary
 from unit_freshness import fingerprint
+from rust_macro_files import EARLIER_MACRO_RECEIPT, is_earlier_macro_receipt, macro_receipt_name
+from view_directory import is_record
 from pub::incan_platform.error_text import io_result
 
 const VIEW_ROW: bytes = b"bakvie\x00"
+const VIEW_VERSION: str = "incan.bakery.view/3"
+const LAYOUT_PROVENANCE: str = "library bindings"
 const FILE_VIEW_ROW: bytes = b"bakfil\x00"
 pub const VIEW_RECORD: str = "fact.crumb"
 pub const LEGACY_VIEW: str = "fact.json"
@@ -28,13 +31,46 @@ const VIEW_LEGACY_FIELD: int = 2
 const VIEW_SNAPSHOT_FIELD: int = 3
 
 
+pub enum LayoutScheme(str):
+    """How the name of a library layout was derived from the unit it binds. Only `Current` names new layouts."""
+
+    # The digest of the unit's JSON snapshot. A view that selects such a layout keeps it.
+    Legacy = "incan.bakery.library-layout/1"
+    # The digest of the whole encoded unit row. Its producer records name file generations and the Bakery's location,
+    # so the same units got another layout in every Bakery and every cold build.
+    Retired = "incan.bakery.library-layout/2"
+    # The digest of the unit's content: identity, kind, name, reaches and its payload members, without producer records
+    # or the receipt of the compiler process that made a macro product, which names that process.
+    Current = "incan.bakery.library-layout/3"
+
+    pub def layout(self, fact: Fact) -> Result[str, str]:
+        """The name this scheme gives the layout of `fact`."""
+        match self:
+            LayoutScheme.Legacy => return fingerprint([self.value(), layout_fact_text(fact, LAYOUT_PROVENANCE)?])
+            LayoutScheme.Retired => return Ok(hexlify(sha256.digest(encode_fact(fact, LAYOUT_PROVENANCE)?)))
+            LayoutScheme.Current =>
+                # A unit stored with the receipt's earlier form keeps the name its layout was bound under, so collection
+                # finds it. The receipt's present name takes part in a present layout's name: the two never share one.
+                receipt = match len([file for file in fact.files if is_earlier_macro_receipt(file.path)]) > 0:
+                    true => EARLIER_MACRO_RECEIPT
+                    false => macro_receipt_name()
+                content = Fact(
+                    identity=fact.identity, kind=fact.kind, name=fact.name, reaches=fact.reaches,
+                    files=[file for file in fact.files if not provenance(file, receipt)],
+                )
+                mut parts = [self.value(), hexlify(sha256.digest(encode_fact(content, LAYOUT_PROVENANCE)?))]
+                if len([file for file in fact.files if file.path.endswith(macro_receipt_name())]) > 0:
+                    parts.append(macro_receipt_name())
+                return fingerprint(parts)
+
+
 pub model ViewSelection:
     """A project selects an identity. A frozen library also names its authenticated membership snapshot."""
 
     pub identity: str
     pub layout: str = ""
     pub snapshot: bytes = b""
-    pub legacy: bool = false
+    pub scheme: LayoutScheme = LayoutScheme.Current
 
     pub def recorded_layout(self) -> Option[str]:
         """The frozen library layout this view selects, or `None` for a project view, which stores an empty layout."""
@@ -43,11 +79,11 @@ pub model ViewSelection:
         return Some(self.layout)
 
 
-def view_description() -> Description:
-    """Encode the immutable generation separately from the selected unit identity."""
+def view_description(version: str) -> Description:
+    """Encode the immutable generation separately from the selected unit identity, in a view row `version`."""
     return model_description(
         VIEW_ROW,
-        "incan.bakery.view/2",
+        version,
         [
             ModelField(identity=b"ident_", name="identity", storage="string"),
             ModelField(identity=b"layout", name="layout", storage="string"),
@@ -57,22 +93,39 @@ def view_description() -> Description:
     )
 
 
-pub def layout_identity(fact: Fact, legacy: bool) -> Result[str, str]:
-    """Reproduce the fingerprint scheme of the layout being opened."""
-    if legacy:
-        return fingerprint(["incan.bakery.library-layout/1", layout_fact_text(fact, "library bindings")?])
-    return Ok(hexlify(sha256.digest(encode_fact(fact, "library bindings")?)))
+def provenance(file: FactFile, receipt: str) -> bool:
+    """Whether a unit file records how one producer made the unit rather than what the unit holds."""
+    return is_record(file) or file.path.endswith(receipt)
+
+
+pub def layout_identity(fact: Fact) -> Result[str, str]:
+    """The layout a library is bound in: a function of its content alone, the same in every Bakery."""
+    return LayoutScheme.Current.layout(fact)
+
+
+pub def layout_names(fact: Fact) -> Result[list[str], str]:
+    """Every name a layout of `fact` can have, the current one first: what collection and installations look for."""
+    return Ok([
+        LayoutScheme.Current.layout(fact)?,
+        LayoutScheme.Retired.layout(fact)?,
+        LayoutScheme.Legacy.layout(fact)?,
+    ])
 
 
 pub def write_view(directory: Path, selection: ViewSelection) -> Result[None, str]:
     """Publish the selection atomically after the view's members are present."""
+    legacy = match selection.scheme:
+        LayoutScheme.Current => false
+        LayoutScheme.Legacy => true
+        # A retired layout is rebound to its content's layout, so no view names one again.
+        LayoutScheme.Retired => return Err(f"{directory.0}: a retired library layout cannot be selected again")
     data = encode_graph_row(
         VIEW_ROW,
-        view_description(),
+        view_description(VIEW_VERSION),
         [
             required_value(b"ident_", Value.Text(selection.identity)),
             required_value(b"layout", Value.Text(selection.layout)),
-            required_value(b"legacy", Value.Boolean(selection.legacy)),
+            required_value(b"legacy", Value.Boolean(legacy)),
             required_value(b"snapsh", Value.Binary(selection.snapshot)),
         ],
     )?
@@ -86,33 +139,33 @@ pub def read_view(directory: Path, observe: bool = false) -> Result[Option[ViewS
         # A pack's portable producer receipts own installed artifacts, including those from older packs.
         if installed(directory):
             return Ok(None)
-        data = read_bytes(path)?
-        fields = decode_graph_row(data, VIEW_ROW, view_description(), 4)?
-        legacy = match fields[VIEW_LEGACY_FIELD].value:
-            Value.Boolean(flag) => flag
-            _ => return Err(f"invalid layout version flag in {path.0}")
+        data = match read_bytes(path):
+            Ok(found) => found
+            Err(_) => return Ok(None)
+        fields = match decode_graph_row(data, VIEW_ROW, view_description(VIEW_VERSION), 4):
+            Ok(found) => found
+            Err(_) => return Ok(None)
+        mut scheme = LayoutScheme.Current
+        match fields[VIEW_LEGACY_FIELD].value:
+            Value.Boolean(flag) =>
+                if flag:
+                    scheme = LayoutScheme.Legacy
+            _ => return Ok(None)
 
         snapshot = match fields[VIEW_SNAPSHOT_FIELD].value:
             Value.Binary(value) => value
-            _ => return Err(f"invalid library snapshot bytes in {path.0}")
+            _ => return Ok(None)
 
-        layout = text(fields[VIEW_LAYOUT_FIELD].value)?
+        layout = match text(fields[VIEW_LAYOUT_FIELD].value):
+            Ok(found) => found
+            Err(_) => return Ok(None)
         if (layout == "") != (len(snapshot) == 0) or (layout != "" and snapshot[:4] != b"CRMB"):
-            return Err(f"invalid bakery view selection in {path.0}")
-        identity = text(fields[VIEW_IDENTITY_FIELD].value)?
-        return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=legacy)))
-    previous = directory.joinpath(LEGACY_VIEW)
-    if not view_exists(previous, observe)? or installed(directory):
-        return Ok(None)
-    document = read_json(previous)?
-    identity = required_text(document, "identity")?
-    if document.get("layout") is None:
-        return Ok(Some(ViewSelection(identity=identity, legacy=true)))
-    layout = required_text(document, "layout")?
-    if layout == "":
-        return Err(f"invalid library layout in {previous.0}")
-    snapshot = required_text(document, "fact")?.encode("utf-8")
-    return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=true)))
+            return Ok(None)
+        identity = match text(fields[VIEW_IDENTITY_FIELD].value):
+            Ok(found) => found
+            Err(_) => return Ok(None)
+        return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, scheme=scheme)))
+    return Ok(None)
 
 
 def view_exists(path: Path, observe: bool) -> Result[bool, str]:

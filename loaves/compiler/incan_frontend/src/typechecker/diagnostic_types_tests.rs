@@ -853,9 +853,12 @@ fn ambient_and_imported_clone_prove_the_same_bound() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-/// A trait annotation provides its declared instantiation as a generic bound (#3884).
+/// Trait annotations provide their exact declared and inherited instantiations as generic bounds (#3884).
 #[test]
 fn a_trait_argument_proves_its_own_instantiation() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::symbols::ResolvedType;
+    use std::collections::HashMap;
+
     let source = r#"
 trait Payload[T]:
     def item(self) -> T
@@ -867,9 +870,121 @@ def keep(value: Payload[int]) -> None:
     holder = Holder[Payload[int]](value=value)
 "#;
     let program = parse(source)?;
-    TypeChecker::new()
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker
         .check_test_program(&program)
-        .map_err(|errors| format!("{errors:?}").into())
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let transitive = parse(
+        r#"
+trait Capability:
+    def capability(self) -> int: ...
+
+trait Ordered with Capability:
+    def ordered(self) -> int: ...
+
+def require_capability[T with Capability](value: T) -> T:
+    return value
+
+class Helpers:
+    @staticmethod
+    pub def require_capability[T with Capability](value: T) -> T:
+        return value
+
+def retain(value: Ordered) -> Ordered:
+    return Helpers.require_capability(require_capability(value))
+"#,
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker
+        .check_test_program(&transitive)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let mut bound = super::nominal_type_param_bounds::builtin_bound("Capability");
+    bound.module_path = Some(vec!["main".into()]);
+    for (name, accepts) in [("Capability", true), ("Ordered", true), ("Helpers", false)] {
+        assert_eq!(
+            checker.type_satisfies_explicit_bound_info(&ResolvedType::Named(name.into()), &bound, &HashMap::new()),
+            accepts,
+            "{name} against Capability",
+        );
+    }
+    bound.name = "Ordered".into();
+    assert!(!checker.type_satisfies_explicit_bound_info(
+        &ResolvedType::Named("Capability".into()),
+        &bound,
+        &HashMap::new(),
+    ));
+    bound.name = "Capability".into();
+    bound.module_path = Some(vec!["unrelated".into()]);
+    assert!(!checker.type_satisfies_explicit_bound_info(
+        &ResolvedType::Named("Ordered".into()),
+        &bound,
+        &HashMap::new(),
+    ));
+    Ok(())
+}
+
+/// A manifest-owned program proves inherited trait and `Self` bounds through its package declarations.
+#[test]
+fn package_owned_program_preserves_supertrait_bound_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parse(
+        r#"
+trait Capability:
+    def capability(self) -> int: ...
+
+trait Ordered with Capability:
+    def ordered(self) -> int: ...
+
+def require_capability[T with Capability](value: T) -> T:
+    return value
+
+class Helpers:
+    @staticmethod
+    pub def require_capability[T with Capability](value: T) -> T:
+        return value
+
+def retain_ordered(value: Ordered) -> Ordered:
+    return Helpers.require_capability(require_capability(value))
+
+trait Root[T]:
+    pass
+
+def describe_root[T with Root[int]]() -> int:
+    return 42
+
+def retain[T with Root[E], E](value: T) -> Option[E]:
+    return None
+
+trait Middle[T] with Root[T]:
+    pass
+
+trait Leaf with Middle[int]:
+    @staticmethod
+    def answer() -> int:
+        return describe_root[Self]()
+
+    def value(self) -> Option[int]:
+        return retain(self)
+"#,
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.set_current_package_identity(Some("bound_project".into()));
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(
+        checker.resolve_bound_trait_path("Root"),
+        Some((vec!["pub".into(), "bound_project".into(), "main".into()], "Root".into())),
+    );
+    assert_eq!(
+        checker.resolve_bound_trait_path("pub::external::bounds::Root"),
+        Some((vec!["pub".into(), "external".into(), "bounds".into()], "Root".into(),)),
+    );
+    Ok(())
 }
 
 /// A generic callable can obtain a requirement from a trait used in its signature (#196).

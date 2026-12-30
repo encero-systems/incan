@@ -25,19 +25,6 @@ pub model CallerPlan:
             selected.caller_aliases = sorted(aliases.keys())
         return selected
 
-    pub def document(self) -> JsonValue:
-        """Carry the parent plan to its scheduled dependency workers."""
-        return JsonValue.object({"users": self.users, "providers": self.providers})
-
-
-pub def read_caller_plan(document: JsonValue) -> Result[CallerPlan, str]:
-    """Recover the same graph selection for a scheduled Rust unit."""
-    users = json_result(document.require("users"))?
-    providers = json_result(document.require("providers"))?
-    _ = json_result(users.expect_object())?
-    _ = json_result(providers.expect_object())?
-    return Ok(CallerPlan(users=users, providers=providers))
-
 
 pub def plan_callers(facets: list[LocalFacet]) -> Result[CallerPlan, str]:
     """

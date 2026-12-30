@@ -1,0 +1,16 @@
+"""Typed prepared vocabulary values used by the existing freshness and registration contracts."""
+
+from std.primitives.vocab import VocabRegistration
+from std.vocab._registration import (
+    PreparedVocabularyRegistration, PreparedVocabularyWorker, registration_result,
+)
+
+
+pub def prepared_registration(
+    identity: str, worker: Option[PreparedVocabularyWorker] = None,
+) -> PreparedVocabularyRegistration:
+    """One empty, valid registration whose producer and worker evidence the fixture controls."""
+    return PreparedVocabularyRegistration(
+        crate_path="syntax.incn", package_name="app", unit_identity=identity,
+        metadata=registration_result(VocabRegistration()), worker=worker,
+    )

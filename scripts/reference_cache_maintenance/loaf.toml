@@ -4,3 +4,6 @@ version = "0.1.0"
 
 [project.scripts]
 main = "main.incn"
+
+[dependencies]
+incan_reference_cache_storage = { path = "../reference_cache_storage" }

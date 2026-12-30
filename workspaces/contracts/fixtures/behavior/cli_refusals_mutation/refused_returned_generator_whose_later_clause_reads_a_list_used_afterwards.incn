@@ -1,0 +1,13 @@
+# behavior: a generator whose later for clause reads a local list cannot be returned when the list is used after the generator is built
+# expect-diagnostic: INCAN-T0001
+
+def build() -> Generator[int]:
+    outer = [10, 20]
+    inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    println(len(inner))
+    return g
+
+
+def main() -> None:
+    println(build().collect())

@@ -1,0 +1,30 @@
+from std.logging import Level
+from pub::kinds import Port, Shape, Size
+from forms import Form, Labeled, Room, Ticket, pick
+
+
+def test_a_standard_value_enum_displays_its_value() -> None:
+    level = Level.INFO
+    println(f"std: [{level}] {str(level)} [{level:?}]")
+
+
+def test_a_dependency_enum_displays_as_declared() -> None:
+    size = Size.Large
+    println(f"dependency: [{size}] {str(size)} [{Port.Https}] {str(Port.Http)} [{Shape.Square}]")
+
+
+def test_a_project_library_enum_displays_as_declared() -> None:
+    form = Form.Oven
+    println(f"library: [{form}] {str(form)} [{form:?}] [{Labeled.Second}]")
+    println(f"field: [{Ticket(form=Form.Home).form}]")
+    match pick("oven"):
+        Ok(picked) => println(f"picked: [{picked}]")
+        Err(value) => println(f"refused: {value}")
+
+
+def test_hashable_enums_from_other_loaves_are_dict_keys() -> None:
+    mut rooms: dict[Room, int] = {}
+    rooms[Room.Hall] = 2
+    mut sizes: dict[Size, str] = {}
+    sizes[Size.Small] = "s"
+    println(f"keys: {rooms[Room.Hall]} {sizes[Size.Small]} {len(rooms) + len(sizes)}")

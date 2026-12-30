@@ -3,6 +3,7 @@ Git repositories a test builds in its own scratch directory. A dependency names 
 maps to the repository's directory through Git's own configuration, so nothing is fetched over the network.
 """
 
+from pub::incan_platform.host_conventions import null_device as native_null_device
 from rust::std::process import Command, Stdio
 from std.fs import Path
 from files import make_directory, write
@@ -63,7 +64,7 @@ pub class GitFixture:
         """Run one `git` command in the repository and return its standard output."""
         mut command = Command.new("git")
         command.arg("-C").arg(self.root.0).stdin(Stdio.null())
-        command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+        command.env("GIT_CONFIG_GLOBAL", null_device()).env("GIT_CONFIG_NOSYSTEM", "1")
         for name in IDENTITY:
             command.env(name, "fixture")
         for argument in arguments:
@@ -91,3 +92,8 @@ pub def route(fixtures: list[GitFixture], config: Path) -> Result[None, str]:
     for fixture in fixtures:
         text += f"[url \"{fixture.root.0}\"]\n\tinsteadOf = {fixture.url()}\n"
     return write(config, text)
+
+
+def null_device() -> str:
+    """The host's empty file, which a fixture repository reads as its global Git configuration: `NUL` on Windows."""
+    return native_null_device()

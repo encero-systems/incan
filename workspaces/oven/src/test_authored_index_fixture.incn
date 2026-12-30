@@ -1,0 +1,111 @@
+"""A local registry index with a signed event feed, standing for the registry that publishes authored versions."""
+
+from std.encoding.base64 import b64encode
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import IndexVersion, PackageIndex, ROOT_FILE, RegistryRoot
+from pub::incan_registry_contract.audit_feed import RevocationKind as WireRevocationKind
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from closure_sources import IndexTrust, SourceIndex
+from files import make_directory, read_bytes
+from observation import now_seconds
+from registry_feed import FeedReader
+from test_registry_feed_fixtures import FeedFixture, sign_file
+from registry_feed_lines import FeedTransition
+
+# The fixture feed holds five envelopes, and its online signing key is in force through the last.
+const SIGNED_AT: int = 5
+# The envelope a case replaces with its own revocation: position 3, sequence 4.
+const REVOCATION: int = 3
+# An archive no case selects, so the feed starts with a revocation that concerns nobody.
+const UNRELATED_ARCHIVE: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+const DAY_SECONDS: int = 86400
+
+
+pub class AuthoredRegistry:
+    """One registry index checkout under its own root key, with the feed that authenticates its files."""
+
+    pub root: Path
+    pub feed: FeedFixture
+
+    @staticmethod
+    pub def create(root: Path) -> Result[AuthoredRegistry, str]:
+        """Write the typed public root and a feed whose checkpoint is current."""
+        mut feed = FeedFixture.create(root)?
+        # The feed fixture dates itself in the future; readers on the route under test use this machine's clock.
+        now = now_seconds()
+        mut transition = match feed.transition:
+            Some(value) => value
+            None => return Err("the feed fixture has no transition")
+        transition.previous_timestamp = now - 30 * DAY_SECONDS
+        transition.signature = None
+        preimage = FeedTransition(registry=feed.root.registry, value=transition).preimage()?
+        transition.signature = Some(feed.online.sign(preimage)?)
+        feed.transition = Some(transition)
+        feed.events[REVOCATION] = feed.revocation(REVOCATION + 1, target=UNRELATED_ARCHIVE)?
+        feed.events = feed.events[:SIGNED_AT]
+        _ = feed.publish(feed.events, now)?
+        spki = b64encode(read_bytes(root.joinpath("root.der"))?)
+        document = root.joinpath(ROOT_FILE)
+        make_directory(document.parent())?
+        io_result(document.write_bytes(
+            RegistryRoot(registry=feed.root.registry, root=f"ed25519:{spki}").comic()?,
+        ))?
+        return Ok(AuthoredRegistry(root=root, feed=feed))
+
+    pub def issuer(self) -> str:
+        """The registry identity a lock records for this index."""
+        return f"sha256:{self.feed.root.registry}"
+
+    pub def index(self) -> Result[SourceIndex, str]:
+        """This index as it is served now, with its feed verified as a selected index's feed is."""
+        reader = FeedReader(root=self.feed.root)
+        audit = reader.read(self.root, None, now_seconds(), online=false)?
+        return Ok(SourceIndex(root=self.root, issuer=self.issuer(), trust=IndexTrust(reader=reader, audit=audit)))
+
+    pub def revoke(mut self, kind: WireRevocationKind, target: str) -> Result[None, str]:
+        """Publish the feed again with this as its one publisher or archive revocation."""
+        self.feed.events[REVOCATION] = self.feed.revocation(REVOCATION + 1, kind, target)?
+        return self.checkpoint(0)
+
+    pub def checkpoint(self, days_old: int) -> Result[None, str]:
+        """Publish the same feed under a checkpoint signed this many days ago."""
+        _ = self.feed.publish(self.feed.events, now_seconds() - days_old * DAY_SECONDS)?
+        return Ok(None)
+
+    pub def publish_manifest(self, name: str, version: str, manifest: bytes) -> Result[Path, str]:
+        """Write a version's manifest at its index place with the registry's statement beside it."""
+        relative = f"{name}/{version}/loaf.toml"
+        issued = self.root.joinpath(relative)
+        make_directory(issued.parent())?
+        io_result(issued.write_bytes(manifest))?
+        self.sign(relative, FileKind.Manifest)?
+        return Ok(issued)
+
+    pub def sign(self, relative: str, kind: FileKind) -> Result[None, str]:
+        """Write the registry's statement of `kind` over the file at `relative`."""
+        return sign_file(self.feed, self.root, relative, kind, SIGNED_AT)
+
+    pub def publish_line(self, record: IndexVersion) -> Result[None, str]:
+        """Write the package's index file with this one version, and the registry's statement beside it."""
+        path = self.write_line(record)?
+        return self.sign(path, FileKind.Index)
+
+    pub def write_line(self, record: IndexVersion) -> Result[str, str]:
+        """Write the package's index file alone and return its place; an earlier statement no longer covers it."""
+        path = f"index/{record.name}"
+        sparse = self.root.joinpath(path)
+        make_directory(sparse.parent())?
+        io_result(sparse.write_bytes(PackageIndex.comic([record])?))?
+        return Ok(path)
+
+
+pub def authored_record(
+    name: str, version: str, checksum: str, facets: list[str], publisher: str, yanked: bool = false,
+) -> IndexVersion:
+    """The registry's index line for an authored version: neither adoption nor Clove provenance."""
+    return IndexVersion(
+        name=name, version=version, cksum=checksum, facets=facets, rust_facet=None, deps=[], features={},
+        adopted=None, clove=None, requires=None, yanked=yanked, publisher=publisher,
+        manifest=f"{name}/{version}/loaf.toml", assets=0, facts=[], advisories=0,
+    )

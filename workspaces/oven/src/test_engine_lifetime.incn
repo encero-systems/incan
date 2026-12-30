@@ -1,5 +1,7 @@
 """An engine outlives the command that started it only as long as that command's kind of work can use it again."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::mem import drop
 from rust::std::process import Command
 from rust::std::thread import sleep
@@ -88,7 +90,7 @@ def collected_contexts(binary: str, root: Path) -> Result[None, str]:
         write(source.joinpath("helper.incn"), "pub def value() -> int:\n    return 17\n")?
         test = "from helper import value\n\ndef test_value() -> None:\n    assert value() == 17\n"
         write(source.joinpath("test_value.incn"), test)?
-        io_result(modules.joinpath(name).symlink_to(source))?
+        folder_name(source.0, modules.joinpath(name).0)?
     # 2. Jobs keep the two contexts in distinct singleton partitions.
     outcome = Command.new(binary)
         .args(["test", modules.0, "-j", "2"])

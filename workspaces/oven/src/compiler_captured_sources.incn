@@ -8,7 +8,7 @@ from std.fs import Path
 from std.fs.file import _decode_text
 from std.primitives.hash import sha256
 from pub::incan_platform.store import (
-    Lookup, Snapshot, Transaction, begin, commit, get, keys_with_prefix, lookup, stage_delete, stage_put,
+    Lookup, Snapshot, Transaction, begin, commit, keys_with_prefix, lookup, stage_delete, stage_put,
 )
 from pub::incan_platform.store.codec import Write
 from pub::incan_platform.trace import Operation
@@ -36,9 +36,11 @@ from compiler_projection_cache import editable_dependency_projection_key
 from compiler_rust_witnesses import stage_rust_replay
 from compiler_signature_documentation import SignatureDocSelection, stage_current_documentation
 from core_process import executable
+from captured_source_readings import source_reference_key, stage_source_reference
 from loaf.observation import FileMetadata, Ledger, observe, source_reading, trace
 from jec import begin as begin_work, record as record_work
-from compiler_graph_records import decode_record_key
+from compiler_graph_records import EditCutoff, EditReaders, decode_record_key
+from compiler_plan_reads import PlanReads
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
 from loaf.semantic_text import documentation_free
@@ -46,6 +48,7 @@ from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
 from git_store import GitStore
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.path_components import place_below
 
 
 pub model PublishedSourceInputs:
@@ -79,14 +82,7 @@ pub model PreparedSourceInputs:
     # Authored changes confined to a published dependency's documentation or trivia.
     pub provider_trivia_only: set[Tuple[str, str]] = set()
 
-    pub def changes_declarations(self, origin: str) -> bool:
-        """Whether the capture changes the declarations of one of the unit's own modules: a signature, not a body."""
-        for key in self.keys:
-            if key.origin == origin and key.family == SourceFamily.DeclarationIndex.value():
-                return true
-        return false
-
-    pub def changes_plan_inputs(self, origin: str) -> Result[bool, str]:
+    pub def changes_plan_inputs(self, origin: str, readers: Borrowed[EditReaders]) -> Result[bool, str]:
         """
         Whether the capture changes something the selected graph's retained plans were made from, as each family
         declares it (`SourceFamily.plan_reading`). A native Bakery hit publishes these projections without plans of
@@ -98,9 +94,28 @@ pub model PreparedSourceInputs:
         locators. The capture still publishes their changes so the next request cannot open a stale frame.
         Dependency documentation, comments and blank lines can move raw declarations while the projected native
         code stays the same. The executable's key still authenticates the provider's published semantics and archive.
+        An active cutoff also proves which origins read an edit: changed provider records with no reader in this unit
+        do not invalidate its plans. A newly discovered digest-addressed Rust declaration has no retained plan to
+        invalidate unless the same authoritative sweep names a reader in this unit. An inactive cutoff retains the
+        conservative rule. This decision reuses that sweep without reading the graph again.
         """
+        let cutoff: Borrowed[EditCutoff] = readers.cutoff
+        mut read_declarations: set[str] = set()
+        if cutoff.active:
+            for input in readers.direct:
+                if input.input.family != SourceFamily.LibraryDeclaration.value():
+                    continue
+                for reader in input.readers:
+                    if reader.output.origin == origin:
+                        read_declarations.add(encode_record_key(input.input)?)
+                        break
         for key in self.keys:
             family = source_family(key)?
+            if key.origin != origin and cutoff.active and origin not in cutoff.reader_origins:
+                continue
+            if cutoff.active and family == SourceFamily.LibraryDeclaration:
+                if encode_record_key(key)? not in read_declarations:
+                    continue
             module = (key.origin, key.identity)
             if module in self.provider_trivia_only:
                 continue
@@ -187,11 +202,14 @@ pub def prepare_captured_source_inputs(
     staging.published_documentation(documents)?
     staging.captured(inputs)?
     staging.pinned()?
-    return Ok(staging.prepared_inputs())
+    prepared = staging.prepared_inputs()
+    documents.bind_sources(selected, source_origin(unit), prepared.transaction)
+    return Ok(prepared)
 
 
 model SourceStaging:
-    """One request's source projection in progress: the transaction it stages into and what it found changed."""
+    """Stage one capture against one pinned view. Generation and module predecessors share batched index paths;
+    their authenticated mappings are released when preparation returns."""
 
     selected: Snapshot
     prepared: Transaction
@@ -200,6 +218,8 @@ model SourceStaging:
     # The projecting engine's stamp: every projection is made from it as well as from the module's bytes.
     engine: str
     retain_projections: bool
+    # Authenticated predecessors live only through this preparation, under one pinned snapshot.
+    reads: PlanReads = PlanReads()
     # Project every module afresh, carrying nothing from the selected graph.
     validated: bool = false
     roots: CapturedDependencyRoots = CapturedDependencyRoots()
@@ -212,17 +232,19 @@ model SourceStaging:
     provider_trivia_only: set[Tuple[str, str]] = set()
 
     def generation(mut self, compiler: str) -> Result[None, str]:
-        """Stage the compiler generation every checked record reads."""
+        """Select provider and compiler predecessors together, then stage their values and report changes."""
         mut bindings: list[str] = []
+        mut records: list[SourceProjectionRecord] = []
         if let Some(selected) = self.unit.checked_interfaces:
             interfaces = selected.as_ref()
             bindings = interfaces.bindings
             for package in sorted([name for name in interfaces.packages.keys()]):
-                self.staged(dependency_interface_record(package, interfaces.packages[package]))?
+                records.append(dependency_interface_record(package, interfaces.packages[package]))
         generation = compiler_generation_record(self.origin, compiler, self.unit.declared_registries(), bindings)
-        slot = encode_record_key(generation.key)?
-        if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
-            self.changed.append(generation.key)
+        records.append(generation)
+        self.reads.select_locations(self.selected, projection_record_keys(records)?)?
+        for record in records:
+            self.staged(record)?
         return Ok(None)
 
     def rust_records(mut self) -> Result[None, str]:
@@ -254,9 +276,7 @@ model SourceStaging:
         mut chosen: list[tuple[int, tuple[str, str]]] = []
         for index in range(len(inputs)):
             input = inputs[index]
-            if not is_incan_source_name(input.path) or input.role not in [
-                InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
-            ]:
+            if not is_incan_source_name(input.path) or not input.role.supplies_module_text():
                 continue
             if let Some(identity) = self.identity(input.path, input.role == InputRole.ProjectMember)?:
                 package, module = identity
@@ -289,9 +309,14 @@ model SourceStaging:
 
     def stage(mut self, input: CapturedInput, identity: Tuple[str, str]) -> Result[None, str]:
         """
-        Stage one module's projection. A module captured with the bytes, features and engine its selected projection
-        was made from projects to the same records: its positioned record is carried and nothing is projected again.
+        Stage one module's projection against the request's pinned predecessors.
+
+        1. Carry a projection made from the same captured bytes, features and engine.
+        2. Otherwise project the captured source once.
+        3. Select the predecessors this projection compares in one index walk.
+        4. Stage values and report semantic changes, sharing the positioned write with later readers.
         """
+        # 1. Matching captures keep their selected projection.
         mut declared: list[str] = []
         mut active: Option[list[str]] = None
         local = identity[0] == self.origin
@@ -306,43 +331,58 @@ model SourceStaging:
             start=0,
             end=0,
         )
-        if not self.validated and carried_projection(self.selected, capture, identity, self.positioned)?:
+        carried = not self.validated and self.carry_selected(capture, identity)?
+        if carried:
+            self.retain_carried_source(input, identity)?
             if local:
                 self.carried.add(identity[1])
             return Ok(None)
         stage_put(self.prepared, encode_record_key(capture.key)?, capture.encoded()?)
         path = Path(input.path)
         first = len(self.changed)
-        source, code = stage_source_input(self.prepared, self.unit, input, identity, path)?
+        # 2. Project the captured bytes once.
+        source, code = self.source_input(input, identity, path)?
         projection = project_source_file(identity[0], identity[1], path, declared, active, Some(source))?
         doc_key = projection.documentation_key()
         doc_slot = encode_record_key(doc_key)?
         documentation = projection.encoded_documentation()?
-        if prior_source(self.selected, doc_slot, "source-documentation")? != Some(documentation):
-            self.changed.append(doc_key)
-            stage_put(self.prepared, doc_slot, documentation)
-        self.changed.extend(stage_census_members(self.selected, self.prepared, projection.census, projection.bindings)?)
-        for record in [projection.header, projection.declarations, projection.positioned]:
-            self.staged(record)?
-        header_slot = encode_record_key(projection.header.key)?
-        for feature in projection.feature_inputs:
-            prior = prior_source(self.selected, encode_record_key(feature.key)?, "source-feature")?
-            if prior is None and prior_source(self.selected, header_slot, "source-header")? is not None:
-                # A bakery hit publishes no new compiler receipts. Let the first fresh publication install the feature
-                # record, so intervening cache hits cannot certify old unqualified receipts.
-                self.changed.extend([projection.header.key, projection.census.key, feature.key])
-            else:
-                self.staged(feature)?
         mut records: list[SourceProjectionRecord] = []
         for facet in projection.placements.keys():
             records.append(projection.placements[facet])
-        self.stage_witnessed_declaration_spans(projection, identity, local)?
         if not local:
             for facet in projection.spans.keys():
                 if facet in projection.placements:
                     records.append(projection.spans[facet])
         for owner in projection.owners:
             records.extend([owner, signature_record(owner)])
+        # 3. Share index paths for every known predecessor this projection compares.
+        mut keys = [doc_slot, encode_record_key(projection.census.key)?]
+        keys.extend([
+            encode_record_key(projection.header.key)?, encode_record_key(projection.declarations.key)?,
+            encode_record_key(projection.positioned.key)?,
+        ])
+        keys.extend(projection_record_keys(projection.feature_inputs)?)
+        records.extend(projection.reflected_documentation())
+        keys.extend(projection_record_keys(records)?)
+        self.reads.select_locations(self.selected, keys)?
+        # 4. Preserve semantic change detection and staged position ownership.
+        if self.prior(doc_slot, "source-documentation")? != Some(documentation):
+            self.changed.append(doc_key)
+            stage_put(self.prepared, doc_slot, documentation)
+        census = self.census_changes(projection.census, projection.bindings)?
+        self.changed.extend(census)
+        for record in [projection.header, projection.declarations, projection.positioned]:
+            self.staged(record)?
+        header_slot = encode_record_key(projection.header.key)?
+        for feature in projection.feature_inputs:
+            prior = self.prior(encode_record_key(feature.key)?, "source-feature")?
+            if prior is None and self.prior(header_slot, "source-header")? is not None:
+                # A bakery hit publishes no new compiler receipts. Let the first fresh publication install the feature
+                # record, so intervening cache hits cannot certify old unqualified receipts.
+                self.changed.extend([projection.header.key, projection.census.key, feature.key])
+            else:
+                self.staged(feature)?
+        self.stage_witnessed_declaration_spans(projection, identity, local)?
         for record in records:
             self.staged(record)?
         self.place(identity, first, code, source, local)?
@@ -351,11 +391,20 @@ model SourceStaging:
         return Ok(None)
 
     def staged(mut self, record: SourceProjectionRecord) -> Result[None, str]:
-        """Stage one projected record, noting its key when its value differs from the selected view's."""
+        """Stage a projection and share its positioned write. Encoding upgrades preserve its logical source and
+        existing checker witnesses."""
         slot = encode_record_key(record.key)?
-        if stage_changed_projection(self.selected, self.prepared, slot, record, self.positioned)?:
+        encoded = record.encoded()?
+        changed = match self.prior(slot, "source-projection")?:
+            None => true
+            Some(previous) => source_value(record.key, previous)? != record.text.encode("utf-8")
+        stage_put(self.prepared, slot, encoded)
+        if record.key.family == SourceFamily.Positioned.value():
+            self.positioned[slot] = CapturedPosition.Staged(self.prepared.writes[len(self.prepared.writes) - 1])
+        if changed:
             self.changed.append(record.key)
         return Ok(None)
+
 
     def place(
         mut self, identity: Tuple[str, str], first: int, code: str, source: str, local: bool,
@@ -369,7 +418,7 @@ model SourceStaging:
         if not positions:
             return Ok(None)
         key = raw_source_key(identity[0], identity[1])
-        if let Some(stored) = prior_source(self.selected, encode_record_key(key)?, "source-positions")?:
+        if let Some(stored) = self.prior(encode_record_key(key)?, "source-positions")?:
             raw = source_value(key, stored)?
             previous = match raw.decode("utf-8", "strict"):
                 Ok(text) => text
@@ -378,7 +427,7 @@ model SourceStaging:
                 self.provider_trivia_only.add(identity)
                 return Ok(None)
             prior_digest = hexlify(sha256.digest(raw))
-            if source_reading(previous, prior_digest).positioned_digest == code:
+            if source_reading(previous, prior_digest).positioned_digest()? == code:
                 return Ok(None)
         self.moved.append(identity)
         return Ok(None)
@@ -429,7 +478,8 @@ model SourceStaging:
         slot = encode_record_key(key)?
         header = capture_root_header(self.engine, record, directory)?
         mut previous: list[str] = []
-        if let Some(stored) = prior_source(self.selected, slot, "source-tree")?:
+        mut previous_paths: Dict[str, str] = {}
+        if let Some(stored) = self.prior(slot, "source-tree")?:
             text = source_text(key, stored)?
             held = text.startswith(header) and not self.validated
             for line in text.split("\n"):
@@ -438,6 +488,7 @@ model SourceStaging:
                     self.carry_module(parts[0], (package, parts[1]))
                 elif len(parts) == 2:
                     previous.append(parts[1])
+                    previous_paths[parts[1]] = parts[0]
             if held:
                 return Ok(None)
         mut lines = [header]
@@ -462,6 +513,8 @@ model SourceStaging:
             self.stage(input, (package, module))?
             lines.append(f"{path}\t{module}\n")
         for module in previous:
+            if module not in current or previous_paths[module] != current[module]:
+                stage_delete(self.prepared, source_reference_key(previous_paths[module]))
             if module not in current:
                 self.retired(package, module)?
         self.staged(SourceProjectionRecord(key=key, text="".join(lines), start=0, end=0))?
@@ -484,6 +537,118 @@ model SourceStaging:
         if self.retain_projections:
             self.dependency_modules[path] = identity
 
+    def retain_carried_source(mut self, input: CapturedInput, identity: tuple[str, str]) -> Result[None, str]:
+        """Repair missing raw-source custody without reprojecting or invalidating an unchanged semantic module."""
+        if let Some(readings) = self.unit.source_readings:
+            captured = readings.as_ref()
+            if input.path in captured and captured[input.path].source_view != self.selected.view:
+                _ = self.source_input(input, identity, Path(input.path))?
+        return Ok(None)
+
+    def source_input(
+        mut self, input: CapturedInput, identity: Tuple[str, str], path: Path,
+    ) -> Result[tuple[str, str], str]:
+        """
+        Stage the selected UTF-8 and comments, then return the text used by the current semantic projector and the
+        digest of the raw text's positioned code.
+        """
+        if let Some(readings) = self.unit.source_readings:
+            captured = readings.as_ref()
+            if path.0 in captured:
+                reading = captured[path.0]
+                if reading.raw_digest != input.digest:
+                    return Err(f"captured source {path.0}: selected bytes differ from their input digest")
+                projected = reading.projection()?
+                source = reading.text()?
+                self.source_witnesses(identity, path.0, source, projected[1])?
+                return Ok((source, projected[0]))
+
+        # An uncaptured projection still uses filesystem text semantics, derived from the same byte read as the witness.
+        reading = begin_work()
+        content = read_bytes(path)?
+        record_work(Operation.FileRead, path.0, reading, len(content))
+        digest = hexlify(sha256.digest(content))
+        if digest != input.digest:
+            return Err(f"captured source {path.0}: file bytes differ from their input digest")
+        raw = match content.decode("utf-8", "strict"):
+            Ok(source) => source
+            Err(error) => return Err(f"captured source {path.0}: invalid UTF-8: {str(error)}")
+        semantic = io_result(_decode_text(path, content, "utf-8", "strict"))?
+        observed = source_reading(raw, digest)
+        projected = observed.projection()?
+        self.source_witnesses(identity, path.0, raw, projected[1])?
+        return Ok((semantic, projected[0]))
+
+
+    def source_witnesses(
+        mut self, identity: Tuple[str, str], path: str, raw: str, comments: str,
+    ) -> Result[None, str]:
+        """Publish observed text in the existing transaction without adding compiler invalidation inputs."""
+        raw_slot = encode_record_key(raw_source_key(identity[0], identity[1]))?
+        comment_slot = encode_record_key(source_comments_key(identity[0], identity[1]))?
+        encoded = encode_source_text(raw)?
+        stage_source_reference(self.prepared, path, identity[0], identity[1], encoded)?
+        stage_put(self.prepared, raw_slot, encoded)
+        stage_put(self.prepared, comment_slot, encode_source_text(comments)?)
+        return Ok(None)
+
+
+    def carry_selected(
+        mut self, capture: SourceProjectionRecord, identity: Tuple[str, str],
+    ) -> Result[bool, str]:
+        """Carry a module's selected positioned record when its selected projection was made from this capture."""
+        capture_key = encode_record_key(capture.key)?
+        note_graph_demand("source-capture", self.selected, capture_key)
+        match store_result(lookup(self.selected, capture_key))?:
+            Lookup.Absent | Lookup.Deleted => return Ok(false)
+            Lookup.Found(stored) =>
+                if source_value(capture.key, stored.view.0.as_bytes())? != capture.text.encode("utf-8"):
+                    return Ok(false)
+        slot = encode_record_key(positioned_source_key(identity[0], identity[1]))?
+        match self.prior(slot, "carried-source-positions")?:
+            None => return Ok(false)
+            Some(value) =>
+                self.positioned[slot] = CapturedPosition.Carried(value)
+                return Ok(true)
+
+
+    def census_changes(
+        mut self, census: Borrowed[SourceProjectionRecord], current: Borrowed[Dict[str, list[str]]],
+    ) -> Result[list[RecordKey], str]:
+        """Publish a module census and update exactly the previously observed names whose bindings changed."""
+        slot = encode_record_key(census.key)?
+        previous = self.prior(slot, "source-census")?
+        stage_put(self.prepared, slot, census.encoded()?)
+        old_bytes = match previous:
+            None => return Ok([census.key])
+            Some(stored) => source_value(census.key, stored)?
+
+        if old_bytes == census.text.encode("utf-8"):
+            return Ok([])
+        old = scope_members(old_bytes.decode().map_err((_) => "invalid declaration census")?)
+        mut changed = [census.key]
+        mut names: set[str] = set()
+        for name in old.keys():
+            names.add(name)
+        for name in current.keys():
+            names.add(name)
+        for name in sorted([item for item in names]):
+            if old.contains_key(name) and current.contains_key(name):
+                if old[name] == current[name] or sorted(old[name]) == sorted(current[name]):
+                    continue
+            binding = scope_member(census, current, name)
+            selection = encode_record_key(binding.key)?
+            if self.prior(selection, "source-member")?.is_some():
+                stage_put(self.prepared, selection, binding.encoded()?)
+                changed.append(binding.key)
+        return Ok(changed)
+
+
+    def prior(self, key: str, role: str) -> Result[Option[bytes], str]:
+        """Read a pinned predecessor through this preparation's shared address and authenticated frame owner."""
+        return self.reads.value(self.selected, key, role)
+
+
     def prepared_inputs(self) -> PreparedSourceInputs:
         """What this request staged and which keys changed."""
         return PreparedSourceInputs(
@@ -496,49 +661,6 @@ model SourceStaging:
             moved=self.moved,
             provider_trivia_only=self.provider_trivia_only,
         )
-
-
-def stage_source_input(
-    mut transaction: Transaction, unit: UnitDescription, input: CapturedInput, identity: Tuple[str, str], path: Path,
-) -> Result[tuple[str, str], str]:
-    """
-    Stage the selected UTF-8 and comments, then return the text used by the current semantic projector and the
-    digest of the raw text's positioned code.
-    """
-    if let Some(readings) = unit.source_readings:
-        captured = readings.as_ref()
-        if path.0 in captured:
-            reading = captured[path.0]
-            if reading.raw_digest != input.digest:
-                return Err(f"captured source {path.0}: selected bytes differ from their input digest")
-            stage_source_witnesses(transaction, identity, reading.text, reading.comments)?
-            return Ok((reading.text, reading.positioned_digest))
-
-    # An uncaptured projection still uses filesystem text semantics, derived from the same byte read as the witness.
-    reading = begin_work()
-    content = read_bytes(path)?
-    record_work(Operation.FileRead, path.0, reading, len(content))
-    digest = hexlify(sha256.digest(content))
-    if digest != input.digest:
-        return Err(f"captured source {path.0}: file bytes differ from their input digest")
-    raw = match content.decode("utf-8", "strict"):
-        Ok(source) => source
-        Err(error) => return Err(f"captured source {path.0}: invalid UTF-8: {str(error)}")
-    semantic = io_result(_decode_text(path, content, "utf-8", "strict"))?
-    observed = source_reading(raw, digest, retain_comments=true)
-    stage_source_witnesses(transaction, identity, raw, observed.comments)?
-    return Ok((semantic, observed.positioned_digest))
-
-
-def stage_source_witnesses(
-    mut transaction: Transaction, identity: Tuple[str, str], raw: str, comments: str,
-) -> Result[None, str]:
-    """Publish observed text in the existing transaction without adding compiler invalidation inputs."""
-    raw_slot = encode_record_key(raw_source_key(identity[0], identity[1]))?
-    comment_slot = encode_record_key(source_comments_key(identity[0], identity[1]))?
-    stage_put(transaction, raw_slot, encode_source_text(raw)?)
-    stage_put(transaction, comment_slot, encode_source_text(comments)?)
-    return Ok(None)
 
 
 def capture_marker(engine: str, digest: str, declared: list[str], active: Option[list[str]]) -> str:
@@ -583,6 +705,7 @@ def module_families() -> list[SourceFamily]:
         SourceFamily.Raw,
         SourceFamily.Comments,
         SourceFamily.Documentation,
+        SourceFamily.ReflectedDocumentation,
         SourceFamily.Capture,
     ]
 
@@ -592,79 +715,12 @@ def unobserved() -> FileMetadata:
     return FileMetadata(device=0, inode=0, size=0, mode=0, modified_ns=0, changed_ns=0)
 
 
-def carried_projection(
-    selected: Snapshot,
-    capture: SourceProjectionRecord,
-    identity: Tuple[str, str],
-    mut positioned: Dict[str, CapturedPosition],
-) -> Result[bool, str]:
-    """Carry a module's selected positioned record when its selected projection was made from this capture."""
-    capture_key = encode_record_key(capture.key)?
-    note_graph_demand("source-capture", selected, capture_key)
-    match store_result(lookup(selected, capture_key))?:
-        Lookup.Absent | Lookup.Deleted => return Ok(false)
-        Lookup.Found(stored) =>
-            if source_value(capture.key, stored.view.0.as_bytes())? != capture.text.encode("utf-8"):
-                return Ok(false)
-    slot = encode_record_key(positioned_source_key(identity[0], identity[1]))?
-    match prior_source(selected, slot, "carried-source-positions")?:
-        None => return Ok(false)
-        Some(value) =>
-            positioned[slot] = CapturedPosition.Carried(value)
-            return Ok(true)
-
-
-def stage_census_members(selected: Snapshot, mut transaction: Transaction, census: Borrowed[SourceProjectionRecord], current: Borrowed[Dict[str, list[str]]]) -> Result[list[RecordKey], str]:
-    """Publish a module census and update exactly the previously observed names whose bindings changed."""
-    slot = encode_record_key(census.key)?
-    previous = prior_source(selected, slot, "source-census")?
-    stage_put(transaction, slot, census.encoded()?)
-    old_bytes = match previous:
-        None => return Ok([census.key])
-        Some(stored) => source_value(census.key, stored)?
-
-    if old_bytes == census.text.encode("utf-8"):
-        return Ok([])
-    old = scope_members(old_bytes.decode().map_err((_) => "invalid declaration census")?)
-    mut changed = [census.key]
-    mut names: set[str] = set()
-    for name in old.keys():
-        names.add(name)
-    for name in current.keys():
-        names.add(name)
-    for name in sorted([item for item in names]):
-        if old.contains_key(name) and current.contains_key(name):
-            if old[name] == current[name] or sorted(old[name]) == sorted(current[name]):
-                continue
-        binding = scope_member(census, current, name)
-        selection = encode_record_key(binding.key)?
-        if prior_source(selected, selection, "source-member")?.is_some():
-            stage_put(transaction, selection, binding.encoded()?)
-            changed.append(binding.key)
-    return Ok(changed)
-
-
-def stage_changed_projection(
-    selected: Snapshot, mut transaction: Transaction, key: str, record: SourceProjectionRecord,
-    mut positioned: Dict[str, CapturedPosition],
-) -> Result[bool, str]:
-    """Stage a projection once and share its positioned write with later compiler record readers. An encoding
-    upgrade preserves the logical source and existing checker witnesses."""
-    encoded = record.encoded()?
-    changed = match prior_source(selected, key, "source-projection")?:
-        None => true
-        Some(previous) => source_value(record.key, previous)? != record.text.encode("utf-8")
-
-    stage_put(transaction, key, encoded)
-    if record.key.family == SourceFamily.Positioned.value():
-        positioned[key] = CapturedPosition.Staged(transaction.writes[len(transaction.writes) - 1])
-    return Ok(changed)
-
-
-def prior_source(selected: Snapshot, key: str, role: str) -> Result[Option[bytes], str]:
-    """Select the pinned predecessor used to determine whether a source projection changed."""
-    note_graph_demand(role, selected, key)
-    return store_result(get(selected, key))
+def projection_record_keys(records: Borrowed[list[SourceProjectionRecord]]) -> Result[list[str], str]:
+    """Encode logical addresses while borrowing source records, including potentially large positioned text."""
+    mut keys: list[str] = []
+    for record in records:
+        keys.append(encode_record_key(record.key)?)
+    return Ok(keys)
 
 
 def captured_source_identity(
@@ -706,7 +762,8 @@ def provides_captured_source(unit: UnitDescription, project_path: str, relative:
     """Use the selected provider's exact input paths when capture assigns ownership."""
     if let Some(paths) = unit.shared_provider_paths:
         return project_path in paths
-    return provides_source(relative)
+    # The canonical source ends in its source-root-relative name, leaving the physical root as its prefix.
+    return provides_source(relative, Path(project_path[:len(project_path) - len(relative)]))
 
 
 def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
@@ -716,11 +773,8 @@ def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:
 
 
 def relative_to_root(path: str, root: str) -> Option[str]:
-    """Keep the selected spelling of a source beneath the given root."""
-    prefix = root + "/"
-    if path.startswith(prefix):
-        return Some(path[len(prefix):])
-    return None
+    """Keep the selected spelling of a source beneath the given root, its components joined with `/`."""
+    return place_below(path, root)
 
 
 def prefers_module_source(root: str, module: str, previous: str, current: str) -> Result[bool, str]:
@@ -758,6 +812,4 @@ def logical_module(relative: str) -> str:
 
 pub def source_origin(unit: Borrowed[UnitDescription]) -> str:
     """Use the package authority, or isolate one manifest-free entry by its exact source path."""
-    if unit.package != "":
-        return unit.package
-    return "standalone:" + unit.source
+    return unit.source_origin()

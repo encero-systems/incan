@@ -1,0 +1,288 @@
+"""
+Ed25519 signature verification for RFC 125 registry statements.
+
+Verification handles public values only, so its arithmetic is not constant-time and it never signs. Field and scalar
+values use 24-bit limbs and Montgomery multiplication. Points use extended twisted-Edwards coordinates.
+"""
+
+from std.encoding.hex import unhexlify
+from std.hash import sha512
+from std.encoding import EncodingError
+from montgomery import (
+    LIMB_BITS, Modulus, add_modular, bit_of, compare, from_montgomery, inverted, is_zero,
+    modulus, multiply, number_big, powered, subtract_modular, to_montgomery,
+)
+
+const LIMBS: int = 11
+const POINT_OCTETS: int = 32
+const SIGNATURE_OCTETS: int = 64
+
+
+model Domain:
+    """The Ed25519 field, group order and curve constants in Montgomery form."""
+
+    field: Modulus
+    order: Modulus
+    d: list[int]
+    square_root_minus_one: list[int]
+    square_root_exponent: list[int]
+
+
+model Point:
+    """An extended-coordinate point with `x * y = z * t`."""
+
+    x: list[int]
+    y: list[int]
+    z: list[int]
+    t: list[int]
+
+
+pub class Ed25519Verifier:
+    """
+    Verify many statements under one encoded public key, retaining only immutable public values.
+
+    `create` builds the domain and base point, decodes the key and checks its cofactor once. Each `verify` performs
+    the original scalar, signature-point and cofactored-equation checks. Hold one verifier per key for the caller's
+    batch lifetime; no messages, signatures or results are cached, and dropping it releases its bounded state.
+    """
+
+    domain: Domain
+    author: Point
+    base: Point
+    public_key: bytes
+
+    @staticmethod
+    pub def create(public_key: bytes) -> Result[Self, str]:
+        """Prepare one canonical, nonsmall-order public key; malformed keys return their decoding refusal."""
+        if len(public_key) != POINT_OCTETS:
+            return Err("an Ed25519 public key has the wrong length")
+        domain = built_domain()?
+        author = decoded_point(domain, public_key)?
+        if is_identity(domain.field, cofactored(domain.field, author)):
+            return Err("an Ed25519 public key has small order")
+        base = decoded_point(domain, base_encoding()?)?
+        return Ok(Ed25519Verifier(domain=domain, author=author, base=base, public_key=public_key))
+
+    pub def verify(self, message: bytes, signature: bytes) -> bool:
+        """Verify one RFC 8032 signature with fresh per-signature checks and the held public key."""
+        if len(signature) != SIGNATURE_OCTETS:
+            return false
+        match decoded_point(self.domain, signature[0:POINT_OCTETS]):
+            Err(_) => return false
+            Ok(record) =>
+                return verified(self.domain, self.author, self.base, record, self.public_key, message, signature)
+
+
+pub def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """
+    Verify one RFC 8032 Ed25519 signature, refusing malformed encodings and small-order points.
+
+    This convenience form prepares a key for one call. Use `Ed25519Verifier.create` once when checking a batch
+    under the same key. Both routes use the same arithmetic and acceptance rules.
+    """
+    if len(public_key) != POINT_OCTETS or len(signature) != SIGNATURE_OCTETS:
+        return false
+    match Ed25519Verifier.create(public_key):
+        Err(_) => return false
+        Ok(verifier) => return verifier.verify(message, signature)
+
+
+def verified(
+    domain: Domain,
+    author: Point,
+    base: Point,
+    record: Point,
+    public_key: bytes,
+    message: bytes,
+    signature: bytes,
+) -> bool:
+    """Check the scalar range and signature point, then prove the unchanged cofactored group equation."""
+    scalar = number_little(signature[POINT_OCTETS:SIGNATURE_OCTETS], LIMBS)
+    if compare(scalar, domain.order.value) >= 0:
+        return false
+    record8 = cofactored(domain.field, record)
+    if is_identity(domain.field, record8):
+        return false
+    digest = sha512.digest(joined([signature[0:POINT_OCTETS], public_key, message]))
+    challenge = reduced_little(digest, domain.order.value)
+    left = cofactored(domain.field, scaled(domain.field, domain.d, base, scalar))
+    combined = added(domain.field, domain.d, record, scaled(domain.field, domain.d, author, challenge))
+    right = cofactored(domain.field, combined)
+    return same_point(domain.field, left, right)
+
+
+def built_domain() -> Result[Domain, str]:
+    """Build the field, order and published Ed25519 constants."""
+    field = modulus(parameter("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")?)
+    order = modulus(parameter("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed")?)
+    d = parameter("52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3")?
+    root = parameter("2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0")?
+    exponent = parameter("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")?
+    return Ok(
+        Domain(
+            field=field,
+            order=order,
+            d=to_montgomery(d, field),
+            square_root_minus_one=to_montgomery(root, field),
+            square_root_exponent=exponent,
+        ),
+    )
+
+
+def parameter(text: str) -> Result[list[int], str]:
+    """Decode a big-endian hexadecimal domain parameter."""
+    octets = encoding_result(unhexlify(text))?
+    return Ok(number_big(octets, LIMBS))
+
+
+def base_encoding() -> Result[bytes, str]:
+    """Return RFC 8032's canonical encoding of the Ed25519 base point."""
+    return encoding_result(unhexlify("5866666666666666666666666666666666666666666666666666666666666666"))
+
+
+def decoded_point(domain: Domain, compressed: bytes) -> Result[Point, str]:
+    """Decode one canonical Edwards point and recover its x coordinate."""
+    if len(compressed) != POINT_OCTETS:
+        return Err("an Ed25519 point has the wrong length")
+    sign = int(compressed[POINT_OCTETS - 1]) >> 7
+    y_plain = point_number(compressed)
+    if compare(y_plain, domain.field.value) >= 0:
+        return Err("an Ed25519 point is not canonical")
+    y = to_montgomery(y_plain, domain.field)
+    y_squared = multiply(y, y, domain.field)
+    numerator = subtract_modular(y_squared, domain.field.one, domain.field.value)
+    denominator = add_modular(multiply(domain.d, y_squared, domain.field), domain.field.one, domain.field.value)
+    if is_zero(denominator):
+        return Err("an Ed25519 point has no x coordinate")
+    x_squared = multiply(numerator, inverted(denominator, domain.field), domain.field)
+    mut x = powered(x_squared, domain.square_root_exponent, domain.field)
+    if compare(multiply(x, x, domain.field), x_squared) != 0:
+        x = multiply(x, domain.square_root_minus_one, domain.field)
+    if compare(multiply(x, x, domain.field), x_squared) != 0:
+        return Err("an Ed25519 point is not on the curve")
+    x_plain = from_montgomery(x, domain.field)
+    if is_zero(x_plain) and sign == 1:
+        return Err("an Ed25519 point has a noncanonical sign")
+    if (x_plain[0] & 1) != sign:
+        x = subtract_modular([0 for _ in range(LIMBS)], x, domain.field.value)
+    return Ok(Point(x=x, y=y, z=domain.field.one, t=multiply(x, y, domain.field)))
+
+
+def number_little(octets: bytes, limbs: int) -> list[int]:
+    """Read little-endian octets into a fixed number of little-endian limbs."""
+    mut value: list[int] = [0 for _ in range(limbs)]
+    for index in range(len(octets)):
+        limb = index // 3
+        if limb < limbs:
+            value[limb] = value[limb] | (int(octets[index]) << (8 * (index % 3)))
+    return value
+
+
+def point_number(octets: bytes) -> list[int]:
+    """Read a compressed point's little-endian y coordinate, excluding its sign bit."""
+    mut value: list[int] = [0 for _ in range(LIMBS)]
+    for index in range(POINT_OCTETS):
+        mut octet = int(octets[index])
+        if index == POINT_OCTETS - 1:
+            octet = octet & 127
+        value[index // 3] = value[index // 3] | (octet << (8 * (index % 3)))
+    return value
+
+
+def reduced_little(octets: bytes, bound: list[int]) -> list[int]:
+    """Reduce an arbitrary little-endian octet string modulo `bound`."""
+    mut result: list[int] = [0 for _ in range(len(bound))]
+    mut one: list[int] = [0 for _ in range(len(bound))]
+    one[0] = 1
+    bits = 8 * len(octets)
+    for offset in range(bits):
+        bit = bits - 1 - offset
+        result = add_modular(result, result, bound)
+        if ((int(octets[bit // 8]) >> (bit % 8)) & 1) == 1:
+            result = add_modular(result, one, bound)
+    return result
+
+
+def joined(parts: list[bytes]) -> bytes:
+    """Join byte strings without a native layout dependency."""
+    mut result: list[u8] = []
+    for part in parts:
+        for byte in part:
+            result.append(byte.wrapping_resize())
+    return result
+
+
+def identity(field: Modulus) -> Point:
+    """Return the Edwards identity."""
+    zero: list[int] = [0 for _ in range(len(field.value))]
+    return Point(x=zero.clone(), y=field.one, z=field.one, t=zero)
+
+
+def added(field: Modulus, coefficient: list[int], left: Point, right: Point) -> Point:
+    """Add extended points on the `a = -1` twisted Edwards curve."""
+    a = multiply(
+        subtract_modular(left.y, left.x, field.value),
+        subtract_modular(right.y, right.x, field.value),
+        field,
+    )
+    b = multiply(add_modular(left.y, left.x, field.value), add_modular(right.y, right.x, field.value), field)
+    mut c = multiply(add_modular(left.t, left.t, field.value), right.t, field)
+    # The coefficient is the domain's existing Montgomery d, prepared once with the public key.
+    c = multiply(c, coefficient, field)
+    d = multiply(add_modular(left.z, left.z, field.value), right.z, field)
+    e = subtract_modular(b, a, field.value)
+    f = subtract_modular(d, c, field.value)
+    g = add_modular(d, c, field.value)
+    h = add_modular(b, a, field.value)
+    return Point(x=multiply(e, f, field), y=multiply(g, h, field), z=multiply(f, g, field), t=multiply(e, h, field))
+
+
+def doubled(field: Modulus, point: Point) -> Point:
+    """Double an extended point on the `a = -1` twisted Edwards curve."""
+    a = multiply(point.x, point.x, field)
+    b = multiply(point.y, point.y, field)
+    c = multiply(add_modular(point.z, point.z, field.value), point.z, field)
+    d = subtract_modular([0 for _ in range(len(field.value))], a, field.value)
+    sum = add_modular(point.x, point.y, field.value)
+    e = subtract_modular(subtract_modular(multiply(sum, sum, field), a, field.value), b, field.value)
+    g = add_modular(d, b, field.value)
+    f = subtract_modular(g, c, field.value)
+    h = subtract_modular(d, b, field.value)
+    return Point(x=multiply(e, f, field), y=multiply(g, h, field), z=multiply(f, g, field), t=multiply(e, h, field))
+
+
+def scaled(field: Modulus, coefficient: list[int], point: Point, scalar: list[int]) -> Point:
+    """Multiply a point by a public scalar."""
+    mut result = identity(field)
+    for offset in range(LIMB_BITS * len(scalar)):
+        result = doubled(field, result)
+        if bit_of(scalar, LIMB_BITS * len(scalar) - 1 - offset):
+            result = added(field, coefficient, result, point)
+    return result
+
+
+def cofactored(field: Modulus, point: Point) -> Point:
+    """Multiply a point by Ed25519's cofactor eight."""
+    mut result = point.clone()
+    for _ in range(3):
+        result = doubled(field, result)
+    return result
+
+
+def same_point(field: Modulus, left: Point, right: Point) -> bool:
+    """Compare two projective points without inversion."""
+    x_equal = compare(multiply(left.x, right.z, field), multiply(right.x, left.z, field)) == 0
+    y_equal = compare(multiply(left.y, right.z, field), multiply(right.y, left.z, field)) == 0
+    return x_equal and y_equal
+
+
+def is_identity(field: Modulus, point: Point) -> bool:
+    """Return whether a projective point is the Edwards identity."""
+    return is_zero(point.x) and compare(point.y, point.z) == 0
+
+
+def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
+    """Preserve a hexadecimal decoding failure as its encoding message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

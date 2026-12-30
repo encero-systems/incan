@@ -66,6 +66,31 @@ fn dictionary_alias_write_targets_the_saved_reference() -> Result<(), String> {
                 if path == "incan_std_primitives::collections::dict_get_mut_with_key_text"))
     });
     assert_eq!(lookups.count(), 1);
+    let lookup = builder
+        .externals
+        .iter()
+        .find(|call| call.path == crate::hashed_lookups::DICTIONARY_ENTRY_MUT)
+        .ok_or("dictionary loan has no declaration")?;
+    assert_eq!(lookup.loan_contract.container_payloads, vec![0, 2]);
+    assert_eq!(lookup.loan_contract.result_source, Some(0));
+    let length = crate::builtins::list_declaration(
+        "length_list",
+        PlanType::Int,
+        vec![PlanType::ListRef(ListLeaf::Int, 1)],
+        PlanType::Int,
+        &span,
+    );
+    assert_eq!(length.loan_contract.container_payloads, vec![0]);
+    assert_eq!(length.loan_contract.result_source, None);
+    let empty = crate::collections::collection_declaration(
+        &PlanType::Dict(ListLeaf::Str, ListLeaf::Int),
+        "empty",
+        Vec::new(),
+        PlanType::Dict(ListLeaf::Str, ListLeaf::Int),
+        &span,
+    )?;
+    assert_eq!(empty.loan_contract.container_payloads, vec![0, 1]);
+    assert_eq!(empty.loan_contract.result_source, None);
     assert!(
         builder
             .blocks
@@ -244,7 +269,7 @@ fn source_default_take_uses_replacement() -> Result<(), String> {
     });
     let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
     let mut builder = synthetic_builder(
-        synthetic_program_context(&module, Arc::new(constructors)),
+        synthetic_program_context(&module, Arc::new(constructors)).lowering_frame(),
         SyntheticFrame {
             locals: vec![
                 local(PlanType::Unit),
@@ -330,7 +355,7 @@ fn static_source_take_keeps_element_loan(
         .push(PlaceElem::Index(Box::new(Operand::Constant(Constant::Int(0)))));
     let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
     let mut builder = synthetic_builder(
-        synthetic_program_context(&module, Arc::new(constructors)),
+        synthetic_program_context(&module, Arc::new(constructors)).lowering_frame(),
         SyntheticFrame {
             locals: vec![local(PlanType::Unit), local(PlanType::Model(0, "Row".into()))],
             parameter_count: 0,

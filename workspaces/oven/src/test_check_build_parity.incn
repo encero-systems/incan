@@ -1,0 +1,186 @@
+"""A check of a program entry is the build's checking: the same diagnostics, positions and exit status."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import write
+from lowering_record_fixtures import stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+from pub::incan_platform.error_text import io_result
+
+
+model Outcome:
+    """One command's exit status and the diagnostic lines it printed: each message line and each position line."""
+
+    code: int
+    lines: list[str]
+
+
+pub def test_a_check_reports_what_the_build_of_its_entry_reports() -> Result[None, str]:
+    """
+    A project declares two programs. `main` reaches a module with an unknown name and one with a wrong return type;
+    `other` reaches a third module with its own error. A check of `main` and a build of `main` both fail with the
+    same two diagnostics at the same positions, and neither reports the module only `other` reaches.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = root.joinpath("project")
+    write_two_program_project(project)?
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = check_and_run(binary, project, store, "build", "src/main.incn")
+    stopped = stop_example_engine(binary, store)
+    checked, built = result?
+    stopped?
+    assert checked.code == 1 and built.code == 1, f"check exited {checked.code}, build exited {built.code}"
+    assert checked.lines == built.lines, f"check:\n{"\n".join(checked.lines)}\nbuild:\n{"\n".join(built.lines)}"
+    expected = [
+        "type error: Unknown symbol 'undefined_name'",
+        f"  --> {project.0}/src/second.incn:2:14",
+        "type error: Return type mismatch: expected 'Int', found 'Str'",
+        f"  --> {project.0}/src/first.incn:2:5",
+    ]
+    assert checked.lines == expected, "\n".join(checked.lines)
+    return Ok(None)
+
+
+pub def test_a_check_of_an_entry_without_main_is_refused_as_its_build_is() -> Result[None, str]:
+    """A declared program whose entry module has no `main`: its check fails as its build does, with no position."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = root.joinpath("project")
+    write_two_program_project(project)?
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = check_and_run(binary, project, store, "build", "src/values.incn")
+    reports = check_entry_reports(binary, project, store)
+    stopped = stop_example_engine(binary, store)
+    checked, built = result?
+    reports?
+    stopped?
+    assert built.code == 1 and built.lines == ["selected program has no main entrypoint"], "\n".join(built.lines)
+    assert checked.code == built.code, f"the check exited {checked.code}, its build {built.code}"
+    assert checked.lines == built.lines, "\n".join(checked.lines)
+    return Ok(None)
+
+
+pub def test_a_check_of_a_test_file_checks_its_test_entries_as_its_test_run_does() -> Result[None, str]:
+    """
+    A test names a parameter that no fixture provides. The test run's checking of its entries refuses it; a check of
+    the test file is that checking, so it fails with the same line.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = root.joinpath("project")
+    io_result(project.joinpath("src").mkdir(true, true))?
+    write(project.joinpath("loaf.toml"), "[project]\nname = \"tested\"\nversion = \"0.1.0\"\n")?
+    write(project.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    write(
+        project.joinpath("src/test_values.incn"),
+        "from lib import value\n\n\ndef test_value_needs_a_fixture(absent: int) -> None:\n"
+        + "    assert value() == absent\n",
+    )?
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = check_and_run(binary, project, store, "test", "src/test_values.incn")
+    stopped = stop_example_engine(binary, store)
+    checked, run = result?
+    stopped?
+    refusal = "missing fixture `absent` required by test `test_value_needs_a_fixture`"
+    assert run.code == 1 and run.lines == [refusal], "\n".join(run.lines)
+    assert checked.code == run.code, f"the check exited {checked.code}, its test run {run.code}"
+    assert checked.lines == run.lines, "\n".join(checked.lines)
+    return Ok(None)
+
+
+def check_entry_reports(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Keep the declared refusal machine-readable, and accept an undeclared main.incn without a main function."""
+    mut command = Command.new(binary)
+    command.args(["check", "src/values.incn", "--format", "json"]).current_dir(project.0)
+    command.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    output = command.output().map_err((error) => str(error))?
+    report = from_utf8(output.stdout).map_err((error) => str(error))?
+    assert output.status.code() == Some(1i32), report
+    assert '"ok": false' in report and '"message": "selected program has no main entrypoint"' in report, report
+    assert len(output.stderr) == 0
+    # The same path is a module when the project does not declare it as a script.
+    write(project.joinpath("loaf.toml"), '[project]\nname = "parity"\nversion = "0.1.0"\n')?
+    write(project.joinpath("src/lib.incn"), '"""The project library."""\n')?
+    write(project.joinpath("src/main.incn"), "pub def value() -> int:\n    return 1\n")?
+    mut source = Command.new(binary)
+    source.args(["check", "src/main.incn", "--format", "json"]).current_dir(project.0)
+    source.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    accepted = source.output().map_err((error) => str(error))?
+    text = from_utf8(accepted.stdout).map_err((error) => str(error))?
+    assert accepted.status.success() and '"ok": true' in text, text
+    assert len(accepted.stderr) == 0
+    return Ok(None)
+
+
+def write_two_program_project(project: Path) -> Result[None, str]:
+    """Two declared programs and a module without `main`, each reaching its own modules of one source root."""
+    io_result(project.joinpath("src").mkdir(true, true))?
+    write(
+        project.joinpath("loaf.toml"),
+        "[project]\nname = \"parity\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+        + "other = \"src/other.incn\"\nvalues = \"src/values.incn\"\n",
+    )?
+    write(
+        project.joinpath("src/main.incn"),
+        "from first import one\nfrom second import two\n\n\ndef main() -> None:\n    println(one() + two())\n",
+    )?
+    write(project.joinpath("src/first.incn"), "pub def one() -> int:\n    return \"one\"\n")?
+    write(project.joinpath("src/second.incn"), "pub def two() -> int:\n    return 1+undefined_name\n")?
+    write(
+        project.joinpath("src/other.incn"),
+        "from third import three\n\n\ndef main() -> None:\n    println(three())\n",
+    )?
+    write(project.joinpath("src/third.incn"), "pub def three() -> int:\n    return 3.5\n")?
+    return write(project.joinpath("src/values.incn"), "pub def value() -> int:\n    return 1\n")
+
+
+def check_and_run(
+    binary: str, project: Path, store: Path, command_name: str, entry: str
+) -> Result[tuple[Outcome, Outcome], str]:
+    """Check the entry, then run `command_name` (a build or a test run) on it, through one Bakery."""
+    checked = diagnostics_of(binary, project, store, "check", entry)?
+    ran = diagnostics_of(binary, project, store, command_name, entry)?
+    return Ok((checked, ran))
+
+
+def diagnostics_of(binary: str, project: Path, store: Path, command_name: str, entry: str) -> Result[Outcome, str]:
+    """Run one command on the entry and keep its exit status and the diagnostic lines of its error stream."""
+    mut command = Command.new(binary)
+    command.args([command_name, entry]).current_dir(project.0)
+    command.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    command.env_remove("INCAN_ENGINE_TRACE").env_remove("INCAN_NATIVE_TIMING").env_remove("OVEN_TRACE")
+    outcome = command.output().map_err((error) => str(error))?
+    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    # A preparation refusal carries the command label; keep its message for the same exact comparison.
+    prefix = f"incan {command_name}: "
+    mut lines: list[str] = []
+    for raw in errors.split("\n"):
+        line = match raw.startswith(prefix):
+            true => raw[len(prefix):]
+            false => raw
+        if diagnostic_line(line):
+            lines.append(line)
+    return Ok(Outcome(code=outcome.status.code().unwrap_or(-1), lines=lines))
+
+
+def diagnostic_line(line: str) -> bool:
+    """A message line or a position line of a rendered diagnostic, or a refusal without a code: a missing entry or a
+    missing fixture."""
+    return line.starts_with("type error:") or line.starts_with("error:") or line.starts_with("  --> ") or (
+        line == "selected program has no main entrypoint" or line.starts_with("missing fixture ")
+    )
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

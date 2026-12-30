@@ -9,8 +9,8 @@ use incan_semantics_core::{
     IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
 };
 
-use crate::call_arguments::{CallFrame, owned_collection, stored_parameter_type_for_frame};
-use crate::classes::{frame_type, function_name, is_named_program_entry, is_program_entry};
+use crate::call_arguments::{CallFrame, stored_parameter_type_for_frame};
+use crate::classes::{frame_type, function_name, is_named_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{
@@ -68,8 +68,16 @@ pub(crate) fn evaluator_name_for(module: &BodyIrModule, body: &Body, name: Strin
         }
         return format!("__incan_async_body_{name}");
     }
-    if is_named_program_entry(module, body, &name) && body.return_type == IncanType::Primitive(IncanPrimitiveType::Int)
-    {
+    let integer = match &body.return_type {
+        IncanType::Primitive(IncanPrimitiveType::Int) => true,
+        IncanType::Generic { base, args } => {
+            incan_lang::lang::types::collections::from_str(base)
+                == Some(incan_lang::lang::types::collections::CollectionTypeId::Result)
+                && matches!(args.as_slice(), [IncanType::Primitive(IncanPrimitiveType::Int), _])
+        }
+        _ => false,
+    };
+    if integer && is_named_program_entry(module, body, &name) {
         return format!("__incan_integer_{name}");
     }
     name
@@ -80,7 +88,7 @@ pub fn async_test_name(native: &str) -> String {
     format!("__incan_test_{native}")
 }
 
-/// Retain owned captures, including declaration-owned rest packs, and at most one nominal loan. A borrowed input
+/// Retain owned captures, including declaration-owned rest packs, and every checked loan. A borrowed input
 /// is captured as its loan, which the future holds until it completes. A model or collection input left to inference
 /// is captured at the storage its evaluator receives: a collection the frame consumes is owned, any other is its loan.
 fn capture_types(
@@ -91,7 +99,6 @@ fn capture_types(
     generator: bool,
 ) -> Result<Vec<PlanType>, String> {
     let mut fields = Vec::with_capacity(body.params.len());
-    let mut loans = 0;
     for parameter in &body.params {
         let local = &body.locals[parameter.local.index()];
         let mut ty = frame_type(
@@ -107,22 +114,13 @@ fn capture_types(
             IncanInputAccess::Exclusive => ty = mutable_receiver_type(ty)?,
             // The ordinary caller and evaluator already agree on nominal and collection slot storage, including a
             // `mut` loan and an owned consumed collection.
-            IncanInputAccess::Inferred if matches!(ty, PlanType::Model(..)) || owned_collection(&ty) => {
+            IncanInputAccess::Inferred => {
                 ty = stored_parameter_type_for_frame(body, parameter, ty, generator)?;
             }
             _ => {}
         }
         validate_collection_capture(parameter, &ty)?;
-        if matches!(ty, PlanType::ModelRef(..) | PlanType::ModelMutRef(..)) {
-            loans += 1;
-        }
-        if parameter.mutable && ty == PlanType::String {
-            return Err("unsupported Body IR async mutable string capture".into());
-        }
         fields.push(ty);
-    }
-    if loans > 1 {
-        return Err("unsupported Body IR async future with multiple borrowed captures".into());
     }
     Ok(fields)
 }
@@ -307,7 +305,8 @@ pub(crate) fn construct_future(
     )
 }
 
-/// Close capture and output storage identically for an authored call and its future helper declaration.
+/// Close capture and output storage identically for an authored call and its future helper declaration. Calling an
+/// async main constructs its evaluator's future like any async function; only program startup uses its executor.
 pub(crate) fn source_future_storage(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -316,9 +315,6 @@ pub(crate) fn source_future_storage(
     unions: &[IncanType],
     generator: bool,
 ) -> Result<(Vec<PlanType>, PlanType), String> {
-    if is_program_entry(module, body) {
-        return Err("unsupported Body IR calling async main".into());
-    }
     let captures = capture_types(constructors, module, body, intrinsics, generator)?;
     let output = native_source_type(
         constructors,
@@ -430,9 +426,13 @@ pub(crate) fn declare_async_entry(
         evaluator.output.clone(),
         span.clone(),
     );
+    let integer = crate::entry_frames::integer_output(evaluator.output, intrinsics);
     let mut path = "incan_native_runtime::run_future_entry";
     let mut arguments = vec![future.clone()];
-    if *evaluator.output != PlanType::Unit {
+    if integer {
+        arguments = vec![evaluator.output.clone(), future.clone()];
+        path = "incan_native_runtime::run_integer_future_entry";
+    } else if *evaluator.output != PlanType::Unit {
         let PlanType::Enum(owner, _) = evaluator.output else {
             return Err("unsupported Body IR async main output".into());
         };
@@ -451,10 +451,15 @@ pub(crate) fn declare_async_entry(
         path = "incan_native_runtime::run_result_future_entry";
     }
     let external = ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: arguments,
         parameters: vec![future],
-        return_type: evaluator.output.clone(),
+        return_type: if integer {
+            PlanType::Unit
+        } else {
+            evaluator.output.clone()
+        },
         span: span.clone(),
     };
     Ok((

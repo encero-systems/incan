@@ -1,0 +1,17 @@
+"""When two environment variable names are one variable, as the host's own lookup compares them."""
+
+from rust::incan_std_primitives import environment_name_key as native_environment_name_key
+from rust::incan_std_primitives import same_environment_name as native_same_environment_name
+
+
+pub def same_environment_name(a: str, b: str) -> bool:
+    """Whether `a` and `b` name one environment variable here: exactly on Unix, in any case on Windows."""
+    return native_same_environment_name(a, b)
+
+
+pub def environment_name_key(name: str) -> str:
+    """
+    The form of `name` that is equal for every spelling of one variable, for a set or a map: the name itself on Unix,
+    its uppercase in the system's own table on Windows. It is for comparing only; a variable keeps its own spelling.
+    """
+    return str(native_environment_name_key(name))

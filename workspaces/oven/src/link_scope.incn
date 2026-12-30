@@ -1,0 +1,35 @@
+"""Select the installation and environment facts that make a recorded local link machine-local."""
+
+from home_paths import toolchain_directory
+from files import read_json
+from apple_sdk import selected_sdk
+from link_policy import DARWIN_UUID_SALT, LINK_ENVIRONMENT_NAMES
+from request_environment import environment_value
+
+
+pub def local_link_scope() -> Result[list[str], str]:
+    """Bind a machine-local command product to its installed generation and inherited linker selections."""
+    directory = toolchain_directory()?
+    document = read_json(directory.joinpath("toolchain.json"))?
+    mut paths = [directory.0]
+    for key in ["sysroot", "c_compiler"]:
+        if let Some(value) = document.get(key):
+            path = value.expect_str().map_err((error) => f"{key}: {error.message()}")?
+            paths.append(path)
+            if key == "sysroot":
+                paths.append(selected_sdk(directory.joinpath(path).0)?)
+    if let Some(platform) = document.get("platform_files"):
+        if let Some(root) = platform.get("sysroot"):
+            paths.append(root.expect_str().map_err((error) => f"platform_files.sysroot: {error.message()}")?)
+    return Ok(paths + link_environment()?)
+
+
+pub def link_environment() -> Result[list[str], str]:
+    """Keep the caller's linker search and SDK selections, plus the deterministic settings the compiler supplies."""
+    mut entries = ["LC_ALL=C", "ZERO_AR_DATE=1", f"RC_UUID_SALT={DARWIN_UUID_SALT}"]
+    for name in LINK_ENVIRONMENT_NAMES:
+        if name in ["LC_ALL", "ZERO_AR_DATE", "RC_UUID_SALT"]:
+            continue
+        if let Some(value) = environment_value(name)?:
+            entries.append(f"{name}={value}")
+    return Ok(entries)

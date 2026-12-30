@@ -92,7 +92,7 @@ def size() -> int:
 
 ## Loans and last use
 
-A loan ends after its last dependent use, through every path that can reach that use, and the original owner is usable again afterward. An observer, comparison or formatted string takes shared read access to each non-Copy borrowed operand until the operation consumes it. For example, `print(view, replace(original))` conflicts if `view` borrows `original` and `replace` requests exclusive access. An exclusive alias cannot avoid the conflict by passing itself to `replace`. Using a disjoint source for `replace` is permitted. A completed inner operation ends its dependency: `print(f"{view}", replace(original))` first constructs an independent formatted string, then replaces the original. Copy operands are read by value.
+A loan ends after its last dependent use, through every path that can reach that use, and the original owner is usable again afterward. A plain value that a live generator, iterator, partial or closure still reads is copied when it is placed in another value, as a later use of its name would copy it, and the holder goes on reading the original. No copy is made for a value declared with an ownership mode, for a transfer the program writes as a contract, such as an argument to an `Owned[T]` parameter, for a value a declared view reads, or while a holder that may write through the value, such as a `setdefault` entry, is live: that transfer is refused with `INCAN-T0126`. An observer, comparison or formatted string takes shared read access to each non-Copy borrowed operand until the operation consumes it. For example, `print(view, replace(original))` conflicts if `view` borrows `original` and `replace` requests exclusive access. An exclusive alias cannot avoid the conflict by passing itself to `replace`. Using a disjoint source for `replace` is permitted. A completed inner operation ends its dependency: `print(f"{view}", replace(original))` first constructs an independent formatted string, then replaces the original. Copy operands are read by value.
 
 A transfer applies on the path that performs it. A transfer inside one branch leaves the source usable on the other branches, and each path drops exactly the owners it still holds. A transfer inside a loop body applies on every iteration that reaches it: moving a non-Copy owner is refused with `INCAN-T0126` when another iteration can follow the transfer, through the end of the body or a `continue`; a `break` after the transfer leaves the loop first. A `for` loop over a checked place borrows it until the loop ends, so replacing the iterable inside the loop is refused with `INCAN-T0126`. Each path out of a loop, through its failed condition, its exhausted iterable or a `break`, drops exactly the owners it still holds.
 
@@ -145,6 +145,37 @@ One clause names one source. Every borrowed component of the result must be just
 
 An `Owned` result can declare a source relationship: the owned value retains a dependency on that source, and the caller's source stays borrowed while the result can use it. Neither the source clause nor `Owned` implicitly copies, pins, retains or acquires a lease on storage.
 
+### Retained list iterators
+
+A returned list iterator that reads a borrowed parameter declares that parameter as its result source. The direct result spelling is `-> Iterator[T] from parameter`; the source parameter is `Borrowed[list[T]]` or `BorrowedMut[list[T]]`. The iterator owns its cursor and borrows the list's storage. Every caller keeps the list borrowed through the result's last dependent use, including through adapters and values that carry the result. A return without a source relationship, or one retaining a different source, is refused with `INCAN-T0001`.
+
+A caller cannot return a reader of its local list:
+
+```incan
+def gen(xs: Borrowed[list[int]]) -> Iterator[int] from xs:
+    return xs.iter()
+
+
+def make() -> Iterator[int]:
+    values = [1, 2, 3]
+    return gen(values)  # refused: values ends when make returns
+```
+
+A caller cannot change the list before the reader's last use:
+
+```incan
+def gen(xs: Borrowed[list[int]]) -> Iterator[int] from xs:
+    return xs.iter()
+
+
+def main() -> None:
+    mut values = [1, 2, 3]
+    g = gen(values)
+    for i in range(5000):
+        values.append(i)  # refused: g still reads values
+    println(g.take(3).sum())
+```
+
 ## Returned views
 
 A `Borrowed[T]` or `Reference[T]` result with a source clause is a returned view: the caller receives shared or exclusive access to the source place itself.
@@ -174,6 +205,36 @@ def main() -> None:
     mut address = customer.edit_address()
     customer.name = "Samuel"  # accepted: a disjoint sibling field
     address.city = "Rotterdam"  # accepted: writes customer.address.city
+```
+
+A view passed as an argument is passed as its place, and the source stays borrowed until the call returns. A plain parameter reads the place. A `mut` parameter changes it. `Borrowed[T]` and `BorrowedMut[T]` parameters borrow it. Passing a view to an `Owned[T]` parameter is refused with `INCAN-T0126`. Passing `.clone()` of the view supplies an owned copy. A `mut` parameter of type `int`, `float` or `bool` changes only its own copy, for a view as for the place itself, so `bump(counter.value())` leaves the source unchanged, while `mut n = counter.value()` followed by `n += 1` writes through.
+
+```incan
+model Counter:
+    pub count: int
+    pub lines: list[str]
+
+    pub def value(mut self) -> Reference[int] from self.count:
+        return self.count
+
+    pub def rows(mut self) -> Reference[list[str]] from self.lines:
+        return self.lines
+
+
+def add_line(mut lines: list[str]) -> None:
+    lines.append("next")
+
+
+def bump(mut value: int) -> None:
+    value += 1
+
+
+def main() -> None:
+    mut counter = Counter(count=1, lines=[])
+    add_line(counter.rows())  # accepted: writes counter.lines
+    bump(counter.value())  # accepted: counter.count stays 1
+    mut n = counter.value()
+    n += 1  # accepted: counter.count becomes 2
 ```
 
 A returned view can itself be the source of a further view or a fluent call; every derived view keeps the original source dependency. A view placed in a `Result`, an `Option`, a tuple or another value keeps its dependency through that value.
@@ -352,7 +413,11 @@ def select(left: Borrowed[Reader], right: Borrowed[Reader]) -> Selection from le
 
 ## Closures
 
-In a body with explicit ownership contracts, a closure retains every dependency it captures. A captured Copy value can be read when the closure is built and held by value. Any other captured place, including the receiver, is borrowed: shared when the closure only reads it, and exclusive when the closure writes it. That place stays borrowed until the closure's last call, and changing it before then is refused with `INCAN-T0126`. Passing a closure to a callee lends its captures for that call.
+In a body with explicit ownership contracts, a closure retains every dependency it captures. A captured Copy value can be read when the closure is built and held by value. A non-Copy capture that the closure consumes transfers into the environment when it is built.
+
+Other captured places, including the receiver, are borrowed: shared when the closure only reads them, and exclusive when the closure writes them. Those places stay borrowed until the closure's last call, and changing them before then is refused with `INCAN-T0126`.
+
+Passing a repeatable closure to a callee that only calls it lends its captures for that call. Passing a consuming closure to an owned Rust callback input transfers the environment and everything it owns. The Rust input must permit `FnOnce`. An Incan `Owned[Callable[() -> R]]` input requires a repeatable callable; a consuming environment is refused with `INCAN-T0123`. A later use of the transferred closure or an owned capture is refused with `INCAN-T0126`, naming the place and the pass. Reader loans retained inside the environment follow the callee's declared result-source relationship.
 
 ```incan
 def total(amount: Borrowed[int], extra: int) -> int:
@@ -375,11 +440,11 @@ def label_width(name: Borrowed[str], pad: int) -> int:
     return width(1) + width(2)
 ```
 
-A closure that would outlive a place it borrows, by being returned from the body, stored in a value that outlives that place or passed to a callee that keeps it, is refused with `INCAN-T0123`. A callable type preserves the explicit modes and result sources of the callables it describes. An explicitly written callable annotation that cannot express a dependency of the closure it receives is refused with `INCAN-T0123`, naming the missing source relationship.
+A closure that would outlive a place it borrows, by being returned from the body, stored in a value that outlives that place or passed to a callee that keeps it, is refused with `INCAN-T0123`. A callable type preserves the explicit input modes it describes. A function value cannot represent the source relationship of a lending iterator result; converting that function or method to a Callable is refused with `INCAN-T0123`. A closure that returns a list iterator reading its parameters or captured storage is refused with `INCAN-T0001`. An explicitly written callable annotation that cannot express a dependency of the closure it receives is refused with `INCAN-T0123`, naming the missing source relationship.
 
 ## Native calls
 
-A native method or function's Rust signature gives each input its access: a `&self` receiver or `&T` input is `Borrowed[T]` access from existing storage, a `&mut self` receiver or `&mut T` input is exclusive access, and a value input or receiver is owned, so a non-Copy argument passed by value moves. An exclusive receiver's edits reach the caller, and calling a `&mut self` method while a shared borrow of the same value is still used is refused with `INCAN-T0126`. An associated function written on its type, as in `HashMap.new()`, takes no receiver.
+A native method or function's Rust signature gives each input its access: a `&self` receiver or `&T` input is `Borrowed[T]` access from existing storage, a `&mut self` receiver or `&mut T` input is exclusive access, and a value input or receiver is owned, so a non-Copy argument passed by value moves. An exclusive receiver's edits reach the caller, and calling a `&mut self` method while a shared borrow of the same value is still used is refused with `INCAN-T0126`. An associated function written on its type, as in `HashMap.new()`, takes no receiver. A generic path or OS-string input receives a shared view when its bounds admit that reference. A native owned input cannot take a non-Copy field from a duckborrowed parameter; the call is refused with `INCAN-T0126`. Passing an explicit `.clone()` of that field supplies an independent owned value.
 
 ```incan
 from rust::std::collections import HashMap
@@ -429,7 +494,7 @@ A task retains every dependency it uses. Spawning a task that would outlive a bo
 
 ## Library boundaries
 
-A Loaf's published functions, methods and callable types carry their explicit modes and result sources by parameter identity, so renaming a parameter does not change which input a result depends on. A consumer's calls are checked against the published contract without the provider's bodies, exactly as calls to local declarations with the same contract. Metadata that cannot represent a contract is refused rather than erased.
+A Loaf's published functions and methods carry their explicit modes and result sources by parameter identity, so renaming a parameter does not change which input a result depends on. A consumer's calls are checked against the published contract without the provider's bodies, exactly as calls to local declarations with the same contract. Metadata that cannot represent a contract is refused rather than erased.
 
 ## Diagnostics
 

@@ -1,6 +1,12 @@
 """Write the canonical bytes of a prepared segment without collecting its payloads again."""
 
+from loaf.store.frame_location import Location
+from loaf.store.payload_owner import PreparedPayload
+from loaf.store.payload_work import record_payload_io
+from loaf.store.path import StorePath as Path
+pub from loaf.store.frame_location import COORDINATE_BYTES
 from rust::std::cell import RefCell
+from rust::std::mem import drop
 from rust::std::ops import Deref, DerefMut
 from rust::std::fs import File
 from rust::std::io import BufWriter, Write as ByteWriter
@@ -11,9 +17,16 @@ from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
 from rust::std::str import from_utf8
 
+# Shared with pending publication staging; the board owns diagnostic number allocation.
+pub const PENDING_PAYLOAD_CODE: str = "INCAN-I0106"
+
+def pending_value_error(place: str, detail: str) -> str:
+    """Keep deferred-custody failures identifiable, located and actionable at every extent-reader boundary."""
+    return f"{PENDING_PAYLOAD_CODE}: {place}: {detail}; retain the store and retry the producer"
+
+
 # Canonical fixed-width segment directory, shared by encoding and independent frame evacuation.
 pub const LOCATOR_BYTES: int = 32
-pub const COORDINATE_BYTES: int = 8
 pub const DIGEST_BYTES: int = 32
 pub const DIRECTORY_HEADER_BYTES: int = 2 * COORDINATE_BYTES
 pub const FRAME_OFFSET: int = LOCATOR_BYTES
@@ -44,10 +57,62 @@ model PayloadDigest:
 
 
 model PayloadBytes:
-    """Owned payload bytes until the first view anchors them in place; afterwards only the anchored view."""
+    """Owned bytes, an anchored view, or a leased immutable source opened only for its consumer."""
 
     owned: bytes = b""
     view: Option[MappedView] = None
+    deferred: Option[DeferredValue] = None
+
+
+pub model DeferredValue:
+    """An admitted immutable extent pinned by its preparation or compared snapshot lease, without a mapping."""
+
+    pub path: Path
+    pub pin: PreparedPayload
+    pub offset: int
+    pub length: int
+    pub digest: bytes
+    pub published: Option[Path] = None
+
+    pub def read(self) -> Result[MappedView, str]:
+        """Authenticate the admitted extent; only the returned view keeps its short-lived mapping open."""
+        selected = self.extent()?
+        mut hasher = sha256.new()
+        hasher.update_view(selected)
+        observed = hasher.finalize_bytes()
+        record_payload_io(read_bytes=self.length)
+        if observed != self.digest:
+            return Err(f"{PENDING_PAYLOAD_CODE}: pending payload at {self.path.value} changed; retry the producer")
+        return Ok(selected)
+
+    def extent(self) -> Result[MappedView, str]:
+        """Follow the store's existing frame relocation route for installed custody; pending custody follows its move."""
+        if let Some(installed) = self.pin.installed:
+            return installed.read(self.length)
+        else:
+            mapped = self.backing()?
+            if let Some(view) = mapped.view(self.offset, self.length):
+                return Ok(view)
+        return Err(pending_value_error(self.path.value, "truncated extent"))
+
+    def backing(self) -> Result[MappedFile, str]:
+        """Follow an atomic promotion only after the old name is gone; authenticate its selected bytes in read."""
+        match self.path.store_map_read():
+            Ok(mapped) => return Ok(mapped)
+            Err(error) =>
+                if not self.path.exists() and self.pin.is_promoted():
+                    if let Some(published) = self.published:
+                        match published.store_map_read():
+                            Ok(mapped) => return Ok(mapped)
+                            Err(missing) => return Err(pending_value_error(published.value, missing.message()))
+                return Err(pending_value_error(self.path.value, error.message()))
+
+
+model PreparedFrame:
+    """One exact early frame and its own lease, even when another key shares and later restages the payload cell."""
+
+    location: Location
+    source: DeferredValue
 
 
 model Payload:
@@ -70,19 +135,41 @@ pub class StagedValue:
             None => PayloadBytes(owned=value)
         return StagedValue(payload=Rc.new(Payload(content=RefCell.new(content))))
 
-    pub def copy_payload(self) -> bytes:
-        """Copy the payload only when a consumer retains it independently of this staged write; counted."""
+    pub def copy_payload(self) -> Result[bytes, str]:
+        """Copy one admitted extent for an independent consumer; a deferred backing failure is propagated."""
+        view = match self.payload_view()?:
+            Some(value) => value
+            None =>
+                return Err(pending_value_error("staged publication value", "no complete immutable view"))
+        copied = view.to_bytes()
+        HASH_WORK.record_copy(len(copied))
+        return Ok(copied)
+
+    pub def defer(self, source: DeferredValue) -> Result[None, str]:
+        """Release the shared encoded owner only after its replacement source is installed and leased."""
+        if source.length != self.payload_length() or source.digest != self.payload_digest():
+            place = f"pending payload at {source.path.value}"
+            return Err(pending_value_error(place, "differs from its admitted owner"))
+        payload = self.payload.as_ref()
+        _ = payload.content.replace(PayloadBytes(deferred=Some(source)))
+        return Ok(None)
+
+    pub def held_payload_bytes(self) -> int:
+        """Count encoded bytes this shared custody cell still owns or anchors; deferred sources retain none."""
         payload = self.payload.as_ref()
         content = payload.content.borrow()
-        HASH_WORK.record_copy(self.payload_length())
-        match content.deref().view:
-            Some(view) => return view.to_bytes()
-            None => return content.deref().owned.clone()
+        if content.deref().deferred is not None:
+            return 0
+        if let Some(view) = content.deref().view:
+            return view.len()
+        return len(content.deref().owned)
 
     pub def payload_length(self) -> int:
         """Return the encoded payload length without reading or copying its contents."""
         payload = self.payload.as_ref()
         content = payload.content.borrow()
+        if let Some(source) = content.deref().deferred:
+            return source.length
         match content.deref().view:
             Some(view) => return view.len()
             None => return len(content.deref().owned)
@@ -90,49 +177,63 @@ pub class StagedValue:
     pub def payload_digest(self) -> bytes:
         """Derive the value-only SHA-256 once and reuse it for comparison and inline frame encoding."""
         payload = self.payload.as_ref()
+        content = payload.content.borrow()
+        if let Some(source) = content.deref().deferred:
+            return source.digest
+        drop(content)
         mut cached = payload.digest.as_ref().borrow_mut()
         if let Some(value) = cached.deref().value:
             return value
         mut hasher = sha256.new()
-        self.update_payload(hasher)
+        self.update_held_payload(hasher)
         value = hasher.finalize_bytes()
         HASH_WORK.record(self.payload_length())
         cached.deref_mut().value = Some(value)
         return value
 
-    pub def prefixed_digest(self, prefix: bytes, include_payload: bool) -> bytes:
+    pub def prefixed_digest(self, prefix: bytes, include_payload: bool) -> Result[bytes, str]:
         """Retain one exact legacy frame preimage; a new prefix or payload inclusion replaces that bounded entry."""
         payload = self.payload.as_ref()
         mut cached = payload.digest.as_ref().borrow_mut()
         if let Some(previous) = cached.deref().framed:
             if previous[0] == prefix and previous[1] == include_payload:
-                return previous[2]
+                return Ok(previous[2])
         mut hasher = sha256.new()
         hasher.update(prefix)
         mut size = len(prefix)
         if include_payload:
-            self.update_payload(hasher)
+            self.update_payload(hasher)?
             size += self.payload_length()
         value = hasher.finalize_bytes()
         HASH_WORK.record(size)
         cached.deref_mut().framed = Some((prefix, include_payload, value))
-        return value
+        return Ok(value)
 
-    pub def update_payload(self, mut hasher: Sha256Hasher) -> None:
-        """Feed the payload after a legacy frame prefix, whose preimage differs from the value-only identity."""
+    def update_held_payload(self, mut hasher: Sha256Hasher) -> None:
+        """Hash the in-memory owner while deriving its first digest, before deferred custody is possible."""
         payload = self.payload.as_ref()
         content = payload.content.borrow()
         match content.deref().view:
             Some(view) => hasher.update_view(view)
             None => hasher.update(content.deref().owned)
 
-    pub def matches_payload(self, selected: MappedView) -> bool:
-        """Compare a caller-bounded selected extent with this payload without copying either."""
+    pub def update_payload(self, mut hasher: Sha256Hasher) -> Result[None, str]:
+        """Feed one admitted payload to a legacy-frame digest without retaining its deferred mapping."""
+        match self.payload_view()?:
+            Some(view) => hasher.update_view(view)
+            None => return Err(pending_value_error("staged publication value", "no complete immutable view"))
+        return Ok(None)
+
+    pub def matches_payload(self, selected: MappedView) -> Result[bool, str]:
+        """Compare a caller-bounded selected extent, opening a deferred source only for this comparison."""
         payload = self.payload.as_ref()
         content = payload.content.borrow()
+        if let Some(source) = content.deref().deferred:
+            view = source.read()?
+            return Ok(selected.0.as_bytes().starts_with(view.0.as_bytes()))
         match content.deref().view:
-            Some(view) => return selected.0.as_bytes().starts_with(view.0.as_bytes())
-            None => return selected.0.as_bytes().starts_with(content.deref().owned.as_slice())
+            Some(view) => return Ok(selected.0.as_bytes().starts_with(view.0.as_bytes()))
+            None => return Ok(selected.0.as_bytes().starts_with(content.deref().owned.as_slice()))
 
     pub def payload_view(self) -> Result[Option[MappedView], str]:
         """
@@ -141,6 +242,10 @@ pub class StagedValue:
         """
         payload = self.payload.as_ref()
         prior = payload.content.replace(PayloadBytes())
+        if let Some(source) = prior.deferred:
+            view = source.read()
+            _ = payload.content.replace(PayloadBytes(deferred=Some(source)))
+            return view.map((current) => Some(current))
         if let Some(view) = prior.view:
             _ = payload.content.replace(PayloadBytes(view=Some(view)))
             return Ok(Some(view))
@@ -152,22 +257,19 @@ pub class StagedValue:
 
     pub def payload_text(self) -> Option[str]:
         """Decode the private UTF-8 payload without copying its input bytes."""
-        payload = self.payload.as_ref()
-        content = payload.content.borrow()
-        match content.deref().view:
-            Some(view) =>
+        match self.payload_view():
+            Ok(Some(view)) =>
                 match from_utf8(view.0.as_bytes()):
                     Ok(text) => return Some(str(text))
                     Err(_) => return None
-            None =>
-                match from_utf8(content.deref().owned.as_slice()):
-                    Ok(text) => return Some(str(text))
-                    Err(_) => return None
+            _ => return None
 
     pub def append_to(self, mut writer: SegmentWriter) -> Result[None, str]:
         """Stream the private payload into the existing writer without materializing a mapping."""
         payload = self.payload.as_ref()
         content = payload.content.borrow()
+        if let Some(source) = content.deref().deferred:
+            return writer.append_view(source.read()?)
         match content.deref().view:
             None => return writer.append(content.deref().owned)
             Some(view) =>
@@ -190,6 +292,8 @@ pub model Write:
     pub expect: int
     pub shared: bool = false
     pub legacy_digest: bool = false
+    pub binding: Option[Rc[Location]] = None
+    prepared: RefCell[Option[PreparedFrame]] = RefCell.new(None)
 
     @staticmethod
     pub def create(
@@ -206,7 +310,15 @@ pub model Write:
         """Bind an existing byte owner so publication never clones or rehashes its payload."""
         return Write(key=key, kind=kind, payload=value, expect=expect, shared=shared, legacy_digest=legacy_digest)
 
-    pub def copy_payload(self) -> bytes:
+    pub def with_binding(self, location: Location) -> Write:
+        """
+        Retain an authenticated coordinate after publication guards pass; its selection lease must last through staging.
+        Share the existing payload handle until staging consumes this write, without encoding or allocating payload bytes.
+        """
+        return Write(key=self.key, kind=self.kind, payload=self.payload, expect=self.expect, shared=self.shared,
+            legacy_digest=self.legacy_digest, binding=Some(Rc.new(location)))
+
+    pub def copy_payload(self) -> Result[bytes, str]:
         """Copy the payload only when a consumer retains it independently of this staged write; counted."""
         return self.payload.copy_payload()
 
@@ -218,15 +330,15 @@ pub model Write:
         """Derive the value-only SHA-256 once and reuse it for comparison and inline frame encoding."""
         return self.payload.payload_digest()
 
-    pub def prefixed_digest(self, prefix: bytes, include_payload: bool) -> bytes:
+    pub def prefixed_digest(self, prefix: bytes, include_payload: bool) -> Result[bytes, str]:
         """Retain one exact legacy frame preimage; a new prefix or payload inclusion replaces that bounded entry."""
         return self.payload.prefixed_digest(prefix, include_payload)
 
-    pub def update_payload(self, mut hasher: Sha256Hasher) -> None:
+    pub def update_payload(self, mut hasher: Sha256Hasher) -> Result[None, str]:
         """Feed the payload after a legacy frame prefix, whose preimage differs from the value-only identity."""
-        self.payload.update_payload(hasher)
+        return self.payload.update_payload(hasher)
 
-    pub def matches_payload(self, selected: MappedView) -> bool:
+    pub def matches_payload(self, selected: MappedView) -> Result[bool, str]:
         """Compare a caller-bounded selected extent with this payload without copying either."""
         return self.payload.matches_payload(selected)
 
@@ -241,6 +353,28 @@ pub model Write:
     pub def append_to(self, mut writer: SegmentWriter) -> Result[None, str]:
         """Stream the private payload into the existing writer without materializing a mapping."""
         return self.payload.append_to(writer)
+
+    pub def held_payload_bytes(self) -> int:
+        """Count this write's live encoded custody, including an independently anchored input view."""
+        return self.payload.held_payload_bytes()
+
+    pub def prepared_location(self) -> Option[Location]:
+        """Return this exact write's early-staged frame coordinate; shared values may have several keys."""
+        if let Some(frame) = self.prepared.borrow().deref():
+            return Some(frame.location)
+        return None
+
+    pub def prepared_owner(self) -> Option[PreparedPayload]:
+        """Share the checked-name lease and promotion progress of this exact independently prepared frame."""
+        if let Some(frame) = self.prepared.borrow().deref():
+            return Some(frame.source.pin)
+        return None
+
+    pub def prepare(self, location: Location, source: DeferredValue) -> Result[None, str]:
+        """Admit this frame before releasing the payload owner shared with every upstream handle."""
+        self.payload.defer(source)?
+        _ = self.prepared.replace(Some(PreparedFrame(location=location, source=source)))
+        return Ok(None)
 
 
 pub model SegmentFrame:
@@ -313,6 +447,17 @@ class SegmentWriter:
     pub def append_payload(mut self, payload: Borrowed[Write]) -> Result[None, str]:
         """Stream a staged mapping directly into the segment instead of materializing it."""
         return payload.append_to(self)
+
+    pub def append_view(mut self, view: MappedView) -> Result[None, str]:
+        """Stream a deferred extent with only this call holding its mapping."""
+        match self.file:
+            Some(file) =>
+                mut output = file.borrow_mut()
+                output.write_all(view.0.as_bytes()).map_err((error) => str(error))?
+            None => Vec.extend_from_slice(self.image, view.0.as_bytes())
+        if self.hash_bytes:
+            self.digest.update_view(view)
+        return Ok(None)
 
     pub def content_name(mut self) -> str:
         """Finish the requested digest after all segment parts were written."""

@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitImplementation, TraitTypeArgument,
+    Body, BodyIrModule, EnumDeclaration, NominalDeclaration, SharedIdentities, TraitImplementation, TraitTypeArgument,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::class_inheritance::specialize_classes;
+use crate::constructor_fields::ConstructorFields;
+use crate::enum_instances::EnumLayouts;
 use crate::native_type_identity::{
-    ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
+    ConstructorIndex, argument_identities, argument_sources, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
     MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
@@ -31,7 +33,7 @@ pub struct NominalInstance {
     pub declaration: NominalDeclaration,
     pub arguments: Arc<[IncanType]>,
     pub ancestors: Vec<String>,
-    /// A native owner's source argument carriers by checked identity; empty for a source owner.
+    /// Checked source argument carrier bindings introduced by this application, for source and native owners.
     pub argument_identities: BTreeMap<String, CanonicalSymbolId>,
 }
 
@@ -40,6 +42,8 @@ pub struct NominalInstance {
 struct NominalInstances {
     ordered: Vec<NominalInstance>,
     arguments: HashMap<CanonicalSymbolId, HashSet<Arc<[IncanType]>>>,
+    /// Shared unit argument authority, released by this worklist after discovery.
+    identities: Arc<BTreeMap<String, CanonicalSymbolId>>,
 }
 
 impl NominalInstances {
@@ -85,7 +89,10 @@ pub fn retain_frame_nominals(
     body: &Body,
     retained_instances: &mut Vec<NominalInstance>,
 ) -> Result<Vec<NominalDeclaration>, String> {
-    let mut instances = NominalInstances::default();
+    let mut instances = NominalInstances {
+        identities: argument_sources(constructors, templates)?,
+        ..Default::default()
+    };
     for local in &body.locals {
         collect_nominal_type(constructors, templates, &local.ty, &mut instances, &[])?;
     }
@@ -133,18 +140,51 @@ fn retains_declaration(declarations: &[NominalDeclaration], declaration: &Nomina
 /// 1. Collect checked frame, external-signature and concrete enum-payload instances.
 /// 2. Close their field and method dependencies.
 /// 3. Retain concrete layouts, trait dispatch records and method frames together.
+///
+/// The closed enums that only instantiated generic frames name join `enum_layouts`, for the enum specialization that
+/// follows.
 pub(crate) fn specialize_nominals_with_instances(
     constructors: &ConstructorIndex,
     module: &mut BodyIrModule,
-    enum_layouts: &[EnumDeclaration],
+    enum_layouts: &mut EnumLayouts,
     signatures: &mut NominalSignatures,
     recorded: &RecordedLayouts,
 ) -> Result<Vec<NominalInstance>, String> {
-    let mut instances = NominalInstances::default();
+    let mut instances = NominalInstances {
+        identities: argument_sources(constructors, module)?,
+        ..Default::default()
+    };
     let mut selected: Vec<SelectedMember> = Vec::new();
-    collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
-    let (visited, instantiated_count) =
-        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected)?;
+    let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
+    // A closed enum named only inside an instantiated generic frame has no layout among the module's own uses yet. Its
+    // payloads demand nominal layouts like those of any other enum.
+    let declared = enum_layouts.layouts().len();
+    let frame_layouts = enum_layouts.close_frame_uses(
+        module,
+        instantiated
+            .iter()
+            .flat_map(|frame| frame.local_types().chain([frame.result()])),
+    )?;
+    collect_declared_instances(
+        constructors,
+        module,
+        &enum_layouts.layouts()[..declared],
+        &mut instances,
+    )?;
+    collect_enum_payloads(
+        constructors,
+        module,
+        &enum_layouts.layouts()[frame_layouts],
+        &mut instances,
+    )?;
+    let (visited, instantiated_count) = discover_frame_layouts(
+        constructors,
+        module,
+        recorded,
+        instantiated,
+        &mut instances,
+        &mut selected,
+    )?;
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
     for declaration in &module.nominal_declarations {
@@ -172,6 +212,7 @@ pub(crate) fn specialize_nominals_with_instances(
         &mut instances,
         &templates,
         &mut selected,
+        enum_layouts,
     )?;
     // 3. Retain concrete layouts, trait dispatch records and method frames together.
     let mut retained_names: BTreeMap<String, bool> = BTreeMap::new();
@@ -278,15 +319,16 @@ fn specialized_owner_bodies(
 }
 
 /// Discover storage and member closures from the same checked frame inputs on a fresh and a retained request.
-fn discover_frame_layouts(
+fn discover_frame_layouts<'a>(
     constructors: &ConstructorIndex,
-    module: &BodyIrModule,
-    recorded: &RecordedLayouts,
+    module: &'a BodyIrModule,
+    recorded: &'a RecordedLayouts,
+    instantiated: Vec<NominalFrame<'a>>,
     instances: &mut NominalInstances,
     selected: &mut Vec<SelectedMember>,
 ) -> Result<(usize, usize), String> {
     let types = MemberReceiverTypes { module, constructors };
-    let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
+    let fields = ConstructorFields::new(constructors, &module.nominal_declarations);
     let instantiated_count = instantiated.len();
     let mut visited = 0;
     let authored = module.bodies.iter().map(|body| (body, recorded.namespace_frame(body)));
@@ -322,6 +364,9 @@ fn discover_frame_layouts(
         for ty in frame.local_types() {
             collect_nominal_type(constructors, module, ty, instances, &[])?;
         }
+        frame.visit_argument_types(&fields, &mut |ty| {
+            collect_nominal_type(constructors, module, ty, instances, &[])
+        })?;
         collect_nominal_type(constructors, module, result, instances, &[])?;
     }
     Ok((visited, instantiated_count))
@@ -350,6 +395,20 @@ fn collect_declared_instances(
     for ty in declaration_storage(module) {
         collect_nominal_type(constructors, module, ty, instances, &[])?;
     }
+    collect_enum_payloads(constructors, module, enum_layouts, instances)?;
+    for declaration in &module.static_declarations {
+        collect_nominal_type(constructors, module, &declaration.ty, instances, &[])?;
+    }
+    Ok(())
+}
+
+/// Collect the instances the payloads of closed enum layouts name.
+fn collect_enum_payloads(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    enum_layouts: &[EnumDeclaration],
+    instances: &mut NominalInstances,
+) -> Result<(), String> {
     for declaration in enum_layouts {
         for variant in &declaration.variants {
             for field in &variant.fields {
@@ -357,14 +416,12 @@ fn collect_declared_instances(
             }
         }
     }
-    for declaration in &module.static_declarations {
-        collect_nominal_type(constructors, module, &declaration.ty, instances, &[])?;
-    }
     Ok(())
 }
 
 /// Close field and method dependencies until the checked instance inventory is complete. An instance lays out its
-/// fields once; after a new member is selected, the worklist revisits only owner frames not yet closed.
+/// fields once; after a new member is selected, the worklist revisits only owner frames not yet closed. The closed
+/// enums only a closed method frame names join `enum_layouts`, like those of instantiated generic functions.
 fn close_instance_dependencies(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -372,6 +429,7 @@ fn close_instance_dependencies(
     instances: &mut NominalInstances,
     templates: &[Option<usize>],
     selected: &mut Vec<SelectedMember>,
+    enum_layouts: &mut EnumLayouts,
 ) -> Result<(), String> {
     let types = MemberReceiverTypes { module, constructors };
     let mut pending: Vec<Vec<usize>> = Vec::new();
@@ -390,8 +448,13 @@ fn close_instance_dependencies(
         lineage.push(instance.declaration.canonical.render_compact());
         let previous = selected.len();
         let waiting = std::mem::take(&mut pending[cursor]);
-        pending[cursor] =
-            collect_owner_body_types(&types, recorded, &instance, &waiting, instances, &lineage, selected)?;
+        let owner = OwnerFrames {
+            types: &types,
+            recorded,
+            instance: &instance,
+            ancestors: &lineage,
+        };
+        pending[cursor] = owner.collect_body_types(&waiting, instances, selected, enum_layouts)?;
         cursor += 1;
         if selected.len() != previous {
             cursor = 0;
@@ -534,37 +597,45 @@ fn append_closed_implementations(
     Ok(())
 }
 
-/// Retain storage from the owner frames among `pending` that a selected member calls; return the rest.
-fn collect_owner_body_types(
-    types: &MemberReceiverTypes<'_>,
-    recorded: &RecordedLayouts,
-    instance: &NominalInstance,
-    pending: &[usize],
-    instances: &mut NominalInstances,
-    ancestors: &[String],
-    selected: &mut Vec<SelectedMember>,
-) -> Result<Vec<usize>, String> {
-    let mut waiting = Vec::new();
-    for index in pending {
-        let body = &types.module.bodies[*index];
-        if !selected_owner_body(types.module, instance, body, selected) {
-            waiting.push(*index);
-            continue;
+/// One instance's owner frames, closed against its arguments.
+struct OwnerFrames<'a, 'm> {
+    types: &'a MemberReceiverTypes<'m>,
+    recorded: &'a RecordedLayouts,
+    instance: &'a NominalInstance,
+    ancestors: &'a [String],
+}
+
+impl OwnerFrames<'_, '_> {
+    /// Collect the instances each selected pending frame names once closed, and return the frames not selected yet.
+    ///
+    /// A closed frame's enums, such as `Entry[str, int]` in a method of `Table[str]`, are not among the module's own
+    /// uses: their layouts are closed into `enum_layouts` and their payload instances are collected here.
+    fn collect_body_types(
+        &self,
+        pending: &[usize],
+        instances: &mut NominalInstances,
+        selected: &mut Vec<SelectedMember>,
+        enum_layouts: &mut EnumLayouts,
+    ) -> Result<Vec<usize>, String> {
+        let (types, module) = (self.types, self.types.module);
+        let mut waiting = Vec::new();
+        for index in pending {
+            let body = &module.bodies[*index];
+            if !selected_owner_body(module, self.instance, body, selected) {
+                waiting.push(*index);
+                continue;
+            }
+            let closed = close_owner_body(body, self.instance)?;
+            NominalFrame::checked(&closed, self.recorded)?.retain_called_members(types, selected);
+            for ty in closed.locals.iter().map(|local| &local.ty).chain([&closed.return_type]) {
+                collect_nominal_type(types.constructors, module, ty, instances, self.ancestors)?;
+            }
+            let named = closed.locals.iter().map(|local| &local.ty).chain([&closed.return_type]);
+            let fresh = enum_layouts.close_frame_uses(module, named)?;
+            collect_enum_payloads(types.constructors, module, &enum_layouts.layouts()[fresh], instances)?;
         }
-        let closed = close_owner_body(body, instance)?;
-        NominalFrame::checked(&closed, recorded)?.retain_called_members(types, selected);
-        for local in &closed.locals {
-            collect_nominal_type(types.constructors, types.module, &local.ty, instances, ancestors)?;
-        }
-        collect_nominal_type(
-            types.constructors,
-            types.module,
-            &closed.return_type,
-            instances,
-            ancestors,
-        )?;
+        Ok(waiting)
     }
-    Ok(waiting)
 }
 
 /// Match direct and adopted method identities before comparing each selected receiver's closed owner.
@@ -795,11 +866,7 @@ fn retain_nominal_instance(
             declaration.name
         ));
     }
-    let identities = if native_owner(declaration) {
-        argument_identities(declarations, &arguments)
-    } else {
-        BTreeMap::new()
-    };
+    let identities = argument_identities(&instances.identities, &arguments);
     let arguments = match arguments {
         Cow::Borrowed(arguments) => Arc::from(arguments),
         Cow::Owned(arguments) => Arc::from(arguments),
@@ -830,12 +897,7 @@ pub fn close_layout(instance: &NominalInstance) -> Result<NominalDeclaration, St
         }
     }
     result.native_type_arguments = instance.arguments.to_vec();
-    if !instance.argument_identities.is_empty() {
-        let identities = std::sync::Arc::make_mut(&mut result.named_type_identities).make_mut();
-        for (key, identity) in &instance.argument_identities {
-            identities.entry(key.clone()).or_insert_with(|| identity.clone());
-        }
-    }
+    bind_argument_identities(&mut result.named_type_identities, &instance.argument_identities)?;
     if instance.arguments.is_empty() && !template.type_parameters.is_empty() && opaque_rust_template(template) {
         result.type_parameters.clear();
         result.type_parameter_count = 0;
@@ -912,9 +974,40 @@ fn admitted_owner(declaration: &NominalDeclaration) -> bool {
         || declaration.canonical.kind == SemanticSourceTargetKind::Newtype
 }
 
+/// Join only authenticated application bindings into a closed layout or its independent deferred-body scope.
+/// Already complete scopes remain shared. Checked scopes retain their immutable dependency base and add only missing
+/// local overlay bindings; native-extended scopes follow `IdentityScope::insert`'s effective-content contract.
+/// Executable payloads are not copied for this extension.
+/// Conflicting checked bindings are refused before mutation rather than overriding the template's authority.
+fn bind_argument_identities(
+    scope: &mut SharedIdentities,
+    arguments: &BTreeMap<String, CanonicalSymbolId>,
+) -> Result<(), String> {
+    let mut missing = false;
+    for (name, identity) in arguments {
+        match scope.get(name) {
+            Some(known) if known != identity => {
+                return Err("closed nominal argument has conflicting checked identity".into());
+            }
+            Some(_) => {}
+            None => missing = true,
+        }
+    }
+    if missing {
+        let scope = Arc::make_mut(scope);
+        for (name, identity) in arguments {
+            if !scope.contains_key(name) {
+                scope.insert(name.clone(), identity.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Close receiver and field-dependent frame types while leaving the method's own parameters open for scheduling.
 pub fn close_owner_body(body: &Body, instance: &NominalInstance) -> Result<Body, String> {
     let mut closed = close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)?;
+    bind_argument_identities(&mut closed.named_type_identities, &instance.argument_identities)?;
     closed.bind_declaring_receiver_signature();
     Ok(closed)
 }

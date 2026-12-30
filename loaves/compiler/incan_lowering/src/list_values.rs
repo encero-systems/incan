@@ -989,6 +989,7 @@ pub(crate) fn freeze_list_declaration(
         return Err("unsupported Body IR frozen list assignment".into());
     };
     Ok(incan_mir_plan_native::ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::freeze_list".to_owned(),
         type_arguments: elements.clone(),
         parameters: vec![snapshot],

@@ -206,17 +206,18 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
         None,
         None,
     );
-    mark_nominal_storage(function, &mut body);
+    mark_runtime_storage(function, &mut body);
     Ok(body)
 }
 
-/// Give model storage and mutably borrowed enum storage runtime identity for rustc's promotion pass.
+/// Give model storage and every mutably borrowed slot runtime identity for rustc's promotion pass.
 ///
-/// Treating a nominal slot as an anonymous temp lets PromoteTemps replace a later shared borrow with the slot's initial
-/// value despite an intervening mutable call, so a slot is a user variable to rustc. A temp stored once from a constant
-/// and never mutated is the slot rustc itself builds for `&CONST`, so it stays anonymous: rustc then decides whether a
-/// `'static` borrow of it promotes, and refuses one that cannot.
-fn mark_nominal_storage(function: &Function, body: &mut mir::Body<'_>) {
+/// Treating a slot as an anonymous temp lets PromoteTemps replace a later shared borrow with the slot's initial value
+/// despite an intervening mutable call, so such a slot is a user variable to rustc. That includes the argument of a
+/// `mut` parameter of any type, a Copy scalar or tuple too, that its caller reads after the call. A model temp stored
+/// once from a constant and never mutated is the slot rustc itself builds for `&CONST`, so it stays anonymous: rustc
+/// then decides whether a `'static` borrow of it promotes, and refuses one that cannot.
+fn mark_runtime_storage(function: &Function, body: &mut mir::Body<'_>) {
     let mut writes = NominalWrites::default();
     writes.visit_body(body);
     for (index, local) in function.locals.iter().enumerate() {
@@ -229,8 +230,7 @@ fn mark_nominal_storage(function: &Function, body: &mut mir::Body<'_>) {
                     && uses.is_some_and(|uses| uses.count == 1);
                 !constant_owner
             }
-            PlanType::Enum(..) => uses.is_some_and(|uses| uses.mutably_borrowed),
-            _ => false,
+            _ => uses.is_some_and(|uses| uses.mutably_borrowed),
         };
         if !needs_storage {
             continue;

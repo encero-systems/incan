@@ -1,0 +1,191 @@
+"""Typed native binding facts shared by build receipts and scheduler completions."""
+
+from std.fs import Path
+from rust::std::rc import Rc
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import items, text
+from pub::internal_models.caller_receipt_models import CallerReceipt, receipt_descriptions
+from rust_build import BuiltUnit
+from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
+
+
+pub const BINDING_ROW: bytes = b"nunit_\x00"
+pub const BINDING_TYPE: str = "record@6e756e69745f"
+pub const CALLER_ROW: bytes = b"ncall_\x00"
+pub const CALLER_TYPE: str = "record@6e63616c6c5f"
+
+
+pub model CallerReference:
+    """An exact reference to an independently authenticated caller, with its directly nested typed receipt."""
+
+    pub artifact: str
+    pub payload: str
+    pub receipt: Rc[CallerReceipt]
+
+    @staticmethod
+    pub def retain(caller: CallerArtifact) -> Result[CallerReference, str]:
+        """Retain the same complete typed receipt checked by CallerArtifact.verified."""
+        return Ok(CallerReference(artifact=caller.artifact, payload=caller.payload, receipt=caller.receipt))
+
+    pub def value(self) -> Value:
+        """Bind every caller reference fact by field identity."""
+        return Value.Record([
+            required_value(b"artifa", Value.Text(self.artifact)),
+            required_value(b"paylod", Value.Text(self.payload)),
+            required_value(b"receip", self.receipt.as_ref().value()),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerReference, str]:
+        """Restore only the typed reference; authenticity remains the consumer's next step."""
+        fields = record_fields(value)?
+        receipt = CallerReceipt.restore(fields[b"receip"])?
+        if receipt.schema != CALLER_RECEIPT_SCHEMA or receipt.abi != CALLER_ABI:
+            return Err("unsupported native caller receipt form")
+        return Ok(CallerReference(
+            artifact=text(fields[b"artifa"])?, payload=text(fields[b"paylod"])?, receipt=Rc.new(receipt),
+        ))
+
+
+
+pub class NativeCallerVerification:
+    """One read operation's authenticated immutable caller records, released when that operation ends."""
+
+    admitted: Dict[str, CallerArtifact] = {}
+
+    pub def verify(mut self, reference: CallerReference) -> Result[CallerArtifact, str]:
+        """Read each actual caller once, while checking every independently promised reference."""
+        if reference.artifact not in self.admitted:
+            self.admitted[reference.artifact] = caller_artifact(Path(reference.artifact))?
+        caller = self.admitted[reference.artifact]
+        if caller.payload != reference.payload or caller.receipt != reference.receipt:
+            return Err(
+                f"{reference.artifact}: caller receipt differs from the selected Rust unit receipt; "
+                + "bake the Loaves together",
+            )
+        return Ok(caller)
+
+
+pub model NativeBinding:
+    """One keyed native library binding, containing exactly the facts the former build receipt retained."""
+
+    pub key: str
+    pub crate_name: str
+    pub artifact: str
+    pub directory: str
+    pub search: list[str]
+    pub loaf: str
+    pub covered_by: str
+    pub native_crate: str
+    pub native_artifact: str
+    pub caller: Option[CallerReference]
+
+    @staticmethod
+    pub def retain(key: str, unit: BuiltUnit) -> Result[NativeBinding, str]:
+        """Project a completed build without adding transient provider state to the receipt."""
+        mut caller: Option[CallerReference] = None
+        if let Some(selected) = unit.caller:
+            caller = Some(CallerReference.retain(selected)?)
+        return Ok(NativeBinding(
+            key=key, crate_name=unit.crate_name, artifact=unit.artifact, directory=unit.directory,
+            search=unit.search, loaf=unit.loaf, covered_by=unit.covered_by, native_crate=unit.native_crate,
+            native_artifact=unit.native_artifact, caller=caller,
+        ))
+
+    pub def selected(
+        self, mut verification: NativeCallerVerification = NativeCallerVerification(),
+    ) -> Result[BuiltUnit, str]:
+        """Reconstruct one admitted binding after the caller reference passes its integrity checks."""
+        mut caller: Option[CallerArtifact] = None
+        if let Some(reference) = self.caller:
+            caller = Some(verification.verify(reference)?)
+        return Ok(BuiltUnit(
+            crate_name=self.crate_name, artifact=self.artifact, directory=self.directory, search=self.search,
+            loaf=self.loaf, covered_by=self.covered_by, native_crate=self.native_crate,
+            native_artifact=self.native_artifact, caller=caller,
+        ))
+
+    pub def value(self) -> Value:
+        """Encode each binding fact under its declared field identity, including an explicit absent caller."""
+        mut caller = Value.NoneValue
+        if let Some(reference) = self.caller:
+            caller = Value.Some([reference.value()])
+        return Value.Record([
+            required_value(b"artifa", Value.Text(self.artifact)),
+            required_value(b"caller", caller),
+            required_value(b"cover_", Value.Text(self.covered_by)),
+            required_value(b"crate_", Value.Text(self.crate_name)),
+            required_value(b"direct", Value.Text(self.directory)),
+            required_value(b"key___", Value.Text(self.key)),
+            required_value(b"loaf__", Value.Text(self.loaf)),
+            required_value(b"nartif", Value.Text(self.native_artifact)),
+            required_value(b"ncrate", Value.Text(self.native_crate)),
+            required_value(b"search", texts(self.search)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[NativeBinding, str]:
+        """Materialize one fully admitted binding without reading its native artifact."""
+        f = record_fields(value)?
+        mut caller: Option[CallerReference] = None
+        if let Some(found) = optional_value(f[b"caller"])?:
+            caller = Some(CallerReference.restore(found)?)
+        return Ok(NativeBinding(
+            key=text(f[b"key___"])?, crate_name=text(f[b"crate_"])?, artifact=text(f[b"artifa"])?,
+            directory=text(f[b"direct"])?, search=read_texts(f[b"search"])?, loaf=text(f[b"loaf__"])?,
+            covered_by=text(f[b"cover_"])?, native_crate=text(f[b"ncrate"])?,
+            native_artifact=text(f[b"nartif"])?, caller=caller,
+        ))
+
+
+pub def binding_descriptions() -> list[Description]:
+    """Describe nested bindings and caller references once per encoded or decoded record."""
+    return [model_description(BINDING_ROW, "incan.oven.native-binding/2", [
+        ModelField(identity=b"artifa", name="artifact", storage="string"),
+        ModelField(identity=b"caller", name="caller", storage=f"option<{CALLER_TYPE}>"),
+        ModelField(identity=b"cover_", name="covered_by", storage="string"),
+        ModelField(identity=b"crate_", name="crate_name", storage="string"),
+        ModelField(identity=b"direct", name="directory", storage="string"),
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"loaf__", name="loaf", storage="string"),
+        ModelField(identity=b"nartif", name="native_artifact", storage="string"),
+        ModelField(identity=b"ncrate", name="native_crate", storage="string"),
+        ModelField(identity=b"search", name="search", storage="list<string>"),
+    ]), model_description(CALLER_ROW, "incan.oven.native-caller-reference/2", [
+        ModelField(identity=b"artifa", name="artifact", storage="string"),
+        ModelField(identity=b"paylod", name="payload", storage="string"),
+        ModelField(identity=b"receip", name="receipt", storage="record@636c72637074"),
+    ])] + receipt_descriptions()
+
+
+pub def record_fields(value: Value) -> Result[Dict[bytes, Value], str]:
+    """Index a fully admitted record's fields by identity, never by its display names or declaration positions."""
+    match value:
+        Value.Record(fields) => return Ok({field.identity: field.value for field in fields})
+        _ => return Err("expected native build record")
+
+
+pub def optional_value(value: Value) -> Result[Option[Value], str]:
+    """Read an admitted optional field without conflating absence with a malformed present value."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(values) =>
+            if len(values) == 1:
+                return Ok(Some(values[0]))
+            return Err("expected one present native build value")
+        _ => return Err("expected optional native build value")
+
+
+pub def texts(values: list[str]) -> Value:
+    """Encode an ordered search or item roster without serializing it through text."""
+    return Value.List([Value.Text(value) for value in values])
+
+
+pub def read_texts(value: Value) -> Result[list[str], str]:
+    """Restore each admitted text element once, preserving its stored order."""
+    mut result: list[str] = []
+    for item in items(value)?:
+        result.append(text(item)?)
+    return Ok(result)

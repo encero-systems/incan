@@ -333,12 +333,15 @@ def setup_rust(
     if linked:
         members.append("leaf")
         provider = root.joinpath("leaf")
-        rust_library(root, "leaf", f"{name}_leaf", expression)?
+        rust_library(root, "leaf", f"{name}_leaf", expression, source_input=input)?
         bridge_edges = f'\n[dependencies]\n{name}_leaf = {{ loaf = "crates-io/{name}_leaf", path = "../leaf" }}\n'
     bridge = match linked:
         true => f"{name}_leaf::value()"
         false => expression
-    rust_library(root, "bridge", f"{name}_bridge", bridge, bridge_edges)?
+    bridge_input = match linked:
+        true => None
+        false => input
+    rust_library(root, "bridge", f"{name}_bridge", bridge, bridge_edges, bridge_input)?
     rust_library(root, "idle", f"{name}_idle", '"untouched"')?
     manifest = root.joinpath("loaf.toml")
     names = ", ".join(['"' + member + '"' for member in members])
@@ -366,12 +369,16 @@ def setup_rust(
     return Ok(changed)
 
 
-def rust_library(root: Path, directory: str, name: str, expression: str, edges: str = "") -> Result[None, str]:
-    """Create one native library whose public value uses the selected observation."""
+def rust_library(
+    root: Path, directory: str, name: str, expression: str, edges: str = "", source_input: Option[str] = None,
+) -> Result[None, str]:
+    """Create one native library with the source archive input its selected observation reads."""
     project = root.joinpath(directory)
     make_directory(project.joinpath("src"))?
     mut manifest = f'[project]\nname = "crates-io/{name}"\nversion = "0.1.0"\n'
     manifest += f'\n[rust]\nname = "{name}"\ntype = "lib"\nedition = "2024"\n'
+    if let Some(relative) = source_input:
+        manifest += f'\n[rust.source]\ninputs = ["{relative}"]\n'
     write(project.joinpath("loaf.toml"), manifest + edges)?
     return write(project.joinpath("src/lib.rs"), "pub fn value() -> &'static str { " + expression + " }\n")
 

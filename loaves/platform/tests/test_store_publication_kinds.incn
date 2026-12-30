@@ -1,0 +1,72 @@
+"""Verify that an observed publication traces what it writes by record kind, as identical, rewritten or new."""
+
+from loaf.error_text import store_result
+from loaf.store import begin, commit, put, snapshot, stage_put
+from loaf.store.files import observe_work
+from loaf.store.memory import root
+from loaf.store.publication_volume import record_kind_calls
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static KINDS: list[str] = []
+
+
+pub def test_an_observed_publication_counts_its_writes_by_kind_and_disposition() -> Result[None, str]:
+    """
+    Untraced publications never classify record keys, even when their observer callbacks are installed. A traced
+    publication classifies each key once, including overwritten writes, and keeps exact staged/disposition totals.
+    """
+    store = root()
+    empty = store_result(snapshot(store))?
+    untraced = record_kind_calls()
+    mut held = store_result(commit(put(put(begin(empty), "fact\tsame", b"aa"), "fact\tedited", b"b")))?
+    assert record_kind_calls() == untraced, "an unobserved publication classified record keys"
+    observe_work(WorkObserver(
+        start=Some(disabled_observation), finish=Some(keep_kind), keeps_records=Some(disabled_records),
+    ))
+    disabled = commit(put(begin(held), "fact\tsame", b"aa"))
+    observe_work(WorkObserver())
+    held = store_result(disabled)?
+    assert record_kind_calls() == untraced, "installed callbacks without trace records classified keys"
+    mut writes = begin(held)
+    stage_put(writes, "fact\tsame", b"aa")
+    stage_put(writes, "fact\tedited", b"cc")
+    stage_put(writes, "fact\tadded", b"discard")
+    stage_put(writes, "fact\tadded", b"ddd")
+    stage_put(writes, "other\tadded", b"e")
+    KINDS = []
+    staged = len(writes.writes)
+    traced = record_kind_calls()
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(keep_kind)))
+    published = commit(writes)
+    observe_work(WorkObserver())
+    _ = store_result(published)?
+    calls = record_kind_calls() - traced
+    assert calls <= staged, f"{staged} staged writes classified their kinds {calls} times"
+    assert calls == 4, "overwritten writes did not share their key's classification"
+    expected = [
+        "fact\tstaged 14 4", "fact\tidentical 2 1", "fact\trewritten 2 1", "fact\tnew 3 1",
+        "other\tstaged 1 1", "other\tnew 1 1",
+    ]
+    assert KINDS == expected, f"the publication traced {KINDS}"
+    return Ok(None)
+
+
+def disabled_observation() -> Option[Clock]:
+    """Model an installed consumer adapter whose trace destinations are disabled."""
+    return None
+
+
+def disabled_records() -> bool:
+    """An installed sink need not retain any record."""
+    return false
+
+
+def start_observation() -> Option[Clock]:
+    """Observe this test's publication."""
+    return begin_span(true)
+
+
+def keep_kind(operation: Operation, key: str, _clock: Option[Clock], bytes: int, records: int) -> None:
+    """Keep each publication kind span as its key, bytes and records."""
+    if operation == Operation.StorePublicationKind:
+        KINDS.append(f"{key} {bytes} {records}")

@@ -3,7 +3,7 @@
 use super::{
     BinaryOp, CompileError, Expr, FloatLiteral, IntLiteral, IntegerBounds, Literal, NumericFamily, NumericTypeId,
     ResolvedType, Span, Spanned, TypeChecker, UnaryOp, decimal_literal_digit_counts, decimal_precision_scale,
-    integer_bounds, numerics, signed_int_literal_value, unsigned_int_literal_magnitude,
+    integer_bounds, is_frozen_bytes, numerics, signed_int_literal_value, unsigned_int_literal_magnitude,
 };
 use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
@@ -170,49 +170,75 @@ impl TypeChecker {
         if super::numeric_type_id_for_compat(expected).is_some() {
             return None;
         }
-        let mut held = Vec::new();
-        Self::collect_held_numeric_types(&self.expand_type_aliases(expected.clone()), &mut held);
-        match held.as_slice() {
+        match self.held_destination_types(expected, &is_numeric).as_slice() {
             [only] if !matches!(only, ResolvedType::Int) => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    /// Return `f32` when it is the one numeric type an `Option` or union destination holds for an unsuffixed float
+    /// literal, as for `Option[f32]` or `f32 | str`; the literal is then checked as finite in `f32`.
+    ///
+    /// A destination that is itself numeric is checked against directly, so it gives nothing here. Neither does one
+    /// holding `float`, where the literal is a `float` already, nor one holding an integer type or two numeric types.
+    pub(super) fn float_literal_numeric_destination(&self, expected: &ResolvedType) -> Option<ResolvedType> {
+        if super::numeric_type_id_for_compat(expected).is_some() {
+            return None;
+        }
+        match self.held_destination_types(expected, &is_numeric).as_slice() {
+            [only @ ResolvedType::Numeric(NumericTypeId::F32)] => Some(only.clone()),
+            _ => None,
+        }
+    }
+
+    /// Return the decimal type a decimal literal takes at an `Option` or union destination: the one decimal type the
+    /// destination holds, as `decimal[5, 2]` for `int | decimal[5, 2]`. The literal is then checked against that
+    /// type's precision and scale.
+    ///
+    /// An anonymous union holds at most one decimal format (two are refused where the union is written), so a
+    /// destination never offers a choice between two decimal types.
+    pub(super) fn decimal_literal_destination(&self, expected: &ResolvedType) -> Option<ResolvedType> {
+        if super::is_decimal_type(expected) {
+            return None;
+        }
+        match self
+            .held_destination_types(expected, &super::is_decimal_type)
+            .as_slice()
+        {
+            [only] => Some(only.clone()),
             _ => None,
         }
     }
 
     /// Return `FrozenStr` when it is the only string storage a union or `Option` destination offers a string literal.
     pub(super) fn string_literal_frozen_destination(&self, expected: &ResolvedType) -> Option<ResolvedType> {
-        let mut held = Vec::new();
-        Self::collect_held_string_types(&self.expand_type_aliases(expected.clone()), &mut held);
+        let held = self.held_destination_types(expected, &|ty| {
+            matches!(ty, ResolvedType::Str | ResolvedType::FrozenStr)
+        });
         matches!(held.as_slice(), [ResolvedType::FrozenStr]).then_some(ResolvedType::FrozenStr)
     }
 
-    /// Collect the distinct owned and frozen string types held inside `Option` layers and union members.
-    pub(super) fn collect_held_string_types(ty: &ResolvedType, held: &mut Vec<ResolvedType>) {
-        if matches!(ty, ResolvedType::Str | ResolvedType::FrozenStr) {
-            if !held.contains(ty) {
-                held.push(ty.clone());
-            }
-        } else if let Some(inner) = ty.option_inner_type() {
-            Self::collect_held_string_types(inner, held);
-        } else if let Some(members) = ty.union_members() {
-            for member in members {
-                Self::collect_held_string_types(member, held);
-            }
+    /// Return `FrozenBytes` when it is the only byte storage a union or `Option` destination offers a bytes literal,
+    /// as `FrozenStr` is for a string literal.
+    pub(super) fn bytes_literal_frozen_destination(&self, expected: &ResolvedType) -> Option<ResolvedType> {
+        let held =
+            self.held_destination_types(expected, &|ty| matches!(ty, ResolvedType::Bytes) || is_frozen_bytes(ty));
+        match held.as_slice() {
+            [only] if is_frozen_bytes(only) => Some(only.clone()),
+            _ => None,
         }
     }
 
-    /// Collect, without duplicates, the numeric types `ty` is or holds inside `Option` layers and union members.
-    pub(super) fn collect_held_numeric_types(ty: &ResolvedType, held: &mut Vec<ResolvedType>) {
-        if super::numeric_type_id_for_compat(ty).is_some() {
-            if !held.contains(ty) {
-                held.push(ty.clone());
-            }
-        } else if let Some(inner) = ty.option_inner_type() {
-            Self::collect_held_numeric_types(inner, held);
-        } else if let Some(members) = ty.union_members() {
-            for member in members {
-                Self::collect_held_numeric_types(member, held);
-            }
-        }
+    /// The distinct types `kind` accepts that `expected`, after alias expansion, is or holds inside `Option` layers
+    /// and union members, in the order they are written.
+    fn held_destination_types(
+        &self,
+        expected: &ResolvedType,
+        kind: &dyn Fn(&ResolvedType) -> bool,
+    ) -> Vec<ResolvedType> {
+        let mut held = Vec::new();
+        collect_held_types(&self.expand_type_aliases(expected.clone()), kind, &mut held);
+        held
     }
 
     /// Typecheck a binary-float literal in a known `f32` target context, where the literal must be finite in `f32`.
@@ -341,3 +367,28 @@ impl TypeChecker {
         }
     }
 }
+
+/// Whether `ty` is a numeric type an unsuffixed numeric literal can take.
+fn is_numeric(ty: &ResolvedType) -> bool {
+    super::numeric_type_id_for_compat(ty).is_some()
+}
+
+/// Collect, without duplicates, the types `kind` accepts that `ty` is or holds inside `Option` layers and union
+/// members.
+fn collect_held_types(ty: &ResolvedType, kind: &dyn Fn(&ResolvedType) -> bool, held: &mut Vec<ResolvedType>) {
+    if kind(ty) {
+        if !held.contains(ty) {
+            held.push(ty.clone());
+        }
+    } else if let Some(inner) = ty.option_inner_type() {
+        collect_held_types(inner, kind, held);
+    } else if let Some(members) = ty.union_members() {
+        for member in members {
+            collect_held_types(member, kind, held);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "literal_destination_tests.rs"]
+mod literal_destination_tests;

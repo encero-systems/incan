@@ -4,9 +4,12 @@ engine serving; while it waits, it names the request an engine is still finishin
 workers wherever they listen; a resident's socket path stays short however deep its home is.
 """
 
+from pub::incan_platform.names import folder_name
+
 from std.fs import Path
 from std.environ import get_or
-from rust::std::os::unix::process import CommandExt
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import sleep
@@ -83,9 +86,7 @@ def serving(store: Path, identity: Identity) -> Result[bool, str]:
 
 def owner_stop(binary: str, scratch: Path, store: Path) -> Result[str, str]:
     """Run `oven owner stop` over `store` from a home with no compiler workers, and return what it printed."""
-    stopped = Command
-        .new(binary)
-        .arg0("oven")
+    stopped = named_program(binary, host_program("oven"))
         .arg("owner")
         .arg("stop")
         .env("INCAN_HOME", scratch.joinpath("home").0)
@@ -114,15 +115,15 @@ pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
     while len(deep.0) <= 160:
         deep = deep.joinpath("a-directory-nested-deeper-than-a-socket-path-may-be")
     prefix = socket_prefix(deep.0)?
-    socket = f"{prefix}c-0123456789abcdef.sock"
+    socket = f"{prefix}cabcdefghij"
     bindable(socket)?
     assert not socket.startswith(deep.0)
     assert socket_prefix(deep.0)? == prefix
     alias = scratch.path().joinpath("linked-deep")
-    io_result(alias.symlink_to(deep))?
+    folder_name(deep.0, alias.0)?
     assert socket_prefix(alias.0)? == prefix
     assert socket_prefix(scratch.path().0)? != prefix
-    bindable(f"{prefix}r-0123456789abcdef.ready")?
+    bindable(f"{prefix}rabcdefghij")?
     resident = Endpoint(
         generation="g",
         directory=deep.0,
@@ -145,9 +146,7 @@ def hello_through_parent(scratch: Path) -> Result[None, str]:
     missing = scratch.joinpath("new-home/nested")
     # Residents belong to `oven`: the same program, started under that name (RFC 118). The stop names only the new
     # home's own bakery: an inherited `INCAN_BAKERY` would stop the engines others are using there.
-    stopped = Command
-        .new(binary)
-        .arg0("oven")
+    stopped = named_program(binary, host_program("oven"))
         .arg("owner")
         .arg("stop")
         .env("INCAN_HOME", missing.0)
@@ -197,15 +196,13 @@ pub def test_owner_stop_withdraws_a_worker_that_listens_under_another_runtime_di
     started_under = io_result(TemporaryDirectory.try_new_with("oven-started-", "", Some(Path("/tmp"))))?
     stopped_under = io_result(TemporaryDirectory.try_new_with("oven-stopper-", "", Some(Path("/tmp"))))?
     named = Path(socket_prefix(owners.0)?).name()
-    worker = recorded_listener(owners, started_under.path().joinpath(f"{named}c-0123456789abcdef.sock"))?
+    worker = recorded_listener(owners, started_under.path().joinpath(f"{named}cabcdefghij"))?
     console = store.joinpath(SNAPSHOT_WORKER_DIRECTORY)
     snapshot_prefix = Path(socket_prefix(console.0)?).name()
-    snapshot_socket = started_under.path().joinpath(f"{snapshot_prefix}c-0123456789abcdef.sock")
+    snapshot_socket = started_under.path().joinpath(f"{snapshot_prefix}cabcdefghij")
     snapshot = recorded_listener(console, snapshot_socket)?
-    other = recorded_listener(owners, started_under.path().joinpath("000000000000-c-0123456789abcdef.sock"))?
-    stopped = Command
-        .new(binary)
-        .arg0("oven")
+    other = recorded_listener(owners, started_under.path().joinpath("aaaaaaaaaacabcdefghij"))?
+    stopped = named_program(binary, host_program("oven"))
         .arg("owner")
         .arg("stop")
         .env("INCAN_HOME", selected.0)
@@ -321,8 +318,8 @@ def stop_while_held(binary: str, root: Path, store: Path, settlement: str) -> Re
     """
     errors = root.joinpath("stop.err")
     output = root.joinpath("stop.out")
-    mut command = Command.new(binary)
-    command.arg0("oven").args(["owner", "stop"])
+    mut command = named_program(binary, host_program("oven"))
+    command.args(["owner", "stop"])
     command.env("INCAN_HOME", root.joinpath("home").0).env("INCAN_BAKERY", store.0)
     command.stdout(Stdio.from(open_stream(output.0)?)).stderr(Stdio.from(open_stream(errors.0)?))
     mut stop = Process.from_child(command.spawn().map_err((error) => str(error))?)

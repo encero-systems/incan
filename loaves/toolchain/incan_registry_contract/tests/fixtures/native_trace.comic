@@ -1,0 +1,23 @@
+n_f8dc1daa0e4100.NativeTrace = Record {
+    directory: string
+    target: string
+    reads: list<string>
+    reason: string
+    out_dir: string
+    executable: string
+    read_set: boolean
+    arguments: list<string>
+    manifest_dir: string
+}
+
+n_f8dc1daa0e4100.NativeTrace << (
+    directory="project",
+    target="fixture-target",
+    reads=["fixture.c"],
+    reason="compile",
+    out_dir="out",
+    executable="clang",
+    read_set=true,
+    arguments=["-c", "fixture.c"],
+    manifest_dir="project",
+)

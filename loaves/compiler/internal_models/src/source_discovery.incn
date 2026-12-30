@@ -1,0 +1,193 @@
+"""Typed private source discovery replies, used directly by the compiler and Oven."""
+
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from crumb_rows import ModelField, model_description, required_value
+from source_discovery_types import (
+    IMPORT_TYPE, SURFACE_TYPE, import_description, surface_description, optional_field,
+    read_requests, read_strings, read_surfaces, record_fields, strings_value,
+)
+from source_discovery_wire import decode_discovery, encode_discovery
+pub from source_discovery_types import RustImportRequest, SourceSurface
+
+const IMPORTS: bytes = b"rimprs\x00"
+const GRAPH: bytes = b"srcgrr\x00"
+const COLLECTION: bytes = b"srccol\x00"
+const SURFACES: bytes = b"srcsrs\x00"
+const FILES: bytes = b"srcfls\x00"
+
+
+pub model RustImportRequests:
+    """The ordered parser-owned Rust dependency requests of a completed collection."""
+
+    pub requests: list[RustImportRequest]
+
+
+pub model SourceCollection:
+    """Facts available only when collection completed; an empty request list is still a success."""
+
+    pub imports: list[RustImportRequest]
+    pub surfaces: list[SourceSurface]
+
+    pub def value(self) -> Value:
+        """Nest imports and surfaces directly, with no text projection."""
+        return Value.Record([
+            required_value(b"import", Value.List([request.value() for request in self.imports])),
+            required_value(b"surfac", Value.List([surface.value() for surface in self.surfaces])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[SourceCollection, str]:
+        """Restore the completed alternative only after its whole schema was admitted."""
+        fields = record_fields(value)?
+        return Ok(SourceCollection(
+            imports=read_requests(fields[b"import"])?, surfaces=read_surfaces(fields[b"surfac"])?,
+        ))
+
+
+pub model SourceGraphReply:
+    """Collection's read/probed paths and optional completed facts; library replies also name their root census."""
+
+    pub read: list[str]
+    pub absent: list[str]
+    pub roots: Option[list[str]]
+    pub collection: Option[SourceCollection]
+
+
+pub model SourceSurfaces:
+    """The collection digests of only the changed files requested by Oven."""
+
+    pub surfaces: list[SourceSurface]
+
+
+pub model SourceFiles:
+    """Authored source paths selected by the compiler for formatting."""
+
+    pub paths: list[str]
+
+
+pub def encode_rust_import_requests(reply: Borrowed[RustImportRequests]) -> Result[bytes, str]:
+    """Encode a complete import list for the current compiler/Oven pair."""
+    return encode_discovery(IMPORTS, imports_descriptions(), Value.Record([
+        required_value(b"import", Value.List([request.value() for request in reply.requests])),
+    ]))
+
+
+pub def decode_rust_import_requests(data: bytes) -> Result[RustImportRequests, str]:
+    """Refuse malformed current responses or another pair's representation."""
+    fields = record_fields(decode_discovery(data, IMPORTS, imports_descriptions())?)?
+    return Ok(RustImportRequests(requests=read_requests(fields[b"import"])?))
+
+
+pub def encode_source_graph_reply(reply: Borrowed[SourceGraphReply]) -> Result[bytes, str]:
+    """Encode a complete or partial collection without losing the library census distinction."""
+    collection = match reply.collection:
+        None => Value.NoneValue
+        Some(found) => Value.Some([found.value()])
+    roots = match reply.roots:
+        None => Value.NoneValue
+        Some(paths) => Value.Some([strings_value(paths)])
+    return encode_discovery(GRAPH, graph_descriptions(), Value.Record([
+        required_value(b"absent", strings_value(reply.absent)),
+        required_value(b"collec", collection),
+        required_value(b"read__", strings_value(reply.read)),
+        required_value(b"roots_", roots),
+    ]))
+
+
+pub def decode_source_graph_reply(data: bytes) -> Result[SourceGraphReply, str]:
+    """Read one current reply; collection refusal retains the paths it read and probed."""
+    fields = record_fields(decode_discovery(data, GRAPH, graph_descriptions())?)?
+    mut collection: Option[SourceCollection] = None
+    if let Some(value) = optional_field(fields[b"collec"])?:
+        collection = Some(SourceCollection.restore(value)?)
+    mut roots: Option[list[str]] = None
+    if let Some(value) = optional_field(fields[b"roots_"])?:
+        roots = Some(read_strings(value)?)
+    return Ok(SourceGraphReply(
+        read=read_strings(fields[b"read__"])?, absent=read_strings(fields[b"absent"])?,
+        roots=roots, collection=collection,
+    ))
+
+
+pub def encode_source_surfaces(reply: Borrowed[SourceSurfaces]) -> Result[bytes, str]:
+    """Encode only the requested files' surface digests."""
+    return encode_discovery(SURFACES, surfaces_descriptions(), Value.Record([
+        required_value(b"surfac", Value.List([surface.value() for surface in reply.surfaces])),
+    ]))
+
+
+pub def decode_source_surfaces(data: bytes) -> Result[SourceSurfaces, str]:
+    """Read all current surface entries or refuse the response as a whole."""
+    fields = record_fields(decode_discovery(data, SURFACES, surfaces_descriptions())?)?
+    return Ok(SourceSurfaces(surfaces=read_surfaces(fields[b"surfac"])?))
+
+
+pub def encode_source_files(reply: Borrowed[SourceFiles]) -> Result[bytes, str]:
+    """Encode formatting discovery under its own form and selector."""
+    return encode_discovery(FILES, files_descriptions(), Value.Record([
+        required_value(b"paths_", strings_value(reply.paths)),
+    ]))
+
+
+pub def decode_source_files(data: bytes) -> Result[SourceFiles, str]:
+    """Require a typed current path list; diagnostics stay on the separate error stream."""
+    fields = record_fields(decode_discovery(data, FILES, files_descriptions())?)?
+    return Ok(SourceFiles(paths=read_strings(fields[b"paths_"])?))
+
+
+def imports_descriptions() -> list[Description]:
+    """The import-list root and its one reachable nested model."""
+    return [model_description(IMPORTS, "incan.discovery.rust-imports/1", [
+        ModelField(identity=b"import", name="requests", storage=f"list<{IMPORT_TYPE}>"),
+    ]), import_description()]
+
+
+def graph_descriptions() -> list[Description]:
+    """The graph root, its optional completed collection, and the two leaf models."""
+    return [model_description(GRAPH, "incan.discovery.source-graph/1", [
+        ModelField(identity=b"absent", name="absent", storage="list<string>"),
+        ModelField(identity=b"collec", name="collection", storage="option<record@737263636f6c>"),
+        ModelField(identity=b"read__", name="read", storage="list<string>"),
+        ModelField(identity=b"roots_", name="roots", storage="option<list<string>>"),
+    ]), model_description(COLLECTION, "incan.discovery.source-collection/1", [
+        ModelField(identity=b"import", name="imports", storage=f"list<{IMPORT_TYPE}>"),
+        ModelField(identity=b"surfac", name="surfaces", storage=f"list<{SURFACE_TYPE}>"),
+    ]), import_description(), surface_description()]
+
+
+def surfaces_descriptions() -> list[Description]:
+    """The changed-file reply and its surface entry declaration."""
+    return [model_description(SURFACES, "incan.discovery.source-surfaces/1", [
+        ModelField(identity=b"surfac", name="surfaces", storage=f"list<{SURFACE_TYPE}>"),
+    ]), surface_description()]
+
+
+def files_descriptions() -> list[Description]:
+    """The formatter's independently selected private response kind."""
+    return [model_description(FILES, "incan.discovery.source-files/1", [
+        ModelField(identity=b"paths_", name="paths", storage="list<string>"),
+    ])]
+
+
+pub def source_surface_digest(
+    modules: Borrowed[list[str]], absent: Borrowed[list[str]],
+    imports: Borrowed[list[RustImportRequest]], rust_items: Borrowed[list[str]],
+) -> Result[str, str]:
+    """Hash exactly one file's collection contribution with typed list and category boundaries."""
+    key = b"srcsig\x00"
+    descriptions = [model_description(key, "incan.discovery.source-contribution/1", [
+        ModelField(identity=b"absent", name="absent", storage="list<string>"),
+        ModelField(identity=b"import", name="imports", storage=f"list<{IMPORT_TYPE}>"),
+        ModelField(identity=b"module", name="modules", storage="list<string>"),
+        ModelField(identity=b"rust__", name="rust_items", storage="list<string>"),
+    ]), import_description()]
+    encoded = encode_discovery(key, descriptions, Value.Record([
+        required_value(b"absent", strings_value(absent)),
+        required_value(b"import", Value.List([request.value() for request in imports])),
+        required_value(b"module", strings_value(modules)),
+        required_value(b"rust__", strings_value(rust_items)),
+    ]))?
+    return Ok(hexlify(sha256.digest(encoded)))

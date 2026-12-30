@@ -1,0 +1,28 @@
+"""Stand in for the selected compiler to prove one absent-export production through the admission entry point."""
+
+from std.environ import args
+from std.fs import Path
+from std.hash import sha256
+from std.encoding.hex import hexlify
+from pub::internal_models.compiler_export import CompilerExportMember, encode_compiler_export
+
+
+def main() -> Result[None, str]:
+    """Refuse another production, then publish the current typed membership and its exact object."""
+    invocation = args().map_err((error) => error.message())?
+    arguments = invocation[1:]
+    if len(arguments) != 3 or arguments[0] != "--compiler-records":
+        return Err("expected only --compiler-records INSTALLED OUTPUT")
+    count = Path(invocation[0]).parent().joinpath("producer-count")
+    if count.exists():
+        return Err("the missing export was produced more than once")
+    _ = count.write_bytes(b"one").map_err((error) => error.message())?
+    output = Path(arguments[2])
+    _ = output.joinpath("objects").mkdir(true, true).map_err((error) => error.message())?
+    value = b"current producer"
+    revision = hexlify(sha256.digest(value))
+    member = CompilerExportMember(key=f"loaf/debug/probe/metadata/00000000/{revision}", revision=revision)
+    _ = output.joinpath("objects/" + revision).write_bytes(value).map_err((error) => error.message())?
+    _ = output.joinpath("index.crumb").write_bytes(encode_compiler_export([member])?)
+        .map_err((error) => error.message())?
+    return Ok(None)

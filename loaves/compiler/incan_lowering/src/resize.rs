@@ -85,6 +85,7 @@ pub(crate) fn resize_declaration(
         _ => return Err("unsupported Body IR numeric resize policy".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_std_primitives::num::{policy_name}"),
         type_arguments: vec![source.clone(), target],
         parameters: vec![source],

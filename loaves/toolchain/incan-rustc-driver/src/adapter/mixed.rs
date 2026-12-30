@@ -3,7 +3,7 @@
 use super::{Arc, Callbacks, DriverError, Plan, PlanReader, TyCtxt, late_hir, rustc_queries};
 use crate::identity::DriverIdentity;
 use crate::rust_source_scope::SourceScope;
-use incan_frontend::rust_abi_cache::{RustAbiCache, encode_native_facts};
+use incan_frontend::rust_abi_cache::RustAbiCache;
 use rustc_ast as ast;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, LocalDefId};
@@ -11,23 +11,12 @@ use rustc_interface::interface::{Compiler, Config};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Oven's already selected Rust input for a mixed unit. The native source boundary remains the manifest root.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MixedRustSource {
-    pub(crate) root: PathBuf,
-    pub(crate) source: PathBuf,
-    pub(crate) name: String,
-    pub(crate) edition: String,
-    #[serde(default)]
-    pub(crate) arguments: Vec<String>,
-    #[serde(default)]
-    pub(crate) environment: std::collections::BTreeMap<String, String>,
-    pub(crate) dependencies: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) analysis_only: bool,
-    pub(crate) graph: Option<PathBuf>,
-    pub(crate) incan_graph: Option<PathBuf>,
+/// The one shared wire model stays typed through native intake; paths resolve at their actual native consumers.
+pub(crate) use internal_models::MixedRustRequest as MixedRustSource;
+
+/// Read one current request from the prepared output grant, without rediscovering authored inputs.
+pub(crate) fn read_mixed_request(path: &Path) -> Result<MixedRustSource, String> {
+    internal_models::decode_mixed_rust_request(&crate::frontend::native_request_bytes(path)?)
 }
 
 /// Fixed inputs for the unified native unit. The finished Incan plan must use these same externs and output kind.
@@ -60,6 +49,7 @@ pub(crate) struct MixedBodies {
     pub(crate) staging: Option<tempfile::TempDir>,
     pub(crate) source_texts: std::collections::BTreeMap<String, String>,
     pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
+    pub(crate) published_sources: Arc<crate::spans::PublishedSources>,
     pub(crate) archive: Option<MixedArchive>,
 }
 
@@ -85,12 +75,16 @@ pub(crate) struct MixedCompiler {
     environment: std::collections::BTreeMap<String, String>,
     extern_names: BTreeSet<String>,
     analysis_only: bool,
+    diagnostics: Option<super::CollectedDiagnostics>,
 }
 
 impl MixedCompiler {
-    /// Validate root admission and derive the ordinary native arguments with the authored Rust input.
+    /// Validate root admission and public output names, then derive native arguments with the authored Rust input.
     pub(crate) fn prepare(inputs: MixedInputs<'_>) -> Result<Self, DriverError> {
-        let scope = SourceScope::new(inputs.project, &inputs.source.root)
+        if !inputs.source.analysis_only {
+            super::output_file_name(inputs.output)?;
+        }
+        let scope = SourceScope::new(inputs.project, Path::new(&inputs.source.root))
             .map_err(|error| DriverError::Invocation(error.to_string()))?;
         let mut args = super::compilation_arguments(
             &inputs.source.name,
@@ -100,14 +94,27 @@ impl MixedCompiler {
             inputs.overflow,
             inputs.externs,
             &inputs.source.edition,
-            &inputs.source.source.to_string_lossy(),
+            &inputs.source.source,
         );
         args.extend(inputs.source.arguments);
         args.extend_from_slice(inputs.args);
         if let Some(dependencies) = &inputs.source.dependencies {
-            args.push(format!("--emit=link,dep-info={}", dependencies.display()));
+            args.push(format!("--emit=link,dep-info={}", dependencies));
         }
         super::append_native_linkage(&mut args, &[], inputs.identity, None, inputs.access.links_sysroot())?;
+        let graph = inputs.source.graph.map(PathBuf::from).or_else(|| {
+            if inputs.source.analysis_only {
+                return None;
+            }
+            inputs
+                .output
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| inputs.output.with_file_name(format!("{name}.rust.incngraph")))
+        });
+        if let Some(output) = &graph {
+            super::output_file_name(output)?;
+        }
         Ok(Self {
             args,
             name: inputs.source.name,
@@ -116,20 +123,22 @@ impl MixedCompiler {
             features: super::declared_features(inputs.access)?,
             search: crate::native_search::dependencies(inputs.externs, inputs.search),
             project: inputs.project.to_path_buf(),
-            environment: inputs.source.environment,
+            environment: inputs
+                .source
+                .environment
+                .into_iter()
+                .map(|binding| (binding.name, binding.value))
+                .collect(),
             extern_names: inputs.externs.iter().map(|(name, _)| name.clone()).collect(),
-            graph: inputs.source.graph.or_else(|| {
-                if inputs.source.analysis_only {
-                    return None;
-                }
-                inputs
-                    .output
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(|name| inputs.output.with_file_name(format!("{name}.rust.incngraph")))
-            }),
+            graph,
             analysis_only: inputs.source.analysis_only,
+            diagnostics: None,
         })
+    }
+
+    /// Attach this check's diagnostic collector to the emitter of its single native session. Builds leave it absent.
+    pub(crate) fn collect_diagnostics(&mut self, diagnostics: super::CollectedDiagnostics) {
+        self.diagnostics = Some(diagnostics);
     }
 
     /// Run resolution, the Incan body continuation, analysis, and linking in one pinned session. The continuation
@@ -178,6 +187,7 @@ impl MixedCompiler {
             environment: self.environment,
             extern_names: self.extern_names,
             analysis_only: self.analysis_only,
+            diagnostics: self.diagnostics,
         };
         *super::FAILURE.lock().map_err(|_| DriverError::State)? = None;
         let _locations = super::native_caller_locations::Scope::begin();
@@ -222,6 +232,7 @@ struct Mixed<F> {
     environment: std::collections::BTreeMap<String, String>,
     extern_names: BTreeSet<String>,
     analysis_only: bool,
+    diagnostics: Option<super::CollectedDiagnostics>,
 }
 
 impl<F> rustc_driver::Callbacks for Mixed<F>
@@ -230,7 +241,7 @@ where
 {
     /// Keep the authored Rust root and install the plan queries only for this native unit.
     fn config(&mut self, config: &mut Config) {
-        super::authored_diagnostics::configure(config);
+        super::authored_diagnostics::configure(config, self.diagnostics.take());
         config.opts.unstable_opts.threads = None;
         config.file_loader = Some(Box::new(self.scope.clone()));
         config.opts.logical_env.extend(std::mem::take(&mut self.environment));
@@ -243,9 +254,8 @@ where
             super::completed_codegen::install(config, None, false, false);
         }
         config.override_queries = Some(|session, providers| {
-            if super::native_caller_locations::supported(session) {
-                providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
-            }
+            // Every session counts a caller location's column in characters; only a supported one keeps cells to bind.
+            providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
             providers.queries.hir_crate_items = crate::rust_facts::hir_crate_items;
             providers.queries.typeck_root = crate::rust_facts::typeck_root;
@@ -308,6 +318,7 @@ where
 
     /// Run the ordinary native plan observer after both languages pass rustc analysis.
     fn after_analysis(&mut self, compiler: &Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        crate::lowered_call_check::verify(tcx);
         if let Some(output) = &self.graph {
             match crate::rust_codegraph::stage_mixed(tcx, &self.project, output) {
                 Ok(observation) => self.observation = Some(observation),
@@ -345,8 +356,8 @@ where
         let bindings = late_hir::Bindings::new(module, early, models.0, models.1);
         let headers =
             crate::rust_facts::local_headers(tcx, &self.declarations.requests, &bindings.early_definitions())?;
-        let bytes = encode_native_facts(&headers).map_err(|error| error.to_string())?;
-        let headers = RustAbiCache::decode_owned(bytes).map_err(|error| error.to_string())?;
+        let name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
+        let headers = RustAbiCache::from_facts(&name, &headers).map_err(|error| error.to_string())?;
         let finish = self.finish.take().ok_or("the mixed body phase already ran")?;
         let bodies = finish(Arc::new(headers))?;
         let (plan, requirements) =
@@ -354,12 +365,11 @@ where
                 .checked
                 .into_mixed_reader(self.kind, bodies.report.as_deref(), bodies.products.as_deref())?;
         compare_declarations(&self.declarations.written.plan, &plan)?;
+        let positions = crate::spans::native_positions(&bodies.native_documentation, &bodies.published_sources);
         if let Some(mut archive) = bodies.archive {
             let metadata =
                 crate::native_plan_report::library_metadata(&archive.target, &mut archive.arguments, || {
-                    incan_mir_plan_native::with_native_positions(&bodies.native_documentation, || {
-                        plan.library_digest(&self.project)
-                    })
+                    incan_mir_plan_native::with_native_positions(&positions, || plan.library_digest(&self.project))
                 })?;
             if let Some(metadata) = metadata {
                 let receipt = archive.request.prepare(
@@ -381,6 +391,8 @@ where
             crate::spans::CapturedSourceInput {
                 texts: bodies.source_texts,
                 documentation: bodies.native_documentation,
+                published: bodies.published_sources,
+                native_positions: std::sync::OnceLock::from(positions),
                 registered: std::mem::take(&mut self.debug_sources),
                 ..Default::default()
             },

@@ -6,6 +6,19 @@ use super::{
     Span, code_for_error, explain, phase_for_typecheck_span, stable_diagnostic,
 };
 
+/// CRLF line breaks and a byte-order mark leave lines and columns, while offsets stay those of the file.
+#[test]
+fn crlf_and_a_byte_order_mark_leave_lines_and_columns() {
+    let source = "\u{FEFF}α = 1\r\nbeta\r\n";
+    let positions = SourcePositionIndex::new(source);
+    for (offset, line, column) in [(0, 1, 1), (3, 1, 1), (5, 1, 2), (11, 2, 1), (13, 2, 3)] {
+        assert_eq!(
+            positions.position_for_offset(source, offset),
+            DiagnosticPosition { line, column, offset }
+        );
+    }
+}
+
 /// One retained line-start table preserves byte-offset behavior at line boundaries and inside UTF-8 scalars.
 #[test]
 fn source_position_index_reuses_line_starts_for_binary_search() {
@@ -147,6 +160,7 @@ fn refusal_inside_a_lowered_vocabulary_block_keeps_the_typecheck_phase() {
     assert_eq!(code_for_error(&refusal, DiagnosticPhase::Import), "INCAN-I0001");
 }
 
+/// Incan catalog codes and request-owned Rust codes share one public diagnostic projection.
 #[test]
 fn stable_diagnostic_preserves_structured_facts_and_related_spans() {
     let error = CompileError::type_error("type mismatch".to_string(), Span::new(8, 13))
@@ -160,6 +174,21 @@ fn stable_diagnostic_preserves_structured_facts_and_related_spans() {
     assert_eq!(diagnostic.related_spans.len(), 1);
     assert_eq!(diagnostic.related_spans[0].label, "Function parameter declared here");
     assert_eq!(diagnostic.related_spans[0].span.start.offset, 0);
+    assert!(matches!(diagnostic.code, std::borrow::Cow::Borrowed(_)));
+    let native = super::StableDiagnostic::from_rust(
+        Some(String::from("E0425")),
+        "error",
+        String::from("missing value"),
+        diagnostic.primary_span,
+    );
+    assert!(matches!(native.code, std::borrow::Cow::Owned(_)));
+    assert_eq!(native.code, "E0425");
+    assert_eq!(native.explain, "incan explain E0425");
+    assert_eq!(native.origin.as_str(), "rust");
+    let uncoded = super::StableDiagnostic::from_rust(None, "warning", String::from("unused"), native.primary_span);
+    assert_eq!(uncoded.code, super::RUST_SOURCE_REFUSED_CODE);
+    assert_eq!(uncoded.severity, "warning");
+    assert!(explain(&uncoded.code).is_some());
 }
 
 #[test]
@@ -503,11 +532,25 @@ fn assert_unselected_rust_callee_refusals() {
     );
 }
 
-/// Reserved compiler names retain an explainable code and a usable source-name suggestion.
+/// Reserved compiler names and capability namespaces retain explainable codes and source-level remedies.
 #[test]
 fn reserved_compiler_name_refusal_uses_its_own_stable_code() -> Result<(), Box<dyn std::error::Error>> {
     let function = errors::reserved_compiler_name("__incan_original_target", "function", Span::default());
     let bare_prefix = errors::reserved_compiler_name("__incan_", "binding", Span::default());
+
+    let capability = errors::capability_reserved_namespace("host.fs.read", Span::default());
+    assert_eq!(code_for_error(&capability, DiagnosticPhase::Typecheck), "INCAN-T0157");
+    let host_entry = explain("INCAN-T0157").ok_or("reserved capability namespace lacks an explanation")?;
+    assert_eq!(host_entry.severity, "error");
+    assert_eq!(host_entry.phase, "typecheck");
+    assert!(capability.message.contains("host.fs.read"));
+    assert!(capability.message.contains("host.*"));
+    assert!(
+        capability
+            .hints()
+            .iter()
+            .any(|hint| hint.contains("own package namespace"))
+    );
 
     assert_eq!(code_for_error(&function, DiagnosticPhase::Typecheck), "INCAN-T0111");
     let Some(entry) = explain("INCAN-T0111") else {
@@ -912,6 +955,36 @@ fn capability_requirement_refusals_use_distinct_stable_codes() -> Result<(), Box
     Ok(())
 }
 
+/// A key whose own `__eq__` gives way to derived Eq and Hash names the methods it replaces in the right number.
+#[test]
+fn an_own_equality_remedy_names_one_method_or_both_methods() {
+    let remedy = |authored_hash| {
+        let refusal = errors::collection_member_lacks_hash_derives(
+            errors::HashedCollectionRole::SetElement,
+            "Key",
+            "Key",
+            &["Hash"],
+            errors::HashRemedy::AuthoredEquality {
+                dunder: "__eq__",
+                owner: errors::EqualityOwner::Own,
+                authored_hash,
+            },
+            Span::default(),
+        );
+        refusal.hints().join("\n")
+    };
+    let alone = remedy(false);
+    let both = remedy(true);
+    assert!(
+        alone.contains("replace its __eq__ method with @derive(Eq, Hash)"),
+        "{alone}"
+    );
+    assert!(
+        both.contains("replace its __eq__ and __hash__ methods with @derive(Eq, Hash)"),
+        "{both}"
+    );
+}
+
 #[test]
 fn unreachable_code_warning_projects_as_an_explainable_typecheck_warning() {
     let warning = lints::unreachable_code_after_return(Span::new(20, 40), Span::new(8, 16));
@@ -962,4 +1035,37 @@ fn nongeneric_call_type_arguments_use_a_distinct_stable_code() -> Result<(), Box
     assert_eq!(entry.severity, "error");
     assert_eq!(entry.phase, "typecheck");
     Ok(())
+}
+
+/// A diagnostic's column counts characters, and the compiler's position counts bytes: after characters of two, three
+/// and four bytes and a combining mark, behind a byte-order mark and with CRLF breaks.
+#[test]
+fn a_diagnostic_counts_characters_and_the_compiler_bytes() {
+    let source = "\u{FEFF}x = 1\r\ny = \"é日😀e\u{301}\" + z\r\n";
+    let positions = SourcePositionIndex::new(source);
+    let line = source.find("y =").unwrap_or_default();
+    // Byte column, then character column, of `y`, `é`, `日`, `😀`, `e`, the mark, `"`, `+` and `z`.
+    for (bytes, characters) in [
+        (1, 1),
+        (6, 6),
+        (8, 7),
+        (11, 8),
+        (15, 9),
+        (16, 10),
+        (18, 11),
+        (20, 13),
+        (22, 15),
+    ] {
+        let offset = line + bytes - 1;
+        let shown = positions.position_for_offset(source, offset);
+        assert_eq!((shown.line, shown.column), (2, characters), "{bytes}");
+        let inside = positions.byte_coordinate_for_offset(source, offset);
+        assert_eq!(
+            (inside.line, inside.column),
+            (2, i64::try_from(bytes).unwrap_or_default()),
+            "{bytes}"
+        );
+    }
+    let x = positions.byte_coordinate_for_offset(source, 3);
+    assert_eq!((x.line, x.column), (1, 1));
 }

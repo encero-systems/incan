@@ -92,6 +92,7 @@ model_with_omissions! { Body {
 
 module_projection! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
+    decorator_applications: 0xdb84b9cb4eda,
     entrypoint_effects: 0x515c29b485ab,
     string_conversion_contract: 0x50568e7e9b8d,
     constant_declarations: 0xaddd2957ee60,
@@ -160,6 +161,7 @@ sum! { BuiltinMethodId {
 sum! { BytesMethodId {
     Decode = 0x1ae3fcff1a58,
     AsSlice = 0xc64a953e4b13,
+    Len = 0x58fa4ba6b2e3,
 } }
 
 model! { CallableParam {
@@ -319,18 +321,11 @@ model! { ConstantDeclaration {
     value: 0xcd42404d52ad,
 } }
 
-model! { ConstructorTarget {
-    name: 0x82a3537ff0db,
-    canonical: 0x0deeb8fa1dbb,
-    direct_declaration_id: 0xa6b05d0bcaad,
-    canonical_field_layout: 0xe8d470c4444a,
-    binding: 0x80f70afeef3c,
-} }
-
 model! { DecoratedBindingRow {
     frame: 0x9dff50df08c6,
     storage: 0x49a25f9feefa,
     application: 0x1fe289205936,
+    relative: 0xd2d9e1f13413,
     frame_scope: 0x093c63f0e426,
 } }
 
@@ -360,6 +355,9 @@ sum! { DictMethodId {
     Insert = 0x8aa318eb7eaa,
     ContainsKey = 0x2074015bf301,
     Clear = 0x83b12c2216ef,
+    Pop = 0x4d616d53988e,
+    SetDefault = 0x2e1c96330947,
+    Items = 0xfb8e7a1a3cb7,
 } }
 
 sum! { EntrypointEffect {
@@ -439,15 +437,6 @@ model! { FieldlessEnumVariantDeclaration {
     direct_declaration_id: 0xa6b05d0bcaad,
     canonical: 0x0deeb8fa1dbb,
     name: 0x82a3537ff0db,
-} }
-
-model! { FieldlessEnumVariantTarget {
-    enum_declaration_id: 0xd44af7ffba27,
-    enum_canonical: 0xf0003214c967,
-    variant_declaration_id: 0xe0e343d940a0,
-    variant_canonical: 0x147e39df0083,
-    enum_name: 0xda34c190c141,
-    variant_name: 0xee46be2f00b8,
 } }
 
 sum! { FloatMethodId {
@@ -562,6 +551,9 @@ sum! { HelperOp {
     TextCodecErrorsValid = 0x249203949f1f,
     InstallPanicHook = 0xce3f1b1f2d41,
     RangeListFill = 0xf9670dffc3c6,
+    BytesConcat = 0xd5af6ec70948,
+    BytesContains = 0xa8214e527f99,
+    BytesNotContains = 0x7e980b23eef3,
 } }
 
 model! { ImplementedTrait {
@@ -803,12 +795,6 @@ model_with_omissions! { NominalDeclaration {
     type_parameters: 0xa1c4e8ba64bd,
     type_parameter_count: 0xe794f9dcef77,
 } default [linked_layout_witness, owned_callable_fields] }
-
-model! { NominalPatternTarget {
-    direct_declaration_id: 0xa6b05d0bcaad,
-    canonical: 0x0deeb8fa1dbb,
-    name: 0x82a3537ff0db,
-} }
 
 model! { NumericNewtypeConstant {
     constructor: 0xe3c1703abf8a,
@@ -1204,13 +1190,4 @@ model! { ValueEnumVariantDeclaration {
     canonical: 0x0deeb8fa1dbb,
     name: 0x82a3537ff0db,
     raw_value: 0xa1ae8a706465,
-} }
-
-model! { ValueEnumVariantTarget {
-    enum_declaration_id: 0xd44af7ffba27,
-    enum_canonical: 0xf0003214c967,
-    variant_declaration_id: 0xe0e343d940a0,
-    variant_canonical: 0x147e39df0083,
-    enum_name: 0xda34c190c141,
-    variant_name: 0xee46be2f00b8,
 } }

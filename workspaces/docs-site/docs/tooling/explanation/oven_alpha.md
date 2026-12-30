@@ -34,6 +34,7 @@ hide:
 <span class="inc-oven-local-nav__label">Explore Oven</span>
 <span class="inc-oven-local-nav__links">
 <a href="#first-session">First session</a>
+<a href="#project-toolchain-and-bakery">Project and storage</a>
 <a href="#normal-commands">Commands</a>
 <a href="#why-oven-exists">Why Oven</a>
 <a href="#source-packages-and-compilation">How a build flows</a>
@@ -107,6 +108,26 @@ oven build src/main.incn
 | `oven build` | Writes a native executable under `target/incan/debug/bin/`. Add `--profile release` for a release build. |
 
 Run the commands again and Oven reuses the executables that did not change. The tests still run every time. To write the project files by hand instead, follow [Getting started](../tutorials/getting_started.md).
+
+</section>
+
+<section class="inc-oven-architecture" aria-labelledby="project-toolchain-and-bakery" markdown="1">
+
+<div class="inc-oven-section-heading">
+<h2 id="project-toolchain-and-bakery">Your project, toolchain and Bakery</h2>
+<p>Project files describe your program. The installed toolchain supplies the tools. The Bakery keeps reusable build work.</p>
+</div>
+
+Creating a project gives you files to author; it does not install a compiler. The installed toolchain supplies Oven, the native driver and compiled standard packages. Both command names, `oven` and `incan`, select that installation from the Incan home, the directory that holds your installed toolchains. [Install and run Incan](../how-to/install_and_run.md) explains how to set it up.
+
+| Part | Its role |
+| --- | --- |
+| Incan source and `loaf.toml` | The code you author and the manifest that declares the project's identity and dependencies. |
+| `oven.lock` | The recorded dependency selection, written by dependency and lock commands. Ordinary checks and builds read it without rewriting it. |
+| `target/incan/` | The project's generated executables and build views. These are outputs of the authored inputs. |
+| Bakery | Oven's store of reusable build records and payload files, shared by projects using the same store. It lives in the Incan home unless `INCAN_BAKERY` or storage configuration selects another location. |
+
+The Bakery lets Oven keep prepared work between commands; the project's output directories provide the files you run. Source edits remain the inputs to the next build. [Projects and Loaves](projects_today.md) explains preparation and reuse, and [Build artifact storage](generated_build_storage.md) maps the generated locations.
 
 </section>
 
@@ -251,3 +272,11 @@ Oven selects compiled registry dependencies together as one producer graph. Each
 <span>Incus keeps watch.</span>
 </div>
 </section>
+
+## Checking and editor views
+
+Checking and building share declaration owners’ checked records in the selected store view. A check publishes checking pairs and source projections; it prepares no executable body except temporary bodies needed for callable-input diagnostics. A later build restores matching pairs, checks changed modules’ headers, and prepares their executable bodies. An editor buffer publishes in its editor view, and a save builds in that view. The [check reference](../reference/cli_reference.md#oven-check) defines the command’s observable result.
+
+## Why publication builds the archive
+
+`oven publish` extracts the selected source archive into an empty scratch folder and starts an ordinary `oven build` there. Building the packed copy rather than the author's checkout exposes a compile-time input that source selection omitted. For an Incan library, that same build produces the executable representation added to the published archive; the author does not name a separate representation file. See [Publication](../reference/project_configuration.md#publication) for archive membership and [Prepare a Loaf for publication](../how-to/dependencies.md#prepare-a-loaf-for-publication) for workflow steps.

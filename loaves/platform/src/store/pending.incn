@@ -7,12 +7,13 @@ from loaf.store.codec import (
     binding_revision, matches_value_frame,
 )
 from std.primitives.views import MappedView
-from loaf.store.files import StoreError, failure
+from loaf.store.files import StoreError, failure, work_observed, work_observer
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import current_revision
 from loaf.store.index import Location
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
-from loaf.store.view_layers import layer_name, visible_entries_for_keys, visible_location
+from loaf.store.view_layers import layer_name, binding_entries_for_keys, binding_location
+from loaf.store.publication_volume import PublicationVolume
 
 
 pub model ViewComparison:
@@ -52,6 +53,11 @@ pub model PendingWrites:
     pub before: Dict[str, str] = {}
     pub removes_bindings: bool = false
 
+    pub def reuse(mut self, write: Rc[Write], location: Location) -> None:
+        """Reuse the immutable location for an equal inherited frame; its shared payload is never encoded or copied."""
+        source = write.as_ref()
+        self.include(Rc.new(source.with_binding(location)))
+
     pub def include(mut self, write: Rc[Write]) -> None:
         """Track frame-free removals once so ordinary segment writes keep their existing staging path."""
         self.removes_bindings = self.removes_bindings or write.as_ref().kind == KIND_REMOVE
@@ -68,8 +74,16 @@ pub def stage_remove_binding(mut transaction: Transaction, key: str) -> Result[N
     """Withdraw a standalone binding without writing a tombstone or exposing an inherited value."""
     if layer_name(transaction.view) != transaction.view:
         return Err(failure(StoreFailure.Format, key, "a layered view must mask a removed binding"))
-    transaction.writes.append(Rc.new[Write](Write.create(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY)))
+    stage_release_binding(transaction, key)
     return Ok(None)
+
+
+pub def stage_release_binding(mut transaction: Transaction, key: str) -> None:
+    """
+    Clear this view's own binding without a frame, allowing a current or future parent binding to become visible.
+    Unlike deletion this relinquishes an override; callers requiring absence must keep a masking tombstone.
+    """
+    transaction.writes.append(Rc.new[Write](Write.create(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY)))
 
 
 pub def pending_writes(
@@ -91,15 +105,29 @@ def select_writes(
     latest: Snapshot, writes: list[Rc[Write]], observed: Borrowed[set[str]],
 ) -> Result[PendingWrites, StoreError]:
     """Resolve staged order before comparing the one binding shared by each key's operations."""
-    mut groups, positions = group_writes(writes)
-    match visible_entries_for_keys(latest, [group.last.as_ref().key for group in groups]):
+    mut volume = PublicationVolume(enabled=work_observed())
+    mut groups, positions = group_writes(writes, volume)
+    match binding_entries_for_keys(latest, [group.last.as_ref().key for group in groups]):
         Err(_) => return pending_each(latest, groups, observed)
-        Ok(found) =>
-            for entry in found:
+        Ok((local, inherited)) =>
+            for entry in local:
                 groups[positions[entry.key]].previous = entry.location
+            for entry in inherited:
+                groups[positions[entry.key]].previous = entry.location
+                groups[positions[entry.key]].inherited = true
     mut remaining = PendingWrites()
     for group in groups:
-        select_group(latest, group, Ok(group.previous), observed, remaining)?
+        before = len(remaining.writes)
+        select_group(latest, group, Ok(group.previous), group.inherited, observed, remaining)?
+        if volume.enabled:
+            mut disposition = "new"
+            if len(remaining.writes) == before:
+                disposition = "identical"
+            elif group.previous is not None:
+                disposition = "rewritten"
+            volume.add(group.kind, disposition, group.last.as_ref().payload_length())
+    if volume.enabled:
+        volume.trace(work_observer())
     return Ok(remaining)
 
 
@@ -109,8 +137,9 @@ def pending_each(
     """Identify the exact damaged keys when the batch index walk cannot complete."""
     mut remaining = PendingWrites()
     for group in groups:
-        previous = visible_location(latest, group.last.as_ref().key)
-        select_group(latest, group, previous, observed, remaining)?
+        match binding_location(latest, group.last.as_ref().key):
+            Ok((previous, inherited)) => select_group(latest, group, Ok(previous), inherited, observed, remaining)?
+            Err(error) => select_group(latest, group, Err(error), false, observed, remaining)?
     return Ok(remaining)
 
 
@@ -120,26 +149,37 @@ model WriteGroup:
     last: Rc[Write]
     guards: list[Rc[Write]] = []
     previous: Option[Location] = None
+    inherited: bool = false
+    kind: str = ""
 
 
-def group_writes(writes: Borrowed[list[Rc[Write]]]) -> tuple[list[WriteGroup], dict[str, int]]:
-    """Keep one candidate per key and pass the same key index to the binding lookup."""
+def group_writes(
+    writes: Borrowed[list[Rc[Write]]], mut volume: PublicationVolume,
+) -> tuple[list[WriteGroup], dict[str, int]]:
+    """Keep one candidate and one observed kind per key while counting staged volume in this existing pass."""
     mut positions: dict[str, int] = {}
     mut groups: list[WriteGroup] = []
     for staged in writes:
         key = staged.as_ref().key
-        if let Some(position) = positions.get(key):
+        mut position = len(groups)
+        if let Some(previous) = positions.get(key):
+            position = previous
             if groups[position].last.as_ref().expect != EXPECT_ANY:
                 groups[position].guards.append(groups[position].last.clone())
             groups[position].last = staged.clone()
         else:
             positions[key] = len(groups)
-            groups.append(WriteGroup(last=staged.clone()))
+            mut kind = ""
+            if volume.enabled:
+                kind = volume.classify(key)
+            groups.append(WriteGroup(last=staged.clone(), kind=kind))
+        if volume.enabled:
+            volume.add(groups[position].kind, "staged", staged.as_ref().payload_length())
     return (groups, positions)
 
 
 def select_group(
-    latest: Snapshot, group: Borrowed[WriteGroup], prior: Result[Option[Location], StoreError],
+    latest: Snapshot, group: Borrowed[WriteGroup], prior: Result[Option[Location], StoreError], inherited: bool,
     observed: Borrowed[set[str]], mut remaining: PendingWrites,
 ) -> Result[None, StoreError]:
     """Check all attempted guards and stage the effective write only if it changes the binding."""
@@ -159,12 +199,21 @@ def select_group(
             remaining.include(group.last)
             return Ok(None)
         if len(group.guards) == 0 and write.expect == EXPECT_ANY and matches_value_frame(write, location)?:
+            if inherited:
+                if write.key in observed:
+                    remaining.remember(write.key, previous)
+                remaining.reuse(group.last, location)
             return Ok(None)
         found = read_frame(latest.root, write.key, location)
     if kept(group, found)?:
         if write.key in observed:
             remaining.remember(write.key, previous)
         remaining.include(group.last)
+    elif inherited and write.kind != KIND_REMOVE:
+        if let Some(location) = previous:
+            if write.key in observed:
+                remaining.remember(write.key, previous)
+            remaining.reuse(group.last, location)
     return Ok(None)
 
 
@@ -198,7 +247,7 @@ def needed(write: Borrowed[Write], found: Borrowed[Lookup]) -> Result[bool, Stor
         Lookup.Found(value) =>
             if (
                 write.kind == KIND_VALUE and value.len() == write.payload_length()
-                and matches_payload(write, value.view)
+                and matches_payload(write, value.view)?
             ):
                 return Ok(false)
             if write.expect not in [EXPECT_ANY, EXPECT_REPAIR]:
@@ -208,6 +257,6 @@ def needed(write: Borrowed[Write], found: Borrowed[Lookup]) -> Result[bool, Stor
         Lookup.Absent => return Ok(write.kind == KIND_VALUE)
 
 
-pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> bool:
+pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> Result[bool, StoreError]:
     """Compare equally sized staged and selected payloads in place."""
-    return write.matches_payload(selected)
+    return write.matches_payload(selected).map_err((detail) => failure(StoreFailure.Integrity, write.key, detail))

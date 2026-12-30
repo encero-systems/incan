@@ -1,0 +1,27 @@
+"""Transport producer publications without the builder's locations or file observations."""
+
+from std.fs import Path
+from std.json import JsonValue
+from error_text import json_result
+from files import json_text, make_directory, read_json, write
+
+
+pub def stage_publication(source: Path, destination: Path) -> Result[None, str]:
+    """
+    Retain the producer's identity, payload, facts, refusal and any other claims at a portable destination.
+
+    1. Read the original publication before writing, including when source and destination coincide.
+    2. Replace only the builder's provenance and observation with portable coordinates.
+    3. Write the normalized sidecar beside the transported artifact.
+
+    The caller authenticates the producer and payload; this function changes no publication authority.
+    """
+    # 1. Read the complete claim before allowing an in-place normalization.
+    mut fields = json_result(read_json(source)?.expect_object())?
+    # 2. An importing home observes its own file generation rather than inheriting the builder's.
+    fields["provenance"] = JsonValue.string(destination.name())
+    fields["source_provenance"] = JsonValue.array([JsonValue.string(".")])
+    fields["observation"] = JsonValue.string("")
+    # 3. Only private transport staging is written here.
+    make_directory(destination.parent())?
+    return write(destination, json_text(JsonValue.object(fields))?)

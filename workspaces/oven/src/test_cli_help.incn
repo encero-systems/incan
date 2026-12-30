@@ -4,6 +4,9 @@ from std.testing import fail
 from command_help import command_help, usage, version_text
 from graph_mcp import options as mcp_options
 from surfaces import misplaced
+from explanations import entry_document, parse_explain
+from error_text import json_result
+from std.json import JsonValue
 
 
 def assert_help(surface: str, commands: list[tuple[str, str]]) -> None:
@@ -75,14 +78,20 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
             ("dependency remove", "oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]"),
             ("update", "oven update [NAME] [--project PATH]"),
             ("trust", "oven trust list | add publisher|loaf|project VALUE | remove publisher|loaf|project VALUE"),
+            ("publish", "oven publish [PATH] [--closure DIR] [--output DIR] [--mirror DIR] [--dry-run]"),
+            ("yank", "oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]"),
+            ("audit", "oven audit [--offline] [--deny yanked|unknown]... [--project PATH]"),
+            ("fetch", "oven fetch [PATH] [--offline]"),
             ("test", "oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]"),
             ("describe-unit", "oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]"),
             ("build", "oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]"),
             ("owner stop", "oven owner stop"),
             ("bakery status", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
-                + "repair-payload SHA256 FILE | rebind"),
+                + "discard-source DIRECTORY | repair-payload SHA256 FILE | rebind"),
+            ("bakery discard-source", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
+                + "discard-source DIRECTORY | repair-payload SHA256 FILE | rebind"),
             ("bakery rebind", "oven bakery gc [--keep-days N] | status [--format text|json] | verify | "
-                + "repair-payload SHA256 FILE | rebind"),
+                + "discard-source DIRECTORY | repair-payload SHA256 FILE | rebind"),
             ("inspect dependencies", "oven inspect dependencies PATH [UNIT OPTIONS]"),
             ("inspect features", "oven inspect features [PATH] [--format text|json] [--features A,B] [--no-default-features] [--all-features]"),
             ("new", "oven new [NAME] [--dir PATH] [--description TEXT] [--author AUTHOR] [--license LICENSE] [--force] [--yes]"),
@@ -120,13 +129,17 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
     return Ok(None)
 
 
-pub def test_each_surface_runs_only_its_own_commands() -> None:
+pub def test_each_surface_runs_only_its_own_commands() -> Result[None, str]:
     """
     A command only the other surface runs has no help there and is refused: an Oven command is unknown to `incan`, and
     `oven` names the `incan` command that runs a language command. The project commands run on both, and `--version`
     names the invoked surface.
     """
-    for command in [["describe-unit"], ["owner", "stop"], ["bakery", "status"], ["trust", "list"]]:
+    oven_only = [
+        ["describe-unit"], ["owner", "stop"], ["bakery", "status"], ["trust", "list"], ["publish"], ["yank"], ["audit"],
+        ["fetch"],
+    ]
+    for command in oven_only:
         assert command_help("incan", command[0], command[1:] + ["--help"]) == None
         assert misplaced("incan", command[0], command[1:]) == Some(f"incan: unknown command `{command[0]}`")
         assert misplaced("oven", command[0], command[1:]) == None
@@ -150,3 +163,29 @@ pub def test_each_surface_runs_only_its_own_commands() -> None:
         assert misplaced("incan", command, []) == None and misplaced("oven", command, []) == None
     assert version_text("oven").startswith("oven 0.6.")
     assert version_text("incan").startswith("incan 0.6.")
+    assert_explanation_fields()?
+    return Ok(None)
+
+
+def assert_explanation_fields() -> Result[None, str]:
+    """Keep authored headings inside the explanation and read only the final catalog lists as JSON fields."""
+    body = "A borrowed value is still in use.\n\nExamples:\n\nborrow(value)\n\nDocumentation: source text"
+    for code in ["INCAN-T0001", "E0505"]:
+        assert parse_explain([code]) == Ok((code, "text"))
+        assert parse_explain([code, "--format", "json"]) == Ok((code, "json"))
+        mut text = f"{code}: Borrowed value\nSeverity: error\nPhase: rustc\n\nBorrowed value\n\n{body}\n"
+        text += "\nExamples:\n\nCommon causes:\n\nFixes:\n"
+        document = entry_document(text)?
+        assert json_result(document.require("code"))?.equals(JsonValue.string(code))
+        assert json_result(document.require("explanation"))?.equals(JsonValue.string(body))
+        assert json_result(document.require("docs_url"))?.equals(JsonValue.null())
+        for field in ["examples", "common_causes", "fixes"]:
+            assert json_result(document.require(field))?.equals(JsonValue.array([]))
+    mut catalog = "INCAN-T0001: Type error\nSeverity: error\nPhase: typecheck\n\nSummary\n\nExplanation\n"
+    catalog += "\nExamples:\nexample()\n\nCommon causes:\nMissing name\n\nFixes:\nDefine it\n"
+    catalog += "\nDocumentation: https://example.invalid/diagnostic\n"
+    document = entry_document(catalog)?
+    for field, value in [("examples", "example()"), ("common_causes", "Missing name"), ("fixes", "Define it")]:
+        assert json_result(document.require(field))?.equals(JsonValue.array([JsonValue.string(value)]))
+    assert json_result(document.require("docs_url"))?.equals(JsonValue.string("https://example.invalid/diagnostic"))
+    return Ok(None)

@@ -20,6 +20,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             declarations: lowering_facts.declarations,
             type_info: lowering_facts.type_info,
             input_body: Ok(None),
+            static_storage: None,
             input_transfer_subjects: std::collections::BTreeSet::new(),
             vector_view_sources: Vec::new(),
             input_paths_checked: false,
@@ -124,14 +125,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Retain the checker's concrete executable constructor/call type when an open caller context masks it; otherwise
     /// use the contextual expression type. Canonical Result reads keep their retained channels; missing facts remain
-    /// [`IncanType::Unknown`], never guessed from source names.
-    /// Canonical local Result reads retain closed constructor channels without replacing fixed contextual channels.
-    /// While one evaluation of a chained value written per target is lowered, that target's types for the value's
-    /// nodes come first (see [`Self::type_overrides`]), then the settled type of a `Result` constructor whose open
-    /// side its destination fixes (see [`Self::settled_types`]).
-    /// A checked lexical read whose contextual type remains caller-open takes its active local's retained type by
-    /// full canonical binding identity. This carries a concrete matched payload through the arm without changing
-    /// legacy expression facts or resolving a variable by spelling.
+    /// [`IncanType::Unknown`], never guessed from source names. Canonical local Result reads retain closed constructor
+    /// channels without replacing fixed contextual channels. While one evaluation of a chained value written per target
+    /// is lowered, that target's types for the value's nodes come first (see [`Self::type_overrides`]), then the
+    /// settled type of a `Result` constructor whose open side its destination fixes (see [`Self::settled_types`]). A
+    /// checked lexical read whose contextual type remains caller-open takes its active local's retained type by full
+    /// canonical binding identity. A concrete checked member read keeps its branch refinement: the matched local's
+    /// union storage must not replace it before place lowering retains the payload projection. A native constant's ABI
+    /// types its RustItem literal, not the source expression result: the checked source type owns any adaptation at
+    /// that ingress, before indexing, iteration or a text helper observes the value.
     pub(super) fn resolve_ty(&self, span: ast::Span) -> IncanType {
         if let Some(ty) = checked_bridge::constructor_storage(span, self.type_info) {
             return ty;
@@ -144,7 +146,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let native = self.type_info.body_ir_newtypes.expression_type(span, self.type_info);
         let checked = native
-            .or_else(|| self.type_info.expressions.body_ir_expr_types.get(&span))
+            .or_else(|| self.type_info.body_ir_expression_type(span))
             .or_else(|| self.type_info.calls.body_ir_constructor_types.get(&span))
             .or_else(|| self.type_info.calls.body_ir_call_result_types.get(&span))
             .or_else(|| self.type_info.calls.inferred_call_result_types.get(&span))
@@ -154,13 +156,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .or_else(|| self.type_info.expr_type(span))
             .map(|ty| self.checked_type(ty))
             .unwrap_or(IncanType::Unknown);
-        if let Some(identity) = self.type_info.resolved_identity(span)
+        if self.leaves_type_open(&checked)
             && let Some(local) = self
-                .bindings
-                .values()
+                .type_info
+                .resolved_identity(span)
+                .and_then(|identity| self.identity_bindings.get(identity))
                 .filter(|id| self.native_enum_payload_bindings.contains(id))
-                .filter_map(|id| self.locals.get(id.index()))
-                .find(|local| local.identity.as_deref() == Some(identity))
+                .and_then(|id| self.locals.get(id.index()))
         {
             return local.ty.clone();
         }

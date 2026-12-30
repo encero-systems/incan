@@ -1,0 +1,127 @@
+"""A COFF object's and a Windows program's caller cells are bound to their authored lines, like ELF and Mach-O cells."""
+
+from std.fs import Path
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from dwarf_line_program import LineAnchor, LineCoordinate, LineEnds
+from native_caller_positions import bind_caller_positions
+from scratch import scratch_directory
+
+# The x86-64 COFF machine word, and the flags of a section the compiler writes `"dw"`: initialized, read and write.
+const AMD64: int = 34404
+const CELL_FLAGS: int = 3221225536
+# The witness frame's bytes: header, one cell and its file offset, the file name and its NUL, padded to eight.
+const FRAME: int = 64
+
+
+def word(output: _BytesIO, value: int, width: int) -> Result[None, str]:
+    """Write one little-endian field of `width` bytes."""
+    if width == 2:
+        short: u16 = value.wrapping_resize()
+        _ = io_result(output.write(short, Endian.Little))?
+    elif width == 4:
+        long: u32 = value.wrapping_resize()
+        _ = io_result(output.write(long, Endian.Little))?
+    else:
+        wide: u64 = value.wrapping_resize()
+        _ = io_result(output.write(wide, Endian.Little))?
+    return Ok(None)
+
+
+def frame(output: _BytesIO) -> Result[None, str]:
+    """One witness frame naming `src/lib.incn` at line 5, column 9, as the compiler lays it out."""
+    _ = io_result(output.write_bytes(b"INCLOC01"))?
+    word(output, FRAME, 4)?
+    word(output, 1, 4)?
+    # The cell: its file pointer, its file name's length, then the live line and column.
+    word(output, 0, 8)?
+    word(output, 12, 8)?
+    word(output, 5, 4)?
+    word(output, 9, 4)?
+    # The cell's file name, 44 bytes into the frame.
+    word(output, 44, 4)?
+    _ = io_result(output.write_bytes(b"src/lib.incn\x00\x00\x00\x00\x00\x00\x00\x00"))?
+    return Ok(None)
+
+
+def section(output: _BytesIO, mapped: int, raw: int, start: int, flags: int) -> Result[None, str]:
+    """One COFF section header of the compiler's cell section."""
+    _ = io_result(output.write_bytes(b".incnloc"))?
+    for value in [mapped, 4096, raw, start, 0, 0]:
+        word(output, value, 4)?
+    word(output, 0, 2)?
+    word(output, 0, 2)?
+    word(output, flags, 4)?
+    return Ok(None)
+
+
+def coff_header(output: _BytesIO) -> Result[None, str]:
+    """A COFF header of one section and no optional header."""
+    word(output, AMD64, 2)?
+    word(output, 1, 2)?
+    for _ in range(3):
+        word(output, 0, 4)?
+    word(output, 0, 2)?
+    word(output, 0, 2)?
+    return Ok(None)
+
+
+def object_image(flags: int) -> Result[bytes, str]:
+    """A COFF object: its header, the cell section's header, then the cells at byte 60."""
+    mut output = BytesIO(b"")
+    coff_header(output)?
+    section(output, 0, FRAME, 60, flags)?
+    frame(output)?
+    return Ok(output.getvalue())
+
+
+def program_image() -> Result[bytes, str]:
+    """A Windows program: `MZ`, the PE header at 64, the cell section at 128 with its raw data padded to 512."""
+    mut output = BytesIO(b"")
+    _ = io_result(output.write_bytes(b"MZ"))?
+    for _ in range(58):
+        _ = io_result(output.write_bytes(b"\x00"))?
+    word(output, 64, 4)?
+    _ = io_result(output.write_bytes(b"PE\x00\x00"))?
+    coff_header(output)?
+    section(output, FRAME, 512, 128, CELL_FLAGS)?
+    while output.tell() < 128:
+        _ = io_result(output.write_bytes(b"\x00"))?
+    frame(output)?
+    while output.tell() < 640:
+        _ = io_result(output.write_bytes(b"\x00"))?
+    return Ok(output.getvalue())
+
+
+def bound_line(image: bytes, cells: int) -> Result[int, str]:
+    """Bind `image` with two authored lines inserted before line 1, and read the cell's line back."""
+    scratch = scratch_directory()?
+    path = scratch.path().joinpath("image")
+    io_result(path.write_bytes(image))?
+    start = LineCoordinate(line=1, column=1)
+    ends = LineEnds(
+        authored_start=start, authored_end=LineCoordinate(line=3, column=1), native_start=start, native_end=start,
+    )
+    anchor = LineAnchor(bytes=ends, characters=ends)
+    bind_caller_positions(path, {"src/lib.incn": [anchor]}, true)?
+    written = io_result(path.read_bytes())?
+    line = written[cells + 32:cells + 36]
+    return Ok(int(line[0]) + 256 * int(line[1]))
+
+
+pub def test_coff_caller_cells_are_bound_in_an_object_and_a_program() -> Result[None, str]:
+    """
+    1. In a COFF object the cell section's raw data holds the cells; line 5 moves to line 7.
+    2. In a Windows program the cells end at the section's virtual size, before the file alignment's padding.
+    3. A section without initialized data is refused.
+    """
+    # 1. An archive member, as a debug archive binds it.
+    assert bound_line(object_image(CELL_FLAGS)?, 60)? == 7
+    # 2. A linked program.
+    assert bound_line(program_image()?, 128)? == 7
+    # 3. Not the compiler's section.
+    match bound_line(object_image(0)?, 60):
+        Ok(line) => return Err(f"a section without initialized data was bound: line {line}")
+        Err(reason) =>
+            assert "lacks initialized data" in reason, reason
+    return Ok(None)

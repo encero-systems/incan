@@ -1,15 +1,15 @@
 //! Keep the compiler's test census in the worker reserved by one test request.
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::Metadata;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use incan_driver::session::CompilationSession;
 use incan_driver::unit::{UnitDescription, UnitKind};
+use internal_models_bindings::FileStatus;
 
-use crate::test_conftest::{fixture_directories, fixture_source};
-use crate::test_unit::{CollectedTest, DraftCollector, ModuleDraft, TestDraft, TestLayout};
+use crate::test_conftest::{fixture_directories, fixture_source, resolved_source};
+use crate::test_unit::{DraftCollector, ModuleDraft, TestDraft, TestLayout};
 
 /// The request-local lease sent only with compilations authorized to consume the draft.
 pub(crate) const LEASE_INPUT: &str = "INCAN_INTERNAL_TEST_CENSUS";
@@ -26,13 +26,6 @@ struct Census {
     modules: HashMap<PathBuf, ModuleDraft>,
     observations: HashMap<PathBuf, Option<SourceStamp>>,
     staged: Option<(Vec<PathBuf>, TestLayout)>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum ModuleReport<'a> {
-    Cases(&'a [CollectedTest]),
-    Refused { error: &'a str },
 }
 
 impl Census {
@@ -53,11 +46,21 @@ impl Census {
         let reports: Vec<_> = modules
             .iter()
             .map(|(_, module)| match module {
-                Ok(module) => ModuleReport::Cases(module.cases()),
-                Err(error) => ModuleReport::Refused { error },
+                // The retained draft owns its case metadata; this reply copies that metadata alone.
+                Ok(module) => internal_models::TestModuleCensus {
+                    cases: module.cases().to_vec(),
+                    refusal: None,
+                },
+                Err(error) => internal_models::TestModuleCensus {
+                    cases: Vec::new(),
+                    refusal: Some(error.clone()),
+                },
             })
             .collect();
-        serde_json::to_writer(std::io::stdout().lock(), &reports)?;
+        let census = internal_models::TestCensus { modules: reports };
+        std::io::stdout().lock().write_all(&incan_semantics_core::incan_call!(
+            internal_models::encode_test_census(&census)
+        )?)?;
         Ok(Self {
             lease: lease.to_path_buf(),
             project: unit.project_root,
@@ -209,44 +212,67 @@ fn observe_module(file: &Path, observed: &mut HashMap<PathBuf, Option<SourceStam
 
 /// Observe the test and the conftest candidates whose presence affects its fixture chain.
 fn test_inputs(file: &Path) -> Result<Vec<PathBuf>, String> {
-    let physical = file
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve {}: {error}", file.display()))?;
+    let physical = resolved_source(file)?;
     let mut inputs = vec![file.to_path_buf()];
     inputs.extend(fixture_directories(&physical).map(fixture_source));
     Ok(inputs)
 }
 
+/// What tells one observation of a file from a later one: which file it is, its size, and when it was last written and
+/// changed. The change time also shows an edit that kept the size and put the old write time back.
 #[derive(PartialEq, Eq)]
 struct SourceStamp {
-    size: u64,
-    modified: SystemTime,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+    file: (i64, i64, i64),
+    size: i64,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
 impl SourceStamp {
-    /// Read only filesystem identity and change metadata, including replace-in-place detection on Unix.
+    /// Read the file's identity and times, without its contents. A missing file has no stamp.
     fn read(path: &Path) -> Result<Option<Self>, String> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("cannot observe {}: {error}", path.display())),
-        };
-        Self::from_metadata(metadata)
-            .map(Some)
-            .map_err(|error| format!("cannot observe {}: {error}", path.display()))
+        match FileStatus::of_path(path, true) {
+            Ok(status) => Ok(Some(Self {
+                file: (status.volume, status.file_id, status.file_id_high),
+                size: status.size,
+                modified: (status.modified_seconds, status.modified_nanos),
+                changed: (status.changed_seconds, status.changed_nanos),
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("cannot observe {}: {error}", path.display())),
+        }
     }
+}
 
-    /// Record the change fields of this exact metadata observation.
-    fn from_metadata(metadata: Metadata) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Ok(Self {
-            size: metadata.len(),
-            modified: metadata.modified()?,
-            #[cfg(unix)]
-            identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
-        })
+#[cfg(test)]
+mod tests {
+    use super::SourceStamp;
+    use std::fs;
+
+    /// A rewrite of the same size with its old write time, and a replacement by another file, both read as a change.
+    #[test]
+    fn a_hidden_edit_and_a_replacement_change_the_stamp() -> Result<(), Box<dyn std::error::Error>> {
+        let work = tempfile::tempdir()?;
+        let source = work.path().join("test_a.incn");
+        assert!(SourceStamp::read(&source)?.is_none());
+        fs::write(&source, "before")?;
+        let written = fs::metadata(&source)?.modified()?;
+        let first = SourceStamp::read(&source)?;
+        assert!(first.is_some());
+        assert!(SourceStamp::read(&source)? == first);
+
+        // File clocks move in steps, so the change must fall into a later one.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&source, "edited")?;
+        fs::File::options().write(true).open(&source)?.set_modified(written)?;
+        let second = SourceStamp::read(&source)?;
+        assert!(second != first);
+
+        let other = work.path().join("other");
+        fs::write(&other, "edited")?;
+        fs::File::options().write(true).open(&other)?.set_modified(written)?;
+        fs::rename(&other, &source)?;
+        assert!(SourceStamp::read(&source)? != second);
+        Ok(())
     }
 }

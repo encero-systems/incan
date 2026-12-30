@@ -72,6 +72,8 @@ from std.async.time import sleep, sleep_ms, timeout, timeout_ms, timeout_join, t
 | `async timeout_join[T with (Send, Static)](seconds: float, handle: JoinHandle[T]) -> TimeoutJoinOutcome[T]` | Waits for spawned work without aborting it at the deadline. Negative values, NaN, and either infinity are treated as zero. A timeout returns the live handle. Cancelling this wait drops its owned handle and detaches the task. |
 | `async timeout_join_ms[T with (Send, Static)](milliseconds: int, handle: JoinHandle[T]) -> TimeoutJoinOutcome[T]` | Millisecond form of `timeout_join`. Negative durations are treated as zero. |
 
+On Windows, sleeps and timeout deadlines of at most 100 milliseconds, including `race_timeout` and `timeout_join`, use a precise system timer when one is available; otherwise they use the async runtime's timer. A zero sleep yields to other tasks. For `timeout`, `timeout_ms` and `race_timeout`, a task ready on its first poll wins over an expired timeout.
+
 A finite `seconds` of `18446744073709551616.0` (2<sup>64</sup>) or more, passed to `sleep`, `timeout`, `timeout_join` or `race_timeout`, panics.
 
 ### `Duration`

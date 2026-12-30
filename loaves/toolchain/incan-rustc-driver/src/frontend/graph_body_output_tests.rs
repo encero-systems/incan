@@ -13,10 +13,13 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     let actual = root.join("actual");
     let alias = root.join("alias");
     std::fs::create_dir(&actual)?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&actual, &alias)?;
+    #[cfg(windows)]
+    crate::test_junction::make_junction(&alias, &actual)?;
     let output = Some(root.join(format!("bodies{}", ranked_executable_suffix())));
     let collector = GraphBodyOutput::prepare(output.clone(), alias, false)?;
-    assert_eq!(collector.project_root, actual.canonicalize()?);
+    assert_eq!(collector.project_root, incan_loaf_names::physical(&actual)?);
     assert!(collector.requests_contracts());
     let missing = root.join("missing");
     let refused = match GraphBodyOutput::prepare(output, missing.clone(), false) {
@@ -110,11 +113,7 @@ fn identity_less_overloads_publish_union_of_fallback_reads() -> Result<(), Box<d
         });
     }
 
-    output.publish(
-        &incan_frontend::checker_records::GraphBodyRecords::default(),
-        None,
-        None,
-    )?;
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
     let report = std::fs::read(super::checker_report_path(&path))?;
     assert_eq!(internal_models::decode_checker_counts(&report)?.all_declarations, 2);
     let bytes = std::fs::read(super::compiled_row_path(&path, 0, ".crumb"))?;
@@ -181,7 +180,7 @@ fn attached_output(
         std::sync::Arc::from(incan_frontend::module::exported_symbols(&module.ast)),
         true,
     );
-    output.observe(&module, &checker, Some(&provider), &[], "app");
+    output.observe(&module, &checker, Some(&provider), &[], None);
     if let Some(error) = output.error.take() {
         return Err(error.into());
     }
@@ -218,15 +217,17 @@ fn decorated_owner_and_namespace_preserve_the_two_body_roles() -> Result<(), Box
         let scope = output.scope_values.get(digest).ok_or("missing executable scope")?;
         Ok(super::open_graph_executable_scope(scope, &value.module, digest)?)
     };
-    let mut owner = super::open_graph_executable_owner(&value.body_ir)?;
+    let mut owner = super::open_graph_executable_owner(&value.body_ir)?.open(value.item.as_deref())?;
     if let Some(digest) = owner.scope_digest {
         owner.frame.body.named_type_identities = resolve(&digest)?;
     }
     let namespace = output.namespaces.first().ok_or("missing checked namespace")?;
     let encoded = internal_models::decode_executable_namespace_frame(&namespace.body_ir)?;
+    let items = items_by_digest(&namespace.executable_items);
     let restored = incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace(
         encoded,
         &value.module,
+        |addresses| supplied_items(&items, addresses).map_err(|error| -> Box<dyn std::error::Error> { error.into() }),
         resolve,
     )?;
     let original = &restored
@@ -374,34 +375,111 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     let body_bytes = output.namespaces[0].body_ir.clone();
     verify_indexed_body_rows(&body_bytes, &output)?;
     output.namespaces[0].call_contracts = Some(Vec::new());
+    let warnings = vec![
+        incan_frontend::diagnostics::CompileError::warning(
+            "selected warning".to_owned(),
+            incan_frontend::ast::Span::new(1, 4),
+        )
+        .with_note("retained without body reads"),
+    ];
+    output.namespaces[0].warnings = warnings.clone().into();
     let output_path = scratch
         .canonicalize()?
         .join(format!("bodies{}", ranked_executable_suffix()));
     let namespace_suffix = internal_models::compiled_namespace_row_suffix(&output.namespaces[0].module);
-    output.publish(
-        &incan_frontend::checker_records::GraphBodyRecords::default(),
-        None,
-        None,
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
+    verify_auxiliary_selection(
+        &super::compiled_row_path(&output_path, 0, &namespace_suffix),
+        &body_bytes,
+        &warnings,
     )?;
-    let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
-        &output_path,
-        0,
-        &namespace_suffix,
-    ))?;
-    let retained = internal_models_native::checker_records::published_namespace_body(&selected)
-        .map_err(|error| format!("{error:?}"))?;
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
-    assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
+    Ok(())
+}
+
+/// Select warning and callable facts independently of the executable frame; an invalid unopened body cannot poison
+/// them.
+fn verify_auxiliary_selection(
+    path: &std::path::Path,
+    body_bytes: &[u8],
+    warnings: &[incan_frontend::diagnostics::CompileError],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let selected = internal_models_native::compiled_body_rows::published_namespace_view(path)?;
+    let retained = internal_models_native::checker_records::published_namespace_body(&selected)
+        .map_err(|error| format!("{error:?}"))?;
+    let namespace = internal_models_native::checker_records::decode_graph_namespace_view(&selected)
+        .map_err(|error| format!("{error:?}"))?;
+    let warnings_view = namespace.warnings.ok_or("selected namespace lost its warnings")?;
+    assert_eq!(
+        super::super::namespace_auxiliary::read_warnings(warnings_view.0.as_bytes())?,
+        warnings
+    );
+    let mut unknown = warnings_view.0.as_bytes().to_vec();
+    unknown[10] ^= 1;
+    let refusal = super::super::namespace_auxiliary::read_warnings(&unknown)
+        .err()
+        .ok_or("unknown selected warning form was accepted")?;
+    assert!(
+        refusal.contains("namespace warnings")
+            && refusal.contains("selected form")
+            && refusal.contains("supported form")
+    );
+    let evidence = super::super::namespace_auxiliary::write_callable(
+        &incan_frontend::typechecker::StoredCallableEvidence::default(),
+    )?;
+    assert!(super::super::namespace_auxiliary::read_callable(&evidence)?.is_empty());
+    assert!(super::super::namespace_auxiliary::read_warnings(&evidence).is_err());
+    assert_eq!(retained.0.as_bytes(), body_bytes);
+    verify_unopened_body_selection(&evidence, warnings)?;
+    Ok(())
+}
+
+/// Keep two valid auxiliary records readable beside a body whose unsupported form must fail only when selected.
+fn verify_unopened_body_selection(
+    evidence: &[u8],
+    warnings: &[incan_frontend::diagnostics::CompileError],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let value = internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
+        module: "src/lib.incn".into(),
+        interface: b"unopened interface".to_vec(),
+        body_ir: b"unsupported executable form".to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: evidence.to_vec(),
+        package_paths: Vec::new(),
+    };
+    let warning = super::super::namespace_auxiliary::write_warnings(warnings)?;
+    let encoded = internal_models_native::checker_records::encode_graph_namespace_with_warnings(&value, &warning)
+        .map_err(|error| format!("{error:?}"))?;
+    let namespace = internal_models_native::checker_records::decode_owned_namespace_view(&encoded)
+        .map_err(|error| format!("{error:?}"))?;
+    let warning = namespace.warnings.ok_or("unrelated invalid body hid the warning")?;
+    assert_eq!(
+        super::super::namespace_auxiliary::read_warnings(warning.0.as_bytes())?,
+        warnings
+    );
+    assert!(super::super::namespace_auxiliary::read_callable(&namespace.stored_callable_evidence)?.is_empty());
+    assert!(internal_models::decode_executable_namespace_frame(&namespace.body_ir.0.as_bytes().to_vec()).is_err());
     Ok(())
 }
 
 /// Read compiler-published bodies by position in reverse order and compare them to the complete namespace.
 fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<(), Box<dyn std::error::Error>> {
-    use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, restore_graph_executable_namespace};
+    use incan_frontend::typechecker::executable_frames::{
+        ExecutableItemDemand, ExecutableItemSupply, GraphExecutableBodyRows, restore_graph_executable_namespace,
+    };
 
     let source = "src/main.incn";
     let row = internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
+        package_paths: Vec::new(),
         module: source.into(),
         interface: vec![0],
         identity_proof: Vec::new(),
@@ -418,9 +496,17 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
         let value = output.scope_values.get(digest).ok_or("missing selected scope")?;
         super::open_graph_executable_scope(value, source, digest).map_err(String::from)
     };
+    let items = items_by_digest(&output.namespaces[0].executable_items);
+    let fetch = |demand: ExecutableItemDemand<'_>| {
+        Ok(ExecutableItemSupply {
+            items: supplied_items(&items, &demand.items.into_iter().cloned().collect::<Vec<_>>())?,
+            scope: demand.scope.map(scope).transpose()?,
+        })
+    };
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let value = internal_models::decode_executable_namespace_view(&reader, &view.body_ir)?;
-    let mut complete = restore_graph_executable_namespace(value, source, scope)?;
+    let mut complete =
+        restore_graph_executable_namespace(value, source, |addresses| supplied_items(&items, addresses), scope)?;
     let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut complete).count();
     let open = |source| {
         GraphExecutableBodyRows::open(
@@ -436,15 +522,42 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
     let indexed = open(source)?;
     assert!(complete.bodies.len() > 1);
     for (position, expected) in complete.bodies.iter().enumerate().rev() {
-        assert_eq!(&indexed.body(position, expected, scope)?, expected);
+        assert_eq!(&indexed.body(position, expected, fetch)?, expected);
     }
     let first = &complete.bodies[0];
     assert!(matches!(
-        indexed.body(1, first, |_| Err("foreign scope was read".into())),
+        indexed.body(1, first, fetch),
         Err(reason) if reason.contains("omits its selected frame")
     ));
-    assert!(indexed.body(complete.bodies.len(), first, scope).is_err());
+    assert!(indexed.body(complete.bodies.len(), first, fetch).is_err());
     Ok(())
+}
+
+/// A namespace's items by the digest its directory names them by.
+fn items_by_digest(
+    items: &[Vec<u8>],
+) -> std::collections::BTreeMap<String, incan_frontend::typechecker::executable_frames::ItemBytes> {
+    use sha2::{Digest, Sha256};
+    items
+        .iter()
+        .map(|item| (hex::encode(Sha256::digest(item)), item.as_slice().into()))
+        .collect()
+}
+
+/// The named items' bytes, in the order named.
+fn supplied_items(
+    items: &std::collections::BTreeMap<String, incan_frontend::typechecker::executable_frames::ItemBytes>,
+    addresses: &[incan_frontend::typechecker::executable_frames::ExecutableItemAddress],
+) -> Result<Vec<incan_frontend::typechecker::executable_frames::ItemBytes>, String> {
+    addresses
+        .iter()
+        .map(|address| {
+            items
+                .get(&address.digest)
+                .cloned()
+                .ok_or_else(|| "missing namespace item".to_owned())
+        })
+        .collect()
 }
 
 /// A live method with unavailable checked records is a refusal. A restored-only module supplies no census.
@@ -467,17 +580,13 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
     let mut output = GraphBodyOutput::prepare(Some(output_path.clone()), root.to_owned(), true)?;
     // Withhold the checker records while keeping the concrete method that must be accounted for.
     let no_records = incan_frontend::typechecker::TypeChecker::new();
-    output.observe(&module, &no_records, None, &["src/restored.incn".into()], "app");
+    output.observe(&module, &no_records, None, &["src/restored.incn".into()], None);
     let restored = root.join("src/restored.incn");
     let indexes = std::collections::BTreeMap::from([(restored.clone(), 0)]);
     output.include_restored_imports(&restored, &indexes, |_| Vec::new())?;
     assert_eq!(output.fallbacks.len(), 1);
     assert_eq!(output.fallbacks[0].name, "retained");
-    output.publish(
-        &incan_frontend::checker_records::GraphBodyRecords::default(),
-        None,
-        None,
-    )?;
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
     let census = std::fs::read(output_path.join(internal_models_native::IMPORT_ORDER_FILE))?;
     let visited = internal_models_native::read_import_closures(&census)?;
     assert_eq!(visited.len(), 1);
@@ -511,6 +620,7 @@ pub(in crate::frontend) fn checked_body_page_inputs() -> Result<Vec<(String, Vec
                 local: value.local,
                 r#final: value.final_value,
                 body_ir: value.body_ir,
+                item: Vec::new(),
             };
             let encoded = internal_models_native::encode_graph_body_values(std::slice::from_ref(&row))
                 .map_err(|why| format!("{why:?}"))?;

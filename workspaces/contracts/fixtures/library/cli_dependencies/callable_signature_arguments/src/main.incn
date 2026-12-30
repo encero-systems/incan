@@ -1,4 +1,4 @@
-# behavior: a consumer binds keywords and reflects the same callable signatures across the package boundary
+# behavior: a consumer binds keywords and reflects canonical callable names, alias parameter spellings and declaration documentation across package and import aliases (#1033)
 # expect-stdout:
 #   hel
 #   he
@@ -20,7 +20,18 @@
 #   int int
 
 from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
+from pub::formatters import short as shortened
 from std.reflection import SignatureInfo
+from pub::formatters import (
+    FloatColumn,
+    IntColumn,
+    Width as Count,
+    column,
+    mapped_column,
+    selected_column,
+    token_column,
+)
+from mapping_facade import mapped_column as facade_column, selected_column as facade_token_column
 
 
 def slice(text: str, /, *, limit: int = 4) -> str:
@@ -84,6 +95,8 @@ def show_published(signature: SignatureInfo) -> None:
     second = signature.parameters[1]
     assert signature.identity.is_some()
     assert first.parent == signature.identity
+    assert second.value_type.name == "Width"
+    assert second.type_name == "Width"
     println(f"{first.kind} {second.kind} {second.required}")
 
 
@@ -97,7 +110,48 @@ def check_method(signature: SignatureInfo, access: str) -> None:
         assert false, "expected a bound receiver"
 
 
+local_column = alias mapped_column
+local_token_column = alias selected_column
+
+
+def check_type_mappings() -> None:
+    """Keep exact library result types across generic, token, alias and source-facade calls."""
+    direct: IntColumn = column[int]()
+    direct_float: FloatColumn = column[float]()
+    local_int: IntColumn = local_column[Count]()
+    local_float: FloatColumn = local_column[float]()
+    facade_int: IntColumn = facade_column[Count]()
+    local_token_int: IntColumn = local_token_column(Count)
+    local_token_float: FloatColumn = local_token_column(float)
+    facade_token_float: FloatColumn = facade_token_column(float)
+    direct_token_float: FloatColumn = token_column(float)
+    aliased: FloatColumn = mapped_column[float]()
+    renamed: IntColumn = mapped_column[Count]()
+    token: IntColumn = token_column(Count)
+    selected: FloatColumn = selected_column(float)
+    facade: FloatColumn = facade_column[float]()
+    facade_token: IntColumn = facade_token_column(int)
+    held: Type[Count] = Count
+    stored: list[Type[Count]] = [held, int]
+    from_storage: IntColumn = selected_column(stored[1])
+    assert direct.value == 7
+    assert local_int.value == direct.value
+    assert facade_int.value == direct.value
+    assert local_token_int.value == direct.value
+    assert direct_float.value == 2.5
+    assert local_float.value == direct_float.value
+    assert facade_token_float.value == direct_float.value
+    assert local_token_float.value == direct_float.value
+    assert direct_token_float.value == direct_float.value
+    assert renamed.value == token.value
+    assert from_storage.value == direct.value
+    assert aliased.value == selected.value
+    assert facade.value == aliased.value
+    assert facade_token.value == direct.value
+
+
 def main() -> None:
+    check_type_mappings()
     println(render_through(slice))
     holder = Holder(render=slice)
     println(holder.render("hello", limit=2))
@@ -107,7 +161,17 @@ def main() -> None:
     println(counter.count(1, 2, label="example"))
     println(render_default(slice))
     println(render_default(slice_published))
-    show_published(slice_published.__signature__())
+    published = slice_published.__signature__()
+    aliased = shortened.__signature__()
+    assert aliased.name == published.name
+    assert aliased.identity == published.identity
+    assert shortened.__name__ == "slice_published"
+    assert aliased.parameters[1].value_type.name == "Width"
+    if let Some(doc) = aliased.doc:
+        assert doc.summary == Some("Limit a published string.")
+    else:
+        assert false, "the published alias lost its declaration documentation"
+    show_published(published)
     local = slice.__signature__()
     if let Some(name) = local.name:
         println(name)

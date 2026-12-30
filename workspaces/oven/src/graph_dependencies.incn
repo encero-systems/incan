@@ -1,13 +1,13 @@
 """Prepare the native metadata Rust checking needs and check authored Incan units separately."""
 
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue
 from std.toml import TomlValue
 from codegen import rust_iteration
 from features import FeatureRequest
-from files import json_text, make_directory, parse_json, read
+from files import make_directory, parse_json, read
 from git_store import GitStore
 from graph_cache import GraphUnit, cache_file, graph_view_stamp, is_unchecked, tree_inputs
 from graph_incan import (
@@ -18,7 +18,7 @@ from graph_incan import (
     publish_prepared_graph,
 )
 from graph_queries import text
-from bakery import bakery, bind_selected_library, find, library_fact, reached
+from bakery import bakery, bind_selected_library, candidate_facts, find, library_fact, reached
 from bakery_records import Fact
 from view_directory import repair_view, restore_recorded_view
 from bakery_views import LEGACY_VIEW, VIEW_RECORD, ViewSelection, read_view
@@ -27,7 +27,6 @@ from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
 from library_publication import read_library_header
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
-from publication import publish
 from observation import file_metadata, note_variable, settle_watched_publication, trace
 from rust_activation import DependencyDomain
 from rust_bakery import stored_library
@@ -35,11 +34,13 @@ from rust_units import build_dependencies, compile_library, compile_rust_library
 from rust_metadata_admission import (
     RustAdmissions, RustMetadataInputs, admitted_rust_libraries, published_local_rust_library,
 )
-from rust_unit_receipts import read_receipt, receipt_document
+from rust_unit_receipts import read_receipt, read_receipt_bindings, publish_receipt
+from native_receipt_records import selected_units
 from source_security import validate_native_sources
-from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output
+from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output, support_producers
 from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
 from rust_manifest import rust_facet
+from library_crate import incan_library_crate
 from rust_library_item_paths import mixed_rust_graph
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -80,7 +81,7 @@ model GraphPreparation:
 
 def receipt_path(root: Path, request: RustBuild) -> Path:
     """Where Oven's last build of the project recorded the libraries it built."""
-    return rust_output(root, request.profile).joinpath("units.json")
+    return rust_output(root, request.profile).joinpath("units.crumb")
 
 
 def native_closure(root: Path, request: RustBuild) -> Result[list[str], str]:
@@ -111,12 +112,12 @@ def native_units(
     digest = fingerprint(native_inputs(facets, request, toolchain, previous)?)?
     entry = Path(f"{cache_file(digest)?.0}.native")
     # 3. A cached preparation must still supply every required graph before it can be returned.
-    if entry.is_file():
-        if let Some(complete) = complete_native_units(root, facets, request, read_receipt(entry, true)?)?:
+    if let Some(units) = read_receipt_bindings(entry)?:
+        if let Some(complete) = complete_native_units(root, facets, request, selected_units(units, entry, true)?)?:
             return Ok(complete)
     # 4. What is prepared is cached under the key, with each library's unit key, for the next inspection.
     built = build_native_units(root, facets, request, toolchain, previous)?
-    publish(entry, json_text(receipt_document(built, true))?)?
+    publish_receipt(entry, built)?
     return Ok(built)
 
 def complete_native_units(
@@ -229,7 +230,13 @@ pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Re
             loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
             natives = unit_natives(facet, built, request, loaves, metadata_only=true)?
             inputs = admissions.for_unit(facet, root=true)?
-            selected = inputs.bind(unit)
+            mut selected = inputs.bind(unit)
+            # Its sets may forward to any crate its libraries link, beyond the natives its metadata binds.
+            selected.linked_crates = [
+                NativeCrate(name=built[key].crate_name, path=built[key].artifact)
+                for key in sorted([key for key in built.keys()])
+                if built[key].artifact != ""
+            ]
             ready = prepared_unit(selected, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)?
             return Ok(MetadataUnit(unit=ready, reads_rust_facts=inputs.reads_facts))
     return Err(f"no selected metadata source facet for {unit.package}")
@@ -295,7 +302,14 @@ def prepare_project_graph(
         project=root.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_source_registry(registry, facets, profile, toolchain.native_closures)?,
+        registry=selected_source_registry(
+            registry,
+            facets,
+            profile,
+            toolchain.native_closures,
+            support_producers(facets, toolchain, reader)?,
+            reader, unattended=true, project=root.0,
+        )?,
         features=features.features,
         default_features=features.default_features,
         all_features=features.all_features,
@@ -557,9 +571,14 @@ pub def unit_loaves(
     """Project selected Incan dependency edges into the session's ordinary public-import namespace."""
     mut loaves: list[UnitLoaf] = []
     for edge in facet.local:
-        name = rust_facet(edge.project, false, reader)?.package
+        declared = rust_facet(edge.project, false, reader)?
+        name = declared.package
         if name in interfaces:
-            loaves.append(UnitLoaf(key=edge.alias, name=name, dir=interfaces[name].0, standard=false))
+            loaves.append(UnitLoaf(
+                key=edge.alias, name=name, native_crate=incan_library_crate(name, declared), dir=interfaces[name].0,
+                standard=false,
+                admitted_copy=GitStore.admitted_copy(edge.project)?,
+            ))
     return Ok(loaves)
 
 
@@ -580,6 +599,7 @@ def compiled_directory(
     key: str,
     features: list[str],
     version: str,
+    native: str,
 ) -> Result[Option[CompiledDirectory], str]:
     """
     Admit an Incan dependency's native publication independently of its optional inspection graph.
@@ -597,7 +617,7 @@ def compiled_directory(
     ]
     mut selected: Option[CompiledDirectory] = None
     for candidate in candidates:
-        if let Some(found) = compiled_candidate(candidate, package, version, features)?:
+        if let Some(found) = compiled_candidate(candidate, package, version, features, native)?:
             if found.graph is not None:
                 return Ok(Some(found))
             selected = Some(found)
@@ -609,14 +629,20 @@ def compiled_candidate(
     package: str,
     version: str,
     features: list[str],
+    native: str,
 ) -> Result[Option[CompiledDirectory], str]:
-    """Repair and select a candidate during one hold, retaining the generation for later graph reads."""
+    """
+    Admit a Bakery-backed candidate only when its unit is present, retaining its exact generation under one hold.
+    A prior build may name another Bakery's frozen layout; an absent unit grants no native interface to inspection.
+    """
     held = write_project_view_lock(candidate)?
     manifest = f"{artifact_stem(package)}.incnlib"
     mut directory = candidate.clone()
     mut project_binding: Option[tuple[Path, ViewSelection, Fact]] = None
     if let Some(marker) = read_view(candidate)?:
         store = bakery()?
+        if marker.recorded_layout() is not None and len(candidate_facts(store, marker.identity)?) == 0:
+            return Ok(None)
         fact = match library_fact(store, marker)?:
             Some(found) => found
             None => return Ok(None)
@@ -627,7 +653,7 @@ def compiled_candidate(
             directory = bind_selected_library(store, marker, fact)?
     if not directory.joinpath(manifest).is_file():
         return Ok(None)
-    verify_compiled_loaf(directory, package, version, features)?
+    verify_compiled_loaf(directory, package, version, features, native)?
     interface = match project_binding:
         Some((store, marker, fact)) => bind_selected_library(store, marker, fact)?
         None => directory
@@ -647,7 +673,9 @@ def compiled_candidate(
     )
 
 
-def verify_compiled_loaf(directory: Path, package: str, version: str, features: list[str]) -> Result[None, str]:
+def verify_compiled_loaf(
+    directory: Path, package: str, version: str, features: list[str], native: str,
+) -> Result[None, str]:
     """
     Refuse a compiled Loaf that is incomplete, is not the selected dependency, or was built for other features.
 
@@ -657,7 +685,7 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
     """
     # 1. A partial native artifact set grants neither declarations nor executable vocabulary workers.
     for name in [
-        f"lib{native_crate_name(package)}.rlib",
+        f"lib{native}.rlib",
         f"{artifact_stem(package)}.incnbody",
         f"{artifact_stem(package)}.native.json",
     ]:
@@ -726,6 +754,7 @@ def checked_units(
                 facet.key(),
                 facet.features,
                 declared.version,
+                incan_library_crate(package, declared),
             )?
             match published:
                 Some(selected) =>

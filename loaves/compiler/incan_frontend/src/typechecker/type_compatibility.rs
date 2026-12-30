@@ -11,6 +11,7 @@ use super::{
 };
 
 mod constrained_scalar;
+mod union_destinations;
 
 const MAX_TYPE_COMPATIBILITY_DEPTH: usize = 512;
 
@@ -471,19 +472,9 @@ impl TypeChecker {
                 true
             }
             (actual, expected) if self.numeric_values_compatible(actual, expected) => true,
-            (
-                ResolvedType::Generic(actual_name, actual_members),
-                ResolvedType::Generic(expected_name, expected_members),
-            ) if actual_name == UNION_TYPE_NAME && expected_name == UNION_TYPE_NAME => {
-                actual_members.iter().all(|actual_member| {
-                    expected_members
-                        .iter()
-                        .any(|expected_member| self.compare_nested_types(actual_member, expected_member, normalized))
-                })
+            (ResolvedType::Generic(name, members), expected) if name == UNION_TYPE_NAME => {
+                self.union_members_fit_destination(members, expected, normalized)
             }
-            (ResolvedType::Generic(name, members), expected) if name == UNION_TYPE_NAME => members
-                .iter()
-                .all(|member| self.compare_nested_types(member, expected, normalized)),
             (actual, ResolvedType::Generic(name, members))
                 if name == UNION_TYPE_NAME
                     && actual.is_option()
@@ -816,7 +807,7 @@ impl TypeChecker {
         }
     }
 
-    /// Compare tuples, generic instances and callable signatures, then apply the existing permissive Rust boundary.
+    /// Compare structural source values and inspected native storage before applying the opaque Rust-path policy.
     fn types_compatible_structural_values(
         &self,
         actual: &ResolvedType,
@@ -901,11 +892,26 @@ impl TypeChecker {
                 let concrete = self.rust_inference_type(expected, &[]);
                 concrete != *expected && self.types_compatible(actual, &concrete)
             }
+            // An inspected nominal is concrete storage, including when a source primitive or loan reaches it.
+            // Compare its native carrier before the opaque-path rule can accept an impossible materialization.
+            (actual, ResolvedType::RustPath(path)) if self.known_native_nominal(path) => {
+                let native = crate::symbols::render_rust_signature_argument(actual);
+                self.rust_trait_carriers_match(&ResolvedType::RustPath(native), expected)
+            }
             // Without full Rust type knowledge, treat any `RustPath` as compatible with non-Rust surfaces so mixed
             // Incan/Rust-typed expressions stay checkable (RFC 005/041 permissive model).
             (ResolvedType::RustPath(_), _) | (_, ResolvedType::RustPath(_)) => true,
             _ => false,
         }
+    }
+
+    /// Whether retained metadata proves a concrete native owner rather than an opaque path or unresolved alias.
+    /// Source values must match that owner's storage; uninspected paths retain the permissive interop contract.
+    fn known_native_nominal(&self, native: &str) -> bool {
+        let base = Self::rust_generic_base_and_args(native).map_or(native, |(base, _)| base);
+        self.known_rust_metadata_for_path(base).is_some_and(|metadata| {
+            matches!(&metadata.kind, incan_lang::interop::RustItemKind::Type(info) if info.alias_target.is_none())
+        })
     }
 
     /// Select a known Rust owner whose storage must be compared to an ordinary source nominal. Unknown
@@ -917,9 +923,7 @@ impl TypeChecker {
             Some(TypeInfo::Newtype(info)) => !info.is_rusttype,
             _ => false,
         };
-        ordinary_nominal && self.known_rust_metadata_for_path(base).is_some_and(|metadata| {
-            matches!(&metadata.kind, incan_lang::interop::RustItemKind::Type(info) if info.alias_target.is_none())
-        })
+        ordinary_nominal && self.known_native_nominal(base)
     }
 
     /// Check compatibility of a type written inside another type: a type argument, a tuple element, a callable
@@ -1023,7 +1027,7 @@ mod tests {
     #[test]
     fn known_native_and_source_nominals_remain_distinct() -> Result<(), Box<dyn std::error::Error>> {
         use crate::loaf_index::LoafIndex;
-        use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+        use crate::rust_abi_cache::{NativeFacts, RustAbiCache};
         use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
         use std::{collections::BTreeMap, sync::Arc};
         let paths = ["std::io::Error", "std::io::error::Error"];
@@ -1042,7 +1046,10 @@ mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts(
+            "fixture",
+            &NativeFacts::from(items),
+        )?));
         let loaves = Arc::new(loaves);
         for (error, accepted) in [("IoError", true), ("NativeError", false)] {
             let source = format!(

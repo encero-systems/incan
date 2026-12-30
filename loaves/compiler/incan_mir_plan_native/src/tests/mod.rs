@@ -3,6 +3,7 @@
 
 mod carrier_positions;
 mod closure_products;
+mod external_function_items;
 mod instance_loans;
 mod nominal_operations;
 mod nominal_products;
@@ -11,4 +12,5 @@ mod published_defaults;
 mod record_codec;
 mod runtime_externals;
 mod scalar_products;
+mod staged_handoff;
 mod support;

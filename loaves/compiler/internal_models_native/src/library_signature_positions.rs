@@ -129,7 +129,7 @@ pub fn decode(bytes: &[u8], declaration: &str) -> Result<Vec<MemberPosition>, St
 
 /// A declaration admits one anchor per field path, inside one canonical producer-relative path.
 fn validate(value: &SignaturePositions) -> Result<(), String> {
-    if value.declaration.is_empty() || value.source.path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+    if value.declaration.is_empty() || !crate::library_authored_inputs::is_canonical_relative(&value.source.path) {
         return Err("authored signature positions have no canonical declaration source".into());
     }
     if value.members.is_empty()

@@ -4,16 +4,25 @@ from std.encoding.base64 import b64decode, b64encode
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.toml import TomlValue
-from ecdsa import Curve
+from pub::incan_platform.path_places import is_absolute_path
 from files import read
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Key, KeyKind, Root, pin
 from storage_policy import parse_duration
 from trust_policy import organization_config, refuse_project_config, user_config
-from x509 import expect as der_expect, public_key as ec_public_key
 from error_text import encoding_result
 
+# The signed feed's own file below an endpoint.
+pub const FEED_HEAD: str = "/audit/v2/head.comic"
 const ED25519_SPKI_HEADER: str = "302a300506032b6570032100"
+
+
+pub model RegistryEndpoint:
+    """One HTTPS address that serves a registry, and the certificate authorities that may vouch for its server."""
+
+    pub base: str
+    # A PEM file of the operator's own certificate authorities; without it, the host's decide.
+    pub authorities: Option[Path] = None
 
 
 pub model RegistryConfiguration:
@@ -21,14 +30,25 @@ pub model RegistryConfiguration:
 
     pub alias: str
     pub root: Root
+    pub endpoints: list[RegistryEndpoint]
     pub audit_urls: list[str]
     pub max_age_seconds: int
     pub source: str
+    # Whether the operator wrote `checkpoint-max-age`; the default bounds only a feed read online.
+    pub max_age_stated: bool = false
 
 
 pub def configured_registries(project_root: Path) -> Result[list[RegistryConfiguration], str]:
     """Load registrations from Oven's user config and supported host organization config."""
-    return read_registries(user_config()?, organization_config(), project_root)
+    return read_registries(user_config()?, Some(organization_config()?), project_root)
+
+
+pub def operator_registries() -> Result[list[RegistryConfiguration], str]:
+    """
+    Every registration, read without a consuming project to check the files against. Only for a decision that can
+    refuse and never admit, such as the age an operator allows.
+    """
+    return merged_registries(user_config()?, Some(organization_config()?), None)
 
 
 pub def read_registries(
@@ -36,8 +56,15 @@ pub def read_registries(
     organization: Option[Path],
     project_root: Path,
 ) -> Result[list[RegistryConfiguration], str]:
+    """Read registry authority from the two operator-owned layers, neither of which may lie inside the project."""
+    return merged_registries(user, organization, Some(project_root))
+
+
+def merged_registries(
+    user: Path, organization: Option[Path], project_root: Option[Path],
+) -> Result[list[RegistryConfiguration], str]:
     """
-    Read registry authority from the two operator-owned layers.
+    Merge the registrations of the two layers by alias.
 
     1. Read organization registrations first so a repeated alias keeps its policy provenance.
     2. Add user registrations and mirrors. Both layers must agree on the exact root for any shared alias.
@@ -57,19 +84,20 @@ pub def read_registries(
                         f"{entry.source}: registry {entry.alias} conflicts with the root pinned by {previous.source}",
                     )
                 mut merged = previous.clone()
-                for url in entry.audit_urls:
-                    if url not in merged.audit_urls:
-                        merged.audit_urls.append(url)
+                for index in range(len(entry.audit_urls)):
+                    if entry.audit_urls[index] not in merged.audit_urls:
+                        merged.audit_urls.append(entry.audit_urls[index])
+                        merged.endpoints.append(entry.endpoints[index])
                 selected[entry.alias] = merged
             None => selected[entry.alias] = entry
     return Ok([selected[alias] for alias in sorted(selected.keys())])
 
 
-def registry_file(file: Path, project_root: Path) -> Result[list[RegistryConfiguration], str]:
+def registry_file(file: Path, project_root: Option[Path]) -> Result[list[RegistryConfiguration], str]:
     """Read registrations from this file alone, leaving its other policy tables to their owners."""
     if not file.is_file():
         return Ok([])
-    refuse_project_config(file, Some(project_root))?
+    refuse_project_config(file, project_root)?
     parsed = TomlValue.parse(read(file)?).map_err((error) => f"{file.0}: {error.message()}")?
     document = parsed.as_table().map_err((error) => f"{file.0}: {error.message()}")?
     if "registries" not in document:
@@ -100,14 +128,21 @@ def read_registration(alias: str, value: TomlValue, file: str) -> Result[Option[
     endpoints = strings(table, "endpoints")?
     if len(endpoints) == 0:
         return Err("a registry needs an HTTPS endpoint")
+    authorities = certificate_authorities(table)?
     mut urls: list[str] = []
+    mut served: list[RegistryEndpoint] = []
     for endpoint in endpoints:
-        url = audit_url(endpoint)?
+        base = endpoint_base(endpoint)?
+        url = base + FEED_HEAD
         if url not in urls:
             urls.append(url)
+            served.append(RegistryEndpoint(base=base, authorities=authorities))
     return Ok(
         Some(
-            RegistryConfiguration(alias=alias, root=root, audit_urls=urls, max_age_seconds=max_age(table)?, source=file),
+            RegistryConfiguration(
+                alias=alias, root=root, endpoints=served, audit_urls=urls, max_age_seconds=max_age(table)?, source=file,
+                max_age_stated="checkpoint-max-age" in table,
+            ),
         ),
     )
 
@@ -126,26 +161,24 @@ pub def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
 
 
 def spki_key(kind: str, der: bytes) -> Result[Key, str]:
-    """Decode the configured SubjectPublicKeyInfo using its exact key algorithm."""
-    if kind == "ed25519":
-        if len(der) != 44 or hexlify(der[:12]) != ED25519_SPKI_HEADER:
-            return Err("the registry root public key is not Ed25519 SubjectPublicKeyInfo")
-        return Ok(Key(kind=KeyKind.Ed25519, material=der[12:]))
-    if kind not in ["ecdsa-p256", "ecdsa-p384"]:
-        return Err(f"unsupported registry root key algorithm {kind}")
-    info = der_expect(der, 0, len(der), 48)?
-    if info.end != len(der):
-        return Err("bytes follow the registry root SubjectPublicKeyInfo")
-    key = ec_public_key(der, 0, len(der))?
-    if kind == "ecdsa-p256" and key.curve == Curve.P256:
-        return Ok(Key(kind=KeyKind.EcdsaP256, material=key.point))
-    if kind == "ecdsa-p384" and key.curve == Curve.P384:
-        return Ok(Key(kind=KeyKind.EcdsaP384, material=key.point))
-    return Err("the registry root public key does not match its declared curve")
+    """
+    Decode the configured Ed25519 SubjectPublicKeyInfo.
+
+    RFC 125 registries sign with Ed25519 alone; a root of another algorithm could never authorize a signing key, so
+    it is refused here rather than at every feed read.
+    """
+    if kind in ["ecdsa-p256", "ecdsa-p384"]:
+        return Err(f"registry root key algorithm {kind} is not supported: registries sign with Ed25519, so pin the "
+            + "registry's `ed25519:` root key")
+    if kind != "ed25519":
+        return Err(f"unsupported registry root key algorithm {kind}; pin the registry's `ed25519:` root key")
+    if len(der) != 44 or hexlify(der[:12]) != ED25519_SPKI_HEADER:
+        return Err("the registry root public key is not Ed25519 SubjectPublicKeyInfo")
+    return Ok(Key(kind=KeyKind.Ed25519, material=der[12:]))
 
 
-def audit_url(base: str) -> Result[str, str]:
-    """Name the signed feed below an operator-configured HTTPS base without userinfo, query or fragment."""
+def endpoint_base(base: str) -> Result[str, str]:
+    """An operator-configured HTTPS base without userinfo, query or fragment, and without a slash at its end."""
     if not base.startswith("https://") or "#" in base or "?" in base or "\\" in base:
         return Err("registry endpoints must be HTTPS base URLs without a query or fragment")
     authority = base[8:].split("/")[0]
@@ -154,7 +187,17 @@ def audit_url(base: str) -> Result[str, str]:
     mut trimmed: str = base.clone()
     while trimmed.endswith("/"):
         trimmed = trimmed[:len(trimmed) - 1]
-    return Ok(trimmed + "/audit/v1.json")
+    return Ok(trimmed)
+
+
+def certificate_authorities(table: Dict[str, TomlValue]) -> Result[Option[Path], str]:
+    """The operator's own certificate authorities for the registration's endpoints, a PEM file by absolute path."""
+    if "certificates" not in table:
+        return Ok(None)
+    named = text_field(table, "certificates")?
+    if not is_absolute_path(named):
+        return Err(f"certificates must be the absolute path of a PEM file, got `{named}`")
+    return Ok(Some(Path(named)))
 
 
 def max_age(table: Dict[str, TomlValue]) -> Result[int, str]:
@@ -179,8 +222,8 @@ def strings(table: Dict[str, TomlValue], key: str) -> Result[list[str], str]:
     if key not in table:
         return Err(f"missing {key}")
     error = f"{key} must be an array of strings"
-    members = table[key].as_array().map_err((_) => error)?
+    members = table[key].as_array().map_err((_) => error.clone())?
     mut values: list[str] = []
     for member in members:
-        values.append(member.as_str().map_err((_) => error)?)
+        values.append(member.as_str().map_err((_) => error.clone())?)
     return Ok(values)

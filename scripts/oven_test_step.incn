@@ -1,0 +1,46 @@
+"""The installed verification's Oven step: its workers and the command that runs the Oven test inventory."""
+
+from std.fs import Path
+
+
+pub def verification_workers(jobs: int) -> int:
+    """Normalize an external worker count without retaining an alias to its caller-owned place."""
+    if jobs < 1:
+        return 1
+    return jobs
+
+
+pub def oven_jobs(jobs: int, guarded: bool = false) -> int:
+    """
+    A small Linux release admits a single Oven invocation so each one finishes before the next headroom check.
+    Otherwise the Oven step uses twice the release's jobs and its pool reserves each invocation's memory.
+    """
+    if guarded:
+        return 1
+    return 2 * verification_workers(jobs)
+
+
+pub def oven_test_arguments(
+    oven: Path, checkout: Path, run: Path, jobs: int, timeout_seconds: int, guarded: bool = false,
+    staged_feed: str = "",
+) -> list[str]:
+    """
+    Run the stable inventory at `oven_jobs` with the release's timeout applied independently to each invocation. A
+    `staged_feed` plan makes the test that reads the registry's own feed whole a required one.
+    """
+    arguments = [
+        "run",
+        checkout.joinpath("scripts/oven_test_program.incn").0,
+        "--",
+        oven.0,
+        run.0,
+        "--jobs",
+        str(oven_jobs(jobs, guarded)),
+        "--timeout",
+        str(timeout_seconds),
+        # A release names every failing test in one run, so no later failure hides behind the first.
+        "--keep-going",
+    ]
+    if staged_feed == "":
+        return arguments
+    return arguments + ["--staged-feed", staged_feed]

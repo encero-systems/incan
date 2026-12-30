@@ -3,11 +3,71 @@
 //! This rule follows a `return` within one statement block. The if-chain checker handles branches
 //! after a covering let pattern. Nested blocks each run the block-local return check.
 
-use crate::ast::{Expr, Span, Spanned, Statement};
+use std::collections::HashSet;
+
+use crate::ast::{Expr, MatchBody, Span, Spanned, Statement};
 use crate::ast_walk::{any_expr_in_body, any_expr_in_condition, any_expr_in_expr};
 use crate::diagnostics::lints;
 
 use super::TypeChecker;
+
+/// Collect expressions that supply a value-returning body's implicit result, matching Body IR's tail returns.
+/// A match of statement blocks has no value and remains a statement. Conditional tails inherit the destination
+/// in each branch; a missing path is still refused by the separate fall-through check.
+pub(super) fn trailing_value_expressions(body: &[Spanned<Statement>]) -> HashSet<Span> {
+    let mut values = HashSet::new();
+    collect_trailing_value_expressions(body, &mut values);
+    values
+}
+
+/// Record each trailing expression once without visiting nontrailing statements or expression descendants.
+fn collect_trailing_value_expressions(body: &[Spanned<Statement>], values: &mut HashSet<Span>) {
+    match body.last().map(|statement| &statement.node) {
+        Some(Statement::Expr(expr)) if !matches!(expr.node, Expr::Match(..)) || has_value_arm(expr) => {
+            values.insert(expr.span);
+        }
+        Some(Statement::If(branch)) => {
+            collect_trailing_value_expressions(&branch.then_body, values);
+            for (_, body) in &branch.elif_branches {
+                collect_trailing_value_expressions(body, values);
+            }
+            if let Some(otherwise) = &branch.else_body {
+                collect_trailing_value_expressions(otherwise, values);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `expr` is a match with an arm that is a value expression. An arm written as a block, a `return` included,
+/// gives no value, so a match of such arms only is a statement wherever it stands.
+fn has_value_arm(expr: &Spanned<Expr>) -> bool {
+    matches!(&expr.node, Expr::Match(_, arms) if arms.iter().any(|arm| matches!(arm.node.body, MatchBody::Expr(_))))
+}
+
+/// Whether every path through a statement block leaves it, so the block completes with no value: its last statement
+/// is a `return`, `break` or `continue`, an `if` with an `else` each of whose branches leaves, or a match each of
+/// whose arms is a block that leaves. A match arm whose block leaves takes no part in the match's value.
+pub(super) fn block_leaves(body: &[Spanned<Statement>]) -> bool {
+    match body.last().map(|statement| &statement.node) {
+        Some(Statement::Return(_) | Statement::Break(_) | Statement::Continue) => true,
+        Some(Statement::If(branch)) => branch.else_body.as_ref().is_some_and(|otherwise| {
+            block_leaves(&branch.then_body)
+                && branch.elif_branches.iter().all(|(_, body)| block_leaves(body))
+                && block_leaves(otherwise)
+        }),
+        Some(Statement::Expr(expr)) => match &expr.node {
+            Expr::Match(_, arms) => {
+                !arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|arm| matches!(&arm.node.body, MatchBody::Block(body) if block_leaves(body)))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 /// The dead tail of one statement block.
 struct UnreachableTail {

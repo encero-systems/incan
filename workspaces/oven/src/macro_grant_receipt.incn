@@ -1,9 +1,8 @@
 """Name a governed compiler's granted locations independently of the builder's directory layout."""
 
 from std.fs import Path
-from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
-from apple_sdk_receipt import sdk_relative
+from pub::incan_platform.path_components import place_below, same_place
 from home_paths import home
 from native_references import native_anchors
 from toolchain_types import Toolchain
@@ -51,12 +50,12 @@ pub model MacroGrantPaths:
     pub def reference(self, path: str) -> str:
         """Express a granted location from its selected owner, preserving an unknown path as explicit evidence."""
         for label, root in self.roots:
-            if path == root:
+            if same_place(path, root):
                 return f"{label}:."
-            if let Some(relative) = sdk_relative(path, root, root):
+            if let Some(relative) = place_below(path, root):
                 return f"{label}:{relative}"
         return path
 
-    pub def references(self, paths: list[str]) -> JsonValue:
+    pub def references(self, paths: list[str]) -> list[str]:
         """Keep grant order and cardinality while replacing each builders' spelling with its logical reference."""
-        return JsonValue.array([JsonValue.string(self.reference(path)) for path in paths])
+        return [self.reference(path) for path in paths]

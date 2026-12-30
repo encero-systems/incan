@@ -127,7 +127,7 @@ fn explicit_bodies_call_builtin_list_methods_on_places() -> Result<(), Box<dyn s
         refused
             .errors
             .iter()
-            .any(|error| error.message == "Cannot mutate 'values' - variable is immutable"),
+            .any(|error| error.message == "Cannot mutate 'values' - parameter is immutable"),
         "{:?} {:?}",
         refused.errors,
         flow_summary(&refused)
@@ -221,6 +221,7 @@ fn local_alias_admission_preserves_other_boundaries() -> Result<(), Box<dyn std:
             checker.errors
         );
     }
+    local_match_borrows_require_storage()?;
     Ok(())
 }
 
@@ -581,5 +582,94 @@ fn returned_field_views_retain_only_their_declared_source() -> Result<(), Box<dy
             refused.errors
         );
     }
+    Ok(())
+}
+
+/// `+=` on a bytes local or field has the contract `+=` on text has: it reads its target and writes it again, so a
+/// body that binds a place stays analyzable, and a field write under a live alias is the same reported conflict.
+#[test]
+fn bytes_compound_join_has_the_text_contract() -> Result<(), Box<dyn std::error::Error>> {
+    let quiet = checked(
+        "def grow(size: int) -> bytes:\n    let limit = size\n    mut data = b\"ink\"\n    data += b\"well\"\n    data += b\"!\"\n    return data\n",
+    )?;
+    assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
+    let conflict = checked(
+        "model Blob:\n    data: bytes\ndef append() -> bytes:\n    mut blob = Blob(data=b\"ink\")\n    saved = blob.data\n    blob.data += b\"well\"\n    return saved\n",
+    )?;
+    let [error] = conflict.errors.as_slice() else {
+        return Err(format!("expected one conflict, found {:?}", conflict.errors).into());
+    };
+    assert_eq!(error.stable_code(), Some("INCAN-T0126"));
+    assert_eq!(error.related_spans().len(), 2, "{error:?}");
+    Ok(())
+}
+
+/// Value-producing match initializers have a source refusal and remedy; reference-valued matches and an explicit
+/// owner bound before the loan remain valid, including exclusive local annotations.
+fn local_match_borrows_require_storage() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#""""A borrowed match result should retain the selected model field."""
+
+model Selection:
+    """Two dictionaries retained for the lifetime of a lookup."""
+
+    left: Dict[str, int]
+    right: Dict[str, int]
+
+    def select(self, left: bool) -> int:
+        """Read the selected dictionary without copying it."""
+        values: Borrowed[Dict[str, int]] = match left:
+            true => self.left
+            false => self.right
+        return values["key"]
+
+
+def main() -> None:
+    """Exercise both branches of a held dictionary selection."""
+    value = Selection(left={"key": 1}, right={"key": 2})
+    assert value.select(true) == 1
+    assert value.select(false) == 2
+
+"#;
+    let exclusive = source.replace("Borrowed[Dict", "BorrowedMut[Dict");
+    for source in [source, exclusive.as_str()] {
+        let checker = checked(source)?;
+        let error = checker
+            .errors
+            .iter()
+            .find(|error| error.stable_code() == Some("INCAN-T0123"))
+            .ok_or("missing borrowed-match source refusal")?;
+        assert!(error.message.contains("match produces a value"), "{error:?}");
+        assert!(
+            error.hints().iter().any(|hint| hint.contains("Bind the match result")),
+            "{error:?}"
+        );
+    }
+    let accepted = checked(
+        r#"model Selection:
+    left: dict[str, int]
+    right: dict[str, int]
+
+    def owned_result(self, left: bool) -> int:
+        selected = match left:
+            true => self.left.clone()
+            false => self.right.clone()
+        values: Borrowed[dict[str, int]] = selected
+        return values["key"]
+
+def retained(previous: Borrowed[Option[Selection]]) -> int:
+    selected: Borrowed[Selection] = match previous:
+        Some(found) => found
+        None => return 0
+    return selected.left["key"]
+
+def main() -> None:
+    value = Selection(left={"key": 1}, right={"key": 2})
+    assert value.owned_result(true) == 1
+    assert value.owned_result(false) == 2
+    previous = Some(value)
+    assert retained(previous) == 1
+"#,
+    )?;
+    assert!(accepted.errors.is_empty(), "{:?}", accepted.errors);
     Ok(())
 }

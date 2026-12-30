@@ -1,0 +1,71 @@
+"""
+Every live process this user may read, from one walk of the host's process list, with its identity and readings.
+
+An id can name another process by the time a caller acts on it; the start time cannot. A caller that recorded a process
+confirms it by its id and start time together before it signals or ends that process. The command line is not part of
+the walk: it is read per process.
+"""
+
+from rust::incan_platform_clock import process_records as native_process_records
+
+
+pub model ProcessRecord:
+    """
+    One live process.
+
+    `group` is the process group it belongs to, `None` on Windows, where a job holds a started tree instead. `started`
+    is its start time in the host's own unit, which only compares with another reading of this host. `owned` says
+    whether this user owns it. The footprint is the physical footprint on macOS, the resident set on Linux and the
+    private committed bytes on Windows; `peak` is the largest one it had, `resident` its resident bytes and `cpu_ns` its
+    processor time. A reading the host does not give for this process is `None`.
+    """
+
+    pub pid: int
+    pub parent: int
+    pub group: Option[int]
+    pub started: int
+    pub owned: bool
+    pub footprint: Option[int]
+    pub peak: Option[int]
+    pub resident: Option[int]
+    pub cpu_ns: Option[int]
+    pub name: str
+
+
+pub def process_records() -> Result[list[ProcessRecord], str]:
+    """
+    Every live process this user may read, in no order. A process that has ended, waits to be reaped or cannot be read
+    is left out, and none of them fails the walk.
+    """
+    rows = native_process_records().map_err((error) => f"cannot list the processes: {error}")?
+    mut records: list[ProcessRecord] = []
+    for pid, parent, group, started, owned, footprint, peak, resident, cpu, name in rows:
+        records.append(
+            ProcessRecord(
+                pid=int(pid),
+                parent=int(parent),
+                group=group_number(group),
+                started=int(started),
+                owned=owned,
+                footprint=reading_number(footprint),
+                peak=reading_number(peak),
+                resident=reading_number(resident),
+                cpu_ns=reading_number(cpu),
+                name=str(name),
+            ),
+        )
+    return Ok(records)
+
+
+def reading_number(reading: Option[u64]) -> Option[int]:
+    """A reading of the walk as an integer, or none when the host gave none."""
+    if let Some(value) = reading:
+        return Some(int(value))
+    return None
+
+
+def group_number(group: Option[i64]) -> Option[int]:
+    """A process group of the walk as an integer, or none on a host without numbered groups."""
+    if let Some(value) = group:
+        return Some(int(value))
+    return None

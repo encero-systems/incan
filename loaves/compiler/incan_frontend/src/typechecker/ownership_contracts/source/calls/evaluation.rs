@@ -6,7 +6,7 @@ use super::super::super::{InputCall, InputCallKind};
 use super::super::call_results::{conditional_result, plain_result};
 use super::super::retained_results::RetainedResult;
 use super::super::value_uses::OrdinaryArgumentKind;
-use super::super::{Access, Builder, Event, LoanId, OwnershipMode, Path, ResolvedType, Root, Unavailable};
+use super::super::{Access, Builder, Event, LoanId, OwnershipMode, Path, ResolvedType, Root, SourceSlot, Unavailable};
 use super::two_phase::{Reservation, ReservedSlot};
 use crate::ast::{CallArg, Expr, ParamKind, Receiver, Span, Spanned};
 use incan_lang::lang::builtins::BuiltinMethodId;
@@ -18,6 +18,8 @@ struct MaterializedArgument {
     loan: Option<LoanId>,
     result: RetainedResult,
     reserved: bool,
+    /// The source place of a returned view passed as this argument, when the argument expression names no place.
+    view_place: Option<super::super::Place>,
 }
 
 impl Builder<'_> {
@@ -118,6 +120,31 @@ impl Builder<'_> {
                 reason: reason.into(),
             })?
             .is_some();
+        // Operator syntax shares input admission but does not yet project result-source relationships.
+        // Keep every declared, generic or native dependency refused until that syntax can retain it.
+        if (has_view
+            || owned_dependent_result
+            || call.generic_result_source.is_some()
+            || native_dependencies
+                .as_ref()
+                .is_some_and(|relation| !relation.sources.is_empty()))
+            && self
+                .checker
+                .type_info
+                .resolved_operator_call(span)
+                .is_some_and(|operation| {
+                    matches!(
+                        operation.kind,
+                        crate::typechecker::ResolvedOperatorKind::Binary
+                            | crate::typechecker::ResolvedOperatorKind::Index
+                    )
+                })
+        {
+            return Err(Unavailable {
+                span,
+                reason: "operator result needs retained dependency facts".into(),
+            });
+        }
         let clone_result = self.checked_clone_call(span);
         // A held function type has no result-source clause. Its owned result can enter the graph directly when
         // the checked type holds neither a source nor a native loan.
@@ -280,7 +307,7 @@ impl Builder<'_> {
                 .as_ref()
                 .and_then(|source| match &source.root {
                     Root::Binding(identity) => self.graph.dependent_locals.get(identity).cloned(),
-                    Root::Temporary { .. } => None,
+                    Root::Temporary { .. } | Root::DeferredEnvironment { .. } => None,
                 })
                 .unwrap_or_default();
             incoming = self.expression(receiver, incoming, true)?;
@@ -312,7 +339,8 @@ impl Builder<'_> {
 
     /// Evaluate a borrowed receiver: a chained view, an aggregate temporary, a classified `map_err` receiver or a
     /// stored place, lent to the call under one receiver loan. A `mut self` receiver outside the whole-body proof is
-    /// reserved as a shared loan until the call.
+    /// reserved as a shared loan until the call. A selected call-result observation retains its exact value-use
+    /// classification in prospective local-borrow analysis too.
     pub(super) fn evaluate_borrowed_receiver(
         &mut self,
         call: &InputCall,
@@ -326,7 +354,7 @@ impl Builder<'_> {
         // A chained direct view continues on the place its inner call substituted. An aggregate temporary
         // owns distinct storage while retaining the loans carried by that value, so the outer call borrows
         // the temporary and keeps every carried dependency live through invocation.
-        let source = if self.prospective || self.retaining_call_projection(receiver) {
+        let source = if (self.prospective && receiver_value_use.is_none()) || self.retaining_call_projection(receiver) {
             let (source, result) = self.borrowed_call_input(receiver, span, incoming)?;
             incoming = result.incoming;
             invocation.receiver_dependencies = result.loans;
@@ -426,6 +454,20 @@ impl Builder<'_> {
                 span: expression.span,
                 reason: reason.into(),
             })?;
+        if access == IncanInputAccess::Owned
+            && let Some(path) = self.reusable_callable_input(site.call.kind, expression)
+        {
+            let (outgoing, argument) =
+                self.reusable_callable_argument(path, expression, (slot, written_position), incoming)?;
+            invocation.arguments.push(argument);
+            return Ok(outgoing);
+        }
+        if access == IncanInputAccess::Owned && self.owns_closure_input(site.call.kind, expression) {
+            let (outgoing, argument) =
+                self.owned_closure_argument(site.call.kind, expression, (slot, written_position), incoming)?;
+            invocation.arguments.push(argument);
+            return Ok(outgoing);
+        }
         // An independent closure uses the selected ordinary slot just like other stored callable values.
         if let Some(closure) = self.closure_local(expression)
             && (!self.closures[&closure].borrowed.is_empty()
@@ -443,18 +485,19 @@ impl Builder<'_> {
         }
         let direct_field =
             super::super::call_results::direct_call_field_projection(&self.checker.type_info, expression).is_some();
-        let (source, closed_enum_parameter_observer) = if direct_field {
-            (None, false)
-        } else {
-            (
-                self.optional_place(expression)?.map(|path| path.place),
-                self.closed_enum_parameter_argument(
-                    expression,
-                    &site.call.parameters[slot],
-                    site.call.kind == InputCallKind::Ordinary,
-                )?,
-            )
-        };
+        let (source, closed_enum_parameter_observer) =
+            if direct_field || self.checker.type_info.text_path_argument_owns(expression.span) {
+                (None, false)
+            } else {
+                (
+                    self.optional_place(expression)?.map(|path| path.place),
+                    self.closed_enum_parameter_argument(
+                        expression,
+                        &site.call.parameters[slot],
+                        site.call.kind == InputCallKind::Ordinary,
+                    )?,
+                )
+            };
         let start_node = self.graph.nodes.len();
         let incoming = self.event(incoming, Event::Nothing, expression.span);
         let mut value = self.materialize_argument(
@@ -466,6 +509,7 @@ impl Builder<'_> {
             closed_enum_parameter_observer,
             incoming,
         )?;
+        let source = source.or_else(|| value.view_place.take());
         let (evaluation, incoming) = self.finish_argument_evaluation(
             expression.span,
             start_node,
@@ -524,6 +568,26 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Read source text for an independently constructed native path owner. Refused owned inputs use the same read
+    /// for diagnostic recovery, so an invalid transfer cannot produce cascading use-after-move diagnostics.
+    fn materialize_independent_native_argument(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<MaterializedArgument, Unavailable> {
+        let incoming = self.expression(expression, incoming, false)?;
+        Ok(MaterializedArgument {
+            access: IncanInputAccess::Owned,
+            loan: None,
+            reserved: false,
+            view_place: None,
+            result: RetainedResult {
+                incoming,
+                loans: Vec::new(),
+            },
+        })
+    }
+
     /// Evaluate exactly one selected input. An executable stop can leave the same graph available to place
     /// diagnostics when the callee and the checked argument determine which access still needs settlement.
     fn materialize_argument(
@@ -543,6 +607,15 @@ impl Builder<'_> {
             path_join_independent_result,
             ..
         } = *site;
+        if self.checker.type_info.text_path_argument_owns(expression.span) {
+            return self.materialize_independent_native_argument(expression, incoming);
+        }
+        if call.kind == InputCallKind::Native
+            && checked_access == IncanInputAccess::Owned
+            && self.refuse_native_parameter_field_transfer(expression, source)
+        {
+            return self.materialize_independent_native_argument(expression, incoming);
+        }
         let projecting = self.projecting_ordinary_inputs();
         let (access, mutable_copy) = if projecting {
             self.checked_mutable_input(checked_access, call, slot, expression.span)
@@ -560,8 +633,10 @@ impl Builder<'_> {
         }
         let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
         let mode = argument_mode(access, reserved);
-        let computed_dependency = self.retaining_call_projection(expression);
+        let computed_dependency = self.retaining_call_projection(expression)
+            || (source.is_none() && self.generic_reader_input(call, slot, expression));
         let mut loan = None;
+        let mut view_place = None;
         let result = if (projecting || computed_dependency)
             && let Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut) = mode
         {
@@ -611,6 +686,13 @@ impl Builder<'_> {
                         loans: Vec::new(),
                     }
                 }
+                super::ArgumentEvaluation::ViewPlace(incoming, place) => {
+                    view_place = Some(place);
+                    RetainedResult {
+                        incoming,
+                        loans: Vec::new(),
+                    }
+                }
                 super::ArgumentEvaluation::Inferred(incoming) => {
                     return self.materialize_inferred_argument(site, expression, slot, access, source, incoming);
                 }
@@ -628,11 +710,61 @@ impl Builder<'_> {
             loan,
             result,
             reserved,
+            view_place,
         })
     }
 
+    /// A plain parameter lends its stored fields. A native owned slot cannot take a non-Copy field out of that
+    /// caller-owned storage. Diagnose the denied transfer at its argument; recovery reads it without recording a move.
+    /// Explicit modes and owned closure environments already carry their own checked permissions.
+    fn refuse_native_parameter_field_transfer(
+        &mut self,
+        expression: &Spanned<Expr>,
+        source: Option<&super::super::Place>,
+    ) -> bool {
+        let Some(place) = source else { return false };
+        let Root::Binding(identity) = &place.root else {
+            return false;
+        };
+        if identity.kind != incan_semantics_core::SemanticSourceTargetKind::Parameter
+            || place.projection.is_empty()
+            || self.declared_constrained_inputs.contains(&place.root)
+            || self.graph.captured_input(&place.root)
+            || self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_none_or(|ty| self.copy_value(ty))
+        {
+            return false;
+        }
+        self.input_errors.push(
+            crate::diagnostics::CompileError::type_error(
+                "Cannot transfer a field of a duckborrowed parameter to an owned native input".into(),
+                expression.span,
+            )
+            .with_stable_code("INCAN-T0126")
+            .with_hint("Pass an explicit `.clone()` of the field to supply an independent owned value")
+            .with_related_span(identity.declaration_span, "this parameter lends its stored fields"),
+        );
+        true
+    }
+
+    /// A fresh reader in the generic result's selected input slot already owns its cursor. Evaluate its retained
+    /// source once so the result carries those loans rather than classifying the cursor as independent storage.
+    fn generic_reader_input(&self, call: &InputCall, slot: usize, expression: &Spanned<Expr>) -> bool {
+        call.generic_result_source == Some(SourceSlot::Parameter(slot))
+            && self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_some_and(super::super::retained_results::holds_lazy_reader)
+    }
+
     /// Continue place analysis after executable admission has stopped at an ordinary argument. Mutation uses the
-    /// checked destination. Observable transfers of noncopyable values defer to the selected Body IR parameter.
+    /// checked destination in both profiles: a write-through `mut` slot takes an exclusive loan of its place. Other
+    /// inferred settlements need the ordinary source profile. Observable transfers of noncopyable values defer to the
+    /// selected Body IR parameter.
     fn materialize_inferred_argument(
         &mut self,
         site: &CallSite<'_>,
@@ -651,7 +783,11 @@ impl Builder<'_> {
         if resolved == access && !copied && !held && !Self::ordinary_source_input(resolved, site.call, slot) {
             return Err(stop);
         }
-        self.require_source_profile(stop)?;
+        // A caller-visible `mut` slot whose argument the mutation check settled as a place the caller may change
+        // borrows that place exclusively in either profile; the write reaches the caller (RFC 129).
+        if resolved != IncanInputAccess::Exclusive {
+            self.require_source_profile(stop)?;
+        }
         if resolved == IncanInputAccess::Exclusive {
             let reserved = self.reborrowed_exclusive_argument(expression)?;
             let (result, loan) = self.evaluate_prospective_loan(expression, site.span, incoming, !reserved, true)?;
@@ -660,6 +796,7 @@ impl Builder<'_> {
                 loan: Some(loan),
                 result,
                 reserved,
+                view_place: None,
             });
         }
         let access = if copied || self.argument_supplies_copy(expression) {
@@ -679,6 +816,7 @@ impl Builder<'_> {
             loan: None,
             result,
             reserved: false,
+            view_place: None,
         })
     }
 

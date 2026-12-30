@@ -1,7 +1,8 @@
 //! Indexed references to the declaration effects of one positioned native frame.
 
 use crate::body::{
-    Callee, CalleeKind, Constant, Operand, OperandKind, RvalueKind, StatementKind, TerminatorKind, Unwind, block, place,
+    Callee, CalleeKind, Constant, Operand, OperandKind, RvalueKind, StatementKind, TerminatorKind, Unwind, assign,
+    block, place,
 };
 use crate::plan::Function;
 use crate::types::PlanType;
@@ -21,7 +22,10 @@ pub(crate) struct NativeBodyUseIndex(Vec<Site>);
 #[derive(Clone, Copy)]
 struct Site {
     block: usize,
+    /// A statement position, or the block's exit when absent.
     statement: Option<usize>,
+    /// A constant operand position; absence selects the statement's callable view or the exit's callee.
+    operand: Option<usize>,
 }
 
 impl NativeBodyUseIndex {
@@ -41,20 +45,45 @@ impl NativeBodyUseIndex {
 
     /// Record a statement that selects a Rust item, or a nominal's callable view, for the unit to declare.
     pub(crate) fn note_statement(&mut self, block: usize, position: usize, statement: &StatementKind) {
-        if rust_item(statement).is_some() || callable_view(statement).is_some() {
+        if callable_view(statement).is_some() {
             self.0.push(Site {
                 block,
                 statement: Some(position),
+                operand: None,
             });
+            return;
+        }
+        for (index, operand) in (0..).map_while(|index| statement_operand(statement, index).map(|value| (index, value)))
+        {
+            if rust_item(operand).is_some() {
+                self.0.push(Site {
+                    block,
+                    statement: Some(position),
+                    operand: Some(index),
+                });
+            }
         }
     }
 
-    /// Record a call only when native preflight needs its declaration.
+    /// Record every native constant operand, and a call only when native preflight needs its declaration.
     pub(crate) fn note_exit(&mut self, block: usize, exit: &TerminatorKind, has_parameters: bool, open: bool) {
+        for (index, operand) in (0..).map_while(|index| exit_operand(exit, index).map(|value| (index, value))) {
+            if rust_item(operand).is_some() {
+                self.0.push(Site {
+                    block,
+                    statement: None,
+                    operand: Some(index),
+                });
+            }
+        }
         if let TerminatorKind::Call(callee, ..) = exit
             && selects_declaration(&callee.kind, has_parameters, open)
         {
-            self.0.push(Site { block, statement: None });
+            self.0.push(Site {
+                block,
+                statement: None,
+                operand: None,
+            });
         }
     }
 
@@ -62,8 +91,10 @@ impl NativeBodyUseIndex {
     pub(crate) fn uses<'a>(&'a self, body: &'a Function) -> impl Iterator<Item = NativeBodyUse<'a>> {
         self.0.iter().filter_map(|site| {
             let block = &body.blocks[site.block];
-            if let Some(position) = site.statement {
-                rust_item(&block.statements[position].kind).map(NativeBodyUse::RustItem)
+            if let Some(operand) = site.operand(body) {
+                rust_item(operand).map(NativeBodyUse::RustItem)
+            } else if site.statement.is_some() {
+                None
             } else if let TerminatorKind::Call(callee, ..) = &block.terminator.kind {
                 Some(NativeBodyUse::Call(callee))
             } else {
@@ -73,18 +104,38 @@ impl NativeBodyUseIndex {
     }
 }
 
+impl Site {
+    /// Lend the indexed operand, or a callable view's sole source operand, without scanning its operation again.
+    fn operand<'a>(&self, body: &'a Function) -> Option<&'a Operand> {
+        let block = &body.blocks[self.block];
+        match self.statement {
+            Some(position) => statement_operand(&block.statements[position].kind, self.operand.unwrap_or(0)),
+            None => exit_operand(&block.terminator.kind, self.operand?),
+        }
+    }
+}
+
 impl Function {
     /// The declaration this function makes: its complete ABI and local carriers, and one block for each native use
     /// or callable view it selects. [`FunctionSlot::native_uses`](crate::FunctionSlot::native_uses) and
     /// [`callable_views`](Self::callable_views) lend the same uses, in the same order, from this declaration and from
-    /// the whole function.
+    /// the whole function. Constant dependencies normalize to `Use` assignments, independently of their original
+    /// operand position; declaration blocks describe dependencies and are never executable bodies.
     pub fn declaration(&self) -> Self {
+        // ---- Indexed dependency blocks ----
         let blocks = NativeBodyUseIndex::for_body(self)
             .0
             .iter()
             .map(|site| {
                 let source = &self.blocks[site.block];
                 let span = &source.terminator.span;
+                if site.operand.is_some()
+                    && let Some(operand) = site.operand(self)
+                {
+                    let span = &operand.span;
+                    let use_item = assign(place(0, span), RvalueKind::Use(operand.clone()), span);
+                    return block(vec![use_item], TerminatorKind::Return, span);
+                }
                 match (site.statement, &source.terminator.kind) {
                     (Some(position), _) => {
                         block(vec![source.statements[position].clone()], TerminatorKind::Return, span)
@@ -98,6 +149,8 @@ impl Function {
                 }
             })
             .collect();
+
+        // ---- ABI and local storage ----
         Self {
             name: self.name.clone(),
             parameters: self.parameters.clone(),
@@ -141,17 +194,77 @@ fn callable_view(statement: &StatementKind) -> Option<(i64, &[PlanType])> {
     }
 }
 
-/// Read the exact constant path of the assignment responsible for a Rust declaration use.
-fn rust_item(statement: &StatementKind) -> Option<&str> {
+/// Read a constant's exact native identity, wherever the operation receives that operand.
+fn rust_item(operand: &Operand) -> Option<&str> {
+    match &operand.kind {
+        OperandKind::Literal(Constant::RustItem(path, _)) => Some(path),
+        _ => None,
+    }
+}
+
+/// Lend one rvalue operand by its fixed position. Frozen payloads contain evaluated source data, not native items.
+fn statement_operand(statement: &StatementKind, index: usize) -> Option<&Operand> {
     let StatementKind::Assign(_, value) = statement else {
         return None;
     };
     match &value.kind {
-        RvalueKind::Use(Operand {
-            kind: OperandKind::Literal(Constant::RustItem(path, _)),
-            ..
-        }) => Some(path),
-        _ => None,
+        RvalueKind::Use(value)
+        | RvalueKind::NativeAlias(value, ..)
+        | RvalueKind::FrozenText(value)
+        | RvalueKind::Unary(_, value)
+        | RvalueKind::NumericCast(value, ..)
+        | RvalueKind::IntToFloat(value)
+        | RvalueKind::FloatToInt(value)
+        | RvalueKind::BoolToInt(value)
+        | RvalueKind::TagToInt(value)
+        | RvalueKind::UnsizeSlice(value)
+        | RvalueKind::UnsizeTraitObject(value, ..)
+        | RvalueKind::ReifyFunction(value)
+        | RvalueKind::FunctionAddress(value)
+        | RvalueKind::PointerCast(value, _)
+        | RvalueKind::PointerAddress(value) => (index == 0).then_some(value),
+        RvalueKind::Binary(_, left, right) | RvalueKind::PointerOffset(left, right) => {
+            [left, right].get(index).copied()
+        }
+        RvalueKind::Array(values)
+        | RvalueKind::Enum(_, _, values)
+        | RvalueKind::Model(_, values)
+        | RvalueKind::OpenModel(_, values)
+        | RvalueKind::Tuple(values)
+        | RvalueKind::Range(values) => values.get(index),
+        RvalueKind::FunctionItem(callee) => match &callee.kind {
+            CalleeKind::Value(value) => (index == 0).then_some(value),
+            _ => None,
+        },
+        RvalueKind::UnitFunction(_)
+        | RvalueKind::FrozenBytes(_)
+        | RvalueKind::FrozenCollection(..)
+        | RvalueKind::Discriminant(_)
+        | RvalueKind::Borrow(_)
+        | RvalueKind::MutBorrow(_)
+        | RvalueKind::ClosureObject(_)
+        | RvalueKind::IsVariant(..)
+        | RvalueKind::RawAddressOf(..) => None,
+    }
+}
+
+/// Lend call arguments and control operands independently of whether the callee needs a declaration of its own.
+fn exit_operand(exit: &TerminatorKind, index: usize) -> Option<&Operand> {
+    match exit {
+        TerminatorKind::Call(callee, arguments, ..) => match &callee.kind {
+            CalleeKind::Value(value) if index == 0 => Some(value),
+            CalleeKind::Value(_) => arguments.get(index - 1),
+            _ => arguments.get(index),
+        },
+        TerminatorKind::SwitchBool(value, ..) => (index == 0).then_some(value),
+        TerminatorKind::AssertOverflow(flag, _, left, right, ..) => [flag, left, right].get(index).copied(),
+        TerminatorKind::Goto(_)
+        | TerminatorKind::Drop(..)
+        | TerminatorKind::Await(..)
+        | TerminatorKind::CoroutineDrop
+        | TerminatorKind::Return
+        | TerminatorKind::Unreachable
+        | TerminatorKind::UnwindResume => None,
     }
 }
 
@@ -228,20 +341,28 @@ mod tests {
         Ok(())
     }
 
-    /// A frame's declaration keeps its ABI, its locals and exactly the uses the whole body selects, in body order.
+    /// A frame's declaration keeps its ABI, locals and every constant dependency, including call arguments and
+    /// multiple aggregate fields; product restoration preserves the same uses without another source read.
     #[test]
-    fn a_declaration_selects_the_uses_of_its_body() {
+    fn a_declaration_selects_the_uses_of_its_body() -> Result<(), String> {
+        // ---- Constant uses in assignments, aggregate fields and call arguments ----
         let span = source_span("test.incn", 1, 1);
-        let item = Operand {
-            kind: OperandKind::Literal(Constant::RustItem("dep::VALUE".into(), PlanType::Int)),
+        let constant = |path: &str| Operand {
+            kind: OperandKind::Literal(Constant::RustItem(path.into(), PlanType::Int)),
             span: span.clone(),
         };
+        let item = constant("dep::VALUE");
         let call = |kind| {
             let callee = Callee {
                 kind,
                 span: span.clone(),
             };
             TerminatorKind::Call(callee, vec![item.clone()], place(0, &span), 1, Unwind::Continue)
+        };
+        let boxed = PlanType::Boxed(vec![PlanType::Model(0, "CallableOwner".into())]);
+        let view = Operand {
+            kind: OperandKind::Literal(Constant::RustItem("dep::VIEW".into(), boxed.clone())),
+            span: span.clone(),
         };
         let mut body = Function::new(
             "test".into(),
@@ -254,7 +375,22 @@ mod tests {
                     call(CalleeKind::StaticLoad(4)),
                     &span,
                 ),
-                block(Vec::new(), call(CalleeKind::Planned("sibling".into())), &span),
+                block(
+                    vec![
+                        assign(
+                            place(0, &span),
+                            RvalueKind::Tuple(vec![constant("dep::LEFT"), constant("dep::RIGHT")]),
+                            &span,
+                        ),
+                        assign(
+                            place(0, &span),
+                            RvalueKind::UnsizeTraitObject(view, boxed, PlanType::Closure(vec![PlanType::Unit])),
+                            &span,
+                        ),
+                    ],
+                    call(CalleeKind::Planned("sibling".into())),
+                    &span,
+                ),
                 block(Vec::new(), TerminatorKind::Return, &span),
             ],
             span.clone(),
@@ -264,6 +400,8 @@ mod tests {
             span: span.clone(),
         }];
         body.retained_result_source = 3;
+
+        // ---- Declaration equivalence and idempotence ----
         let declared = body.declaration();
         let uses = |function: &Function| {
             crate::FunctionSlot::from(function.clone())
@@ -275,8 +413,27 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(uses(&declared), uses(&body));
-        assert_eq!(uses(&declared).len(), 2);
+        assert_eq!(
+            uses(&declared),
+            vec![
+                "dep::VALUE",
+                "dep::VALUE",
+                "StaticLoad(4)",
+                "dep::LEFT",
+                "dep::RIGHT",
+                "dep::VIEW",
+                "dep::VALUE"
+            ],
+            "constant call arguments must declare their native provider even when the call needs no declaration",
+        );
         assert!(declared.locals == body.locals && declared.retained_result_source == 3);
-        assert!(declared.blocks.len() == 2 && declared.declaration() == declared);
+        assert!(declared.blocks.len() == 7 && declared.declaration() == declared);
+        assert!(declared.callable_views().eq(body.callable_views()));
+
+        // ---- Restored product dependencies ----
+        let encoded = postcard::to_allocvec(&body).map_err(|why| why.to_string())?;
+        let reopened: Function = postcard::from_bytes(&encoded).map_err(|why| why.to_string())?;
+        assert_eq!(uses(&reopened), uses(&declared));
+        Ok(())
     }
 }

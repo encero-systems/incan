@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use incan_frontend::loaf_index::LoafIndex;
-use incan_frontend::rust_abi_cache::{RustAbiCache, encode_native_facts};
+use incan_frontend::rust_abi_cache::RustAbiCache;
 use incan_frontend::typechecker::TypeChecker;
 use incan_frontend::{lexer, parser};
 
@@ -185,7 +185,7 @@ fn check_projected_consumer(facts: super::NativeFacts) -> TestResult {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut loaves = LoafIndex::default();
-    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?));
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("rust_facts", &facts)?));
     let mut checker = TypeChecker::new();
     checker.set_loaves(Arc::new(loaves));
     checker
@@ -293,11 +293,228 @@ fn a_closed_projection_keeps_the_trait_implementations_of_its_type() -> TestResu
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut loaves = LoafIndex::default();
-    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?));
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("rust_facts", &facts)?));
     let mut checker = TypeChecker::new();
     checker.set_loaves(Arc::new(loaves));
     checker
         .check_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
+/// A method only an unimported trait supplies is refused with the trait and the import that admits it.
+#[test]
+fn a_method_of_an_unimported_trait_names_the_import() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "closed_native", CLOSED_PROJECTION, &[])?;
+    let facts = extract(RustFactsRequest {
+        sysroot: &sysroot,
+        target: None,
+        externs: &[("closed_native".to_owned(), provider)],
+        search: &[],
+        scope: RustFactsScope::Crates(BTreeSet::from(["closed_native".to_owned()])),
+    })?;
+    let source = "from rust::closed_native import picked\n\ndef main() -> None:\n    value = picked()\n    assert value.speak() == 8\n";
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut loaves = LoafIndex::default();
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("rust_facts", &facts)?));
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::new(loaves));
+    let Err(errors) = checker.check_program(&program) else {
+        return Err("a method of an unimported trait was admitted".into());
+    };
+    let expected = "comes from the Rust trait `closed_native::Speak`, which is not imported; \
+                    add `from rust::closed_native import Speak`";
+    assert!(
+        errors.iter().any(|error| error.message.contains(expected)),
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+/// Unsigned type-level numbers as a bit list, least significant bit outermost, with the recursive arithmetic of a
+/// type-level number library: addition, multiplication by shift and add, and powers by repeated squaring. `Root<E>`
+/// holds when the number is an even power, so its exponent stays open while the receiver is a closed number: searching
+/// for one squares the receiver again at every level. Every number up to `count` is a public alias of its bits.
+fn type_level_numbers(count: usize) -> String {
+    let mut source = String::from(
+        "pub struct Term;\n\
+         pub struct Bits<U, B>(pub U, pub B);\n\
+         pub struct B0;\n\
+         pub struct B1;\n\
+         pub trait Bit {}\n\
+         impl Bit for B0 {}\n\
+         impl Bit for B1 {}\n\
+         pub trait Unsigned {}\n\
+         impl Unsigned for Term {}\n\
+         impl<U: Unsigned, B: Bit> Unsigned for Bits<U, B> {}\n\
+         pub trait Plus<R> { type Output; }\n\
+         pub type Sum<L, R> = <L as Plus<R>>::Output;\n\
+         impl<R: Unsigned> Plus<R> for Term { type Output = R; }\n\
+         impl<U: Unsigned, B: Bit> Plus<Term> for Bits<U, B> { type Output = Self; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B0>> for Bits<L, B0> { type Output = Bits<Sum<L, R>, B0>; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B1>> for Bits<L, B0> { type Output = Bits<Sum<L, R>, B1>; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B0>> for Bits<L, B1> { type Output = Bits<Sum<L, R>, B1>; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B1>> for Bits<L, B1>\n\
+         where\n\
+             Sum<L, R>: Plus<Bits<Term, B1>>,\n\
+         {\n\
+             type Output = Bits<Sum<Sum<L, R>, Bits<Term, B1>>, B0>;\n\
+         }\n\
+         pub trait Times<R> { type Output; }\n\
+         pub type Product<L, R> = <L as Times<R>>::Output;\n\
+         impl<R> Times<R> for Term { type Output = Term; }\n\
+         impl<L: Times<R>, R> Times<R> for Bits<L, B0> { type Output = Bits<Product<L, R>, B0>; }\n\
+         impl<L: Times<R>, R> Times<R> for Bits<L, B1>\n\
+         where\n\
+             Bits<Product<L, R>, B0>: Plus<R>,\n\
+         {\n\
+             type Output = Sum<Bits<Product<L, R>, B0>, R>;\n\
+         }\n\
+         pub trait Raise<E> { type Output; }\n\
+         pub type Power<X, E> = <X as Raise<E>>::Output;\n\
+         impl<X> Raise<Term> for X { type Output = Bits<Term, B1>; }\n\
+         impl<X: Times<X>, E> Raise<Bits<E, B0>> for X\n\
+         where\n\
+             Product<X, X>: Raise<E>,\n\
+         {\n\
+             type Output = Power<Product<X, X>, E>;\n\
+         }\n\
+         impl<X: Times<X>, E> Raise<Bits<E, B1>> for X\n\
+         where\n\
+             Product<X, X>: Raise<E>,\n\
+             Power<Product<X, X>, E>: Times<X>,\n\
+         {\n\
+             type Output = Product<Power<Product<X, X>, E>, X>;\n\
+         }\n\
+         pub trait Root<E> {}\n\
+         impl<U: Unsigned, B: Bit, E> Root<Bits<E, B0>> for Bits<U, B> where Bits<U, B>: Raise<Bits<E, B0>> {}\n",
+    );
+    source.push_str("pub type N0 = Term;\n");
+    for number in 1..=count {
+        source.push_str(&format!(
+            "pub type N{number} = Bits<N{}, B{}>;\n",
+            number / 2,
+            number % 2
+        ));
+    }
+    source
+}
+
+/// A library of type-level numbers, each a public alias of a closed instantiation of generic arithmetic, extracts
+/// within a bound that a healthy extraction meets with a wide margin. An alias keeps the closed answers of its
+/// conditional impls and the open ones as candidates.
+#[test]
+fn type_level_number_aliases_extract_within_a_bound() -> TestResult {
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "number_native", &type_level_numbers(256), &[])?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The extraction runs beside the bound, so a search that does not end fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        let listed = extract(RustFactsRequest {
+            sysroot: &sysroot,
+            target: None,
+            externs: &[("number_native".to_owned(), provider)],
+            search: &[],
+            scope: RustFactsScope::Crates(BTreeSet::from(["number_native".to_owned()])),
+        })
+        .and_then(|facts| implementations(&facts, "number_native::N200").map_err(|error| error.to_string()));
+        let _ = sender.send(listed);
+    });
+    let listed = receiver
+        .recv_timeout(BOUND)
+        .map_err(|_| format!("type-level number aliases were not extracted within {BOUND:?}"))??;
+    for (name, self_type) in [
+        ("Unsigned", "number_native::Bits<U, B>"),
+        ("Root", "number_native::Bits<U, B>"),
+        ("Plus", "number_native::Bits<L, number_native::B0>"),
+    ] {
+        assert!(
+            lists(&listed, name, self_type),
+            "`{name}` for `{self_type}` was dropped: {listed:#?}"
+        );
+    }
+    assert!(
+        !lists(&listed, "Plus", "number_native::Bits<L, number_native::B1>"),
+        "an impl for another number is listed: {listed:#?}"
+    );
+    Ok(())
+}
+
+const PRIVATE_TRAIT_MODULE: &str = r#"
+mod ext {
+    pub trait Speak {
+        fn speak(&self) -> i64;
+    }
+    pub trait Hum {
+        fn hum(&self) -> i64;
+    }
+}
+pub use ext::Speak;
+pub struct Token;
+impl ext::Speak for Token {
+    fn speak(&self) -> i64 {
+        8
+    }
+}
+impl ext::Hum for Token {
+    fn hum(&self) -> i64 {
+        9
+    }
+}
+pub fn token() -> Token {
+    Token
+}
+"#;
+
+/// The refusal for a method of an unimported trait suggests an import the user can write: the trait's public path
+/// when its definition module is private, and no import when the trait has no public path.
+#[test]
+fn an_unimported_trait_in_a_private_module_suggests_its_public_path() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "hidden_native", PRIVATE_TRAIT_MODULE, &[])?;
+    let facts = extract(RustFactsRequest {
+        sysroot: &sysroot,
+        target: None,
+        externs: &[("hidden_native".to_owned(), provider)],
+        search: &[],
+        scope: RustFactsScope::Crates(BTreeSet::from(["hidden_native".to_owned()])),
+    })?;
+    let refusal = |method: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let source = format!(
+            "from rust::hidden_native import token\n\ndef main() -> None:\n    value = token()\n    assert value.{method}() == 8\n"
+        );
+        let tokens = lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("rust_facts", &facts)?));
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let Err(errors) = checker.check_program(&program) else {
+            return Err(format!("`{method}` of an unimported trait was admitted").into());
+        };
+        Ok(errors.into_iter().map(|error| error.message).collect())
+    };
+    let speak = refusal("speak")?;
+    assert!(
+        speak.iter().any(|message| message.contains(
+            "comes from the Rust trait `hidden_native::Speak`, which is not imported; \
+             add `from rust::hidden_native import Speak`"
+        )),
+        "{speak:?}"
+    );
+    let hum = refusal("hum")?;
+    assert!(
+        hum.iter().any(|message| message.contains(
+            "comes from the Rust trait `hidden_native::ext::Hum`, which is not imported; its crate does not export \
+             it, so no import admits the method"
+        )),
+        "{hum:?}"
+    );
     Ok(())
 }

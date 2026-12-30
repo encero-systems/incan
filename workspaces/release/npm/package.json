@@ -1,6 +1,6 @@
 {
   "name": "@incan/toolchain",
-  "version": "0.6.0-dev.16",
+  "version": "0.6.0-dev.17",
   "description": "Command shims for the Incan toolchain",
   "license": "Apache-2.0",
   "homepage": "https://incan.io",
@@ -18,6 +18,10 @@
     "bin",
     "lib",
     "vendor"
+  ],
+  "os": [
+    "darwin",
+    "linux"
   ],
   "engines": {
     "node": ">=18"

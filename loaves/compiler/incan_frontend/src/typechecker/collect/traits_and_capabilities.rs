@@ -2,9 +2,9 @@
 
 use super::{
     CapabilityDecl, CapabilityInfo, CapabilityRequirement, HashMap, HashSet, ResolvedType, ScopeKind, Span, Spanned,
-    Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeChecker, Visibility, capability_description_text,
-    collect_method_aliases, collect_method_overloads, collect_methods_from_overloads, collect_properties,
-    dotted_path_segments, errors, substitute_resolved_type, type_param_subst_map,
+    Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeBoundInfo, TypeChecker, Visibility,
+    capability_description_text, collect_method_aliases, collect_method_overloads, collect_methods_from_overloads,
+    collect_properties, dotted_path_segments, errors, substitute_resolved_type, type_param_subst_map,
 };
 
 impl TypeChecker {
@@ -168,13 +168,23 @@ impl TypeChecker {
     }
 
     /// Resolve queued trait `with` bounds now that all types and traits exist in the symbol table (RFC 042).
+    ///
+    /// Each supertrait is held by its declaration, its module and declaration name beside the spelling, as a published
+    /// trait bound records it.
     pub fn resolve_pending_trait_supertraits(&mut self) {
         let pending = std::mem::take(&mut self.pending_trait_supertraits);
         for (symbol_id, bounds) in pending {
-            let mut supertraits: Vec<(String, Vec<ResolvedType>)> = Vec::new();
+            let mut supertraits = Vec::new();
             for bound in &bounds {
-                if let Some(entry) = self.resolve_trait_supertrait_bound(bound) {
-                    supertraits.push(entry);
+                if let Some((name, type_args)) = self.resolve_trait_supertrait_bound(bound) {
+                    supertraits.push(TypeBoundInfo {
+                        name,
+                        source_name: self.trait_bound_source_name(&bound.node.name),
+                        type_args,
+                        module_path: self.trait_bound_module_path(&bound.node.name),
+                        implementation_type_params: Vec::new(),
+                        inferred: false,
+                    });
                 }
             }
             let Some(sym) = self.symbols.get_mut(symbol_id) else {
@@ -221,7 +231,11 @@ impl TypeChecker {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for sym in self.symbols.all_symbols() {
             if let SymbolKind::Trait(info) = &sym.kind {
-                let names: Vec<String> = info.supertraits.iter().map(|(n, _)| n.clone()).collect();
+                let names: Vec<String> = info
+                    .supertraits
+                    .iter()
+                    .map(|supertrait| self.bound_name_here(supertrait))
+                    .collect();
                 map.insert(sym.name.clone(), names);
             }
         }

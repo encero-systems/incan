@@ -5,16 +5,26 @@ from std.fs import Path
 from std.hash import sha256
 from apple_sdk import sdk_root
 from apple_sdk_receipt import decode_sdk_receipt
-from files import read_bytes, read_json
-from json_fields import required_text
+from files import read_bytes
+from pub::internal_models.native_handoff_records import decode_macro_sdk_evidence
 from publication import place
 from source_archive_codec import path_problem
 from pub::incan_platform.error_text import io_result
 
+pub const EARLIER_MACRO_RECEIPT: str = "macro-compiler.json"
+
 
 pub def macro_receipt_name() -> str:
     """The compiler receipt member retained beside a selected macro product."""
-    return "macro-compiler.json"
+    return "macro-compiler.crumb"
+
+
+pub def is_earlier_macro_receipt(member: str) -> bool:
+    """
+    Whether a product member's name is the compiler receipt's earlier form. The name alone decides it: such a receipt
+    has no reader, so whatever it was evidence for is without evidence.
+    """
+    return member == EARLIER_MACRO_RECEIPT or ("/" not in member and member.endswith("." + EARLIER_MACRO_RECEIPT))
 
 
 pub def macro_sdk_receipt(receipt: Path) -> Path:
@@ -38,24 +48,41 @@ pub def place_macro_receipt(receipt: Path, destination: Path) -> Result[None, st
     return Ok(None)
 
 
-pub def verify_macro_sdk(receipt: Path, sysroot: str) -> Result[None, str]:
-    """Validate a governed receipt's exact selected SDK against this machine."""
+pub def verify_macro_sdk(receipt: Path, sysroot: str) -> Result[Option[str], str]:
+    """Authenticate SDK evidence; return a stale reason for content changes and errors for invalid receipts.
+
+    1. Authenticate and decode any SDK receipt before considering reuse.
+    2. Accept identity-only receipts without resolving a local SDK.
+    3. Compare content-dependent evidence; callers rebuild stale products when source is available.
+    """
+    # 1. Missing or modified promised evidence is an error, never a rebuildable SDK change.
     if not receipt.is_file():
         return Ok(None)
-    document = read_json(receipt)?
-    if not document.contains_key("sdk"):
-        return Ok(None)
-    promised = required_text(document, "sdk")?
+    sdk = match decode_macro_sdk_evidence(read_bytes(receipt)?)?:
+        Some(selected) => selected
+        None => return Ok(None)
+    promised = sdk.name
     path = macro_sdk_receipt(receipt)
     if promised != path.name() or not path.is_file():
         return Err(f"{receipt.0}: missing governed Apple SDK receipt")
-    root = sdk_root(sysroot)?
-    if root == "":
-        return Err(f"{receipt.0}: governed receipt requires an Apple SDK")
     encoded = read_bytes(path)?
-    if hexlify(sha256.digest(encoded)) != required_text(document, "sdk_digest")?:
+    if hexlify(sha256.digest(encoded)) != sdk.digest:
         return Err(f"{receipt.0}: governed Apple SDK receipt digest differs")
-    return decode_sdk_receipt(encoded)?.validate(Path(root))
+    recorded = decode_sdk_receipt(encoded)?
+    # 2. Identity documents describe the capture but contribute no compilation or link input.
+    if not recorded.uses_sdk_files():
+        return Ok(None)
+    # 3. Keep SDK staleness distinct from unauthenticated producer evidence.
+    root = sdk_root(sysroot)?
+    selected = match root == "":
+        true => "none"
+        false => match recorded.validate(Path(root)):
+            Ok(_) => return Ok(None)
+            Err(reason) => f"{root}: {reason}"
+    return Ok(Some(
+        f"recorded Apple's macOS SDK {recorded.name} {recorded.version} ({recorded.build}); selected SDK {selected}; "
+        + "select the recorded SDK or install a toolchain built for the selected SDK",
+    ))
 
 
 pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str], str]:
@@ -63,15 +90,24 @@ pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str
     if len(names) == 0:
         return Ok([])
     owner = io_result(project.resolve())?
+    paths = declared_macro_inputs(owner, names)?
+    for path in paths:
+        physical = io_result(Path(path).resolve())?
+        if not Path(path).is_file() or physical.0 != path:
+            return Err(f"{path}: procedural macro input must be an owner-relative regular file without symlinks")
+    return Ok(paths)
+
+
+pub def declared_macro_inputs(owner: Path, names: list[str]) -> Result[list[str], str]:
+    """Validate declaration paths and uniqueness without reading content or requiring a filesystem view."""
     mut paths: list[str] = []
+    mut seen: set[str] = set()
     for name in names:
-        path = macro_input_path(owner, name)?
-        physical = io_result(path.resolve())?
-        if not path.is_file() or physical.0 != path.0:
-            return Err(f"{path.0}: procedural macro input must be an owner-relative regular file without symlinks")
-        if physical.0 in paths:
-            return Err(f"{path.0}: procedural macro input is declared more than once")
-        paths.append(physical.0)
+        path = macro_input_path(owner, name)?.0
+        if path in seen:
+            return Err(f"{path}: procedural macro input is declared more than once")
+        seen.add(path)
+        paths.append(path)
     return Ok(sorted(paths))
 
 

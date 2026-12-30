@@ -4,21 +4,23 @@ files its facets select, as its own build names them, placed in the Bakery's Git
 canonical source archive and pinned by the root's lock.
 """
 
-from rust::incan_stdlib::testing import TestEnv
+from pub::incan_platform.names import folder_name
+
+from rust::incan_std_testing import TestEnv
 from std.fs import Path
 from std.json import JsonValue
-from compiler_graph_records import ReceiptProjectionCache
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from engine_epochs import prepare_admitted_submit
 from engine_messages import Submit
 from engine_programs import obtain, program_handle
 from features import FeatureRequest
-from files import make_directory, read, read_json, write
-from json_fields import required_items, required_text, string_value
+from files import make_directory, read, read_bytes, write
 from git_store import GitStore
+from source_admission_records import local_source_description
+from pub::internal_models.graph_crumb_fields import decode_graph_field, items, text
 from intake import ManifestReader, admission_lines, admitted_digest, library_source
 from local_admission import loaf_entries
-from loaf_sources import rust_source_tree, unit_source_files
+from loaf_sources import loaf_archive_entries, rust_source_tree, unit_source_files
 from clove_units import expanded
 from lock_format import LockLoaf, lock_path, read_lock
 from observation import load_ledger
@@ -46,7 +48,7 @@ pub def test_project_source_identity_follows_the_selected_loaves(mut env: TestEn
     write(first.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
     before = project_digest(first)?
     alias = scratch.path().joinpath("project-alias")
-    io_result(alias.symlink_to(first))?
+    folder_name(first.0, alias.0)?
     assert project_digest(alias)? == before, "the project alias produced another source identity"
     assert project_digest(second)? == before, "the admitted copy and the live member name different sources"
     write(first.joinpath("leaf/src/lib.incn"), library("42"))?
@@ -70,8 +72,8 @@ pub def test_a_source_root_alias_names_the_same_library() -> Result[None, str]:
     leaf(root, "41")?
     expected = io_result(root.joinpath("src/lib.incn").resolve())?
     alias = scratch.path().joinpath("leaf-alias")
-    io_result(alias.symlink_to(root))?
-    io_result(root.joinpath("source-alias").symlink_to(root.joinpath("src")))?
+    folder_name(root.0, alias.0)?
+    folder_name(root.joinpath("src").0, root.joinpath("source-alias").0)?
     manifest = root.joinpath("loaf.toml")
     write(manifest, read(manifest)? + "\n[build]\nsource-root = \"source-alias\"\n")?
     assert library_source(alias)? == expected
@@ -154,7 +156,6 @@ def verify_independent_admissions(sandbox: Path) -> Result[None, str]:
     _ = lock_project(LockCommand(path=peer.0))?
     assert local_entry(first, "leaf")?.checksum == local_entry(peer, "leaf")?.checksum, "the two source archives differ"
 
-    mut receipts = ReceiptProjectionCache.empty()
     console = sandbox.joinpath("console")
     produced = obtain(
         store,
@@ -162,10 +163,10 @@ def verify_independent_admissions(sandbox: Path) -> Result[None, str]:
         captured.revision,
         handle,
         console.0,
-        receipts,
         captured.epoch,
         producer,
         Some(captured.selected),
+        record_writer="fixture-records-generation",
         source_readings=captured.readings,
     )?
     if produced.code != 0:
@@ -179,6 +180,7 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
     Board check 7.2: just before admission the Loaf's digest is absent from the configured Bakery. After it, the same
     bytes are there under that digest, its record names it and each copied file, and the lock pins it. One line says
     what was admitted from where, with its file count, size and digest, and that edits arrive after `oven update NAME`.
+    A path in the copy, and none in the original directory, is known as an admitted copy.
     """
     leaf_root = sandbox.joinpath("leaf")
     leaf(leaf_root, "7")?
@@ -203,16 +205,18 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
             copied = loaf_entries(copy)?
             assert names(copied) == ["LICENSE", "README.md", "loaf.toml", "src/lib.incn"], f"{names(copied)}"
             assert archive_digest(copied)? == digest, "the copy's bytes are not the admitted ones"
+            # A unit reading the Loaf from the copy says so, so a missing module's refusal can name `oven update`.
+            assert GitStore.admitted_copy(copy.joinpath("src").0)?, "the copy's source is not known as a copy"
+            assert not GitStore.admitted_copy(physical.joinpath("src").0)?, "the original directory reads as a copy"
             # The record beside the copy names each copied file's place in the directory it was admitted from.
             record_path = match store.pinned_root(copy.0):
                 Some(pin) => pin[1]
                 None => return Err("the copy has no captured input record")
 
-            record = read_json(Path(record_path))?
-            mut listed: list[str] = []
-            for item in required_items(record, "files")?:
-                listed.append(string_value(item)?)
-            assert sorted(listed) == names(copied) and required_text(record, "repository")? == physical.0, f"{listed}"
+            roster = decode_graph_field(read_bytes(Path(record_path))?, local_source_description(), b"files_")?
+            listed = [text(value)? for value in items(roster)?]
+            assert sorted(listed) == names(copied), f"{listed}"
+            assert store.copy_origin(copy.0)? == Some(physical.0)
     return Ok(None)
 
 
@@ -227,6 +231,9 @@ pub def test_the_digest_follows_the_selected_bytes_only() -> Result[None, str]:
     leaf(first, "7")?
     leaf(second, "7")?
     digest = archive_digest(loaf_entries(first)?)?
+    assert digest == "sha256:4df5d4e24fd5be47a16842c620062e0d1994c0b12809821053471d2ed7df17a9", (
+        "the existing no-include fixture archive changed"
+    )
     assert archive_digest(loaf_entries(second)?)? == digest, "identical Loaves in two places differ"
     assert "docs/notes.md" not in names(loaf_entries(first)?), "a file no facet selects was archived"
     write(first.joinpath("docs/notes.md"), "edited notes\n")?
@@ -239,8 +246,8 @@ pub def test_the_digest_follows_the_selected_bytes_only() -> Result[None, str]:
 pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, str]:
     """
     A Loaf with an Incan, a Rust and a C part is archived as the union of what each part's build routine names: the
-    Incan unit's files, the Rust tree membership capture watches, the Clove's expanded sources and the headers under
-    its include directory, with the manifest and README. Nothing else rides along.
+    Incan unit's files, the Rust tree membership capture watches, the Clove's expanded sources and the complete
+    include directory trees, with the manifest and README. Nothing else rides along.
     """
     scratch = scratch_directory()?
     root = io_result(mixed(scratch.path().joinpath("mixed"))?.resolve())?
@@ -250,6 +257,7 @@ pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, st
         "csrc/m.c",
         "csrc/n.c",
         "include/m.h",
+        "include/readme.txt",
         "include/sub/deep.h",
         "loaf.toml",
         "src/inner.rs",
@@ -278,8 +286,12 @@ pub def test_links_and_case_collisions_are_refused_by_name() -> Result[None, str
     scratch = scratch_directory()?
     root = scratch.path().joinpath("leaf")
     leaf(root, "7")?
-    io_result(root.joinpath("src/linked.incn").symlink_to(root.joinpath("docs/notes.md")))?
+    linked = root.joinpath("src/linked.incn")
+    folder_name(root.joinpath("docs").0, linked.0)?
     match loaf_entries(root):
+        Ok(_) => return Err("a selected directory link was silently omitted")
+        Err(reason) => assert linked.0 in reason and root.0 in reason and "source link is refused" in reason, reason
+    match loaf_archive_entries(root, [linked.0], b""):
         Ok(_) => return Err("a link was archived")
         Err(reason) => assert "src/linked.incn is a link" in reason, reason
     upper = TarEntry(path="src/A.incn", executable=false, data=b"")
@@ -287,6 +299,21 @@ pub def test_links_and_case_collisions_are_refused_by_name() -> Result[None, str
     match checked_paths([upper, lower]):
         Ok(_) => return Err("two names one file system folds together were accepted")
         Err(reason) => assert "src/a.incn" in reason and "case folds" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_selected_file_that_steps_out_of_the_loaf_is_refused_before_it_is_read() -> Result[None, str]:
+    """
+    A selected name whose text starts with the Loaf's directory but steps out of it with `..` names a file outside
+    the Loaf: it is refused as outside, before the archive opens it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("leaf")
+    leaf(root, "7")?
+    write(scratch.path().joinpath("outside.incn"), "secret\n")?
+    match loaf_archive_entries(root, [root.0 + "/../outside.incn"], b""):
+        Ok(_) => return Err("a file outside the Loaf was archived")
+        Err(reason) => assert "lies outside the Loaf" in reason, reason
     return Ok(None)
 
 

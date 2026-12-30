@@ -2,6 +2,7 @@
 
 from rust::std::io import Write, stdin, stdout
 from std.json import JsonValue
+from loaf.vocab._registration import encode_registration_result, registration_result
 pub from std.primitives.vocab import (
     ScopedSurfaceDescriptor,
     ScopedSurfaceEligibility,
@@ -100,6 +101,14 @@ pub def registration_metadata(registration: VocabRegistration) -> JsonValue:
             registration.library_manifest,
         ), "desugarer": desugarer},
     )
+
+
+pub def write_registration(registration: VocabRegistration) -> Result[None, str]:
+    """Write one registration program's whole answer, the typed registration record, to its standard output."""
+    data = encode_registration_result(registration_result(registration))?
+    mut output = stdout()
+    output.write_all(data).map_err((error) => f"cannot write vocabulary registration: {error}")?
+    return output.flush().map_err((error) => f"cannot flush vocabulary registration: {error}")
 
 
 pub def run_desugar_worker(

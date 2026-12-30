@@ -1,81 +1,127 @@
 # std.compression reference
 
-`std.compression` provides codec-based compression and decompression for byte payloads, `BytesIO` streams, and `std.fs.File` handles.
+`std.compression` compresses and decompresses byte payloads and binary streams. It exports `Codec`, `CompressionError`, `decompress_auto`, `decompress_auto_stream` and the codec modules below.
 
-```incan
-from std.compression import gzip, decompress_auto, Codec
-from std.io import BytesIO
-```
+## Codec modules
 
-Use explicit codec modules when the data format is known. Use autodetection only when the input may be one of several framed formats and the caller is willing to handle a no-match error.
-
-## Codec Modules
-
-`std.compression` exposes these codec namespaces:
-
-| Namespace | Format |
-| --------- | ------ |
+| Module | Format |
+| --- | --- |
 | `gzip` | gzip-wrapped deflate |
 | `zlib` | zlib-wrapped deflate |
 | `deflate` | raw deflate |
-| `zstd` | zstd frames |
+| `zstd` | Zstandard frames |
 | `bz2` | bzip2 streams |
 | `lzma` | XZ/LZMA-family streams |
 | `snappy` | framed Snappy |
-| `snappy.raw` | raw Snappy blocks for advanced interop |
+| `snappy.raw` | raw Snappy blocks |
+| `brotli` | one Brotli stream |
 
-Each top-level codec namespace exposes one-shot helpers: `compress(payload, level=None)` and `decompress(payload)`.
+Every codec module exports `Codec` and `CompressionError`. Each top-level codec module also exports `File`, the `std.fs.File` type. `snappy.raw` has the two byte helpers only.
 
-Decoding gzip, bzip2 or xz input, one-shot or streaming, decodes every concatenated member. zlib and raw deflate input with bytes after the end of its stream is refused with `invalid_data`, and input that ends inside a stream is refused with `truncated_input`. Autodetection decodes as the detected codec does.
+### Byte helpers
 
-The default `snappy` namespace uses framed Snappy. Raw Snappy is available under `std.compression.snappy.raw` and is not part of autodetection.
+```incan
+compress(data: bytes, level: Option[int] = None) -> Result[bytes, CompressionError]
+decompress(data: bytes) -> Result[bytes, CompressionError]
+```
 
-## Streaming
+`compress` returns encoded bytes; `decompress` returns plain bytes. The level ranges and decoding boundaries below apply to these helpers and their streaming counterparts. Empty input compresses to valid encoded bytes that decompress to empty output.
 
-Every required codec module exposes stream helpers over `std.io.BytesIO` and `std.fs.File`.
+### Stream helpers
 
-`compress_stream(source, target, level=None, chunk_size=65536)` reads plain bytes from `source` and writes compressed bytes to `target`. `decompress_stream(source, target, chunk_size=65536)` reads compressed bytes and writes plain bytes.
+```incan
+compress_stream(
+    source: Union[BytesIO, File],
+    target: Union[BytesIO, File],
+    level: Option[int] = None,
+    chunk_size: int = 65536,
+) -> Result[None, CompressionError]
 
-`chunk_size` must be positive. A non-positive value returns a `CompressionError` with `kind == "invalid_chunk_size"`.
+decompress_stream(
+    source: Union[BytesIO, File],
+    target: Union[BytesIO, File],
+    chunk_size: int = 65536,
+) -> Result[None, CompressionError]
+```
 
-## Levels
+`BytesIO` is `std.io.BytesIO`; `File` is `std.fs.File`. `compress_stream` reads plain bytes from the source's current position and writes compressed bytes at the target's current position. `decompress_stream` reads compressed bytes and writes plain bytes. Success returns `Ok(None)`. Neither helper closes either stream. A decoding failure may leave partial output in the target.
 
-`level=None` selects the codec default.
+`chunk_size` is the maximum number of output bytes moved in one step and must be positive. A non-positive value returns `invalid_chunk_size` before either stream is touched. There is no total decompressed-size limit.
 
-| Codec | Supported levels |
-| ----- | ---------------- |
-| `gzip`, `zlib`, `deflate`, `bz2`, `lzma` | `0` through `9` |
-| `zstd` | `-7` through `22` |
-| `snappy`, `snappy.raw` | no configurable level |
+### Levels
 
-Codecs with numeric levels return `CompressionError(kind="invalid_level", ...)` for out-of-range values. Snappy returns `CompressionError(kind="unsupported_option", ...)` when a level is supplied.
+`None` selects the codec default. A numeric level outside its range returns `invalid_level` before input is read. A supplied Snappy level returns `unsupported_option`.
+
+| Codec | Supported levels | Default |
+| --- | --- | --- |
+| `gzip`, `zlib`, `deflate`, `bz2`, `lzma` | `0` through `9` | `6` |
+| `zstd` | `-7` through `22` | `0` |
+| `brotli` | `0` through `11` | `11` |
+| `snappy`, `snappy.raw` | `None` only | `None` |
+
+### Decoding boundaries
+
+Gzip, bzip2 and XZ decoding accepts every concatenated member. Zlib and raw deflate decoding refuses bytes after the stream with `invalid_data` and unfinished input with `truncated_input`. Autodetection has the selected codec's decoding behavior.
+
+Brotli reads and writes exactly one complete stream, with the built-in dictionary, no shared dictionary and no large-window extension. No window-size or encoder-mode arguments are exposed. Encoded bytes at a particular level are not a stable contract.
+
+A Brotli stream ends with the meta-block whose `ISLAST` bit is set. Input that ends before that block is complete returns `truncated_input`. A malformed field returns `invalid_data`, including when the input is also short. Bytes after the stream, including a second stream, return `invalid_data`. The error's `kind` is stable independently of `detail` wording.
+
+## Codec
+
+`Codec` is a string-valued enum. `value(self) -> str` returns the associated string.
+
+| Variant | Value |
+| --- | --- |
+| `Codec.Gzip` | `"gzip"` |
+| `Codec.Zlib` | `"zlib"` |
+| `Codec.Deflate` | `"deflate"` |
+| `Codec.Zstd` | `"zstd"` |
+| `Codec.Bz2` | `"bz2"` |
+| `Codec.Lzma` | `"lzma"` |
+| `Codec.Snappy` | `"snappy"` |
+| `Codec.Brotli` | `"brotli"` |
+
+`Codec.all() -> list[Codec]` returns every variant in the table's order. Raw Snappy blocks share `Codec.Snappy`.
 
 ## Autodetection
 
-Autodetection is explicit and decompression-only.
+```incan
+decompress_auto(
+    data: bytes,
+    allowed: list[Codec] = Codec.all(),
+) -> Result[tuple[Codec, bytes], CompressionError]
 
-`decompress_auto(data, allowed=Codec.all())` returns `(Codec, bytes)`. `decompress_auto_stream(source, target, allowed=Codec.all(), chunk_size=65536)` writes the decoded stream to `target` and returns the detected `Codec`.
+decompress_auto_stream(
+    source: Union[BytesIO, File],
+    target: Union[BytesIO, File],
+    allowed: list[Codec] = Codec.all(),
+    chunk_size: int = 65536,
+) -> Result[Codec, CompressionError]
+```
 
-The `allowed` list is binding. An empty list or a payload whose signature does not match any allowed codec returns `CompressionError(kind="unsupported_codec", ...)`.
+`decompress_auto` returns the detected codec and plain bytes. `decompress_auto_stream` writes plain bytes to the target and returns the codec. Its stream types, chunk validation and partial-output behavior are those of `decompress_stream`.
 
-Autodetection uses signatures and framing bytes only. It does not inspect file extensions, paths, or MIME types, and never selects raw deflate or raw Snappy.
+Detection selects the first signature match in `allowed` order. An empty list or input matching no allowed signature returns `unsupported_codec`. Detection uses framing bytes only, without inspecting file extensions, paths or MIME types. Raw deflate, raw Snappy blocks and Brotli are never selected, including when `allowed` contains only `Codec.Brotli` or `Codec.Deflate`.
 
-## Errors
+## CompressionError
 
-Fallible helpers return `Result[..., CompressionError]`.
+Fallible helpers return `Err(CompressionError)` on failure. The model implements the error interface and has these public fields:
 
-| Field | Meaning |
-| ----- | ------- |
-| `kind` | Stable category such as `invalid_data`, `truncated_input`, `unsupported_codec`, `unsupported_option`, `invalid_level`, `invalid_chunk_size`, `io`, or `backend`. |
-| `codec` | The codec involved in the failure, when known. |
-| `operation` | The operation that failed, such as `compress`, `decompress_stream`, or `decompress_auto_stream`. |
-| `detail` | Backend or stdlib validation detail for diagnostics. |
+| Field | Type | Contract |
+| --- | --- | --- |
+| `kind` | `str` | Stable category: `invalid_data`, `truncated_input`, `unsupported_codec`, `unsupported_option`, `invalid_level`, `invalid_chunk_size`, `io`, or `backend`. |
+| `codec` | `Option[Codec]` | The codec involved, or `None` for an autodetection refusal before a codec is selected. |
+| `operation` | `str` | The failed operation, such as `compress`, `decompress_stream` or `decompress_auto_stream`. |
+| `detail` | `str` | Diagnostic detail; its wording is not stable. |
+
+`CompressionError.message(self) -> str` returns `detail`. `CompressionError.source(self) -> Option[str]` returns `None`.
 
 ## Boundaries
 
-`std.compression` does not provide archive containers such as ZIP or TAR, dictionary training APIs, authenticated encryption, checksums, or password hashing.
+`std.compression` provides no archive containers, dictionary training, authenticated encryption, checksums or password hashing.
 
-## See Also
+## See also
 
 - [Compress and decompress data](../../how-to/compression.md)
 - [`std.io` reference](io.md)

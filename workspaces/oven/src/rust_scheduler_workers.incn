@@ -1,0 +1,52 @@
+"""Own scheduled Rust worker handles and their bounded process-tree observations until they are reaped."""
+
+from rust::std::cell import RefCell
+from rust::std::process import Child
+from rust::std::rc import Rc
+from rust::std::time import Instant
+from std.fs import Path
+from pub::incan_platform.probes import process_tree_usages
+from rust_compile_memory import CompileObservation
+from engine_resources import USAGE_SAMPLE_MS
+from native_jobs import WorkerJobs
+
+
+pub model RunningUnit:
+    """One active scheduled unit process and its private reply path."""
+
+    pub child: Rc[RefCell[Child]]
+    pub result: Path
+    pub observed: bool
+    pub width: int = 0
+    pub observation: CompileObservation = CompileObservation()
+
+    @staticmethod
+    pub def adopt(child: Child, result: Path, observed: bool, jobs: WorkerJobs) -> RunningUnit:
+        """Keep the child as one shared process handle, with its observation owned by the active worker entry."""
+        width = match jobs.held_tokens() == 0:
+            # Without a hand-over the worker may open a private pool; its width is not proven to the parent.
+            true => -1
+            false => jobs.taken_share() + 1
+        return RunningUnit(child=Rc.new(RefCell.new(child)), result=result, observed=observed, width=width)
+
+
+pub class ActiveRustUnits:
+    """Keep live workers reachable until the scheduler has reaped them."""
+
+    pub workers: Dict[int, RunningUnit] = {}
+    sampled: Instant = Instant.now()
+
+    pub def sample(mut self) -> None:
+        """Share one Platform process-tree sample across live workers at the engine's 50 ms interval."""
+        if int(self.sampled.elapsed().as_millis()) < USAGE_SAMPLE_MS or len(self.workers) == 0:
+            return
+        self.sampled = Instant.now()
+        positions = [position for position in self.workers.keys() if self.workers[position].observed]
+        if len(positions) == 0:
+            return
+        readings = process_tree_usages([int(self.workers[position].child.borrow().id()) for position in positions])
+        for index in range(len(positions)):
+            position = positions[index]
+            mut worker = self.workers[position].clone()
+            worker.observation.observe(readings.trees[index])
+            self.workers[position] = worker

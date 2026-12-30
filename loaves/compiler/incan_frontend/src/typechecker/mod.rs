@@ -42,12 +42,17 @@
 //! - [`symbols`](super::symbols) – symbol table and scope management
 //! - [`diagnostics`](super::diagnostics) – error types and pretty printing
 
+mod async_call_uses;
 pub(crate) mod body_check;
 mod body_ir_classes;
 mod borrowed_results;
+mod callable_defaults;
 pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
+mod partial_uses;
+pub mod program_entry;
+mod program_entry_literals;
 mod stored_callable_contracts;
 mod stored_callable_threads;
 mod stored_callables;
@@ -55,6 +60,7 @@ pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]
 pub(crate) use body_check::CheckedBodyInputError;
 pub use check_work::CheckWork;
+pub use map_entry_lint::map_entry_sites;
 pub(crate) mod canonical_nodes;
 mod check_expr;
 mod check_stmt;
@@ -73,11 +79,14 @@ mod dependency_members;
 mod dependency_registry;
 mod derive_contract;
 mod derive_requirements;
+mod diagnostic_comparisons;
 mod diagnostic_values;
+mod generator_inputs;
 mod hash_key_inference;
 mod helpers;
 mod json_member_requirements;
 mod lowering_facts;
+mod map_entry_lint;
 mod member_bindings;
 mod member_owners;
 mod module_imports;
@@ -88,6 +97,7 @@ mod native_storage;
 mod native_thread_safety;
 mod native_trait_evidence;
 mod native_trait_regions;
+mod structural_consts;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
@@ -117,15 +127,20 @@ mod symbol_lookup;
 mod type_aliases;
 mod type_compatibility;
 pub use type_compatibility::TypeCompatibility;
+mod rest_inputs;
 mod type_references;
 mod type_resolution;
-pub(crate) use ownership_contracts::projection::{CheckedInputBody, CheckedInputInvocation, CheckedInputSource};
+pub(crate) use ownership_contracts::projection::{
+    CheckedInputBody, CheckedInputInvocation, CheckedInputSource, CheckedStaticStorage,
+};
 pub(crate) use ownership_contracts::{byte_slice_view, carried_view_binding};
+mod fall_through;
 mod reachability;
 use public_library_types::{LibraryTypeRows, PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
 pub use public_library_types::{
     PublicLibraryTypeIdentity, canonical_public_library_type_name, split_canonical_public_library_type_name,
 };
+mod hashed_loop_changes;
 mod receiver_change;
 mod record_identities;
 mod rename_history;
@@ -140,6 +155,7 @@ pub use transitive_layouts::TransitiveLayout;
 mod type_info;
 pub(crate) use type_info::CheckedCallTarget;
 pub(crate) use type_info::MethodReadDecorator;
+pub(crate) use type_info::PresetHold;
 pub(crate) use type_info::SelectedCallableBody;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
@@ -168,10 +184,10 @@ pub use type_info::{
     FixedUnpackPlan, FunctionBindingInfo, IdentKind, ImportedRegistryDefinitionInfo, MethodDecoratorReceiverRole,
     MethodDecoratorReceiverSlot, PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind,
     ProtocolIterationInfo, ProviderOperationDeclarationInfo, QualifiedTypeReferenceInfo, RegistryArtifacts,
-    RegistryDefinitionInfo, RegistryDescriptionRegistry, RegistryExplicitEntryInfo, ResolvedMethodCall,
-    ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustArgCoercionInfo, RustArgCoercionKind,
-    SourceTargetInfo, StandardRegistryTypes, TypeCheckInfo, ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode,
-    ValidatedNewtypeCoercionStep, c_binding_descriptor_identity,
+    RegistryDefinitionInfo, RegistryDescriptionInfo, RegistryDescriptionRegistry, RegistryExplicitEntryInfo,
+    ResolvedMethodCall, ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustArgCoercionInfo,
+    RustArgCoercionKind, SourceTargetInfo, StandardRegistryTypes, TypeCheckInfo, ValidatedNewtypeCoercionInfo,
+    ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep, c_binding_descriptor_identity,
 };
 
 use std::cell::{Cell, RefCell};
@@ -189,8 +205,7 @@ use crate::ast::{
 use crate::diagnostics::{CompileError, ErrorKind, errors};
 use crate::loaf_index::LoafIndex;
 use crate::module::{
-    ExportedSymbol, canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
-    exported_symbols, logical_source_import_candidates,
+    ExportedSymbol, canonicalize_source_module_segments, exported_symbols, logical_source_import_candidates,
 };
 use crate::nominal_inventory::{InventoryRevision, NominalInventory};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
@@ -227,8 +242,14 @@ use incan_lang::lang::types::stringlike::StringLikeId;
 use incan_lang::numeric_values::numeric_type_losslessly_widens_to;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
+pub use dependency_interface::namespace_auxiliary;
+pub use dependency_interface::{
+    AdoptedTables, PackagePathNames, PackagePathResolver, PackageRows, ResolvedRows, current_identity, join_read,
+    read_identity_text, stored_identity,
+};
 pub(crate) use dependency_interface::{
-    CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
+    CheckedCellProjection, NamespaceMemberIdentities, callable_projection, contract_projection, install_projection,
+    source_span_field_ids,
 };
 pub use dependency_interface::{
     CheckedNamespaceError, CheckedNamespaceInterface, DependencyInterfacePreparationCache, DependencyInterfaceRelease,
@@ -270,6 +291,8 @@ pub struct LoopContext {
     /// Canonical graph place borrowed by direct list iteration, retained only to activate that body's graph once an
     /// overlapping replacement is checked.
     pub(in crate::typechecker) borrowed_iteration: Option<ownership_contracts::flow::Place>,
+    /// The builtin dict or set a statement loop visits, with what its body does with it.
+    pub(in crate::typechecker) hashed_iteration: Option<hashed_loop_changes::HashedIteration>,
 }
 
 /// Resolved target for a source-level `type Alias = Target` declaration.
@@ -415,8 +438,13 @@ pub enum YieldContext {
     /// `yield` is not valid in the current body.
     #[default]
     Disallowed,
-    /// `yield` belongs to `std.testing.fixture` lifecycle semantics.
-    Fixture,
+    /// `yield` supplies the fixture's declared injected value before teardown.
+    Fixture {
+        /// The declared injected value type.
+        value_ty: ResolvedType,
+        /// Whether preparation found a yield, so teardown has no implicit return value.
+        has_yield: bool,
+    },
     /// `yield value` produces one item of the active generator's element type.
     Generator { element_ty: ResolvedType },
 }
@@ -479,15 +507,22 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// Direct async call uses settle within their declaration before its body result is retained.
+    async_call_uses: async_call_uses::AsyncCallUses,
     /// Authored modules belonging to the vocabulary producer's public package.
     vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
     /// The invocation being checked while a closure's deferred expression has its own declaration.
     deferred_callable: Option<CanonicalSymbolId>,
+    /// Manifest package name shared by a unit's checkers only for diagnostic qualification of module declarations.
+    diagnostic_package_name: Option<Arc<str>>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
     project_library: Option<String>,
+    /// The module path of this program's entry, set only while checking that entry in a program unit; it is the
+    /// one module that may import its own `main` from the project library's package-internal section.
+    program_entry_module: Option<Vec<String>>,
     /// Test-only cold baseline bypasses local table extraction while retaining the original semantic operations.
     #[cfg(test)]
     legacy_body_checking: bool,
@@ -512,6 +547,9 @@ pub struct TypeChecker {
     body_open_diagnostics: Vec<CompileError>,
     /// Match results with provisional carrier types, checked again after contextual constraints settle.
     open_match_values: HashSet<Span>,
+    /// Exact reads that inspect an absent Option's tag or whole representation without extracting its payload.
+    /// Final empty-local settlement consults these spans after every determining use has checked.
+    uninhabited_option_observations: HashSet<Span>,
     /// Completed declaration/default/initializer outputs, separate from callable statement outputs.
     checked_declarations: Vec<std::sync::Arc<body_check::CheckedBodyView>>,
     /// Declaration-family records emitted at their settlement boundary, before any module product observes them.
@@ -538,7 +576,6 @@ pub struct TypeChecker {
         incan_semantics_core::body_ir::Body,
         Vec<(u32, u32)>,
         Option<String>,
-        Option<Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
     )>,
     /// Completed current owner inputs, shared between frame admission and graph publication for this check.
     completed_graph_body_digests: std::collections::BTreeMap<Span, [u8; 32]>,
@@ -575,6 +612,9 @@ pub struct TypeChecker {
     /// Callable bodies containing an optional dictionary lookup whose matched payload may borrow its stored entry.
     /// The marker only activates canonical graph construction and is consumed when that body is finalized.
     dictionary_lookup_bodies: HashSet<CanonicalSymbolId>,
+    /// Callable bodies that bind a new local to the entry `setdefault` returns. That local is a returned view, as a
+    /// local bound to a declared `Reference[T]` result is, so the marker activates the executable ownership proof.
+    entry_view_bodies: HashSet<CanonicalSymbolId>,
     /// Callable bodies containing a loop whose non-copyable item may be transferred by the body. The marker only
     /// activates canonical graph construction; the graph decides whether the transfer actually occurs.
     loop_item_bodies: HashSet<CanonicalSymbolId>,
@@ -627,6 +667,8 @@ pub struct TypeChecker {
     /// declared without `mut`, by `let` or by a first plain assignment, and a parameter not marked `mut`. Loop and
     /// pattern bindings are not recorded; a write through one follows the place it binds.
     read_only_binding_spans: HashSet<crate::ast::Span>,
+    /// Declaration spans of the locals assigned a closure, which a refusal of a Callable default names as closures.
+    closure_bindings: HashSet<crate::ast::Span>,
     /// How many closure bodies enclose the expression being checked.
     closure_depth: usize,
     /// Spans of the expressions being checked as the receiver of `copy_utf8(max_bytes=...)`, the one position a scoped
@@ -681,6 +723,18 @@ pub struct TypeChecker {
     /// The value span and name of the unannotated assignment whose value is being checked, so an undetermined
     /// construction's hint can spell the annotation that fixes it (#2762).
     unannotated_binding_value: Option<(crate::ast::Span, String)>,
+    /// The branch value, a match arm or a `break` value, being checked without a destination of its own. A Result or
+    /// Option constructor written as that whole value leaves its open side to the other branches.
+    branch_value_without_destination: Option<Span>,
+    /// The match written as a statement that is being checked: its value is discarded, so its arms do not unify.
+    discarded_match: Option<Span>,
+    /// The expression written as a statement, or as an arm of a match written as one, that is being checked: its
+    /// value is discarded: a bare `None` is unit, and a generic call takes `None` for a type parameter nothing else
+    /// fixes.
+    discarded_value: Option<Span>,
+    /// Expressions that supply a value-returning body's implicit result, including conditional branch tails. They
+    /// keep the declared result destination instead of the statement discard context.
+    trailing_value_expressions: HashSet<Span>,
     /// Statement-block identities used to scope pending generic-call bindings.
     statement_blocks: StatementBlockState,
     /// Slot identities currently readable in the active control-flow path.
@@ -748,6 +802,8 @@ pub struct TypeChecker {
     pub current_trait_missing_requires_emitted: Option<HashSet<String>>,
     /// Collected module-level const declarations (for rich const-eval + cycle detection).
     pub const_decls: HashMap<String, (ConstDecl, Span)>,
+    /// The module consts whose declaration spells `FrozenStr` or `FrozenBytes`; a runtime literal keeps their type.
+    frozen_spelled_consts: HashSet<String>,
     /// Spans of the module's actively registered static declarations.
     local_static_declarations: HashSet<Span>,
     /// The latest collected free function span by name, used to identify source functions during publication.
@@ -863,8 +919,7 @@ pub struct TypeChecker {
     /// Registry structural values of dependency source modules' `pub const` declarations, keyed by canonical identity
     /// and computed in the declaring module's scope. A descriptor naming an imported const records this value, as one
     /// naming a local const records its own; a const that is not structural keeps its refusal.
-    pub dependency_registry_consts:
-        HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>,
+    pub dependency_registry_consts: HashMap<CanonicalSymbolId, structural_consts::StructuralConstValue>,
     /// The digest of each dependency source module's const declarations, keyed by each `pub const` it declares. A
     /// program checked with its dependency semantics publishes it in its const facts (#3617).
     pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
@@ -872,6 +927,13 @@ pub struct TypeChecker {
     /// that module's own check gave the method. A body record names an imported method by this key, so overloads of
     /// one name stay apart and a restored interface reads the same key a fresh check of its provider published.
     pub dependency_member_keys: std::collections::BTreeMap<CanonicalSymbolId, String>,
+    /// Immutable callable metadata received from each selected source namespace.
+    dependency_source_callables:
+        std::collections::BTreeMap<CanonicalSymbolId, Arc<dependency_interface::SourceCallableMetadata>>,
+    /// Header projections owned by this request, captured before each provider restores its lexical bindings.
+    dependency_source_callable_headers: HashMap<String, dependency_interface::CapturedSourceCallables>,
+    /// Failed checked callable projections by canonical package/module owner, reported at their reflection queries.
+    dependency_source_callable_refusals: std::collections::BTreeMap<SymbolOrigin, Arc<str>>,
     /// Reverse lookup of the exact member keys dependency interfaces publish.
     dependency_members_by_record_key: std::collections::BTreeMap<String, CanonicalSymbolId>,
     /// Exact source-module partial projection metadata collected from dependencies, keyed by canonical module name.

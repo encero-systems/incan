@@ -24,6 +24,7 @@ use crate::computed_statics::{
     ModuleInitializer, guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static,
     linked_static, linked_static_item, static_binding_suffix, static_initializer_name, static_owner, unit_operand,
 };
+use crate::declared_content::Taken;
 use crate::decls::{ScalarCellOperation, static_slot};
 use crate::decorator_caches::{DecoratorDeclaration, DecoratorFrame};
 use crate::element_borrows::borrow_element_mut;
@@ -316,7 +317,8 @@ pub fn read_static(
         target
     } else {
         let operation = ScalarCellOperation::select(&ty, false)?;
-        let initial = static_initial_operand(builder, &statics[slot].initial, &ty, span)?;
+        let initial = builder.program.take_first_value(slot)?;
+        let initial = static_initial_operand(builder, &initial, &ty, span)?;
         let target = temporary(builder, ty.clone(), span);
         builder.claim_declared(operation.declare(span), span)?.emit(
             builder,
@@ -528,6 +530,7 @@ pub(crate) fn linked_snapshot_declaration(
     let copy = if snapshot_owns(ty) {
         let path = "core::clone::Clone::clone";
         externals.push(ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: vec![ty.clone()],
             parameters: vec![receiver.clone()],
@@ -667,11 +670,11 @@ fn snapshot_projection(
 /// Materialize the checked effect-free initializer without reading source syntax or replacing stored values.
 fn static_initial_operand(
     builder: &mut Builder,
-    initial: &StaticInitializer,
+    initial: &Taken<StaticInitializer>,
     ty: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    match initial {
+    match &**initial {
         StaticInitializer::Literal(value) => scalar_operand(builder, &SourceOperand::Constant(value.clone()), span),
         StaticInitializer::List(values) => {
             let elements = values
@@ -1059,6 +1062,7 @@ pub(crate) fn linked_store_declaration(
         .ok_or("linked static has no writable producer storage")?;
     let path = linked_static_item(declaration, store).ok_or("linked static has no declaring Loaf")?;
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters: vec![ty.clone()],
@@ -1078,6 +1082,7 @@ fn linked_load_declaration(
     };
     let path = linked_static_item(storage, &accessors.load).ok_or("linked static has no declaring Loaf")?;
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters: Vec::new(),

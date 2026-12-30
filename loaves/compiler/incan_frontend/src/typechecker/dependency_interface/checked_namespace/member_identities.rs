@@ -14,7 +14,7 @@ use crate::symbols::{FieldInfo, MethodInfo, PropertyInfo};
 /// A method name keeps the identity of each of its overloads, in declaration order, and each method the key its
 /// module's own check gave it, so a consumer names it in a body record as a cold check of its caller does.
 #[derive(Clone, Debug, Default)]
-pub(super) struct NamespaceMemberIdentities {
+pub(crate) struct NamespaceMemberIdentities {
     pub(super) variants: BTreeMap<String, CanonicalSymbolId>,
     pub(super) fields: BTreeMap<String, CanonicalSymbolId>,
     pub(super) properties: BTreeMap<String, CanonicalSymbolId>,
@@ -69,11 +69,34 @@ impl NamespaceMemberIdentities {
     }
 
     /// The identity of the method declared at an API row's anchor.
-    pub(super) fn method(&self, row: &ApiMethod) -> Option<&CanonicalSymbolId> {
+    pub(crate) fn method(&self, row: &ApiMethod) -> Option<&CanonicalSymbolId> {
         self.methods
             .get(&row.name)?
             .iter()
             .find(|identity| identity.declaration_span == row.anchor.span)
+    }
+
+    /// Borrow the sole checked method of a spelling, as ordinary namespace installation does for an unanchored row.
+    pub(crate) fn only_method(&self, name: &str) -> Option<&CanonicalSymbolId> {
+        let [identity] = self.methods.get(name)?.as_slice() else {
+            return None;
+        };
+        Some(identity)
+    }
+
+    /// Borrow a field's admitted declaration identity.
+    pub(crate) fn field(&self, name: &str) -> Option<&CanonicalSymbolId> {
+        self.fields.get(name)
+    }
+
+    /// Borrow a property's admitted declaration identity.
+    pub(crate) fn property(&self, name: &str) -> Option<&CanonicalSymbolId> {
+        self.properties.get(name)
+    }
+
+    /// Borrow an enum variant's admitted declaration identity.
+    pub(crate) fn variant(&self, name: &str) -> Option<&CanonicalSymbolId> {
+        self.variants.get(name)
     }
 
     /// Give an installed declaration's members the identities their API rows could not carry. A member the

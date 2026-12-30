@@ -1,6 +1,7 @@
 //! Source module import resolution, source roots, and logical module paths.
 
 use incan_lang::lang::keywords::LOAF_IMPORT_ROOT;
+use incan_loaf_names::{physical, physical_or_unresolved};
 use incan_semantics_core::source_modules::source_module_candidates;
 
 use super::{
@@ -8,7 +9,7 @@ use super::{
     ResolvedProgramSourceImport, SourceModuleImportResolution, SourceModuleRef, stdlib,
 };
 
-/// Resolve every import declaration in `program` through the canonical source-module resolver.
+/// Resolve imports and source providers demanded by capability requirements through the canonical module resolver.
 ///
 /// `base_dir` is the directory of `program`'s source file. `source_root` is optional but should be supplied by CLI and
 /// test-runner flows that already resolved the project source root; when it is absent, manifest/layout discovery is
@@ -60,20 +61,26 @@ pub fn resolve_program_source_imports(
                 }))
                 .collect()
         })
+        .chain(super::source_requirements::resolve_requirement_modules(
+            program,
+            base_dir,
+            source_root,
+        ))
         .collect()
 }
 
 /// The items of one import that are stdlib submodules of the namespace it imports from.
-pub(super) struct StdlibNamespaceItems {
+pub struct StdlibNamespaceItems {
     /// The module path of each item of `from std.<namespace> import ...` that is a submodule of that namespace, in
     /// item order; empty for any other import.
-    submodules: Vec<Vec<String>>,
+    pub submodules: Vec<Vec<String>>,
     /// Whether the import names submodules and nothing else, so it does not depend on the namespace's own module.
-    only_submodules: bool,
+    pub only_submodules: bool,
 }
 
-/// Classify the items of a `from std.<namespace> import ...` declaration as that namespace's submodules or members.
-pub(super) fn stdlib_namespace_items(import: &ImportDecl) -> StdlibNamespaceItems {
+/// Classify standard namespace imports for both source discovery and the checking dependency graph.
+/// Each recognized child retains its registry module path; an import of children alone reads no parent facade.
+pub fn stdlib_namespace_items(import: &ImportDecl) -> StdlibNamespaceItems {
     let ImportKind::From { module, items } = &import.kind else {
         return StdlibNamespaceItems {
             submodules: Vec::new(),
@@ -170,13 +177,18 @@ pub fn resolve_source_module_import_probing(
     let can_use_root_import = !path.is_absolute && path.parent_levels == 0;
 
     let primary_base = primary_import_base_dir(base_dir, source_root, path);
-    if let Some(spelling) = parent_import_above_source_root(base_dir, source_root, path, &primary_base) {
-        return SourceModuleImportResolution::OutsideSourceRoot { spelling };
+    match parent_import_above_source_root(base_dir, source_root, path, &primary_base) {
+        Ok(Some(spelling)) => return SourceModuleImportResolution::OutsideSourceRoot { spelling },
+        Ok(None) => {}
+        Err(error) => return unaddressable_import(&error),
     }
-    if let Some(module_ref) =
-        resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, probes)
-    {
-        return classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import);
+    if let Some(found) = resolve_first_source_candidate(&primary_base, identity_root.as_deref(), &candidates, probes) {
+        return match found {
+            Ok(module_ref) => {
+                classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import)
+            }
+            Err(error) => unaddressable_import(&error),
+        };
     }
 
     let mut bases = vec![primary_base.clone()];
@@ -185,8 +197,13 @@ pub fn resolve_source_module_import_probing(
         && let Some(root) = identity_root
         && root != primary_base
     {
-        if let Some(module_ref) = resolve_first_source_candidate(&root, Some(&root), &candidates, probes) {
-            return classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import);
+        if let Some(found) = resolve_first_source_candidate(&root, Some(&root), &candidates, probes) {
+            return match found {
+                Ok(module_ref) => {
+                    classify_local_source_import(module_ref, current_source_file, &path.segments, can_use_root_import)
+                }
+                Err(error) => unaddressable_import(&error),
+            };
         }
         bases.push(root);
     }
@@ -195,6 +212,13 @@ pub fn resolve_source_module_import_probing(
         return SourceModuleImportResolution::External;
     }
     SourceModuleImportResolution::Missing(missing_source_module(path, &bases))
+}
+
+/// The resolution of an import whose file Windows cannot address without the verbatim prefix.
+fn unaddressable_import(error: &std::io::Error) -> SourceModuleImportResolution {
+    SourceModuleImportResolution::Unaddressable {
+        message: error.to_string(),
+    }
 }
 
 /// Whether `import` is `import this`, which names the compiler's own Zen module rather than a source file when the
@@ -225,7 +249,10 @@ pub(super) fn missing_source_module(path: &ImportPath, bases: &[PathBuf]) -> Mis
             .then(|| standard_path.join("."));
     let mut module_files: Vec<PathBuf> = Vec::new();
     for base in bases {
-        let base = base.canonicalize().unwrap_or_else(|_| base.clone());
+        // A base Windows cannot address plainly names no file this message could show.
+        let Ok(base) = physical_or_unresolved(base) else {
+            continue;
+        };
         let module = path
             .segments
             .iter()
@@ -255,9 +282,7 @@ pub(super) fn classify_local_source_import(
 ) -> SourceModuleImportResolution {
     if current_source_file.is_some_and(|source_file| {
         source_file == module_ref.file_path
-            || source_file
-                .canonicalize()
-                .is_ok_and(|physical| physical == module_ref.physical_path)
+            || physical(source_file).is_ok_and(|resolved| resolved == module_ref.physical_path)
     }) {
         return SourceModuleImportResolution::SelfImport {
             module_ref,
@@ -300,6 +325,7 @@ pub fn resolve_import_path(base_dir: &Path, import: &ImportDecl) -> Option<PathB
         | SourceModuleImportResolution::Stdlib { .. }
         | SourceModuleImportResolution::Missing(_)
         | SourceModuleImportResolution::OutsideSourceRoot { .. }
+        | SourceModuleImportResolution::Unaddressable { .. }
         | SourceModuleImportResolution::External => None,
     }
 }
@@ -354,15 +380,17 @@ fn parent_import_above_source_root(
     source_root: Option<&Path>,
     path: &ImportPath,
     primary_base: &Path,
-) -> Option<String> {
-    let root = source_root.filter(|_| path.parent_levels > 0 && !path.is_absolute)?;
+) -> std::io::Result<Option<String>> {
+    let Some(root) = source_root.filter(|_| path.parent_levels > 0 && !path.is_absolute) else {
+        return Ok(None);
+    };
     if base_dir.starts_with(root) {
-        return (!primary_base.starts_with(root)).then(|| missing_source_module(path, &[]).spelling);
+        return Ok((!primary_base.starts_with(root)).then(|| missing_source_module(path, &[]).spelling));
     }
-    let canonical = |directory: &Path| directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf());
-    let root = canonical(root);
-    (canonical(base_dir).starts_with(&root) && !canonical(primary_base).starts_with(&root))
-        .then(|| missing_source_module(path, &[]).spelling)
+    let root = physical_or_unresolved(root)?;
+    let inside = physical_or_unresolved(base_dir)?.starts_with(&root);
+    Ok((inside && !physical_or_unresolved(primary_base)?.starts_with(&root))
+        .then(|| missing_source_module(path, &[]).spelling))
 }
 
 /// Infer a source root from conventional project layout when no manifest-driven root is available.
@@ -388,7 +416,7 @@ pub fn resolve_standard_source_module(
     source_root: &Path,
     segments: &[String],
     probes: &mut Vec<PathBuf>,
-) -> Option<SourceModuleRef> {
+) -> Option<std::io::Result<SourceModuleRef>> {
     let mut candidates = vec![segments.to_vec()];
     if !segments.is_empty() && segments != [stdlib::STDLIB_PRELUDE_SEGMENT] {
         let mut prelude = segments.to_vec();
@@ -398,13 +426,14 @@ pub fn resolve_standard_source_module(
     resolve_first_source_candidate(source_root, Some(source_root), &candidates, probes)
 }
 
-/// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`.
+/// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`. Its
+/// file is refused when Windows cannot address it without the verbatim prefix.
 pub(super) fn resolve_first_source_candidate(
     base: &Path,
     identity_root: Option<&Path>,
     candidates: &[Vec<String>],
     probes: &mut Vec<PathBuf>,
-) -> Option<SourceModuleRef> {
+) -> Option<std::io::Result<SourceModuleRef>> {
     for candidate in candidates {
         if candidate.is_empty() {
             continue;
@@ -415,7 +444,10 @@ pub(super) fn resolve_first_source_candidate(
             let logical_segments = rooted_segments
                 .or_else(|| logical_module_segments_from_file(base, &file_path))
                 .unwrap_or_else(|| candidate.clone());
-            return Some(SourceModuleRef::new(file_path, logical_segments, in_source_root));
+            return Some(
+                SourceModuleRef::new(file_path, logical_segments, in_source_root)
+                    .and_then(|module| named_as_on_disk(base, module)),
+            );
         }
     }
     None
@@ -432,17 +464,6 @@ pub fn canonicalize_source_module_segments(segments: &[String]) -> Vec<String> {
         Some("mod" | "__init__") => segments[..segments.len().saturating_sub(1)].to_vec(),
         Some("prelude") if segments.len() > 1 => segments[..segments.len().saturating_sub(1)].to_vec(),
         _ => segments.to_vec(),
-    }
-}
-
-/// Canonicalize a library declaration's source-root spelling for identity comparison and publication.
-///
-/// The checker collects a library entrypoint under `main`, while its published declaration metadata uses `lib`.
-/// These roots name the same declaration domain; nested module paths already have one stable spelling.
-pub fn canonicalize_library_declaration_module_path(module_path: &[String]) -> Vec<String> {
-    match module_path {
-        [root] if root == "main" => vec!["lib".to_string()],
-        _ => module_path.to_vec(),
     }
 }
 
@@ -498,6 +519,37 @@ pub fn logical_source_path_candidates(
     }
 }
 
+/// Refuse a module file that an import reached through a file system that ignores case, under a name that differs
+/// from the file's own name only in case: `import helper` finding `Helper.incn`. Such an import finds no file on a
+/// host whose file names are case-sensitive. The names below `base` that the import spelled are compared with the
+/// same number of trailing names of the module's physical path, which spells each name as the file system stores it.
+/// Names that differ in more than case are a link to another name and are not compared.
+fn named_as_on_disk(base: &Path, module: SourceModuleRef) -> std::io::Result<SourceModuleRef> {
+    let Ok(spelled) = module.file_path.strip_prefix(base) else {
+        return Ok(module);
+    };
+    let spelled: Vec<_> = spelled.components().map(|part| part.as_os_str()).collect();
+    let stored: Vec<_> = module.physical_path.components().map(|part| part.as_os_str()).collect();
+    let Some(stored) = stored.len().checked_sub(spelled.len()).map(|start| &stored[start..]) else {
+        return Ok(module);
+    };
+    let other_case = spelled.iter().zip(stored).find(|(spelled, stored)| {
+        **spelled != **stored && spelled.to_string_lossy().to_lowercase() == stored.to_string_lossy().to_lowercase()
+    });
+    match other_case {
+        Some((spelled, stored)) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the import names `{}` as `{}`, which differs in case: on a host whose file names are case-sensitive \
+                 it finds no file; spell the import as the file is named, or rename the file",
+                stored.to_string_lossy(),
+                spelled.to_string_lossy()
+            ),
+        )),
+        None => Ok(module),
+    }
+}
+
 /// Derive the logical module path segments for an on-disk source module relative to `base`.
 ///
 /// Examples:
@@ -510,8 +562,8 @@ pub fn logical_module_segments_from_file(base: &Path, module_file: &Path) -> Opt
     let relative = if let Ok(relative) = module_file.strip_prefix(base) {
         relative.to_path_buf()
     } else {
-        let canonical_base = base.canonicalize().ok()?;
-        let canonical_file = module_file.canonicalize().ok()?;
+        let canonical_base = physical(base).ok()?;
+        let canonical_file = physical(module_file).ok()?;
         canonical_file.strip_prefix(&canonical_base).ok()?.to_path_buf()
     };
     let mut segments = Vec::new();

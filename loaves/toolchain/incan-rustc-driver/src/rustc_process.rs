@@ -1,6 +1,5 @@
 //! Resume positioned native handoffs and bind governed linker inputs.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use incan_driver::loaf_publication::StagedLoafPublication;
@@ -10,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::DriverIdentity;
 use crate::native_macro_reach::NativeMacroReach;
+use crate::native_shared::wire;
+use std::io::Write;
 
 /// The selected products' independent authority, retained across an optional native handoff.
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,57 +80,121 @@ impl MacroHandoff<'_> {
                 .as_ref()
                 .is_some_and(crate::native_shared::governed::Selection::needs_producer)
         });
-        let receipt = serde_json::json!({
-            "schema": "incan.oven.native-macro-reach/1",
-            "carrier_request": carrier_request,
-            "carrier_selection": carrier_selection,
-            "packet_digest": hex::encode(digest),
-            "checked_stage": self.checked_stage,
-            "artifacts": reach.artifacts,
-            "macros": reach.macros,
-            "output": self.output,
-            "unit": self.unit,
-            "project_root": self.project,
-            "source_paths": self.source_paths,
-            "captured_sources": self.captured_sources,
-            "plan_record_report": self.plan_record_report,
-            "plan_record_products": self.plan_record_products,
-            "body_count_report": self.body_count_report,
-            "shared_store": self.shared_store,
-            "carrier_store": self.installed.store,
-            "link_tools": self.installed.tools,
-            "rustc_args": self.rustc_args,
-            "linked_archives": self.linked_archives,
-            "library": self.kind == UnitKind::Library,
-            "publication_stage": self.publication.map(StagedLoafPublication::directory_name),
-        });
+        let receipt = internal_models::NativeMacroReach {
+            carrier_request: carrier_request.as_ref().map(|request| request.record()).transpose()?,
+            carrier_selection: carrier_selection.map(|selection| selection.record()).transpose()?,
+            packet_digest: hex::encode(digest),
+            checked_stage: wire::optional(self.checked_stage)?,
+            artifacts: wire::path_list(&reach.artifacts)?,
+            macros: wire::path_list(&reach.macros)?,
+            output: wire::path(self.output)?,
+            unit: self.unit.to_owned(),
+            project_root: wire::path(self.project)?,
+            source_paths: self.source_paths.to_vec(),
+            captured_sources: wire::optional(self.captured_sources)?,
+            plan_record_report: wire::optional(self.plan_record_report)?,
+            plan_record_products: wire::optional(self.plan_record_products)?,
+            body_count_report: wire::optional(self.body_count_report)?,
+            shared_store: wire::optional(self.shared_store)?,
+            carrier_store: wire::optional(self.installed.store.as_deref())?,
+            link_tools: wire::path_list(&self.installed.tools)?,
+            rustc_args: self.rustc_args.to_vec(),
+            linked_archives: wire::path_list(self.linked_archives)?,
+            library: self.kind == UnitKind::Library,
+            publication_stage: self
+                .publication
+                .map(StagedLoafPublication::directory_name)
+                .map(str::to_owned),
+        };
         let path = self.packet.with_extension("rustc-macro-reach");
         let parent = path.parent().ok_or("native handoff receipt has no parent directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut staged, &receipt)?;
-        staged.persist(path)?;
+        staged.write_all(&incan_semantics_core::incan_call!(
+            internal_models::encode_native_macro_reach(&receipt)
+        )?)?;
+        crate::adapter::publish_staged(staged, &path)?;
         Ok(())
     }
 }
 
 /// Run native compilation from a handoff file (`--rustc-handoff PATH`) in this fresh process, removing the file once
-/// it is read. A failure is printed and exits as the unit's short-lived command would.
+/// it is read. A failure is printed and exits as the unit's short-lived command would. With `--watch-caller`, stdin
+/// is a pipe whose other end the caller holds: once the caller is gone, nothing can take the result, so the process
+/// exits at once instead of finishing a compile that holds the unit's native output.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [path] = arguments else {
-        return Err("usage: incan-rustc-driver --rustc-handoff PATH".into());
+    let (path, watched) = match arguments {
+        [path] => (path, false),
+        [path, flag] if flag == "--watch-caller" => (path, true),
+        _ => return Err("usage: incan-rustc-driver --rustc-handoff PATH [--watch-caller]".into()),
     };
+    if watched {
+        #[cfg(unix)]
+        let caller = std::os::fd::AsRawFd::as_raw_fd(&std::io::stdin());
+        #[cfg(windows)]
+        let caller = std::io::stdin();
+        std::thread::spawn(move || {
+            if caller_pipe_closed(caller) {
+                eprintln!("the request that handed off this compile is gone");
+                std::process::exit(1);
+            }
+        });
+    }
     compile_packet(Path::new(path), None)
+}
+
+/// Wait until every writer of the pipe `caller` has closed (true), or the pipe cannot be watched (false). A caller
+/// writes nothing; bytes it writes anyway are read and dropped.
+#[cfg(unix)]
+pub(crate) fn caller_pipe_closed(caller: std::os::fd::RawFd) -> bool {
+    loop {
+        let mut descriptor = libc::pollfd {
+            fd: caller,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized entry for a descriptor this process keeps open for its lifetime.
+        if unsafe { libc::poll(&mut descriptor, 1, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            return false;
+        }
+        let mut byte = [0_u8; 1];
+        // SAFETY: the buffer is one writable byte and the descriptor is open.
+        match unsafe { libc::read(caller, byte.as_mut_ptr().cast(), 1) } {
+            0 => return true,
+            read if read > 0 => continue,
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// Wait until every writer of the pipe `caller` has closed (true), or the pipe cannot be read (false). A caller writes
+/// nothing; bytes it writes anyway are read and dropped.
+#[cfg(windows)]
+pub(crate) fn caller_pipe_closed(mut caller: impl std::io::Read) -> bool {
+    loop {
+        match caller.read(&mut [0_u8; 1]) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Compile through an inherited request stream. One owner holds the exchange directory and supplies exactly one
 /// packet per turn. The OS grants this process the same filesystem and execution authority for its whole lifetime.
 /// `--native-session` names the one directory outside the exchange that this process may write: the unit's scratch,
 /// which stays when the worker retires.
-#[cfg(unix)]
 pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, Write, stdin, stdout};
 
-    let [directory, sysroot, options @ ..] = arguments else {
+    let [directory, sysroot, options @ ..] = crate::owner_scope::without_label(arguments) else {
         return Err(
             "usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [--native-session=DIR] [LINK OPTIONS]"
                 .into(),
@@ -147,7 +212,7 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
         if request? != "compile" {
             return Err("invalid native compiler worker request".into());
         }
-        let console = crate::worker::console::Capture::open_current(&output, &errors)?;
+        let console = crate::console::Capture::open_current(&output, &errors)?;
         let result = compile_packet(
             &packet,
             Some(crate::frontend::CheckedWorker {
@@ -174,7 +239,6 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
 }
 
 /// Separate the granted session from the options that follow it.
-#[cfg(unix)]
 fn native_session(options: &[String]) -> std::io::Result<(Option<PathBuf>, &[String])> {
     if let [first, rest @ ..] = options
         && let Some(directory) = first.strip_prefix("--native-session=")
@@ -212,10 +276,16 @@ pub(crate) fn apply_worker_link_options(args: &mut Vec<String>, options: &[Strin
     args.extend_from_slice(options);
 }
 
-/// Admit the owner-staged carriers and remap native linking to this governed exchange.
+/// Admit the owner-staged carriers and remap native linking to this governed exchange. The published store is placed
+/// below the exchange's `cache/objects` at its mirror place (`incan_platform_clock::mirror_relative`), the place Oven's
+/// `link_object_mirror` gives it, so a drive path has a place there as a Unix path does; a store that has none is the
+/// link's error. Where `target` links through the stable linker, the link is sent through it with the admitted objects
+/// and the first selected link tool as its native linker (the C driver on Linux, `link.exe` or `rust-lld` on Windows);
+/// Darwin's linker arguments come from the ordinary native linkage, so only the admitted objects are added here.
 pub(crate) fn place_governed_link(
     inputs: &Path,
     outputs: &Path,
+    target: &str,
     shared_store: &mut Option<PathBuf>,
     installed: &mut crate::native_shared::InstalledNative,
     rustc_args: &mut Vec<String>,
@@ -223,44 +293,46 @@ pub(crate) fn place_governed_link(
     let Some(published) = shared_store.take() else {
         return Ok(None);
     };
-    let admitted = serde_json::from_reader(File::open(inputs.join("native-carriers.json"))?)?;
+    let encoded = std::fs::read(inputs.join("native-carriers.crumb"))?;
+    let admitted = incan_semantics_core::incan_call!(internal_models::decode_admitted_carriers(&encoded))?;
+    let admitted = wire::native_bindings(admitted.bindings);
     installed.store = None;
-    let prefix = outputs.join("cache/objects");
-    let destination = published.strip_prefix("/")?;
-    *shared_store = Some(prefix.join(destination));
-    rustc_args.push(format!(
+    let placed = outputs
+        .join("cache/objects")
+        .join(incan_platform_clock::mirror_relative(&published)?);
+    *shared_store = Some(placed.clone());
+    rustc_args.extend(governed_link_arguments(
+        target,
+        &inputs.join("objects"),
+        &placed,
+        installed.tools.first().map(PathBuf::as_path),
+    )?);
+    Ok(Some(admitted))
+}
+
+/// The rustc arguments of a governed link for `target`: the admitted objects wherever the stable linker runs, and on
+/// Linux and Windows the stable linker itself with `native` after it and `store` as its store. A target without a
+/// development link gets none.
+fn governed_link_arguments(
+    target: &str,
+    objects: &Path,
+    store: &Path,
+    native: Option<&Path>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use crate::adapter::development_link::LinkRoute;
+    let Some(route) = LinkRoute::of(target) else {
+        return Ok(Vec::new());
+    };
+    let mut arguments = vec![format!(
         "-Clink-arg={}{}",
         crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
-        inputs.join("objects").display(),
-    ));
-    if cfg!(target_os = "macos") {
-        rustc_args.push(format!(
-            "-Clink-arg={}{}",
-            crate::adapter::stable_link::DEBUG_MAP_PREFIX_ARGUMENT,
-            prefix.display(),
-        ));
-    } else if cfg!(target_os = "linux") {
+        objects.display(),
+    )];
+    if route != LinkRoute::Darwin {
         let linker = crate::adapter::development_linker()?;
-        let cc = installed
-            .tools
-            .first()
-            .ok_or("governed development link has no selected C driver")?;
-        rustc_args.extend([
-            format!("-Clinker={}", linker.display()),
-            "-Clinker-flavor=gcc".into(),
-            format!(
-                "-Clink-arg={}{}",
-                crate::adapter::stable_link::NATIVE_LINKER_ARGUMENT,
-                cc.display()
-            ),
-            format!(
-                "-Clink-arg={}{}",
-                crate::adapter::stable_link::STORE_ARGUMENT,
-                prefix.join(destination).display(),
-            ),
-        ]);
+        arguments.extend(route.arguments(&linker, native, store)?);
     }
-    Ok(Some(admitted))
+    Ok(arguments)
 }
 
 #[cfg(test)]

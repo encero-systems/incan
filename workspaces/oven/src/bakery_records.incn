@@ -1,6 +1,5 @@
 """Bakery unit records: their codec and store keys, and the claim and staging paths every bakery module names."""
 
-from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.fs import Path
@@ -10,9 +9,9 @@ from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, field_value, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as integer_field, items, number, text, tuple_items
 from files import json_text
-from json_fields import required_items, required_text, string_value
 from pub::incan_platform.store.files import StoreError
-from rust_macro_files import macro_receipt_name
+from rust_macro_files import is_earlier_macro_receipt, macro_receipt_name
+from pub::internal_models.native_link_records import earlier_link_member
 
 const UNIT_ROW: bytes = b"bakuni\x00"
 const UNIT_SCHEMA: str = "incan.bakery.unit/1"
@@ -145,13 +144,8 @@ pub def layout_fact_text(fact: Fact, provenance: str) -> Result[str, str]:
 
 
 pub def decode_fact(value: bytes) -> Result[Fact, str]:
-    """A unit record, or why `value` is not one."""
-    if value[:4] == b"CRMB":
-        return read_unit(value).map_err((reason) => f"unit record: {reason}")
-    # Previously baked units and immutable library layouts retain their original snapshot.
-    text = RustString.from_utf8(value).map_err((error) => f"unit record is not UTF-8: {error}")?
-    document = JsonValue.parse(str(text)).map_err((error) => f"unit record: {error.message()}")?
-    return fact_document(document).map_err((reason) => f"unit record: {reason}")
+    """Decode a current typed unit record; an older encoding supplies no fact."""
+    return read_unit(value).map_err((reason) => f"unit record: {reason}")
 
 
 def variants_description() -> Description:
@@ -174,9 +168,28 @@ def receipted_variants_description() -> Description:
 pub def macro_invocation_receipt(fact: Borrowed[Fact]) -> Option[str]:
     """Return the digest of the governed compiler's receipt, an observation of this invocation."""
     for member in fact.files:
-        if member.path == macro_receipt_name() and not member.program:
+        if (member.path == macro_receipt_name() or is_earlier_macro_receipt(member.path)) and not member.program:
             return Some(member.digest)
     return None
+
+
+pub def is_earlier_form(fact: Borrowed[Fact]) -> bool:
+    """
+    Whether a unit was stored with a compiler receipt or native link member in its earlier form. Every reader that
+    would use such a unit finds none; only collection still sees what it owns.
+    """
+    for member in fact.files:
+        if is_earlier_macro_receipt(member.path) or earlier_link_member(member.path):
+            return true
+    return false
+
+
+pub def is_earlier_link_form(fact: Borrowed[Fact]) -> bool:
+    """An earlier native member grants no executable, including the release's macro-evidence retention route."""
+    for member in fact.files:
+        if earlier_link_member(member.path):
+            return true
+    return false
 
 
 pub def executable_member(fact: Fact) -> Option[FactFile]:
@@ -210,9 +223,20 @@ pub def encode_unit_variants(variants: list[UnitVariant]) -> Result[bytes, str]:
 
 pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
     """
-    Read either an old unit fact or a canonical set of independently digest-pinned unit facts; a value that is
-    neither names why it is not each.
+    Read the unit a build, a repair or a verification may use. A row in any earlier form is absent; malformed current
+    records still name why they cannot be decoded.
     """
+    return Ok([variant for variant in stored_unit_variants(value)? if not is_earlier_form(variant.fact)])
+
+
+pub def stored_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
+    """
+    Read a typed fact or its independently digest-pinned variants with everything they own, including variants whose
+    compiler receipt has its earlier form: collection keeps or reclaims those by the ordinary rules. An older non-Crumb
+    form owns nothing.
+    """
+    if value[:4] != b"CRMB":
+        return Ok([])
     single = match decode_fact(value):
         Ok(fact) => return Ok([UnitVariant(fact=fact, encoded=value)])
         Err(reason) => reason
@@ -283,48 +307,6 @@ def canonical_payload_digest(digest: str) -> bool:
         if character not in "0123456789abcdef":
             return false
     return true
-
-
-def fact_document(document: JsonValue) -> Result[Fact, str]:
-    """Read a decoded unit record; any missing field refuses it."""
-    if required_text(document, "schema")? != UNIT_SCHEMA:
-        return Err("another record schema")
-    mut files: list[FactFile] = []
-    for entry in required_items(document, "payload")?:
-        files.append(fact_file_entry(entry)?)
-    mut reaches: list[str] = []
-    for item in required_items(document, "reaches")?:
-        reaches.append(string_value(item)?)
-    return Ok(
-        Fact(
-            identity=required_text(document, "identity")?,
-            kind=required_text(document, "kind")?,
-            name=required_text(document, "name")?,
-            reaches=reaches,
-            files=files,
-        ),
-    )
-
-
-def fact_file_entry(entry: JsonValue) -> Result[FactFile, str]:
-    """One payload entry of a unit record."""
-    mut size = -1
-    match entry.get("size"):
-        Some(value) =>
-            match value.as_int():
-                Some(found) => size = found
-                None => return Err("size")
-        None => return Err("size")
-    mut program = false
-    match entry.get("program"):
-        Some(value) =>
-            match value.as_bool():
-                Some(found) => program = found
-                None => return Err("program")
-        None => return Err("program")
-    return Ok(
-        FactFile(path=required_text(entry, "path")?, digest=required_text(entry, "sha256")?, size=size, program=program),
-    )
 
 
 pub def claim_file(store: Path, identity: str) -> Path:

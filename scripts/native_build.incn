@@ -1,5 +1,6 @@
 """Native release build steps over the existing Oven-owned unit-description authority."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -29,12 +30,17 @@ from release_support import (
 )
 from check_support import io_result, json_result, make_directory, read, write
 from repository_workspace import oven_copy_workspace
+from release_paths import placed_path
 
 const GIB: int = 1073741824
 pub const LOWERING_RESERVATION_BYTES: int = 6 * GIB
 pub const PROJECT_RESERVATION_BYTES: int = 2 * GIB
 pub const STANDARD_RESERVATION_BYTES: int = 2 * GIB
 const OVEN_OBSERVATION: str = "bundle/memory-oven-1"
+# Private prepared argument identities. The earlier helper is invoked only with the seed's own driver.
+pub const NATIVE_ARGUMENT_SUFFIX: str = ".native-arguments-v1"
+# Read only for a driver built from the seed's sources; remove when the seed tree writes the current form.
+const SEED_ERA_NATIVE_ARGUMENT_SUFFIX: str = ".arguments"
 
 
 pub model NativeContext:
@@ -50,16 +56,25 @@ pub model NativeContext:
     pub jobs: int
     pub memory: int
     pub timeout_seconds: int
+    # The release output directory, or the selected installed generation for target-support extension.
+    pub generation: str = TOOLCHAIN_DIRECTORY
     pub trace: Option[ReleaseTrace] = None
     pub seed_driver_home: str = ""
-    # A target other than the build host (RFC 163): native production writes that target's support, and the owner
-    # substitute for its link facts when no published artifact reproduces their recorded owner.
+    # The selected seed predates typed native requests; its helper writes the earlier argument sidecar.
+    pub earlier_native_arguments: bool = false
+    # A target other than the build host (RFC 163): native production writes that target's support.
     pub target: str = ""
+    # The operator's owner substitute for C link facts none of the offered owners proves.
     pub link_owner: str = ""
+    # The path list of owner directories offered for link facts, each proven under the fact (`link_owners`).
+    pub link_owners: str = ""
+    # A home the relink makes for itself and removes when it ends (its private provider home, the `--support` home, its
+    # candidate): every step in it builds in that home's own Bakery (see `private_bakery`).
+    pub private_home: bool = false
 
     pub def toolchain_directory(self) -> Path:
         """The toolchain this context produces: the release's, or the selected target's support inside it."""
-        release = self.home.joinpath(TOOLCHAIN_DIRECTORY)
+        release = self.home.joinpath(self.generation)
         if self.target == "":
             return release
         return release.joinpath("targets").joinpath(self.target)
@@ -70,6 +85,7 @@ pub model NativeContext:
             repo=repo,
             lane=self.lane,
             home=self.home,
+            generation=self.generation,
             builder=self.builder,
             stdlib=self.stdlib,
             evidence=self.evidence,
@@ -79,8 +95,11 @@ pub model NativeContext:
             timeout_seconds=self.timeout_seconds,
             trace=self.trace,
             seed_driver_home=self.seed_driver_home,
+            earlier_native_arguments=self.earlier_native_arguments,
             target=self.target,
             link_owner=self.link_owner,
+            link_owners=self.link_owners,
+            private_home=self.private_home,
         )
 
 
@@ -222,6 +241,10 @@ pub model DriverFactRequest:
     pub driver: Path
     pub linker: Path
     pub destination: Path
+    # The seed that made this build writes compiler receipts in their earlier form.
+    pub earlier_receipts: bool
+    pub project: Path = Path("")
+    pub profile: str = "release"
 
 
 pub def readmit_build_home(
@@ -230,10 +253,13 @@ pub def readmit_build_home(
     """Replace the installation page, retaining the producing Facts only for the selected candidate relink."""
     mut arguments = ["--readmit"]
     if let Some(selected) = driver_facts:
+        option = match selected.earlier_receipts:
+            true => "--retain-seed-driver-facts"
+            false => "--retain-driver-facts"
         arguments = arguments + [
-            "--retain-driver-facts", selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
+            option, selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
         ]
-    return require_native_step(
+    require_native_step(
         context,
         step(
             context,
@@ -244,7 +270,10 @@ pub def readmit_build_home(
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
         ),
-    )
+    )?
+    if let Some(selected) = driver_facts:
+        stage_compile_memory(context, helper, selected.project, selected.profile)?
+    return Ok(None)
 
 
 pub def build_standard_packages(
@@ -306,6 +335,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         repo=context.repo,
         lane=context.lane,
         home=context.home,
+        generation=context.generation,
         builder=context.builder,
         stdlib=context.stdlib,
         evidence=context.evidence,
@@ -315,12 +345,15 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
         seed_driver_home=context.seed_driver_home,
+        earlier_native_arguments=context.earlier_native_arguments,
         target=context.target,
         link_owner=context.link_owner,
+        link_owners=context.link_owners,
+        private_home=context.private_home,
     )
 
 
-def standard_profile_name(profile: StandardProfile) -> str:
+pub def standard_profile_name(profile: StandardProfile) -> str:
     """Map the closed native profile set to the spelling consumed by unit description and rustc."""
     match profile:
         StandardProfile.Release => return "release"
@@ -507,7 +540,7 @@ pub def runtime_root(toolchain: Path) -> Path:
     return toolchain.joinpath("native")
 
 
-def build_standard_package(
+pub def build_standard_package(
     context: NativeContext,
     helper: Path,
     package: str,
@@ -550,12 +583,10 @@ def prepare_standard_package(
     make_directory(parent)?
     temporary = io_result(TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)))?
     staged = temporary.path()
-    unit = staged.joinpath(f"{stem}.unit.json")
     phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
     arguments = [context.repo.0, package, profile]
-    prepared, crate_name = describe_prepared_standard(context, helper, name, arguments, environment, phase, candidate)?
-    write_json(unit, prepared)?
+    unit, crate_name = describe_prepared_standard(context, helper, name, arguments, environment, phase, candidate)?
     mut publisher = StandardPublisher.Seed
     if candidate:
         publisher = StandardPublisher.Candidate
@@ -575,7 +606,7 @@ def prepare_standard_package(
             requested_graph=requested_graph,
             publisher=publisher,
             temporary=temporary,
-            child=compile_library_step(context, driver, sysroot, unit, crate_name, staged, phase)?,
+            child=compile_library_step(context, driver, sysroot, unit, crate_name, staged, phase, candidate)?,
         ),
     )
 
@@ -583,15 +614,34 @@ def prepare_standard_package(
 def describe_prepared_standard(
     context: NativeContext, helper: Path, name: str, arguments: list[str], environment: Dict[str, str], phase: str,
     candidate: bool,
-) -> Result[tuple[JsonValue, str], str]:
-    """Use the crate name of the toolchain that will compile and publish this prepared unit."""
+) -> Result[tuple[Path, str], str]:
+    """
+    Describe a standard unit with the Oven of the compiler that will compile it, and use that toolchain's crate name.
+
+    An Oven that writes unit records publishes the record in the unit's publication directory and prints its path; the
+    candidate's Oven also prints the crate name on the next line. A seed whose helper predates unit records prints its
+    JSON description instead, which is written beside the staged outputs for the seed's own compiler.
+    """
     if not candidate:
-        prepared = helper_json(context, helper, arguments, environment, f"{phase}-describe")?
-        return Ok((prepared, native_crate_name(name)))
-    prepared = helper_json(
+        printed = helper_text(context, helper, arguments, environment, f"{phase}-describe")?
+        return Ok((described_unit(printed, environment, name)?, native_crate_name(name)))
+    printed = helper_text(
         context, Path(context.builder), ["--internal-describe-standard"] + arguments, environment, f"{phase}-describe",
     )?
-    return Ok((json_result(prepared.require("unit"))?, manifest_text(prepared, "crate_name")?))
+    described = lines(printed)
+    if len(described) != 2:
+        return Err(f"{phase}-describe: expected the unit record's path and the crate name, got: {printed}")
+    return Ok((Path(described[0]), described[1]))
+
+
+pub def described_unit(printed: str, environment: Dict[str, str], name: str) -> Result[Path, str]:
+    """The unit record a helper published, or the JSON description of a seed helper from before unit records."""
+    text = printed.strip()
+    if not text.startswith("{"):
+        return Ok(Path(text))
+    unit = Path(environment["SELFBUILD_LIBRARY_OUTPUT"]).joinpath(f"{artifact_stem(name)}.unit.json")
+    write(unit, text + "\n")?
+    return Ok(unit)
 
 
 def select_standard_package(package: PreparedStandardPackage) -> Result[None, str]:
@@ -679,9 +729,15 @@ def compile_library_step(
     crate_name: str,
     output: Path,
     phase: str,
+    candidate: bool = false,
 ) -> Result[Step, str]:
     """Describe one native library compiler child that retains its graph from the same checked activation."""
-    arguments_file = Path(f"{unit.0}.arguments")
+    # A modern seed keeps the seed calling convention but writes the current sidecar. The recorded seed source,
+    # rather than whichever files happen to remain, selects the argument form; a candidate always uses its own.
+    suffix = match not candidate and context.earlier_native_arguments:
+        true => SEED_ERA_NATIVE_ARGUMENT_SUFFIX
+        false => NATIVE_ARGUMENT_SUFFIX
+    arguments_file = Path(unit.0 + suffix)
     flags = lines(read(arguments_file)?)
     arguments = [
         "--unit", unit.0, crate_name, output.joinpath(f"lib{crate_name}.rlib").0, sysroot.0, "--library",
@@ -699,20 +755,6 @@ def compile_library_step(
             trace=context.trace,
         ),
     )
-
-
-def compile_library(
-    context: NativeContext,
-    driver: Path,
-    sysroot: Path,
-    unit: Path,
-    name: str,
-    output: Path,
-    phase: str,
-) -> Result[None, str]:
-    """Compile one prepared unit through the candidate driver with its exact emitted native arguments."""
-    child = compile_library_step(context, driver, sysroot, unit, native_crate_name(name), output, phase)?
-    return require_native_step(context, child)
 
 
 def prepared_standard_step(
@@ -747,14 +789,14 @@ def require_requested_codegraph(requested: bool, directory: Path, name: str) -> 
     return Ok(None)
 
 
-def helper_json(
+def helper_text(
     context: NativeContext,
     helper: Path,
     arguments: list[str],
     environment: Dict[str, str],
     phase: str,
-) -> Result[JsonValue, str]:
-    """Trace execution and the admission of the native helper's sole JSON document."""
+) -> Result[str, str]:
+    """Trace execution of the native helper and return what it printed."""
     span = begin_step_trace(context.trace, phase)?
     outcome = native_helper_document(context, helper, arguments, environment, phase)
     return finish_traced_result(context.trace, span, outcome)
@@ -762,8 +804,8 @@ def helper_json(
 
 def native_helper_document(
     context: NativeContext, helper: Path, arguments: list[str], environment: Dict[str, str], phase: str,
-) -> Result[JsonValue, str]:
-    """Run the description helper, retain its streams, and parse the admitted document."""
+) -> Result[str, str]:
+    """Run the description helper, retain its streams, and return what it printed."""
     started = Instant.now()
     mut command = Command.new(helper.0)
     command.current_dir(context.repo.0)
@@ -782,7 +824,7 @@ def native_helper_document(
     if not output.status.success():
         log = context.evidence.joinpath(f"{phase}.log")
         return Err(f"{phase} failed; log: {log.0}\n{log_tail(log)}")
-    return JsonValue.parse(stdout).map_err((error) => f"{phase}: {error.message()}")
+    return Ok(stdout)
 
 
 pub def require_native_step(context: NativeContext, child: Step) -> Result[None, str]:
@@ -801,6 +843,19 @@ pub def require_native_step(context: NativeContext, child: Step) -> Result[None,
     return Ok(None)
 
 
+def traced_environment(context: NativeContext) -> Dict[str, str]:
+    """
+    A project-scale tool build's environment, with its engine trace written into the evidence folder that holds the
+    step's log: per unit, its `reason` records say what the build reused or compiled and why, and its `native_timing`
+    records what each native phase took. Neither setting is part of any unit's identity: they select the engine that
+    serves the build, and two builds with equal settings share one.
+    """
+    mut environment = common_environment(context)
+    environment["INCAN_ENGINE_TRACE"] = context.evidence.0
+    environment["INCAN_NATIVE_TIMING"] = "1"
+    return environment
+
+
 pub def common_environment(context: NativeContext) -> Dict[str, str]:
     """Pair the selected builder and its workers with the release home and its admitted driver authority."""
     mut environment = {
@@ -811,6 +866,8 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         "OVEN_ENGINE_BINARY": context.builder,
         "RUSTUP_TOOLCHAIN": RUST_RELEASE,
         "INCAN_RUST_INCREMENTAL": "0",
+        # Shipped debug artifacts keep line tables, whatever the caller selects for its own builds.
+        "INCAN_DEBUG_INFO": "lines",
         "DEV8_LANE": context.lane.0,
         "SELFBUILD_HOME": context.home.0,
         "SELFBUILD_OVEN": context.builder,
@@ -821,9 +878,22 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         environment[name] = selection[name]
     if context.target != "":
         environment["INCAN_TARGET"] = context.target
-    if context.link_owner != "":
-        environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    # Always set, so only the named option selects a substitute: Oven reads the empty value as none.
+    environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    if context.link_owners != "":
+        environment["INCAN_OVEN_LINK_OWNERS"] = context.link_owners
+    if context.private_home:
+        environment["INCAN_BAKERY"] = private_bakery(context.home).0
     return environment
+
+
+pub def private_bakery(home: Path) -> Path:
+    """
+    The Bakery of a home a relink makes for itself and removes: the home's own. Its records name files inside the
+    home, so they go with it; an ambient `INCAN_BAKERY` that outlives the home never receives them, and no build in it
+    reads one Bakery's anchored references against another's libraries.
+    """
+    return home.joinpath("bakery")
 
 
 pub def driver_selection_environment(home: Path, seed_driver_home: str) -> Dict[str, str]:
@@ -861,9 +931,7 @@ pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase:
         stamp = Path(f"{output.0}.oven-inputs")
         if stamp.is_file():
             io_result(stamp.unlink())?
-    mut environment = common_environment(context)
-    environment["OVEN_TRACE"] = "-"
-    child = tool_build_step(context, project, environment, phase, name)
+    child = tool_build_step(context, project, traced_environment(context), phase, name)
     return Ok(
         NativeBuildPlan(
             name=name,
@@ -960,14 +1028,14 @@ def support_plan(
 ) -> NativeBuildPlan:
     """The support helper's build in `project`, whose executable it names `executable`."""
     program = bundle_programs().native_support
-    mut environment = common_environment(context)
+    mut environment = traced_environment(context)
     environment["INCAN_HOME"] = builder_home.0
     if let Some(selected) = bakery:
         environment["INCAN_BAKERY"] = selected.0
     return NativeBuildPlan(
         name="support",
-        output=project.joinpath(f"target/incan/{program.profile}/bin/{executable}"),
-        destination=context.lane.joinpath("out/native-builds/toolchain-native"),
+        output=project.joinpath(program_name(f"target/incan/{program.profile}/bin/{executable}")),
+        destination=context.lane.joinpath(program_name("out/native-builds/toolchain-native")),
         child=step(
             context,
             "support-tool-build",
@@ -1032,7 +1100,9 @@ def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:
     make_directory(plan.destination.parent())?
     replace_copy(plan.output, plan.destination)?
     if plan.name == "lsp":
-        replace_symlink(Path("../oven-bin/incan"), plan.destination.parent().joinpath("incan"))?
+        replace_symlink(
+            Path(program_name("../oven-bin/incan")), plan.destination.parent().joinpath(program_name("incan")),
+        )?
     return Ok(plan.destination)
 
 
@@ -1041,16 +1111,16 @@ def tool_paths(context: NativeContext, name: str) -> Result[tuple[Path, Path, Pa
     program = bundle_programs().shipped
     if name == program.name:
         project = context.repo.joinpath(program.project)
-        output = project.joinpath(f"target/incan/{program.profile}/bin/{program.name}")
-        return Ok((project, output, context.lane.joinpath("oven-bin/incan")))
+        output = project.joinpath(program_name(f"target/incan/{program.profile}/bin/{program.name}"))
+        return Ok((project, output, context.lane.joinpath(program_name("oven-bin/incan"))))
     if name == "contracts":
         project = context.repo.joinpath("workspaces/contracts")
-        output = project.joinpath("target/incan/release/bin/contracts")
-        return Ok((project, output, context.lane.joinpath("contracts-bin/contracts")))
+        output = project.joinpath(program_name("target/incan/release/bin/contracts"))
+        return Ok((project, output, context.lane.joinpath(program_name("contracts-bin/contracts"))))
     if name == "lsp":
         project = context.repo.joinpath("loaves/toolchain/incan-lsp")
-        output = project.joinpath("target/incan/rust/release/bin/incan-lsp")
-        return Ok((project, output, context.lane.joinpath("lsp-bin/incan-lsp")))
+        output = project.joinpath(program_name("target/incan/rust/release/bin/incan-lsp"))
+        return Ok((project, output, context.lane.joinpath(program_name("lsp-bin/incan-lsp"))))
     return Err(f"unknown native tool: {name}")
 
 
@@ -1168,6 +1238,17 @@ def manifest_text(value: JsonValue, key: str) -> Result[str, str]:
 
 def absolute(value: str, base: Path) -> Path:
     """Resolve a manifest path against the directory that owns the document."""
-    if value.startswith("/"):
-        return Path(value)
-    return base.joinpath(value)
+    return placed_path(base, value)
+
+
+pub def stage_compile_memory(
+    context: NativeContext, helper: Path, project: Path, profile: str,
+) -> Result[None, str]:
+    """Export the actual compiler request's measurement slots, independently of its executable's runtime view."""
+    if project.0 == "":
+        return Err("a compiler memory export needs its producing project")
+    return require_native_step(context, step(
+        context, "compile-memory-export", helper.0,
+        ["--compile-memory", project.0, profile, context.toolchain_directory().0], common_environment(context),
+        context.repo, context.evidence.joinpath("compile-memory-export.log"),
+    ))

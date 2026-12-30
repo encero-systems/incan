@@ -1,0 +1,118 @@
+"""
+The rank certificate of one namespace-family evaluation, recorded beside the evaluation so a selection keeps the slot
+without reading its receipt.
+"""
+
+from pub::incan_platform.store import Snapshot, Transaction, stage_put
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from pub::internal_models.namespace_references import NAMESPACE_INTERFACE_FAMILY
+from compiler_graph_readers import record_slot, slot_index_key
+from compiler_plan_reads import PlanReads
+
+const CERTIFICATE_PREFIX = "incan.engine.namespace-certificate/1\t"
+const CERTIFICATE_ROW: bytes = b"nscrt1\x00"
+const CERTIFICATE_FIELD: int = 0
+const EVALUATION_FIELD: int = 1
+const OUTPUT_FIELD: int = 2
+const PROFILE_FIELD: int = 3
+
+
+pub model NamespaceCertificate:
+    """The evaluation revision a certificate belongs to, and its receipt's rank certificate, profile and output."""
+
+    pub evaluation: str
+    pub certificate: str
+    pub profile: str
+    pub output: str
+
+
+pub def certified_family(family: str) -> bool:
+    """Whether a selection keeps this family's slots by their recorded certificates."""
+    return family in ["namespace", "namespace-header", NAMESPACE_INTERFACE_FAMILY, "namespace-layout"]
+
+
+pub def namespace_certificate_key(profile: str, output: str) -> Result[str, str]:
+    """Where the certificate of the slot holding `output` under `profile` is recorded."""
+    return Ok(CERTIFICATE_PREFIX + slot_index_key(profile, record_slot(output)?))
+
+
+def certificate_description() -> Description:
+    """One certificate row."""
+    return model_description(CERTIFICATE_ROW, "incan.engine.namespace-certificate/1", [
+        ModelField(identity=b"certif", name="rank_certificate", storage="string"),
+        ModelField(identity=b"evalrv", name="evaluation_revision", storage="string"),
+        ModelField(identity=b"output", name="output", storage="string"),
+        ModelField(identity=b"profil", name="profile", storage="string"),
+    ])
+
+
+pub def encode_namespace_certificate(entry: Borrowed[NamespaceCertificate]) -> Result[bytes, str]:
+    """Encode one slot's certificate."""
+    return encode_graph_row(CERTIFICATE_ROW, certificate_description(), [
+        required_value(b"certif", Value.Text(entry.certificate)),
+        required_value(b"evalrv", Value.Text(entry.evaluation)),
+        required_value(b"output", Value.Text(entry.output)),
+        required_value(b"profil", Value.Text(entry.profile)),
+    ])
+
+
+pub def decode_namespace_certificate(encoded: bytes) -> Result[NamespaceCertificate, str]:
+    """Read one slot's certificate back."""
+    fields = decode_graph_row(encoded, CERTIFICATE_ROW, certificate_description(), 4)?
+    return Ok(NamespaceCertificate(
+        evaluation=text(fields[EVALUATION_FIELD].value)?,
+        certificate=text(fields[CERTIFICATE_FIELD].value)?,
+        output=text(fields[OUTPUT_FIELD].value)?,
+        profile=text(fields[PROFILE_FIELD].value)?,
+    ))
+
+
+pub def stage_namespace_certificate(
+    mut transaction: Transaction, profile: str, output: str, evaluation: str, certificate: str,
+) -> Result[None, str]:
+    """Stage the certificate of an evaluation in the transaction that stages the evaluation."""
+    entry = NamespaceCertificate(evaluation=evaluation, certificate=certificate, profile=profile, output=output)
+    stage_put(transaction, namespace_certificate_key(profile, output)?, encode_namespace_certificate(entry)?)
+    return Ok(None)
+
+
+pub def recorded_certificate(
+    selected: Snapshot, profile: str, output: str, evaluation: str, frames: PlanReads,
+) -> Result[Option[str], str]:
+    """
+    The slot's recorded rank certificate while it belongs to the slot's current evaluation; None when the record is
+    missing, unreadable, belongs to an earlier evaluation or names another output.
+    """
+    encoded = match frames.value(selected, namespace_certificate_key(profile, output)?, "namespace-certificate")?:
+        Some(value) => value
+        None => return Ok(None)
+    entry = match decode_namespace_certificate(encoded):
+        Ok(decoded) => decoded
+        Err(_) => return Ok(None)
+    if entry.evaluation != evaluation or entry.profile != profile or entry.output != output:
+        return Ok(None)
+    return Ok(Some(entry.certificate))
+
+
+pub class CertificateHealing:
+    """The certificates a selection read through receipts, recorded with the request so the next one need not."""
+
+    writes: Dict[str, bytes] = {}
+
+    @staticmethod
+    pub def empty() -> CertificateHealing:
+        """Start with nothing to record."""
+        return CertificateHealing()
+
+    pub def heal(mut self, profile: str, output: str, evaluation: str, certificate: str) -> Result[None, str]:
+        """Remember one slot's certificate, read through its receipt."""
+        entry = NamespaceCertificate(evaluation=evaluation, certificate=certificate, profile=profile, output=output)
+        self.writes[namespace_certificate_key(profile, output)?] = encode_namespace_certificate(entry)?
+        return Ok(None)
+
+    pub def healed(self) -> Dict[str, bytes]:
+        """Each certificate record to stage, by key."""
+        return self.writes.clone()

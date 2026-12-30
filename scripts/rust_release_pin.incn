@@ -1,1 +1,18 @@
-../workspaces/oven/src/rust_release_pin.incn
+"""
+The release scripts' copy of Oven's Rust release pin.
+
+A copy of `workspaces/oven/src/rust_release_pin.incn`. `scripts/check_launcher_copies.incn` refuses it when the text
+after its imports differs from the original's. The relink bootstrap builds the release scripts inside the seed commit's
+Oven project, where a shared Loaf the seed's Oven manifest does not name cannot be admitted, so the two keep one text
+each.
+"""
+
+# The CI bootstrap reads these declarations before an Incan command is available.
+pub const RUST_RELEASE: str = "1.98.0"
+pub const RUST_DRIVER_COMPONENT: str = "rustc-dev"
+pub const RUST_LINT_COMPONENT: str = "clippy"
+
+
+pub def rust_install_command() -> str:
+    """Provision the component required by every installed compiler."""
+    return f"rustup toolchain install {RUST_RELEASE} --profile minimal --component {RUST_DRIVER_COMPONENT}"

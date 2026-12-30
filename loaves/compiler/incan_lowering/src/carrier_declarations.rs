@@ -13,6 +13,7 @@ pub(crate) fn unwrap_failure_declaration(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}"),
         parameters: type_arguments.clone(),
         type_arguments,
@@ -24,6 +25,7 @@ pub(crate) fn unwrap_failure_declaration(
 /// Declare the standard carrier display routine, which takes a shared enum loan.
 pub(crate) fn carrier_display_declaration(owner: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::format_carrier".into(),
         type_arguments: vec![PlanType::Enum(owner, name.to_owned())],
         parameters: vec![PlanType::EnumRef(owner, name.to_owned())],

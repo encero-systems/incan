@@ -65,6 +65,10 @@ fn product_keeps_a_rust_external() -> Result<(), String> {
         span.clone(),
     );
     let push = ExternalFunction {
+        loan_contract: crate::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: Some(0),
+        },
         path: "std::vec::Vec::push".to_owned(),
         type_arguments: vec![PlanType::Int],
         parameters: vec![PlanType::Int],
@@ -158,6 +162,7 @@ fn a_restored_product_names_only_crates_its_unit_links() -> Result<(), String> {
     );
     let mut runtime = runtime;
     runtime.push(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StringRef],
@@ -277,6 +282,7 @@ fn product_keeps_a_rust_constant() -> Result<(), String> {
         "a product reading a Loaf's constant restored in a unit that does not link its crate"
     );
     let runtime = [ExternalFunction {
+        loan_contract: Default::default(),
         path: "internal_models_native::CHECKER_PROFILE".to_owned(),
         type_arguments: Vec::new(),
         parameters: Vec::new(),
@@ -336,6 +342,7 @@ fn a_primitive_method_is_rusts_own_item() -> Result<(), String> {
         span.clone(),
     );
     let powf = ExternalFunction {
+        loan_contract: Default::default(),
         path: "f64::powf".to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Float, PlanType::Float],
@@ -410,6 +417,7 @@ fn facet_caller() -> (Function, Vec<ExternalFunction>) {
         span.clone(),
     );
     let required = ExternalFunction {
+        loan_contract: Default::default(),
         path: "internal_models_native::encode_record_key".to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::String],

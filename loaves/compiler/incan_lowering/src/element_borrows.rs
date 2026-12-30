@@ -476,6 +476,9 @@ fn borrow_dictionary_value(
     index: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    if let Some(value) = crate::hashed_walks::walked_value(builder, &container, index, true, span)? {
+        return Ok(value);
+    }
     let ty = place_type(&builder.locals, &container);
     if container.projection != Projection::Whole && collection_owned(&ty) != ty {
         return Err("unsupported Body IR mutable borrow of a projected dictionary value".into());

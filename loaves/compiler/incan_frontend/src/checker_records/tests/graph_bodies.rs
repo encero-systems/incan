@@ -24,20 +24,8 @@ fn selected_executable_owner(
     call_witness: Option<&[u8]>,
 ) -> Result<EncodedOwnerRepresentation, Box<dyn std::error::Error>> {
     let meaning = incan_semantics_core::semantic_digest::body_semantic_digest(&mut module.bodies[body_index].clone())?;
-    let scopes = ExecutableScopeRecords::pack(source, module)?;
+    let scopes = ExecutableScopeRecords::pack(source, module, None)?;
     let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
-    let native_meaning = physical_inputs
-        .map(|_| -> Result<_, Box<dyn std::error::Error>> {
-            Ok(incan_semantics_core::executable_representation::PreparedNativeMeaning {
-                body: incan_semantics_core::semantic_digest::semantic_digest(&module.bodies[body_index])?,
-                documentation: incan_semantics_core::semantic_digest::body_docstring(&module.bodies[body_index])
-                    .map(str::to_owned),
-                scope: incan_semantics_core::semantic_digest::semantic_digest(
-                    module.bodies[body_index].named_type_identities.as_ref(),
-                )?,
-            })
-        })
-        .transpose()?;
     let encoded = prepare_graph_executable_owner(
         ExecutableOwnerInputs {
             module: &module.module_id,
@@ -50,10 +38,10 @@ fn selected_executable_owner(
             scope_digest,
         },
         &mut module.bodies[body_index],
+        None,
     )?
-    .encode(native_meaning.as_ref())?;
-    let mut opened = open_graph_executable_owner(&encoded)?;
-    assert_eq!(opened.frame.native_meaning.as_deref(), native_meaning.as_ref());
+    .encode()?;
+    let mut opened = open_graph_executable_owner(&encoded.row)?.open(encoded.item.as_deref())?;
     if let Some(digest) = opened.scope_digest {
         let bytes = scopes.values.get(&digest).ok_or("missing selected scope")?;
         opened.frame.body.named_type_identities = open_graph_executable_scope(bytes, source, &digest)?;
@@ -178,6 +166,7 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
     Ok(())
 }
 
+/// Owner call reads keep exact reader authority and classify the declaring library as local source.
 #[test]
 fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -262,7 +251,51 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
         &[],
         Some(&witness),
     )?);
-    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)
+    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)?;
+    check_library_source_dependencies()
+}
+
+/// The owner's own package reads source signatures, while a different provider retains its package boundary.
+fn check_library_source_dependencies() -> Result<(), Box<dyn std::error::Error>> {
+    let (loaves, _directory) = super::provider_index("pub def remote() -> int:\n    return 7\n")?;
+    let parsed = program(concat!(
+        "from pub::provider import remote\n\ndef callee() -> int:\n    return 1\n\n",
+        "def caller() -> int:\n    return callee() + remote()\n",
+    ))?;
+    let module = vec!["main".to_owned()];
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
+    checker.set_current_module_path(Some(module.clone()));
+    checker.set_current_package_identity(Some("own_library".to_owned()));
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let owner = checked_owner_record_outputs(&parsed, &checker, &module)?
+        .into_iter()
+        .find_map(|output| match output {
+            CheckedOwnerRecordOutput::Value(owner) if owner.name == "caller" => Some(owner),
+            _ => None,
+        })
+        .ok_or("missing library caller")?;
+    let local = owner
+        .dependency_reads
+        .iter()
+        .find(|read| read.declaration_name == "callee")
+        .ok_or("missing source callee read")?;
+    assert_eq!(local.package, None);
+    assert_eq!(local.module_path, module);
+    assert!(
+        local
+            .declaration_identity
+            .starts_with("function:pub::own_library::main::callee|")
+    );
+    let foreign = owner
+        .dependency_reads
+        .iter()
+        .find(|read| read.declaration_name == "remote")
+        .ok_or("missing foreign provider read")?;
+    assert_eq!(foreign.package.as_deref(), Some("provider"));
+    Ok(())
 }
 
 /// Check owner-only call reads across a current retry and an independently reopened caller.
@@ -508,7 +541,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
     ] {
         let after = program(&changed)?;
         let warm = check(&after, records.clone())?;
-        assert_eq!(warm.type_info().selected_native_meanings().count(), records.len());
+        assert_eq!(warm.type_info().selected_callable_meanings().count(), records.len());
         let fresh = check(&after, Vec::new())?;
         let fresh_module = lower_graph_test_module(&after, &fresh);
         for decl in &after.declarations {
@@ -578,7 +611,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
             frame.physical_inputs = Some([0x42; 32]);
         }
         let refused = check(&after, corrupted)?;
-        assert_eq!(refused.type_info().selected_native_meanings().count(), 0);
+        assert_eq!(refused.type_info().selected_callable_meanings().count(), 0);
         assert!(
             after
                 .declarations
@@ -651,32 +684,35 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
             _ => None,
         })
         .ok_or("missing checked peer")?;
-    let publish =
-        |parsed: &crate::ast::Program, checker: &TypeChecker| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-            let mut lowered = lower_graph_test_module(parsed, checker);
-            let body = lowered
-                .bodies
-                .iter_mut()
-                .find(|body| body.name == "twice")
-                .ok_or("missing lowered peer")?;
-            let physical = checker
-                .graph_body_physical_inputs(parsed, body.span)
-                .ok_or("missing current physical inputs")?;
-            Ok(encode_graph_executable_owner(
-                ExecutableOwnerInputs {
-                    module: &lowered.module_id,
-                    source: "main.incn",
-                    identity: &owner.identity,
-                    physical_inputs: Some(physical),
-                    meaning: None,
-                    coordinates: &[],
-                    call_witness: None,
-                    scope_digest: None,
-                },
-                body,
-            )?)
-        };
-    let frame = open_graph_executable_owner(&publish(&original, &baseline)?)?.frame;
+    let publish = |parsed: &crate::ast::Program,
+                   checker: &TypeChecker|
+     -> Result<(Vec<u8>, Option<Vec<u8>>), Box<dyn std::error::Error>> {
+        let mut lowered = lower_graph_test_module(parsed, checker);
+        let body = lowered
+            .bodies
+            .iter_mut()
+            .find(|body| body.name == "twice")
+            .ok_or("missing lowered peer")?;
+        let physical = checker
+            .graph_body_physical_inputs(parsed, body.span)
+            .ok_or("missing current physical inputs")?;
+        let encoded = encode_graph_executable_owner(
+            ExecutableOwnerInputs {
+                module: &lowered.module_id,
+                source: "main.incn",
+                identity: &owner.identity,
+                physical_inputs: Some(physical),
+                meaning: None,
+                coordinates: &[],
+                call_witness: None,
+                scope_digest: None,
+            },
+            body,
+        )?;
+        Ok((encoded.row, encoded.item))
+    };
+    let (row, item) = publish(&original, &baseline)?;
+    let frame = open_graph_executable_owner(&row)?.open(item.as_deref())?.frame;
     let valid = frame.physical_inputs.ok_or("missing baseline proof")?;
     let mut corrupt = valid;
     corrupt[0] ^= 1;

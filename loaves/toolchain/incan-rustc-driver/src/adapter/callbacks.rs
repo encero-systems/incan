@@ -23,8 +23,9 @@ fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan, infer
 
 impl Callbacks {
     /// Declare checked callables before their program entries, retaining typed function-span failures across fatal
-    /// errors. A program groups callables into fixed modules by stable compiler definition identity: rustc forms
-    /// codegen units per module without repartitioning unrelated definitions as files or declaration counts change.
+    /// errors. A program or a library groups callables into fixed modules by stable compiler definition identity:
+    /// rustc forms codegen units per module without repartitioning unrelated definitions as files or declaration
+    /// counts change.
     pub(super) fn declare_callables(
         &self,
         compiler: &interface::Compiler,
@@ -174,18 +175,21 @@ impl Callbacks {
         declaration_roots
     }
 
-    /// Select the native bindings a registered dependency or an emitted procedural macro can resolve.
+    /// Select the native bindings a registered dependency, an emitted procedural macro or the program's dispatcher can
+    /// resolve.
     fn select_macro_reach(
         &mut self,
         compiler: &interface::Compiler,
         krate: &ast::Crate,
         declared: std::collections::BTreeSet<&str>,
+        programs: &[String],
     ) {
         let Some(selection) = self.macro_selection.take() else {
             return;
         };
         let mut roots: std::collections::BTreeSet<_> = self.requirements.roots().collect();
         roots.extend(declared);
+        roots.extend(crate::program_entries::dispatcher_roots(programs));
         roots.extend(
             self.library_facades
                 .iter()
@@ -223,7 +227,7 @@ impl rustc_driver::Callbacks for Callbacks {
     /// into the trace sink without enabling unstable command-line options or changing compilation policy.
     /// The source map owns one filename copied from the plan's shared file handle.
     fn config(&mut self, config: &mut interface::Config) {
-        super::authored_diagnostics::configure(config);
+        super::authored_diagnostics::configure(config, None);
         if config
             .opts
             .unstable_opts
@@ -282,9 +286,8 @@ impl rustc_driver::Callbacks for Callbacks {
         };
         config.override_queries = Some(|session, providers| {
             crate::native_timing::provide_codegen(providers);
-            if super::native_caller_locations::supported(session) {
-                providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
-            }
+            // Every session counts a caller location's column in characters; only a supported one keeps cells to bind.
+            providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
             providers.queries.mir_built = mir_built;
             providers.queries.type_of = native_alias_type;
             providers.queries.fn_sig = native_function_signature;
@@ -370,7 +373,7 @@ impl rustc_driver::Callbacks for Callbacks {
 
         // ---- Computed storage and exact native crate roots ----
         let declared = self.declare_storage_and_externs(compiler, krate, &sources, &plan);
-        self.select_macro_reach(compiler, krate, declared);
+        self.select_macro_reach(compiler, krate, declared, &plan.programs);
         drop(std::mem::take(&mut self.library_facades));
         drop(std::mem::take(&mut self.shared));
         self.timing.mark("incan_declarations");

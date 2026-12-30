@@ -81,7 +81,10 @@ impl LiftedClosure {
         arity: i64,
         lifted: Option<CallableDeclaration<'_>>,
     ) -> Self {
-        let consumes = matches!(frame.return_type, PlanType::ClosureOnce(_));
+        let consumes = matches!(
+            frame.return_type,
+            PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_)
+        );
         let exclusive = matches!(
             frame.return_type,
             PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
@@ -129,8 +132,8 @@ pub(crate) struct InjectedBody {
 /// Native linkage and metadata obligations consumed independently of the executable frame inventory.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct NativeRequirements {
-    roots: BTreeSet<String>,
-    nominal_paths: BTreeMap<String, String>,
+    pub(crate) roots: BTreeSet<String>,
+    pub(crate) nominal_paths: BTreeMap<String, String>,
     /// Foreign calls in first-use order, including conflicts that the foreign declaration reader must refuse.
     pub(crate) foreign: Vec<ForeignUse>,
     /// The first clone obligation for each nominal owner, preserving refusal priority.

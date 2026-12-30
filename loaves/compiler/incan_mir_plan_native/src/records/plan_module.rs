@@ -35,8 +35,6 @@ pub const PLAN_MODULE_SELECTION_PAGE: &str = "plan-module-selection.crumb";
 pub const MAX_PLAN_MODULE_SELECTION_BYTES: u64 = MAX_RECORD_BYTES.unsigned_abs();
 
 const PLAN_MODULE_SELECTOR: &[u8] = b"plnmod\x00";
-const SEALED_MODULE_SELECTOR: &[u8] = b"plnmu3\x00";
-const CARRIER_MODULE_SELECTOR: &[u8] = b"plnmu4\x00";
 const TYPED_MODULE_SELECTOR: &[u8] = b"plnmu5\x00";
 const MAX_PLAN_MODULE_FUNCTIONS: usize = 65_536;
 const FUNCTION_FIELDS: usize = 4;
@@ -62,7 +60,7 @@ static PLAN_MODULE: Shape = Shape {
     body: ShapeBody::Record(&[EVENTS, FUNCTIONS, MODULE]),
 };
 static PLAN_MODULE_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE]);
-const SEALED_FIELDS: &[ShapeField] = &[
+const REUSE_FIELDS: &[ShapeField] = &[
     EVENTS,
     FUNCTIONS,
     MODULE,
@@ -72,22 +70,10 @@ const SEALED_FIELDS: &[ShapeField] = &[
         storage: "binary",
     },
 ];
-static SEALED_MODULE: Shape = Shape {
-    selector: SEALED_MODULE_SELECTOR,
-    path: "incan.plan-module/3",
-    body: ShapeBody::Record(SEALED_FIELDS),
-};
-static SEALED_MODULE_SCHEMA: Schema = Schema::new(&[&SEALED_MODULE]);
-static CARRIER_MODULE: Shape = Shape {
-    selector: CARRIER_MODULE_SELECTOR,
-    path: "incan.plan-module/4",
-    body: ShapeBody::Record(SEALED_FIELDS),
-};
-static CARRIER_MODULE_SCHEMA: Schema = Schema::new(&[&CARRIER_MODULE]);
 static TYPED_MODULE: Shape = Shape {
     selector: TYPED_MODULE_SELECTOR,
     path: "incan.plan-module/5",
-    body: ShapeBody::Record(SEALED_FIELDS),
+    body: ShapeBody::Record(REUSE_FIELDS),
 };
 static TYPED_POSITIONED_MODULE_SCHEMA: Schema = Schema::new(&[&TYPED_MODULE]);
 
@@ -219,25 +205,13 @@ fn module_reuse(page: &mut MappedAdmittedRow<'_>, selector: &[u8]) -> Result<Opt
         return Ok(None);
     }
     let payload = page.binary_view(b"reuse_")?;
-    let bytes = payload.0.as_bytes();
-    if selector == TYPED_MODULE_SELECTOR {
-        return crate::PlanModuleReuse::decode_typed(bytes).map(Some);
-    }
-    let reuse = crate::PlanModuleReuse::decode_legacy(bytes)?;
-    if (selector == CARRIER_MODULE_SELECTOR) == reuse.carriers.is_empty() {
-        return Err("positioned Plan module has the wrong carrier schema".into());
-    }
-    Ok(Some(reuse))
+    crate::PlanModuleReuse::decode(payload.0.as_bytes()).map(Some)
 }
 
 /// Choose the Crumb shape from the independently declared reference selector.
 fn module_format(bytes: &[u8]) -> (&'static [u8], &'static Schema) {
     if references_format(bytes, TYPED_MODULE_SELECTOR) {
         (TYPED_MODULE_SELECTOR, &TYPED_POSITIONED_MODULE_SCHEMA)
-    } else if references_format(bytes, SEALED_MODULE_SELECTOR) {
-        (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
-    } else if references_format(bytes, CARRIER_MODULE_SELECTOR) {
-        (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
     } else {
         (PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA)
     }
@@ -321,12 +295,7 @@ pub fn encode_plan_module_with_reuse(value: &PlanModuleValue, reuse: &[u8]) -> R
                 .iter()
                 .all(|member| members.remove(member.function.as_str()))
         {
-            let attachment = if reuse.starts_with(b"CRMB") {
-                reuse.to_vec()
-            } else {
-                summary.encode()?
-            };
-            fields.push(required(b"reuse_", Wire::Binary(attachment)));
+            fields.push(required(b"reuse_", Wire::Binary(reuse.to_vec())));
             format = (TYPED_MODULE_SELECTOR, &TYPED_POSITIONED_MODULE_SCHEMA);
         }
     }
@@ -963,7 +932,7 @@ mod tests {
         Ok(())
     }
 
-    /// Verify current, legacy and edited reuse attachments against the same published module.
+    /// Keep current and edited reuse attachments while refusing every retired untyped attachment.
     fn check_module_reuse_compatibility(value: &PlanModuleValue) -> Result<(), String> {
         let sealed = crate::PlanModuleReuse {
             carriers: vec![crate::EnumDeclaration::new(
@@ -985,6 +954,7 @@ mod tests {
                 })],
             }],
             externals: vec![crate::ExternalFunction {
+                loan_contract: Default::default(),
                 path: "std::probe".into(),
                 type_arguments: Vec::new(),
                 parameters: vec![crate::PlanType::Int],
@@ -1004,6 +974,7 @@ mod tests {
         assert_eq!(restored.carriers, sealed.carriers);
         assert!(restored.externals == sealed.externals);
         let legacy = serde_json::to_vec(&sealed).map_err(|why| why.to_string())?;
+        assert!(crate::PlanModuleReuse::decode(&legacy).is_err());
         let legacy_fields = vec![
             super::required(
                 b"events",
@@ -1026,14 +997,16 @@ mod tests {
             super::required(b"module", super::Wire::Text(value.module.clone())),
             super::required(b"reuse_", super::Wire::Binary(legacy)),
         ];
-        let legacy = super::encode_graph_row(
-            super::CARRIER_MODULE_SELECTOR,
-            &super::CARRIER_MODULE_SCHEMA,
-            legacy_fields,
-        )?;
+        static LEGACY_SHAPE: super::Shape = super::Shape {
+            selector: b"plnmu4\x00",
+            path: "incan.plan-module/4",
+            body: super::ShapeBody::Record(super::REUSE_FIELDS),
+        };
+        static LEGACY_SCHEMA: super::Schema = super::Schema::new(&[&LEGACY_SHAPE]);
+        let legacy = super::encode_graph_row(LEGACY_SHAPE.selector, &LEGACY_SCHEMA, legacy_fields)?;
         let legacy_view = complete_view(&mapped_bytes(&legacy)?).ok_or("legacy module has no backing")?;
-        let legacy = read_plan_module_reuse(&legacy_view)?.ok_or("legacy module lost reuse")?;
-        assert_eq!(legacy.encode()?, exchange);
+        assert!(read_plan_module_directory(&legacy_view).is_err());
+        assert!(read_plan_module_reuse(&legacy_view).is_err());
         let edited = PlanModuleValue {
             module: "probe".into(),
             functions: vec![PlanModuleFunction {

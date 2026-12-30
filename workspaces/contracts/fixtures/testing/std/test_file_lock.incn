@@ -4,13 +4,16 @@
 
 """A std.fs.locking lock under `incan test`."""
 
+from rust::std::path import PathBuf
+
 from std.fs.locking import try_exclusive
 from std.fs import Path
 from std.testing import assert_true
 
 
-def test_exclusive_lock_is_acquired() -> Result[None, str]:
+def test_exclusive_lock_is_acquired(tmp_workdir: PathBuf) -> Result[None, str]:
     """Acquire an uncontended lock, then prove a named guard excludes a second acquisition until its arm ends."""
+    assert_true(tmp_workdir.is_dir())
     match try_exclusive("contracts-file-lock"):
         Ok(Some(_)) => assert_true(true)
         Ok(None) => assert_true(false, "the lock must not be contended")

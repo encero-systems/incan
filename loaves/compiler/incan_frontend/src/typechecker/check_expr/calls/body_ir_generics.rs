@@ -163,6 +163,9 @@ impl TypeChecker {
             };
             let expected = normalized(&parameter.ty, &names, self);
             let actual = testing_argument.unwrap_or_else(|| self.body_ir_argument_type(expression, actual));
+            if matches!(&actual, ResolvedType::Generic(base, _) if base == "Awaitable") {
+                self.consume_async_call(expression);
+            }
             let view = identity
                 .and_then(|identity| self.type_info.declarations.ownership_contracts.get(identity))
                 .zip(slot)
@@ -426,10 +429,10 @@ impl TypeChecker {
             if direct.len() != info.type_params.len() || !direct.iter().all(concrete) {
                 continue;
             }
-            let mut candidates = vec![(adoption.name.clone(), direct.clone())];
+            let mut candidates = vec![(self.bound_name_here(adoption), direct.clone())];
             let bindings = crate::resolved_type_subst::type_param_subst_map(&info.type_params, &direct);
             candidates.extend(
-                self.semantic_supertrait_closure(&adoption.name)
+                self.adoption_supertrait_closure(adoption)
                     .into_iter()
                     .map(|(name, args)| {
                         (

@@ -33,6 +33,20 @@ pub fn type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     error
 }
 
+/// Refuse an operator that mixes bytes and text, such as `b"a" + "b"`, `data += text`, `data == "ab"` or `"a" in data`.
+///
+/// Bytes and text never convert into each other implicitly, so the refusal names both conversions: `encode()` turns
+/// text into bytes and `decode()` turns bytes into text. `left` and `right` are the operand types as written, and the
+/// error keeps the generic type-error code.
+pub fn bytes_and_text_operands(left: &str, op: &str, right: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Type mismatch: '{op}' does not combine '{left}' and '{right}'"),
+        span,
+    )
+    .with_note("Bytes and text do not convert into each other implicitly")
+    .with_hint("Encode the text with .encode() to work in bytes, or decode the bytes with .decode() to work in text")
+}
+
 /// Build the diagnostic for an owned use of a borrowed value whose type has no clone (RFC 164).
 ///
 /// A `Borrowed[T]` value reads as a `T`; a use that needs its own `T` (storing it, returning it, or passing it to a
@@ -169,6 +183,47 @@ pub fn call_argument_type_mismatch(
         ));
     }
     error
+}
+
+/// What a Callable value can do whose shape lacks a parameter default the expected Callable type promises, so that a
+/// caller may omit that argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallableDefaultRemedy {
+    /// A closure, which cannot declare a default: pass a function that declares it, or drop it from the Callable type.
+    Closure,
+    /// A function that does not declare the default: declare it, or drop it from the Callable type.
+    Function,
+    /// A value the checker cannot trace to a closure or a function, such as a forwarded parameter: declare the default
+    /// where the value is defined, or drop it from the Callable type.
+    Value,
+}
+
+/// Explain a Callable value refused for the parameter defaults (`omitted`, each named as the Callable type names it)
+/// that the expected Callable type lets a caller omit and the value does not declare.
+pub fn with_callable_default_remedy(
+    error: CompileError,
+    omitted: &[String],
+    remedy: CallableDefaultRemedy,
+) -> CompileError {
+    let omitted = omitted
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    error.with_hint(match remedy {
+        CallableDefaultRemedy::Closure => format!(
+            "The Callable type lets a caller omit {omitted}, and a closure cannot declare a default: pass a function \
+             that declares the default, or drop it from the Callable type"
+        ),
+        CallableDefaultRemedy::Function => format!(
+            "The Callable type lets a caller omit {omitted}: declare the default on the function, or drop it from the \
+             Callable type"
+        ),
+        CallableDefaultRemedy::Value => format!(
+            "The Callable type lets a caller omit {omitted}: declare the default where the value is defined, or drop \
+             it from the Callable type"
+        ),
+    })
 }
 
 /// Add smart hints based on the expected and found types.
@@ -387,6 +442,38 @@ pub fn binding_without_type(name: &str, span: Span) -> CompileError {
         .with_hint(
             "Write a type annotation that determines this binding's type. For a closure, annotate its function type.",
         )
+}
+
+/// Refuse an empty local whose payload types remain undetermined after checking its body. The declaration span
+/// identifies the binding to annotate, and the caller supplies an example preserving its initializer and mutability.
+pub fn local_type_not_inferred(name: &str, example: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("cannot infer the type of local `{name}`"), span)
+        .with_stable_code(crate::diagnostics::stable::LOCAL_TYPE_NOT_INFERRED_CODE)
+        .with_primary_label("this empty initializer needs a payload type")
+        .with_hint(format!("Add a type annotation, for example: `{example}`"))
+}
+
+/// Refuse an expression whose structural payload is still open after body inference. The source position names the
+/// value that needs context, and the example shows an annotation whose type parameter the user must supply.
+pub fn expression_type_not_inferred(ty: &str, example: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("cannot infer the complete type of this expression: {ty}"), span)
+        .with_stable_code(crate::diagnostics::stable::LOCAL_TYPE_NOT_INFERRED_CODE)
+        .with_primary_label("a payload or element type is still undetermined")
+        .with_hint(format!(
+            "Add a type annotation, for example `{example}`, replacing T with the intended type"
+        ))
+}
+
+/// Refuse retargeting a completed carrier's absent channel. Its native layout is already fixed; the intended
+/// payload needs context at the original constructor rather than a later reinterpretation.
+pub fn absent_payload_needs_context(source: &str, destination: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("a completed absent payload cannot change from {source} to {destination}"),
+        span,
+    )
+    .with_stable_code(crate::diagnostics::stable::LOCAL_TYPE_NOT_INFERRED_CODE)
+    .with_primary_label("this carrier's absent payload was already completed")
+    .with_hint("Annotate the original constructor's destination with the intended payload type")
 }
 
 /// Type error for using a type-like name in value position.

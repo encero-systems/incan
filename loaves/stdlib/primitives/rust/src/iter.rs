@@ -20,6 +20,9 @@ use incan_lang::errors::IncanError;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
+mod held;
+pub use held::{OwnedSourceWalk, retain_source, retain_source_owned};
+
 /// Runtime representation for RFC 006 lazy generator values.
 ///
 /// Lowering and emission use this wrapper for both `yield`-based generator functions and generator expressions. The
@@ -29,18 +32,19 @@ pub struct Generator<T> {
     iter: Box<dyn Iterator<Item = T>>,
 }
 
-/// Cursor over a compiler-proven shared list loan.
+/// Cursor over a list the compiled program lends in place: the one carrier of a list a lazy reader reads without
+/// owning it.
 ///
-/// Incan's ownership checker keeps the source list alive and refuses mutation until the generator's last use. Rust
-/// cannot express that source relationship in `Generator<T>` yet, so this narrow #2426 carrier stores the list
-/// address without manufacturing an owned snapshot. It is removable once the native plan carries borrowed iterator
-/// lifetimes directly.
-struct BorrowedListCursor<T> {
-    source: *const [T],
+/// A generator expression over a list place, `list.iter()`, and a later `for` clause over a list in the enclosing
+/// frame read the list where it lives (generators.md: no whole-list snapshot is made). `Generator<T>` is `'static`,
+/// so Rust cannot state that source relationship yet; this narrow #2426 carrier stores the address of the list's
+/// elements instead of a reference. It is removable once the native plan carries borrowed iterator lifetimes directly.
+struct LentList<T> {
+    list: *const [T],
     index: usize,
 }
 
-impl<T> Iterator for BorrowedListCursor<T>
+impl<T> Iterator for LentList<T>
 where
     T: Clone,
 {
@@ -48,28 +52,60 @@ where
 
     /// Clone only the item at the current cursor, never the source list.
     fn next(&mut self) -> Option<Self::Item> {
-        // SAFETY: the Incan ownership contract attached to list iteration retains a shared loan for the lifetime of
-        // this cursor. It prevents both source destruction and mutation that could invalidate the vector allocation.
-        let source = unsafe { &*self.source };
-        let value = source.get(self.index)?.clone();
+        // SAFETY: the unsafe constructors require this slice's storage to remain valid and unchanged for every poll.
+        // For compiled Incan callers, the checker proves this through the source loan:
+        // - change: a generator or iterator over a list place retains a shared loan of the list until its last use, and
+        //   any write, mutating call or reassignment of the list while that loan is live is refused (INCAN-T0001).
+        // - move: an explicit transfer of the list while the loan is live is refused by the same loan (INCAN-T0001),
+        //   and last-use liveness never turns a read of the list into a move while a value carrying the reader is live,
+        //   so the list's storage does not move to another owner.
+        // - end of scope: a reader still holding a loan of a local list, or of a list parameter the body owns, cannot
+        //   be returned or yielded out of that body, and a task cannot take a generator (INCAN-T0001, INCAN-T0123); a
+        //   field cannot hold one (INCAN-T0113). The list therefore outlives every poll.
+        // The address is of the list's elements, so moving the list value itself leaves it valid. An empty list's
+        // elements have a dangling but aligned address, which a zero-length slice may hold; `get` checks the length
+        // before it reads an element, so no element of an empty list is ever read.
+        let list = unsafe { &*self.list };
+        let value = list.get(self.index)?.clone();
         self.index += 1;
         Some(value)
     }
 }
 
-/// Create a lazy generator over a compiler-proven shared list loan without copying the list.
+/// Create a lazy generator over a list the compiled program lends in place, without copying the list.
 ///
-/// The generated program must retain the source loan through the generator's last use. This runtime boundary does
-/// not independently extend the source lifetime; callers without that semantic proof must use an owning iterator.
+/// This boundary does not extend the list's lifetime. Callers without a retained source loan must move the list into an
+/// owning iterator.
+///
+/// # Safety
+///
+/// `list` must identify a valid, aligned slice whose elements remain alive and unchanged through the generator's last
+/// poll, including polls through adapters that own it. Its storage must not be freed, reallocated or mutated while the
+/// generator may read it. The Incan checker proves this by retaining the source list's shared loan through the reader's
+/// last use.
 #[must_use]
-pub fn borrowed_list<T>(values: &[T]) -> Generator<T>
+pub unsafe fn lent_list<T>(list: *const [T]) -> Generator<T>
 where
     T: Clone + 'static,
 {
-    Generator::new(BorrowedListCursor {
-        source: values as *const [T],
-        index: 0,
-    })
+    Generator::new(LentList { list, index: 0 })
+}
+
+/// Create a lazy generator over a shared list loan; the same in-place cursor as [`lent_list`].
+///
+/// Compilers built before [`lent_list`] still emit this call, so it stays until the seed toolchain emits the new one.
+///
+/// # Safety
+///
+/// The caller must keep `values` alive and unchanged through the returned generator's last poll, as required by
+/// [`lent_list`]. The reference's lifetime alone does not enforce this because the returned generator erases it.
+#[must_use]
+pub unsafe fn borrowed_list<T>(values: &[T]) -> Generator<T>
+where
+    T: Clone + 'static,
+{
+    // SAFETY: the caller retains the same source loan required by `lent_list`.
+    unsafe { lent_list(std::ptr::from_ref(values)) }
 }
 
 impl<T> Generator<T> {
@@ -346,7 +382,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Generator, batch, enumerate, nonnegative_count, range, zip};
+    use super::{Generator, batch, borrowed_list, enumerate, lent_list, nonnegative_count, range, zip};
 
     #[test]
     fn range_positive_step() {
@@ -444,5 +480,50 @@ mod tests {
     #[should_panic(expected = "ValueError: iterator batch size must be greater than zero")]
     fn batch_zero_size_panics_with_value_error() {
         let _ = batch(0..5, 0);
+    }
+
+    /// Both erased-loan constructors read the live source in place without consuming it.
+    #[test]
+    fn a_lent_list_is_read_in_place_as_it_is_polled() {
+        let list = vec![String::from("a"), String::from("b")];
+        // SAFETY: `list` stays alive and unchanged until the cursor is finished.
+        let mut cursor = unsafe { lent_list(std::ptr::from_ref(list.as_slice())) };
+        assert_eq!(cursor.poll(), Some(String::from("a")));
+        assert_eq!(cursor.poll(), Some(String::from("b")));
+        assert_eq!(cursor.poll(), None);
+        assert_eq!(list.len(), 2);
+        // SAFETY: the same live list outlasts this cursor and remains unchanged.
+        let mut previous = unsafe { borrowed_list(list.as_slice()) };
+        assert_eq!(previous.poll(), Some(String::from("a")));
+        assert_eq!(previous.poll(), Some(String::from("b")));
+        assert_eq!(previous.poll(), None);
+    }
+
+    /// An empty list's elements have a dangling address; the cursor checks the length before it reads an element.
+    #[test]
+    fn an_empty_lent_list_yields_nothing() {
+        let list: Vec<String> = Vec::new();
+        // SAFETY: `list` stays alive and unchanged until the cursor is finished.
+        let mut cursor = unsafe { lent_list(std::ptr::from_ref(list.as_slice())) };
+        assert_eq!(cursor.poll(), None);
+        assert_eq!(cursor.poll(), None);
+    }
+
+    /// A later clause's step that never runs holds the address and never reads through it.
+    #[test]
+    fn a_lent_list_that_is_never_polled_reads_nothing() {
+        let list: Vec<i64> = Vec::new();
+        // SAFETY: `list` stays alive and unchanged until the cursor is dropped.
+        let cursor = unsafe { lent_list(std::ptr::from_ref(list.as_slice())) };
+        drop(cursor);
+        let outer: Vec<i64> = Vec::new();
+        let steps = outer
+            .iter()
+            .map(|_| {
+                // SAFETY: collection finishes while `list` remains alive and unchanged.
+                unsafe { lent_list(std::ptr::from_ref(list.as_slice())) }.collect()
+            })
+            .collect::<Vec<Vec<i64>>>();
+        assert!(steps.is_empty());
     }
 }

@@ -18,24 +18,32 @@ mod compiled_bases;
 mod interface_releases;
 pub use interface_releases::DependencyInterfaceRelease;
 use interface_releases::InterfaceState;
+mod provider_contracts;
 mod provider_instances;
 mod provider_partitions;
+use provider_contracts::{provider_input_contract, published_property_identities};
 mod reexports;
 mod source_layouts;
 use provider_partitions::ProviderFacts;
 use source_layouts::{ProviderLayouts, append_layouts, merge_layouts, provider_layouts, provider_transitive_semantics};
 #[cfg(test)]
+mod provider_import_tests;
+#[cfg(test)]
 mod restored_provider_tests;
 mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
-pub(crate) use checked_namespace::{
-    CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
-};
+pub use checked_namespace::namespace_auxiliary;
 pub use checked_namespace::{
-    CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value,
-    executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,
-    restore_executable_scope_value, to_atom, to_cell,
+    AdoptedTables, CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, PackagePathNames,
+    PackagePathResolver, PackageRows, ResolvedRows, current_identity, executable_body_value, executable_module_value,
+    executable_scope_value, join_read, read_identity_text, restore_executable_body_value,
+    restore_executable_module_value, restore_executable_scope_value, stored_identity, to_atom, to_cell,
+};
+pub(crate) use checked_namespace::{CapturedSourceCallables, SourceCallableMetadata};
+pub(crate) use checked_namespace::{
+    CheckedCellProjection, NamespaceMemberIdentities, callable_projection, contract_projection, install_projection,
+    source_span_field_ids,
 };
 use serde::Serialize;
 use stable_encoding::stable_encode;
@@ -235,11 +243,13 @@ pub struct ModuleDependencyInterface {
     /// Checked registry definition owned by this provider, when present.
     registry_definitions: Option<DependencyRegistryDefinitions>,
     /// Provider-owned structural registry constants.
-    registry_consts: Arc<HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>>,
+    registry_consts: Arc<HashMap<CanonicalSymbolId, crate::typechecker::structural_consts::StructuralConstValue>>,
     /// The digest of the provider's const declarations, keyed by each of its public consts.
     const_witnesses: Arc<HashMap<CanonicalSymbolId, [u8; 32]>>,
     /// The key the provider's own check gave each of its methods, signature included.
     member_keys: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
+    /// Source-owned reflection metadata shared with consumers of this exact namespace.
+    source_callables: CapturedSourceCallables,
     /// Partial projections after facade re-export refresh.
     member_partial_projections: Arc<HashMap<String, PartialProjectionInfo>>,
     /// Direct provider declarations before facade projection.
@@ -256,8 +266,8 @@ pub struct ModuleDependencyInterface {
     retained_nominal_carriers: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
     /// Original provider callable templates.
     declaration_callables: Arc<HashMap<CanonicalSymbolId, DeclarationCallableTypes>>,
-    /// Explicit ownership contracts of provider functions and methods, so a consumer projects the same call value
-    /// types and access obligations as a caller in the provider's own module.
+    /// Explicit ownership contracts of provider functions, methods and properties, so a consumer projects the same
+    /// call value types and access obligations as a caller in the provider's own module.
     input_contracts:
         Arc<std::collections::BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>>,
     /// Read-time applications published by the exact completed source module check.
@@ -291,11 +301,20 @@ pub struct ModuleDependencyInterface {
     public_library_type_identities: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
     /// Historical provider symbols retained in declaration order for checker-wide semantic scans.
     symbol_rows: Arc<[(Symbol, Option<CanonicalSymbolId>)]>,
+    /// The checked rows this interface was built from when its own module's check sealed it: what the store keeps of
+    /// the module, so its publication reuses them instead of collecting them again.
+    checked_rows: Option<Arc<CheckedNamespaceInterface>>,
     /// Deferred receipt and external registrations for this installed interface.
     state: InterfaceState,
 }
 
 impl ModuleDependencyInterface {
+    /// The checked rows this interface was built from by its own module's seal; `None` for a restored or a
+    /// derived interface.
+    pub fn checked_rows(&self) -> Option<&Arc<CheckedNamespaceInterface>> {
+        self.checked_rows.as_ref()
+    }
+
     /// Render the shadow-comparison receipt only when a caller requests it.
     /// Both fresh and restored providers already have the immutable lookup tables used by ordinary checking.
     pub fn snapshot(&self) -> &ModuleDependencyInterfaceSnapshot {
@@ -393,7 +412,7 @@ impl TypeChecker {
             nested_table("member_symbols", &self.dependency_member_symbols),
             nested_table("member_type_aliases", &self.dependency_member_type_aliases),
             map_table("registry_definitions", &self.dependency_registry_definitions),
-            map_table("registry_consts", &self.dependency_registry_consts),
+            checked_namespace::structural_const_table(&self.dependency_registry_consts, |_| true),
             nested_table(
                 "member_partial_projections",
                 &self.dependency_member_partial_projections,
@@ -451,9 +470,10 @@ impl TypeChecker {
     /// Seal the successfully checked current module as one immutable provider interface.
     ///
     /// The current module's declarations are already complete and its exact dependency closure is still installed.
-    /// Reusing the legacy cache extractors here captures provider-owned signatures, aliases, registries, traits,
-    /// derives, re-exports and nominal declaration scopes without checking a body again or merging dependency
-    /// closures. The resulting value does not answer lookup until the later routing stage.
+    /// A public namespace the store can hold is built from its checked rows, by the routine a restore uses, so a
+    /// consumer reads the same tables whether the module was checked in this build or reused from the store. Any
+    /// other module is never restored: the legacy cache extractors capture its provider-owned signatures, aliases,
+    /// registries, traits, derives, re-exports and nominal declaration scopes without checking a body again.
     pub fn seal_current_module_dependency_interface(
         &mut self,
         module_name: &str,
@@ -461,6 +481,11 @@ impl TypeChecker {
         exports: Arc<[ExportedSymbol]>,
         public_only: bool,
     ) -> Arc<ModuleDependencyInterface> {
+        if public_only && let Some(interface) = self.seal_from_rows(module_name, module_ast, &exports) {
+            return interface;
+        }
+        // Checker-derived only for what the rows cannot hold, never restored: a module with an unsupported declaration,
+        // an empty module, the standard package's complete projection, a cycle component (whose rows are per module).
         self.dependency_exports
             .insert(module_name.to_string(), Arc::clone(&exports));
         let module_path = self.prepare_current_provider_seal(module_name, module_ast, public_only);
@@ -633,6 +658,7 @@ impl TypeChecker {
             registry_consts: Arc::new(facts.registry_consts),
             const_witnesses: Arc::new(facts.const_witnesses),
             member_keys: Arc::new(facts.member_keys),
+            source_callables: self.captured_source_callables(module_name),
             member_partial_projections: cached_entry(self.dependency_member_partial_projections.get(module_name)),
             direct_member_symbols,
             direct_member_type_aliases: cached_entry(self.dependency_direct_member_type_aliases.get(module_name)),
@@ -660,17 +686,9 @@ impl TypeChecker {
             compiled_libraries: Arc::from(compiled_libraries),
             public_library_type_identities: Arc::new(public_library_type_identities),
             symbol_rows: Arc::from(facts.symbol_rows),
+            checked_rows: None,
             state: Default::default(),
         })
-    }
-
-    /// Use the registered dependency path when present and otherwise the current module's path or name.
-    fn provider_seal_path(&self, module_name: &str) -> Vec<String> {
-        self.dependency_module_path_segments
-            .get(module_name)
-            .cloned()
-            .or_else(|| self.current_module_path.clone())
-            .unwrap_or_else(|| vec![module_name.to_string()])
     }
 
     /// Build the current checked module's dependency tables and publish its own checked input contracts before
@@ -681,6 +699,7 @@ impl TypeChecker {
         module_ast: &Program,
         public_only: bool,
     ) -> Vec<String> {
+        self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, public_only);
         self.cache_dependency_registry_definitions(module_name, module_ast, public_only);
@@ -688,12 +707,16 @@ impl TypeChecker {
         self.cache_dependency_member_symbols(module_name, module_ast, public_only);
         self.cache_dependency_adoption_traits();
         let module_path = self.provider_seal_path(module_name);
+        let properties = published_property_identities(module_ast, &self.type_info.declarations);
         let provided = self
             .type_info
             .declarations
             .ownership_contracts
             .iter()
-            .filter(|(identity, _)| provider_input_contract(identity, &module_path))
+            .filter(|(identity, _)| {
+                provider_input_contract(identity, &module_path)
+                    && (identity.kind != SemanticSourceTargetKind::Property || properties.contains(identity))
+            })
             .map(|(identity, contract)| (identity.clone(), contract.clone()));
         self.dependency_input_contracts.extend(provided);
         let own = Arc::clone(&self.private_storage.own);
@@ -729,6 +752,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.clear_source_callable_metadata();
         self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
@@ -758,6 +782,7 @@ impl TypeChecker {
 
     /// Install one sealed provider while preserving the selected closure's stable order.
     fn install_dependency_interface(&mut self, interface: &ModuleDependencyInterface) {
+        self.install_source_callable_metadata(interface);
         let name = interface.module_name.clone();
         self.dependency_exports
             .insert(name.clone(), Arc::clone(&interface.exports));
@@ -877,8 +902,7 @@ impl TypeChecker {
         append_layouts(&mut self.transitive_pub_types, &interface.transitive_public_types);
         append_layouts(&mut self.transitive_pub_traits, &interface.transitive_public_traits);
         for (name, identity) in interface.public_library_type_identities.iter() {
-            self.public_library_type_identities
-                .install(name.clone(), identity.clone());
+            self.public_library_type_identities.install_scoped(name, identity);
         }
     }
 
@@ -940,7 +964,7 @@ impl TypeChecker {
                 module_name,
                 &self.dependency_registry_definitions,
             ),
-            filtered_map_table("registry_consts", &self.dependency_registry_consts, |identity| {
+            checked_namespace::structural_const_table(&self.dependency_registry_consts, |identity| {
                 identity_owned_by(identity, &module_path)
             }),
             nested_module_table(
@@ -1036,14 +1060,6 @@ fn identity_owned_by(identity: &CanonicalSymbolId, module_path: &[String]) -> bo
         SymbolOrigin::Package { module_path: path, .. } => path == module_path,
         SymbolOrigin::Builtin | SymbolOrigin::RustCrate(_) => false,
     }
-}
-
-/// Whether an ownership contract belongs to a function or method the exact provider path declares.
-fn provider_input_contract(identity: &CanonicalSymbolId, module_path: &[String]) -> bool {
-    matches!(
-        identity.kind,
-        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
-    ) && identity_owned_by(identity, module_path)
 }
 
 /// A cached per-module dependency entry, or the empty entry for a module the cache has not seen.

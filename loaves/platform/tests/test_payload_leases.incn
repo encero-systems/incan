@@ -165,7 +165,7 @@ def start_probe() -> Option[Clock]:
     return begin_span(true)
 
 
-def probe_gate(operation: Operation, key: str, _clock: Option[Clock], _bytes: int) -> None:
+def probe_gate(operation: Operation, key: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Try the registration gate without waiting whenever the sweep syncs a payload prefix."""
     if operation != Operation.StoreDirectorySync or gate_probe == "" or "/payloads/" not in key:
         return

@@ -11,14 +11,13 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, canonical_module_identity};
 
-use crate::async_::{construct_future, is_future};
+use crate::async_::{construct_future, evaluator_name, is_future};
 use crate::builtin_calls::lower_builtin;
 use crate::call_arguments::{CallFrame, SlotPolicy, ordered_slot_operands};
 use crate::callable_values::owned_callable_value;
 use crate::calls::{lower_loaf_call, ordered_arguments};
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
-use crate::classes::function_name;
 use crate::closures::return_representation;
 use crate::collections::is_owned_collection;
 use crate::derived_defaults::{is_derived_default, lower_derived_default};
@@ -352,6 +351,7 @@ pub(crate) fn emit_open_checked_call(
         .map(|operand| value_type(builder, operand))
         .collect::<Result<_, _>>()?;
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments,
         parameters,
@@ -413,7 +413,8 @@ fn static_receiver_owner(
     }
 }
 
-/// Call a canonical retained body; local span identities must agree when present.
+/// Call a canonical retained evaluator; local span identities must agree when present. An integer entry returns to
+/// an authored caller rather than invoking the process wrapper that consumes its result as an exit status.
 fn lower_local_call(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -433,7 +434,7 @@ fn lower_local_call(
         let output = scalar_place(builder, place, span)?;
         return construct_future(module, builder, frame, operands, output, span);
     }
-    let callee = CalleeKind::Planned(function_name(module, body));
+    let callee = CalleeKind::Planned(evaluator_name(module, body));
     emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
 }
 

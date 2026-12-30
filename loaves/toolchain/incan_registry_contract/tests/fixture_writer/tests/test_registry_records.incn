@@ -1,0 +1,85 @@
+"""Real registry publications retain all supplied typed fields through COMIC."""
+
+from pub::records.registry_models import (
+    CloveProvenance, FactStatus, IndexVersion, PackageIndex, RegistryRoot, ToolchainRequirements,
+)
+from pub::records.record_codec import RecordCodec
+from pub::records.record_writer import RecordWriter
+from pub::records.statement import FileStatement
+from real_samples import real_index, real_index_0, real_root, real_statement
+from pub::records.event_adopt import DerivedFrom
+
+
+pub def test_registry_root_round_trip_and_refusals() -> Result[None, str]:
+    """The actual root's encoded key and bare registry id survive without invented fields."""
+    value = real_root()
+    text = value.comic()?
+    decoded = RegistryRoot.read(text)?
+    assert decoded.registry == value.registry and decoded.root == value.root
+    match RegistryRoot.read(RecordCodec.comic[RegistryRoot]([])?):
+        Ok(_) => return Err("an empty document was accepted as the public root")
+        Err(_) => pass
+    return Ok(None)
+
+
+pub def test_registry_index_round_trip_and_refusals() -> Result[None, str]:
+    """All five real versions retain their dependency, feature, fact and signature inputs."""
+    values = real_index()
+    text = PackageIndex.comic(values)?
+    decoded = PackageIndex.read(text, "crates-io/hashbrown")?
+    assert len(decoded.records) == 5
+    held = RecordWriter.create[IndexVersion]()?
+    assert PackageIndex.comic_with(held, values)? == text
+    for value in values:
+        row = decoded.select(value.version, 1)?
+        assert row.requires is None
+        assert RecordCodec.comic([row])? == RecordCodec.comic([value])?
+    match PackageIndex.comic([values[0], values[0]]):
+        Ok(_) => return Err("duplicate coordinates were accepted")
+        Err(_) => pass
+    match PackageIndex.read(text, "another/package"):
+        Ok(_) => return Err("a package mismatch was accepted")
+        Err(_) => pass
+    mut synthetic = real_index_0()
+    synthetic.name = "fixture/authored"
+    synthetic.version = "1.0.0"
+    synthetic.adopted = None
+    synthetic.requires = Some(ToolchainRequirements(compiler="*", oven="*"))
+    synthetic.facts[0].owners = ["fixture-owner"]
+    synthetic.facts[0].status = FactStatus.Attested
+    authored = PackageIndex.read(PackageIndex.comic([synthetic])?, synthetic.name)?
+    assert authored.select("1.0.0", 0)?.facts[0].owners == ["fixture-owner"]
+    # Authored and not-yet-adopted publications use zero; Cloves carry their own positive revision.
+    synthetic.name = "c/fixture"
+    synthetic.clove = Some(CloveProvenance(revision=2,
+        derived_from=DerivedFrom(loaf="crates-io/fixture", version="1.0.0", revision=1, cksum="checksum", subtree="c")))
+    clove = PackageIndex.read(PackageIndex.comic([synthetic])?, synthetic.name)?
+    assert clove.select("1.0.0", 2)?.revision() == 2
+    synthetic.adopted = values[0].adopted
+    assert PackageIndex.from_records([synthetic]).is_err(), "both provenance alternatives were accepted"
+    assert PackageIndex.read(RecordCodec.comic([synthetic])?, synthetic.name).is_err()
+    synthetic.adopted = None
+    for revision in [0, -1]:
+        synthetic.clove = Some(CloveProvenance(revision=revision,
+            derived_from=DerivedFrom(loaf="crates-io/fixture", version="1.0.0", revision=1,
+                cksum="checksum", subtree="c")))
+        assert PackageIndex.from_records([synthetic]).is_err(), "nonpositive Clove revision was accepted"
+        assert PackageIndex.read(RecordCodec.comic([synthetic])?, synthetic.name).is_err()
+    synthetic.clove = None
+    synthetic.adopted = values[0].adopted
+    for revision in [0, -1]:
+        mut origin = match synthetic.adopted:
+            Some(value) => value
+            None => return Err("missing adopted sample")
+        origin.revision = revision
+        synthetic.adopted = Some(origin)
+        assert PackageIndex.from_records([synthetic]).is_err(), "nonpositive adoption revision was accepted"
+    synthetic.adopted = None
+    synthetic.assets = -1
+    match PackageIndex.comic([synthetic]):
+        Ok(_) => return Err("a negative count was accepted")
+        Err(_) => pass
+    statement = real_statement()
+    encoded = RecordCodec.comic([statement])?
+    assert RecordCodec.comic(RecordCodec.read[FileStatement](encoded)?)? == encoded
+    return Ok(None)

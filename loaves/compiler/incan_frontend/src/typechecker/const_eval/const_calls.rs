@@ -80,11 +80,7 @@ impl TypeChecker {
         };
         let result = self.eval_const_expr(arg, Some(&underlying), stack, decl_span)?;
         if result.ty != underlying && !matches!(&result.ty, ResolvedType::Int) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&underlying),
-                &self.diagnostic_type(&result.ty),
-                arg.span,
-            ));
+            self.errors.push(self.type_mismatch(&underlying, &result.ty, arg.span));
             return None;
         }
         let Some((magnitude, negative)) = const_integer_parts(&result) else {
@@ -213,10 +209,10 @@ impl TypeChecker {
                     Some(false) => had_error = true,
                     None if self.types_compatible(&field_result.ty, &field_info.ty) => {}
                     None => {
-                        self.errors.push(errors::field_type_mismatch(
+                        self.errors.push(self.field_type_mismatch(
                             &field_name.node,
-                            &self.diagnostic_type(&field_info.ty),
-                            &self.diagnostic_type(&field_result.ty),
+                            &field_info.ty,
+                            &field_result.ty,
                             field_name.span,
                         ));
                         had_error = true;

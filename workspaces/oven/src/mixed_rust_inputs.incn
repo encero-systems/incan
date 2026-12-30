@@ -1,11 +1,13 @@
 """Reconcile the authored Rust reads of a mixed unit and pass them to its shared compiler invocation."""
 
 from std.fs import Path
-from std.json import JsonValue
-from files import json_text, make_directory, read
+from std.tempfile import TemporaryDirectory
+from pub::internal_models.native_compile_requests import EnvironmentBinding, MixedRustRequest
+from compiler_observations import select_compiler_observations
+from files import make_directory, read
 from graph_rust_inputs import discover
 from mixed_macro_compiler import dependency_path, feature_arguments, selection_arguments
-from publication import publish
+from publication import publish, publish_binary
 from pub::incan_platform.error_text import io_result
 from rust_freshness import RELAXED_MACRO_REFUSAL, library_key
 from rust_manifest import RustFacet, package_environment
@@ -28,7 +30,7 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
     if let Some(selected) = unit.mixed_rust:
         # 1. The preceding list is a hint, and the rechecked key must still match its original producer.
         project = Path(unit.project_root)
-        directory = project.joinpath("target/incan/mixed")
+        directory = unit.build_directory().joinpath("mixed")
         make_directory(directory)?
         selection = directory.joinpath(selector_of(unit, selected)?)
         make_directory(selection)?
@@ -36,15 +38,15 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
         stamp = selection.joinpath("identity")
         let held = io_result(recorded.lock_exclusive())?
         compiler = compiler_fingerprint(toolchain)?
-        arguments = selection_arguments(unit, selected)
+        arguments = selection_arguments(unit, selected)?
         environment = package_environment(unit.project_root, selected, selected.crate_name)
         mut key = observed(unit, toolchain, selected, recorded, arguments, environment, compiler)?
         # 2. Discovery uses a private output so a refused expansion cannot replace the last usable hint.
         if key.refusal != "" or not stamp.is_file() or read(stamp)? != key.digest:
             private = scratch_directory()?
             pending = private.path().joinpath("inputs.d")
-            description = descriptor_path(private.path(), "mixed", toolchain.typed_unit_descriptions())
-            publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+            description = descriptor_path(private.path(), "mixed")
+            publish_unit_document(description, unit, Some(toolchain))?
             reads = unit_compiler_reads(unit, toolchain, description)?
             _ = discover(
                 project, private.path(), arguments, environment, false, toolchain, selected.source_root,
@@ -59,6 +61,7 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
                 publish(recorded, read(pending)?)?
                 publish(stamp, key.digest)?
         # 3. Nothing in the portable key depends on where Oven stored the observations.
+        select_compiler_observations(key.compiler_observations)?
         mut ready = unit.clone()
         ready.mixed_rust_digest = key.digest
         ready.mixed_rust_refusal = key.refusal
@@ -66,40 +69,43 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
     return Ok(unit)
 
 
+pub model MixedRustArguments:
+    """Keep the typed request alive through its final compiler reader inside the existing output grant."""
+
+    pub arguments: list[str] = []
+    pub owner: Option[TemporaryDirectory] = None
+
+
 pub def mixed_rust_arguments(
     unit: UnitDescription, output: Path, graph: Option[Path] = None, incan_graph: Option[Path] = None,
     analysis_only: bool = false,
-) -> Result[list[str], str]:
+) -> Result[MixedRustArguments, str]:
     """Pass the selected Rust role and the private dependency output path to the shared compiler session."""
     if let Some(selected) = unit.mixed_rust:
         environment = package_environment(unit.project_root, selected, selected.crate_name)
-        mut fields = {
-            "root": JsonValue.string(selected.source_root),
-            "source": JsonValue.string(selected.library),
-            "name": JsonValue.string(selected.crate_name),
-            "edition": JsonValue.string(selected.edition),
-            "arguments": JsonValue.array([JsonValue.string(value) for value in feature_arguments(unit)]),
-            "environment": JsonValue.object({key: JsonValue.string(environment[key]) for key in environment.keys()}),
-            "dependencies": JsonValue.string(dependency_path(output).0),
-        }
-        if let Some(path) = graph:
-            fields["graph"] = JsonValue.string(path.0)
-        if analysis_only or graph is not None:
-            fields["analysis_only"] = JsonValue.bool(true)
-        if let Some(path) = incan_graph:
-            fields["incan_graph"] = JsonValue.string(path.0)
-        return Ok(["--mixed-rust", json_text(JsonValue.object(fields))?])
-    return Ok([])
+        request = MixedRustRequest(
+            root=selected.source_root, source=selected.library, name=selected.crate_name, edition=selected.edition,
+            arguments=feature_arguments(unit),
+            environment=[EnvironmentBinding(name=name, value=environment[name]) for name in sorted(environment.keys())],
+            dependencies=Some(dependency_path(output).0), analysis_only=analysis_only or graph is not None,
+            graph=path_text(graph), incan_graph=path_text(incan_graph),
+        )
+        # Nest inside the caller's output scope: its recursive cleanup includes an interrupted request too.
+        owner = io_result(TemporaryDirectory.try_new_with("mixed-request-", "", Some(output.parent())))?
+        path = owner.path().joinpath("request.crumb")
+        publish_binary(path, request.encode()?)?
+        return Ok(MixedRustArguments(arguments=["--mixed-rust-request", path.0], owner=Some(owner)))
+    return Ok(MixedRustArguments())
 
 
 
 pub def verify_mixed_rust(unit: UnitDescription, toolchain: Toolchain, output: Path) -> Result[None, str]:
     """Prove the linked Rust crate selected the same inputs as its scoped dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
-        directory = Path(unit.project_root).joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
+        directory = unit.build_directory().joinpath("mixed").joinpath(selector_of(unit, selected)?)
         let held = io_result(directory.joinpath("inputs.d").lock_exclusive())?
         key = observed(
-            unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected),
+            unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected)?,
             package_environment(unit.project_root, selected, selected.crate_name), compiler_fingerprint(toolchain)?,
         )?
         if key.refusal != unit.mixed_rust_refusal:
@@ -120,8 +126,15 @@ def observed(
 ) -> Result[Key, str]:
     """Key exactly the selected physical Rust files, remapped arguments and observed environment variables."""
     project = Path(unit.project_root)
-    directory = project.joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
+    directory = unit.build_directory().joinpath("mixed").joinpath(selector_of(unit, selected)?)
     return library_key(
         project, directory, dependencies, arguments, environment, [],
         toolchain, compiler, source_root=selected.source_root, source_pass=unit.source_pass,
     )
+
+
+def path_text(path: Option[Path]) -> Option[str]:
+    """Carry an optional selected path without introducing a second path representation."""
+    if let Some(selected) = path:
+        return Some(selected.0)
+    return None

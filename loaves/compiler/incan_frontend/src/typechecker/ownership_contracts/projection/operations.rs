@@ -6,7 +6,7 @@ use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::{CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
+use crate::ast::{CallArg, Condition, Expr, FStringPart, ListEntry, MatchArm, MatchBody, Span, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
@@ -113,22 +113,7 @@ impl CheckedInputBody<'_> {
                     node: Expr::Match(scrutinee, arms),
                     ..
                 }) => {
-                    self.visit_operation_expression(scrutinee, parameters, execution, seen)?;
-                    let mut reaches = false;
-                    for arm in arms {
-                        if let Some(guard) = &arm.node.guard {
-                            self.visit_operation_expression(guard, parameters, execution, seen)?;
-                        }
-                        reaches |= match &arm.node.body {
-                            MatchBody::Expr(value) => {
-                                self.visit_operation_expression(value, parameters, execution, seen)?;
-                                true
-                            }
-                            MatchBody::Block(body) => {
-                                self.visit_operation_statements(body, parameters, execution, seen)?
-                            }
-                        };
-                    }
+                    let reaches = self.visit_match_operations(scrutinee, arms, parameters, execution, seen)?;
                     if !reaches {
                         return Ok(false);
                     }
@@ -219,6 +204,33 @@ impl CheckedInputBody<'_> {
         Ok(parameters)
     }
 
+    /// Visit each checked match region once in source order. The execution-edge validator independently proves
+    /// which arms can run; this pass requires every arm's operations and calls to have their retained dependencies.
+    fn visit_match_operations(
+        &self,
+        scrutinee: &Spanned<Expr>,
+        arms: &[Spanned<MatchArm>],
+        parameters: &BTreeSet<CanonicalSymbolId>,
+        execution: &[usize],
+        seen: &mut SourceCoverage,
+    ) -> Result<bool, &'static str> {
+        self.visit_operation_expression(scrutinee, parameters, execution, seen)?;
+        let mut reaches = false;
+        for arm in arms {
+            if let Some(guard) = &arm.node.guard {
+                self.visit_operation_expression(guard, parameters, execution, seen)?;
+            }
+            reaches |= match &arm.node.body {
+                MatchBody::Expr(value) => {
+                    self.visit_operation_expression(value, parameters, execution, seen)?;
+                    true
+                }
+                MatchBody::Block(body) => self.visit_operation_statements(body, parameters, execution, seen)?,
+            };
+        }
+        Ok(reaches)
+    }
+
     /// Follow the supported expression forms and their operand order. This is an admission validator: extending
     /// source-flow coverage does not automatically grant execution to another expression or evaluation policy.
     fn visit_operation_expression(
@@ -238,6 +250,9 @@ impl CheckedInputBody<'_> {
         }
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr | Expr::Literal(_) => {}
+            Expr::Field(receiver, _) if self.facts.computed_property_access(expression.span).is_some() => {
+                self.visit_method_operation(expression, receiver, &[], parameters, execution, seen)?;
+            }
             // `?` evaluates its carrier; the propagating path leaves the body without a further operation.
             Expr::Paren(inner) | Expr::Unary(_, inner) | Expr::Field(inner, _) | Expr::Try(inner) => {
                 self.visit_operation_expression(inner, parameters, execution, seen)?;
@@ -264,7 +279,7 @@ impl CheckedInputBody<'_> {
             Expr::Binary(left, _, right) => {
                 self.visit_operation_expression(left, parameters, execution, seen)?;
                 self.visit_operation_expression(right, parameters, execution, seen)?;
-                if self.facts.selected_equality_input_call(expression.span).is_some() {
+                if self.facts.selected_binary_input_call(expression.span).is_some() {
                     self.authenticate_method_receiver(expression, left)?;
                     return self.record_invocation(expression.span, &[], Some(right), seen);
                 }
@@ -312,6 +327,9 @@ impl CheckedInputBody<'_> {
                     self.visit_operation_expression(value, parameters, execution, seen)?;
                 }
             }
+            Expr::Match(scrutinee, arms) => {
+                self.visit_match_operations(scrutinee, arms, parameters, execution, seen)?;
+            }
             Expr::ListComp(comprehension) => {
                 self.visit_comprehension(
                     &comprehension.clauses,
@@ -341,10 +359,25 @@ impl CheckedInputBody<'_> {
             // A bound closure's body runs in its own frame when the closure is called; building it reads or borrows
             // only its captures, which its retained closure record covers.
             Expr::Closure(..) if self.graph.closures.contains_key(&expression.span) => {}
+            // Building a local partial evaluates its receiver and its presets; a call through it is the operation.
+            Expr::Partial(partial) => {
+                if let Expr::Field(receiver, _) = &partial.target.node {
+                    self.visit_operation_expression(receiver, parameters, execution, seen)?;
+                }
+                for argument in &partial.args {
+                    self.visit_operation_expression(&argument.value, parameters, execution, seen)?;
+                }
+            }
             // `await` suspends on its call; the call is the operation.
             Expr::Surface(surface) if super::super::builtins::awaited(surface).is_some() => {
                 if let Some(awaited) = super::super::builtins::awaited(surface) {
                     self.visit_operation_expression(awaited, parameters, execution, seen)?;
+                }
+            }
+            // `yield` hands its value to the reader as `return` hands it to the caller; evaluating it is the operation.
+            Expr::Yield(value) => {
+                if let Some(value) = value {
+                    self.visit_operation_expression(value, parameters, execution, seen)?;
                 }
             }
             _ => return Err("operation coverage requires an admitted expression"),
@@ -422,9 +455,20 @@ impl CheckedInputBody<'_> {
         execution: &[usize],
         seen: &mut SourceCoverage,
     ) -> Result<(), &'static str> {
-        if let Some(receiver) = super::super::builtins::builtin_str_encode_receiver(self.facts, expression) {
-            self.visit_operation_expression(receiver, parameters, execution, seen)?;
-            return self.require_operation(expression.span, &[receiver], parameters, execution, seen);
+        if super::super::builtin_calls::projected_constructor(self.facts, expression.span) {
+            return self.visit_call_operation(expression, receiver, arguments, parameters, execution, seen);
+        }
+        if super::super::builtin_calls::selects_inputs(self.facts, expression) {
+            let mut operands = Vec::new();
+            for (input, operand) in
+                super::super::builtin_calls::inputs(self.facts, receiver, arguments, expression.span).enumerate()
+            {
+                self.visit_operation_expression(operand, parameters, execution, seen)?;
+                if !super::super::builtin_calls::takes_value(self.facts, expression.span, input) {
+                    operands.push(operand);
+                }
+            }
+            return self.require_operation(expression.span, &operands, parameters, execution, seen);
         }
         self.visit_operation_expression(receiver, parameters, execution, seen)?;
         let retained = super::super::builtins::retained_iterator_method(self.facts, expression.span).is_some();
@@ -489,6 +533,7 @@ impl CheckedInputBody<'_> {
             .ok_or("method call has no checked receiver loan")?;
         let inner = super::super::builtins::view_call(receiver);
         let authenticated = match &loan.source.root {
+            flow::Root::DeferredEnvironment { .. } => false,
             flow::Root::Temporary {
                 owner,
                 expression: actual_expression,

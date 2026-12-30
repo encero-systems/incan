@@ -35,3 +35,20 @@ pub def inspect_mode(mode: ReadMode, buffer: Borrowed[SampleBuffer]) -> int:
         ReadMode.Count => return len(buffer.samples)
         ReadMode.Plus(extra) => return len(buffer.samples) + extra
     return 0
+
+
+pub trait TextView:
+    """Require a shared text result tied to the immutable receiver."""
+
+    property text -> Borrowed[str] from self
+
+
+pub model Label with TextView:
+    """Publish a getter whose result borrows only its label field."""
+
+    pub label: str
+    pub count: int
+
+    pub property text -> Borrowed[str] from self.label:
+        """Keep the stored label borrowed through the caller's last use."""
+        return self.label

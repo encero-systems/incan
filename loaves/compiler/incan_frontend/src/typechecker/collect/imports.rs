@@ -10,7 +10,7 @@ use crate::diagnostics::errors;
 use crate::module::{ExportedSymbol, canonicalize_source_module_segments};
 use crate::symbols::{ModuleInfo, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInfo};
 use crate::typechecker::collect::loaf_imports::LoafImport;
-use crate::typechecker::{PartialProjectionInfo, TypeChecker};
+use crate::typechecker::{PartialProjectionInfo, ResolvedDependencyMember, TypeChecker};
 use incan_lang::lang::stdlib::{self, is_typechecker_only_stdlib};
 use incan_semantics_core::CanonicalSymbolId;
 
@@ -197,11 +197,11 @@ impl TypeChecker {
             name: item_name.clone(),
             alias: alias.cloned(),
         };
-        let Some(kind) = self.imported_source_dependency_symbol_kind(&parent, &item) else {
+        let Some(binding) = self.imported_source_dependency_binding(&parent, &item) else {
             return false;
         };
         let projection = self.imported_source_dependency_partial_projection(&parent, &item);
-        self.define_resolved_source_import_symbol(&parent, &parent, &item, kind, projection, span);
+        self.define_resolved_source_import_symbol(&parent, &parent, &item, binding, projection, span);
         true
     }
 
@@ -345,11 +345,11 @@ impl TypeChecker {
         item: &ImportItem,
         span: Span,
     ) -> bool {
-        let Some(kind) = self.imported_source_dependency_symbol_kind(module, item) else {
+        let Some(binding) = self.imported_source_dependency_binding(module, item) else {
             return false;
         };
         let projection = self.imported_source_dependency_partial_projection(module, item);
-        self.define_resolved_source_import_symbol(module, module, item, kind, projection, span);
+        self.define_resolved_source_import_symbol(module, module, item, binding, projection, span);
         true
     }
 
@@ -367,11 +367,11 @@ impl TypeChecker {
             return false;
         }
         let source_module = ImportPath::absolute(module.segments[1..].to_vec());
-        let Some(kind) = self.imported_source_dependency_symbol_kind(&source_module, item) else {
+        let Some(binding) = self.imported_source_dependency_binding(&source_module, item) else {
             return false;
         };
         let projection = self.imported_source_dependency_partial_projection(&source_module, item);
-        self.define_resolved_source_import_symbol(module, &source_module, item, kind, projection, span);
+        self.define_resolved_source_import_symbol(module, &source_module, item, binding, projection, span);
         true
     }
 
@@ -442,6 +442,7 @@ impl TypeChecker {
             // and only to an import binding — so reference-side recording never has to reach past the symbol
             // table to a name-keyed map that a shadowing definition may have made stale.
             self.symbols.backfill_import_identity(local_name, &identity);
+            self.bind_source_import_nominal(local_name, &identity);
             self.type_info
                 .declarations
                 .resolved_import_identities
@@ -483,13 +484,14 @@ impl TypeChecker {
         self.define_import_symbol(name, path, false, None, span);
     }
 
-    /// Return the exact source dependency member targeted by a `from module import item` declaration.
-    pub(super) fn imported_source_dependency_symbol_kind(
+    /// Select a source import's symbol and identity together, so its lexical binding retains the same declaration
+    /// without repeating the name-link traversal.
+    pub(super) fn imported_source_dependency_binding(
         &self,
         module: &ImportPath,
         item: &ImportItem,
-    ) -> Option<SymbolKind> {
-        self.dependency_member_symbol_for_path(module, &item.name)
+    ) -> Option<(SymbolKind, Option<ResolvedDependencyMember>)> {
+        self.dependency_member_import_binding(module, &item.name)
     }
 
     /// Return the exact partial projection metadata targeted by a source import.
@@ -506,22 +508,23 @@ impl TypeChecker {
         Self::source_target_kind_for_symbol(kind)
     }
 
-    /// Define a source-imported dependency symbol under its local import name.
+    /// Define a source import under its lexical name from its jointly selected symbol and declaration proof.
+    /// The selection belongs to this exact import; defining the binding must not resolve the written name again.
     pub(super) fn define_resolved_source_import_symbol(
         &mut self,
         written_module: &ImportPath,
         resolved_module: &ImportPath,
         item: &ImportItem,
-        mut kind: SymbolKind,
+        binding: (SymbolKind, Option<ResolvedDependencyMember>),
         projection: Option<PartialProjectionInfo>,
         span: Span,
     ) {
+        let (mut kind, target) = binding;
         let local_name = Self::import_item_local_name(item);
         if let SymbolKind::Static(info) = &mut kind {
             info.is_imported = true;
         }
         self.validate_root_namespace(&local_name, span);
-        let target = self.dependency_member_resolution(resolved_module, &item.name);
         let mut binding_path = canonicalize_source_module_segments(&written_module.segments);
         binding_path.push(item.name.clone());
         let symbol_id = self.symbols.define_import_binding_at_path(
@@ -539,6 +542,7 @@ impl TypeChecker {
         }
 
         if let Some(member) = target {
+            self.bind_source_import_nominal(&local_name, &member.identity);
             if matches!(kind, SymbolKind::Static(_))
                 && let Some(definition) = self.source_registry_definition(&member.identity)
             {
@@ -603,32 +607,13 @@ impl TypeChecker {
         )
     }
 
-    /// Return a stable diagnostic label for a symbol that already exists in the current local scope.
-    pub(super) fn existing_local_symbol_kind(&self, name: &str) -> Option<&'static str> {
-        let symbol_id = self.symbols.lookup_local(name)?;
-        let symbol = self.symbols.get(symbol_id)?;
-        let kind = match &symbol.kind {
-            SymbolKind::Variable(_) => "const/variable",
-            SymbolKind::Static(_) => "static",
-            SymbolKind::Function(_) | SymbolKind::FunctionOverloads(_) => "function",
-            SymbolKind::Type(_) => "type",
-            SymbolKind::Trait(_) => "trait",
-            SymbolKind::Module(_) => "imported module",
-            SymbolKind::Variant(_) => "enum variant",
-            SymbolKind::Field(_) => "field",
-            SymbolKind::Property(_) => "property",
-            SymbolKind::RustItem(_) => "rust import",
-            SymbolKind::Capability(_) => "capability",
-        };
-        Some(kind)
-    }
-
     /// Ensure imported items are public in the dependency module, and return each refused item with the module it
     /// is bound from instead, so its uses add no further errors: the first of the program's modules that export it.
     ///
     /// `from M import X` and `import M::X` of a declaration `X` (a path that names no module) bind the same item, so
     /// both require `M` to export it (#1561). A name `M` itself imports without `pub` is no export of `M` (RFC 176);
-    /// the module's source and its published namespace alike list only its exports.
+    /// the module's source and its published namespace alike list only its exports. Standard prelude aliases use the
+    /// same canonical namespace here as they do during binding collection.
     pub(super) fn validate_import_visibility(
         &mut self,
         import: &ImportDecl,
@@ -656,13 +641,14 @@ impl TypeChecker {
             }
             _ => return refused,
         };
-        let module = &module;
+        let prelude_namespace = Self::stdlib_prelude_import_namespace(&module);
+        let selected_module = prelude_namespace.as_ref().unwrap_or(&module);
 
         // Only source modules of this unit are checked here; a compiled Loaf's imports are checked against its
         // manifest. The module resolves the way the module graph resolved it, so a standard package's `std.*`
         // spelling of its own module and a sibling-relative path are checked too (#2595).
         let Some(exports) = self
-            .dependency_module_entry_for_path(module, &self.dependency_exports)
+            .dependency_module_entry_for_path(selected_module, &self.dependency_exports)
             .cloned()
         else {
             return refused;
@@ -670,7 +656,7 @@ impl TypeChecker {
         let exported_names = exported_symbol_names(&exports);
         let written = module.to_incan_path();
         for item_name in &item_names {
-            if exported_names.contains(item_name) || self.source_submodule_path(module, item_name).is_some() {
+            if exported_names.contains(item_name) || self.source_submodule_path(selected_module, item_name).is_some() {
                 continue;
             }
             let exporters = self.dependency_modules_exporting(item_name, &exports);

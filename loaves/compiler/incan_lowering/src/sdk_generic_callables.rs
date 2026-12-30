@@ -52,7 +52,6 @@ pub fn sdk_owned_callable_bindings(
                 if !matches!(&types[slot], PlanType::FunctionPointer(checked) if checked == signature) {
                     return Err("the standard library generic callable signatures differ".into());
                 }
-                require_plain_sdk_callable(builder, argument)?;
                 let storage = if delegation.rust_path().as_deref() == Some(CLONEABLE_CALLABLE_PATH) {
                     cloneable_storage(builder, argument, signature)?
                 } else {
@@ -97,23 +96,6 @@ fn cloneable_storage(
         return Err("the standard library cloneable callable capture shape is unsupported".into());
     }
     Ok(PlanType::SharedCallable(signature.to_vec()))
-}
-
-/// Refuse a partial callable whose extra supplied flags are absent from the SDK's checked input signature.
-fn require_plain_sdk_callable(builder: &Builder, argument: &ArgumentElement) -> Result<(), String> {
-    if let Some(SourceOperand::Place(read)) = argument.as_one()
-        && let Some(local) = read.place.local_id()
-    {
-        let index = builder.plan_local(local);
-        if builder
-            .partial_callables
-            .iter()
-            .any(|entry| entry.0 == index && entry.1.contains(&true))
-        {
-            return Err("standard library generic callables with default parameters are unsupported".into());
-        }
-    }
-    Ok(())
 }
 
 /// Use one declaration-owned generic value ABI at both its ordinary parameter and native type-argument slots.

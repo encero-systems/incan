@@ -362,11 +362,8 @@ impl TypeChecker {
                     && !self.types_compatible(&default_ty, &field_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&field_ty),
-                        &self.diagnostic_type(&default_ty),
-                        default.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&field_ty, &default_ty, default.span));
                 }
             }
         }

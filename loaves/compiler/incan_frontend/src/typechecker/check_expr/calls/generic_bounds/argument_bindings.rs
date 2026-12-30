@@ -2,8 +2,8 @@
 
 use super::{
     CallArg, CallableParam, CollectionTypeId, ConstructorId, Expr, ResolvedType, Span, Spanned, TypeChecker,
-    collection_type_id, errors, first_open_type_param, is_built_from_literals, is_collection_literal,
-    is_integer_literal, is_none_literal, is_open_binding, substitute_resolved_type,
+    binding_requires_context, collection_type_id, errors, first_open_type_param, is_built_from_literals,
+    is_collection_literal, is_integer_literal, is_none_literal, is_open_binding, substitute_resolved_type,
 };
 
 impl TypeChecker {
@@ -50,7 +50,7 @@ impl TypeChecker {
         for (type_param, ty) in closed {
             if bindings
                 .get(&type_param)
-                .is_none_or(|bound| is_open_binding(bound, type_params))
+                .is_none_or(|bound| binding_requires_context(bound, type_params))
             {
                 bindings.insert(type_param, ty);
             }
@@ -83,7 +83,7 @@ impl TypeChecker {
         let arguments = Self::arguments_with_parameters(params, args);
         let mut closed = instantiation
             .iter()
-            .filter(|(_, ty)| !is_open_binding(ty, type_params))
+            .filter(|(_, ty)| !binding_requires_context(ty, type_params))
             .map(|(name, ty)| (name.clone(), ty.clone()))
             .collect::<std::collections::HashMap<_, _>>();
         let (integer_literals, others): (Vec<_>, Vec<_>) =
@@ -98,7 +98,7 @@ impl TypeChecker {
             let mut inferred = std::collections::HashMap::new();
             self.infer_type_param_bindings(&param.ty, arg_ty, &mut inferred);
             for (name, ty) in inferred {
-                if !is_open_binding(&ty, type_params) {
+                if !binding_requires_context(&ty, type_params) {
                     closed.entry(name).or_insert(ty);
                 }
             }
@@ -162,7 +162,7 @@ impl TypeChecker {
     /// Such a constructor leaves its open side to the call (see the constructor check), and an argument whose type
     /// leaves a type parameter open binds it to nothing, so a later argument that fixes it wins: `pick(Err(2), 5)` for
     /// `def pick[T](r: Result[T, int], d: T)` takes `T` from `5`, whether `d` is a literal or not. A side no argument
-    /// fixes is then the enclosing function's `Result` side, or `None`, as for a constructor bound to a local, and the
+    /// fixes is then the enclosing function's `Result` side, or `Never`, as for a constructor bound to a local, and the
     /// call's parameter and result types say so.
     pub(super) fn settle_constructor_argument_sides(
         &self,
@@ -232,8 +232,8 @@ impl TypeChecker {
         for (type_param, ty) in bindings {
             let open = instantiation
                 .get(type_param)
-                .is_none_or(|bound| is_open_binding(bound, type_params));
-            if open && !is_open_binding(ty, type_params) {
+                .is_none_or(|bound| binding_requires_context(bound, type_params));
+            if open && !binding_requires_context(ty, type_params) {
                 instantiation.insert(type_param.clone(), ty.clone());
             }
         }
@@ -258,7 +258,7 @@ impl TypeChecker {
                 let mut inferred = std::collections::HashMap::new();
                 self.infer_type_param_bindings(param_ty, arg_ty, &mut inferred);
                 let bound = inferred.remove(type_param)?;
-                (!is_open_binding(&bound, type_params) && !self.names_type_the_checker_does_not_know(&bound))
+                (!binding_requires_context(&bound, type_params) && !self.names_type_the_checker_does_not_know(&bound))
                     .then_some((*expr, bound))
             })
             .collect()
@@ -344,7 +344,7 @@ impl TypeChecker {
                 if self.type_info.constructor_field_binding(expression.span).is_some()
                     && bindings
                         .get(type_param)
-                        .is_some_and(|current| is_open_binding(current, type_params))
+                        .is_some_and(|current| binding_requires_context(current, type_params))
                 {
                     bindings.insert(type_param.clone(), candidate.clone());
                 }
@@ -371,7 +371,7 @@ impl TypeChecker {
             return;
         }
         let current_unifies = bindings.get(type_param).is_some_and(|current| {
-            !is_open_binding(current, type_params)
+            !binding_requires_context(current, type_params)
                 && candidates
                     .iter()
                     .all(|candidate| self.types_compatible(candidate, current))
@@ -406,7 +406,7 @@ impl TypeChecker {
             let argument_bindings = self.argument_type_param_bindings(type_param, type_params, arguments);
             let call_binding = bindings
                 .get(type_param)
-                .filter(|bound| !is_open_binding(bound, type_params))
+                .filter(|bound| !binding_requires_context(bound, type_params))
                 .or_else(|| argument_bindings.first().map(|(_, ty)| ty))
                 .filter(|bound| !self.names_type_the_checker_does_not_know(bound));
             let Some(call_binding) = call_binding.cloned() else {
@@ -416,11 +416,11 @@ impl TypeChecker {
                 .iter()
                 .find(|(_, ty)| !self.types_compatible(ty, &call_binding))
             {
-                self.errors.push(errors::conflicting_type_argument_bindings(
+                self.errors.push(self.conflicting_type_argument_bindings(
                     callee,
                     type_param,
-                    &self.diagnostic_type(&call_binding),
-                    &self.diagnostic_type(&found),
+                    &call_binding,
+                    &found,
                     expr.span,
                 ));
             }

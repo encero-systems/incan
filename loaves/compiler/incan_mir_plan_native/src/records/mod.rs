@@ -4,6 +4,7 @@
 pub mod body;
 pub mod codec;
 pub mod frame_headers;
+pub(crate) mod frame_requests;
 pub mod function;
 pub(crate) mod interface_parts;
 mod interface_tables;
@@ -24,7 +25,7 @@ mod schema_layout_type_records;
 mod schema_nominal_identities;
 pub(crate) mod unit_interface;
 mod wire_body_records;
-mod wire_function_records;
+pub(crate) mod wire_function_records;
 mod wire_layout_records;
 mod wire_layout_type_records;
 mod wire_nominal_identities;
@@ -62,3 +63,5 @@ mod prelude {
         required, text, unit, unsigned_value, wire_fields, wire_variant,
     };
 }
+
+pub(crate) mod native_handoff_fields;

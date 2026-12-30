@@ -1,0 +1,35 @@
+# behavior: a `main` propagates the union error returned by `std.environ.get` and `get_as`, builds and runs, and reports errors as it reports a single error type (#4694)
+# expect-stdout:
+#   true
+#   no deployment
+
+"""Propagate environment-read errors from the selected program entry."""
+
+from rust::incan_std_testing import TestEnv
+from std.environ import EnvironError, get, get_as
+from std.runtime import CapabilityDenied
+from std.traits.convert import TryFrom
+
+model Deployment with TryFrom[str]:
+    """A configured deployment whose empty spelling is invalid."""
+
+    name: str
+
+    @classmethod
+    def try_from(cls, value: str) -> Result[Self, str]:
+        """Accept a nonempty deployment name."""
+        if len(value) == 0:
+            return Err("deployment must not be empty")
+        return Ok(Deployment(name=value))
+
+
+def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
+    """Read a known value and an absent deployment through the same union-error entry."""
+    mut environment = TestEnv.new()
+    environment.set("INCAN_CONTRACT_UNION_MAIN", "present")
+    home = get("INCAN_CONTRACT_UNION_MAIN")?
+    println(len(home) > 0)
+    match get_as[Deployment]("INCAN_CONTRACT_UNSET_DEPLOYMENT")?:
+        Some(deployment) => println(deployment.name)
+        None => println("no deployment")
+    return Ok(None)

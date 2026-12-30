@@ -5,11 +5,12 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, Instant},
 };
 
+use incan_std_primitives::held_files::replace_file_when_free;
+use incan_worker_host_bindings::FileStatus;
 use internal_models_bindings::{Description, IntegerValue, Value, ValueField};
 use internal_models_native::{
     crumb_rows::{ModelField, model_description, required_value},
@@ -38,13 +39,13 @@ pub(super) struct PoolRevision(Option<File>);
 impl PoolRevision {
     /// Wait for a ledger replacement, with a bounded check for process death or lock release without a writer.
     pub(super) fn wait_for_change(&self, root: &Path) {
-        let Some(old) = self.0.as_ref().and_then(|file| file.metadata().ok()) else {
+        let Some(old) = self.0.as_ref().and_then(|file| FileStatus::of_file(file).ok()) else {
             return;
         };
         let start = Instant::now();
         while start.elapsed() < RECHECK_OWNER_LOCKS {
             std::thread::sleep(Duration::from_millis(2));
-            if !fs::metadata(root.join(LEDGER)).is_ok_and(|new| (old.dev(), old.ino()) == (new.dev(), new.ino())) {
+            if !FileStatus::of_path(&root.join(LEDGER), true).is_ok_and(|new| old.same_file(&new)) {
                 break;
             }
         }
@@ -122,7 +123,8 @@ impl Ledger {
         true
     }
 
-    /// Commit the live charge ledger as one atomic replacement. A partial write leaves the previous ledger current.
+    /// Commit the live charge ledger as one atomic replacement. A partial write leaves the previous ledger current. On
+    /// Windows a program that holds the ledger for a moment is waited for.
     pub(super) fn publish(&self, root: &Path) -> io::Result<()> {
         let value = Value::Record(vec![
             required_value(
@@ -137,7 +139,7 @@ impl Ledger {
         }
         let pending = root.join("charges.pending");
         fs::write(&pending, bytes)
-            .and_then(|()| fs::rename(&pending, root.join(LEDGER)))
+            .and_then(|()| replace_file_when_free(&pending, &root.join(LEDGER)))
             .inspect_err(|_| {
                 let _ = fs::remove_file(pending);
             })

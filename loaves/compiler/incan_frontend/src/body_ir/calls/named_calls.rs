@@ -186,6 +186,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(value) = self.lower_type_field_count(type_args, args, span, scope, out) {
             return Some(value);
         }
+        if let Some(value) = self.lower_checked_enumeration_value(args, span, scope, out) {
+            return Some(value);
+        }
         if let Some(value) = self.lower_checked_length_call(args, span, scope, out) {
             return Some(value);
         }
@@ -268,6 +271,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Lower intrinsic Result and Option payloads; same-spelled source declarations retain ordinary call dispatch.
+    /// A diverging payload is evaluated without constructing a carrier that execution can never reach.
     pub(super) fn lower_intrinsic_named_call(
         &mut self,
         callee: &ast::Spanned<ast::Expr>,
@@ -285,6 +289,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && let Some(kind) = self.intrinsic_result_constructor(callee, span)
         {
             let result_ty = self.resolve_ty(span);
+            if matches!(result_ty, IncanType::Never)
+                && let Some(value) = self.lower_held_call_with_never_argument(call, out, |_, _| {})
+            {
+                return Some(value);
+            }
             let Some((ok_type, error_type)) = result_type_parts(&result_ty) else {
                 return Some(self.unsupported_operand(
                     format!("intrinsic Result constructor `{name}` without a resolved Result carrier"),
@@ -333,22 +342,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ));
         }
 
-        if self.intrinsic_option_constructor(callee)
-            && type_args.is_empty()
-            && matches!(
-                self.resolve_ty(span).collection_arguments(CollectionTypeId::Option),
-                Some([_])
-            )
-            && let [ast::CallArg::Positional(payload)] = args
-        {
-            let payload = self.lower_expr_to_operand(payload, scope, out);
-            return Some(self.push_assign_temp(
-                bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, fixed_elements(vec![payload])),
-                self.resolve_ty(span),
-                scope,
-                hir_span_value,
-                out,
-            ));
+        if self.intrinsic_option_constructor(callee) && type_args.is_empty() {
+            let option_ty = self.resolve_ty(span);
+            if matches!(option_ty, IncanType::Never)
+                && let Some(value) = self.lower_held_call_with_never_argument(call, out, |_, _| {})
+            {
+                return Some(value);
+            }
+            if matches!(option_ty.collection_arguments(CollectionTypeId::Option), Some([_]))
+                && let [ast::CallArg::Positional(payload)] = args
+            {
+                let payload = self.lower_expr_to_operand(payload, scope, out);
+                return Some(self.push_assign_temp(
+                    bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, fixed_elements(vec![payload])),
+                    option_ty,
+                    scope,
+                    hir_span_value,
+                    out,
+                ));
+            }
         }
         None
     }
@@ -490,7 +502,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else {
             storage.clone()
         };
-        let IncanType::Function { params, .. } = local_ty.callable_view_signature() else {
+        // RFC 164: a borrowed Callable is called as the Callable it lends.
+        let lent = match &local_ty {
+            IncanType::Ref(inner) => inner.as_ref(),
+            owned => owned,
+        };
+        let IncanType::Function { params, .. } = lent.callable_view_signature() else {
             return self.unsupported_operand(
                 format!("call to non-callable local `{name}`"),
                 scope,
@@ -625,7 +642,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .type_info
                 .resolved_identity(callee_span)
                 .is_some_and(super::is_loaf_identity);
-        let bound = if let Some(explicit) =
+        let bound = if let Some(walked) = self.walked_ordering_source(declaration.builtin, args, span, scope, out) {
+            Ok(walked)
+        } else if let Some(explicit) =
             self.bind_explicit_input_args(declaration.canonical.as_ref(), args, span, scope, out)
         {
             explicit
@@ -681,6 +700,50 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             },
             out,
         )
+    }
+
+    /// The argument of `sorted`, `min` or `max` over a source that is not a list: the list of the items a `for` loop
+    /// over it walks, collected through the loop `list(source)` lowers to, bound to the builtin's one parameter.
+    ///
+    /// The checker types these builtins from the items a `for` loop over the source yields, so a set, a dictionary (its
+    /// keys), a frozen set or dictionary, a generator or a range reaches the builtin as that list. A list or a frozen
+    /// list is read in place, and any other call returns `None` for the ordinary binding.
+    fn walked_ordering_source(
+        &mut self,
+        builtin: Option<BuiltinFnId>,
+        args: &[ast::CallArg],
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<(Vec<bir::ArgumentElement>, bir::ArgumentBinding)> {
+        let builtin = builtin?;
+        if !matches!(builtin, BuiltinFnId::Sorted | BuiltinFnId::Min | BuiltinFnId::Max) {
+            return None;
+        }
+        let [ast::CallArg::Positional(source)] = args else {
+            return None;
+        };
+        let mut walked = self.resolve_ty(source.span);
+        while let IncanType::Ref(inner) | IncanType::RefMut(inner) = walked {
+            walked = *inner;
+        }
+        if matches!(
+            walked.collection(),
+            Some((CollectionTypeId::List | CollectionTypeId::FrozenList, _))
+        ) {
+            return None;
+        }
+        let result = self.resolve_ty(span);
+        let item = match builtin {
+            BuiltinFnId::Sorted => result.collection_arguments(CollectionTypeId::List)?.first()?.clone(),
+            _ => result,
+        };
+        let list = IncanType::builtin_collection(CollectionTypeId::List, vec![item]);
+        let collected = self.lower_collecting_into(CollectionTypeId::List, list, source, span, scope, out);
+        Some((
+            fixed_elements(vec![collected]),
+            bir::ArgumentBinding::resolved_positional(1),
+        ))
     }
 
     /// Refine a bound call's checked result without overriding a provenance refusal, then retain its exact named

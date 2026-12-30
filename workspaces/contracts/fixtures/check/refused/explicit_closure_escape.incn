@@ -1,10 +1,54 @@
-# behavior: a closure that borrows an input cannot be returned because its callable annotation carries no source relationship (#2500, RFC 164).
+# behavior: a closure that borrows an input cannot be returned because its callable annotation carries no source relationship; a native thread also refuses a borrowed capture before lowering (#2500, RFC 164).
 # expect-diagnostic: INCAN-T0001
 
+"""Keep borrowed captures bounded by their source, including a native thread boundary and an eventual owned result."""
+
+from rust::std::thread import spawn
+
+
 class Counter:
+    """Supply the borrowed storage read by an escaping Callable."""
+
     pub value: int
 
 
 def escaped(counter: Borrowed[Counter]) -> Callable[() -> int]:
+    """Refuse a Callable whose captured counter cannot outlive this borrow."""
     read: Callable[() -> int] = () => counter.value
     return read
+
+
+def borrowed_scalar(name: Borrowed[str]) -> Callable[(int) -> str]:
+    """An eventual owned scalar result cannot extend a captured input's loan."""
+    run: Callable[(int) -> str] = (count) => name.clone()
+    return run
+
+
+def borrowed_list(name: Borrowed[str]) -> Callable[(int) -> list[str]]:
+    """An eventual fresh list cannot make its environment own borrowed input storage."""
+    run: Callable[(int) -> list[str]] = (count) => [name.clone()]
+    return run
+
+
+model Failure:
+    """Mirror the accepted nominal result while retaining the borrowed-capture boundary."""
+
+    path: str
+    detail: str
+
+
+def borrowed_record(name: Borrowed[str]) -> Callable[() -> Failure]:
+    """An eventual nominal result cannot extend a captured input's loan."""
+    run: Callable[() -> Failure] = () => Failure(path=name.clone(), detail="owned")
+    return run
+
+
+def borrowed_nested(name: Borrowed[str]) -> Callable[() -> Option[Result[list[str], str]]]:
+    """Owned carriers in the deferred result cannot remove a captured input's loan."""
+    run: Callable[() -> Option[Result[list[str], str]]] = () => Some(Ok([name.clone()]))
+    return run
+
+
+def borrowed_thread(name: Borrowed[str]) -> None:
+    """Require an independent clone before constructing a thread's Callable."""
+    worker = spawn(() => len(name))

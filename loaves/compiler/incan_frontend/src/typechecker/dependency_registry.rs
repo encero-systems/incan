@@ -1,8 +1,8 @@
 //! Dependency registry definitions, adopted traits, partial projections, and derivable metadata.
 
 use super::{
-    CanonicalSymbolId, ConstValue, Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr,
-    HashMap, ImportPath, ImportedRegistryDefinitionInfo, ListEntry, Literal, PartialProjectionInfo, Program,
+    CanonicalSymbolId, Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr, HashMap,
+    ImportPath, ImportedRegistryDefinitionInfo, ListEntry, Literal, PartialProjectionInfo, Program,
     RegistryDefinitionInfo, ResolvedType, SemanticSourceTargetKind, SymbolKind, SymbolOrigin, TraitDecl, TypeChecker,
     TypeInfo, Visibility, core_decorators,
 };
@@ -183,7 +183,7 @@ impl TypeChecker {
     /// module's own consts and names, so a consumer's descriptor can name it as it names a local const (#2605). A
     /// const that is not structural, or whose expansion is cyclic, records its refusal instead. Each also records the
     /// digest of the module's const declarations, which a body that reads it is checked against (#3617).
-    /// Only sealing the current checked provider may publish an evaluated numeric value from its typechecking facts.
+    /// Only the checked current provider may publish its evaluated numeric facts.
     pub(super) fn cache_dependency_registry_consts(&mut self, module_ast: &Program, checked_current_provider: bool) {
         let witness = const_declarations_witness(module_ast);
         let module_consts = module_ast
@@ -213,14 +213,7 @@ impl TypeChecker {
                 continue;
             };
             self.dependency_const_witnesses.insert(identity.clone(), witness);
-            let checked_numeric = if checked_current_provider {
-                self.type_info
-                    .evaluated_const_scalar(&konst.name)
-                    .and_then(ConstValue::registry_numeric_value)
-            } else {
-                None
-            };
-            let value = checked_numeric.map_or_else(|| self.registry_structural_value(&konst.value), Ok);
+            let value = self.registry_const_value(konst, checked_current_provider);
             values.push((identity, value));
         }
         self.const_decls = consumer_consts;
@@ -416,7 +409,7 @@ impl TypeChecker {
 
 /// The digest of a module's const declarations, in source order and with their spans. A const initializer reads only
 /// its own module's consts, so the digest changes whenever any const of the module can take another value.
-fn const_declarations_witness(module_ast: &Program) -> [u8; 32] {
+pub(super) fn const_declarations_witness(module_ast: &Program) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let declarations = module_ast
         .declarations

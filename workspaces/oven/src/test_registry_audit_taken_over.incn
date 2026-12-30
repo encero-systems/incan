@@ -1,0 +1,125 @@
+"""`oven audit` of packages the toolchain compiled from crates.io's archives before its registry adopted them."""
+
+from rust::incan_std_testing import TestEnv
+from pub::incan_registry_contract.audit_feed import RevocationKind as WireRevocationKind
+from pub::incan_registry_contract.registry_models import AdoptedProvenance
+from closure_fixture import index_record
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock
+from observation import now_seconds
+from registry_audit_command import audited_lock, refused_by
+from registry_audit_selection import LockedRegistryAudit, audit_text
+from registry_configuration import configured_registries
+from registry_units import RegistryUnit
+from scratch import scratch_directory
+from test_registry_mirror_fixtures import PACKAGE, RowDetail
+from test_registry_over_https import ServedRegistry
+
+const UPSTREAM: str = "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+const COMPILED: str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+const ADOPTER: str = "https://github.com/someone/else/.github/workflows/publish.yml@refs/heads/main"
+const LINKING: str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+const READOPTED: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+pub def test_an_audit_fails_for_a_taken_over_unit_whose_adopted_archive_is_revoked(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    1. Before any revocation the unit is known by two revisions that adopted its archive under the same publisher.
+    2. A revoked archive of another version changes nothing.
+    3. A revocation of the older adoption's archive fails the audit even though the latest revision is not revoked,
+       online from the signed page alone and offline from the toolchain's record, for the unit and what links it.
+    """
+    scratch = scratch_directory()?
+    mut taken = TakenOver.create(ServedRegistry.create(scratch.path(), env)?)?
+    # 1. No warning either: the row answers for the version.
+    clean = taken.audit(false, [])?
+    assert not refused_by(clean, ["yanked", "unknown"]), audit_text(clean)
+    # 2. The second archive is version 1.1.0's.
+    taken.revoke(WireRevocationKind.Artifact, taken.archives[1].clone())?
+    other = taken.audit(false, [taken.installed()])?
+    assert not refused_by(other, ["yanked", "unknown"]), audit_text(other)
+    # 3. Revision 2 names READOPTED, but the older revision's issued archive still reaches the unit.
+    archive = taken.archives[0].clone()
+    assert archive != READOPTED, "the two adopting revisions must have different issued archives"
+    taken.revoke(WireRevocationKind.Artifact, archive.clone())?
+    taken.refused(f"artifact {archive} is revoked by registry")?
+    linking = audit_text(taken.audit(true, [taken.installed()])?)
+    assert "example/linking 1.0.0: revoked: links " + PACKAGE in linking, linking
+    return Ok(None)
+
+
+pub def test_an_audit_fails_for_a_taken_over_unit_whose_publisher_is_revoked(mut env: TestEnv) -> Result[None, str]:
+    """A revocation of the publisher that adopted a unit's archive fails the audit, online and offline."""
+    scratch = scratch_directory()?
+    mut taken = TakenOver.create(ServedRegistry.create(scratch.path(), env)?)?
+    assert not refused_by(taken.audit(false, [])?, ["yanked", "unknown"])
+    taken.revoke(WireRevocationKind.Publisher, ADOPTER)?
+    return taken.refused(f"publisher {ADOPTER} is revoked by registry")
+
+
+class TakenOver:
+    """A served registry that adopted version 1.0.0 of a package, and a lock of the unit compiled before it did."""
+
+    pub served: ServedRegistry
+    pub archives: list[str]
+
+    @staticmethod
+    pub def create(served: ServedRegistry) -> Result[TakenOver, str]:
+        """Publish both versions; two revisions of the first adopt the same upstream archive and publisher."""
+        mut taken = TakenOver(served=served, archives=[])
+        taken.publish()?
+        return Ok(taken)
+
+    def publish(mut self) -> Result[None, str]:
+        """Sign both adoption revisions and the other version at the feed's present length."""
+        origin = AdoptedProvenance(
+            registry="crates.io", package="widgets", version="1.0.0", checksum=UPSTREAM, revision=1,
+        )
+        detail = RowDetail(publisher=ADOPTER, adopted=Some(origin))
+        # A later issued archive adopts the same upstream bytes; audits need its signed row, not its payload.
+        mut later = index_record(PACKAGE, "1.0.0", READOPTED, 2, f"{PACKAGE}/1.0.0/loaf.toml")
+        later.adopted = Some(AdoptedProvenance(
+            registry="crates.io", package="widgets", version="1.0.0", checksum=UPSTREAM, revision=2,
+        ))
+        later.publisher = ADOPTER
+        sources = self.served.publish(["1.0.0", "1.1.0"], {"1.0.0": detail}, additional_rows=[later])?
+        self.archives = [source.checksum for source in sources]
+        return Ok(None)
+
+    pub def revoke(mut self, kind: WireRevocationKind, target: str) -> Result[None, str]:
+        """Append one revocation to the feed and serve everything again."""
+        sequence = len(self.served.fixture.events) + 1
+        self.served.fixture.events.append(self.served.fixture.revocation(sequence, kind, target)?)
+        _ = self.served.fixture.publish(self.served.fixture.events, self.served.fixture.now)?
+        return self.publish()
+
+    pub def installed(self) -> RegistryUnit:
+        """The toolchain's record of the unit, as the release's staging step writes it."""
+        return RegistryUnit(
+            loaf=PACKAGE, version="1.0.0", domain="target", directory="", entry=COMPILED, source_digest=UPSTREAM,
+            publisher=ADOPTER, adopted_archives=sorted([self.archives[0], READOPTED]),
+        )
+
+    pub def audit(self, offline: bool, installed: list[RegistryUnit]) -> Result[LockedRegistryAudit, str]:
+        """Audit a lock of the unit with the registry as the toolchain's own; offline, another unit there links it."""
+        unit = LockLoaf(name=PACKAGE, version="1.0.0", origin="toolchain", checksum=UPSTREAM, entry=COMPILED)
+        linking = LockLoaf(name="example/linking", version="1.0.0", origin="toolchain", entry=LINKING,
+            dependencies=[LockDependency(key="widgets", loaf=PACKAGE, version="1.0.0", entry=COMPILED)])
+        mut loaves = [unit]
+        if offline:
+            loaves.append(linking)
+        lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="0.6.0"), loaves=loaves)
+        issuer = "sha256:" + self.served.fixture.root.registry
+        registrations = configured_registries(self.served.project)?
+        return audited_lock(lock, [issuer], installed, registrations, offline, now_seconds())
+
+    pub def refused(self, reason: str) -> Result[None, str]:
+        """Require the finding and the failing exit online, from the page alone, and then offline, from the record."""
+        runs: list[tuple[bool, list[RegistryUnit]]] = [(false, []), (true, [self.installed()])]
+        for offline, installed in runs:
+            report = self.audit(offline, installed)?
+            text = audit_text(report)
+            assert f"{PACKAGE} 1.0.0: revoked: {reason}" in text, text
+            assert refused_by(report, []), text
+        return Ok(None)

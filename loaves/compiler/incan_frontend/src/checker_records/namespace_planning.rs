@@ -20,6 +20,16 @@ pub enum NamespaceDeclarationUse<'a> {
 /// One authored receiver declaration requested by the inheritance checker.
 #[derive(Clone, Copy, Debug)]
 pub enum NamespaceReceiverDemand<'a> {
+    /// Validate the program's authored free-function entry against its indexed checked declaration. The source
+    /// location is a lookup selector; the returned row must carry the matching checker-owned canonical identity.
+    ProgramEntry {
+        /// Logical module already authenticated by namespace admission.
+        module_path: &'a [String],
+        /// Declared source package of this compilation, absent for standalone modules.
+        package: Option<&'a str>,
+        /// Exact authored `main` declaration in that module's unchanged source.
+        declaration: HirSourceSpan,
+    },
     /// Locate the extending class using its authored clause and containing declaration.
     Extension {
         /// Position of the authored extends clause.

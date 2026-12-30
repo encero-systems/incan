@@ -19,10 +19,10 @@ use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSe
 use incan_driver::unit::{UnitDescription, UnitKind, UnitLoaf};
 use incan_frontend::ast::{DecoratorArg, DecoratorArgValue, Expr, Literal};
 use incan_frontend::library_manifest::LibraryManifest;
+use incan_frontend::library_manifest::package_internal::MissingProgramEntry;
 use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_lang::lang::derives::{self, DeriveId};
-use incan_loaf_names::native_crate_name;
 use incan_lowering::{
     PlanAdmissions, RecordedLayouts, RefusalPlanning, RuntimeInputs, RuntimeRequirement, SourceInputs, UnitAttempt,
     layout_runtime_requirements, program_refusals, resume_selected_runtime_plan, start_unit_plan,
@@ -35,6 +35,8 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
+mod check_failure;
+pub(crate) mod check_observation;
 #[cfg(test)]
 pub(crate) mod checked_module_archive;
 pub(crate) mod checked_program;
@@ -44,15 +46,19 @@ mod graph_body_output;
 mod graph_body_pages;
 mod graph_scope_access;
 mod namespace_admission;
+mod namespace_auxiliary;
 mod namespace_crumb;
 mod namespace_executable;
 mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
+mod native_body_reads;
 mod native_loaf_receipt;
 mod signature_documentation;
+pub(crate) mod source_keys;
 mod unit_compilation;
 
+pub(crate) use check_failure::CheckFailure;
 use checked_program::{
     RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,
     prepare_runtime_requirements, satisfy_runtime_requirements,
@@ -60,6 +66,8 @@ use checked_program::{
 use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
 use unit_compilation::compile_unit;
+#[cfg(test)]
+pub(crate) use unit_compilation::qualify_positioned_packet;
 pub(crate) use unit_compilation::{CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
 #[cfg(test)]
 pub(crate) use unit_compilation::{prepare_fixture_native, prepare_fixture_sibling_scalar};
@@ -99,12 +107,13 @@ impl RefusalReceipt {
         }
     }
 
-    /// Keep resource and source-reading failures retryable; only source diagnostics authorize replay.
-    fn diagnostic(&self, failure: CliDiagnosticFailure) -> String {
+    /// Keep resource and source-reading failures retryable; only source diagnostics authorize replay. The failure
+    /// stays whole for the command that renders it.
+    fn diagnostic(&self, failure: CliDiagnosticFailure) -> CheckFailure {
         if failure.reproducible() {
             self.deterministic();
         }
-        failure.render_human()
+        CheckFailure::Diagnostics(Box::new(failure))
     }
 
     /// Report, certify and name the one refusal a program without a selected main receives on every lowering route. A
@@ -114,7 +123,7 @@ impl RefusalReceipt {
             return error;
         }
         self.deterministic();
-        SourceFailure::MissingEntrypoint.into()
+        SourceFailure::from(MissingProgramEntry).into()
     }
 
     /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
@@ -145,9 +154,10 @@ impl RefusalReceipt {
 /// A checked program failure that occurs before an executable can exist.
 #[derive(Debug, thiserror::Error)]
 enum SourceFailure {
-    /// Feature projection and checked lowering completed, but the selected entry module declares no main.
-    #[error("selected program has no main entrypoint")]
-    MissingEntrypoint,
+    /// Feature projection and checked lowering completed, but the selected entry module declares no main. The words
+    /// are the library program-entry list's own refusal.
+    #[error(transparent)]
+    MissingEntrypoint(#[from] MissingProgramEntry),
 }
 
 /// Bind a genuine missing-entrypoint outcome to the exact input, keeping both program streams free of report bytes.
@@ -180,10 +190,6 @@ fn write_refusal_report(refusals: &[String]) -> Result<(), std::io::Error> {
 
 /// Checked owning modules and their source provenance, with one explicit native entry module.
 struct CheckedProgram {
-    /// Source projections of library owners, encoded once after their complete native meanings are available.
-    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
-    /// Authenticated individual native meanings captured before source checker facts retire.
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
     /// Encoded exact documentation reads, for the native fact and checker graph publication.
     signature_documentation: Option<Vec<u8>>,
     /// Pure Incan library source spans to normalize after all checked diagnostics complete.
@@ -310,6 +316,11 @@ impl Dependencies {
         self.graph_body_records.clone()
     }
 
+    /// Whether the unit compiles its own Rust crate together with its Incan sources.
+    pub(crate) fn mixes_rust(&self) -> bool {
+        self.mixed_rust.is_some()
+    }
+
     /// Whether this activation must publish checker products as well as diagnostics.
     pub(crate) fn requests_graph_body_output(&self) -> bool {
         self.graph_body_output.is_some()
@@ -365,18 +376,15 @@ fn parse_dependencies(
         match option.as_str() {
             "--rustc-arg" => options.rustc_args.push(value.clone()),
             "--rust-caller-activation" if allow_provider_body_count && options.caller_activation.is_none() => {
-                options.caller_activation =
-                    Some(serde_json::from_str(value).map_err(|error| format!("invalid caller activation: {error}"))?);
+                options.caller_activation = Some(crate::rust_caller_demand::Activation::read(Path::new(value))?);
             }
-            "--native-library-reuse" if options.native_library_reuse.is_none() && unit.kind == UnitKind::Library => {
-                options.native_library_reuse = Some(
-                    serde_json::from_str(value)
-                        .map_err(|error| format!("invalid native library reuse request: {error}"))?,
-                );
+            "--native-library-reuse-request"
+                if options.native_library_reuse.is_none() && unit.kind == UnitKind::Library =>
+            {
+                options.native_library_reuse = Some(crate::library_native_reuse::Request::read(Path::new(value))?);
             }
-            "--mixed-rust" if options.mixed_rust.is_none() => {
-                options.mixed_rust =
-                    Some(serde_json::from_str(value).map_err(|error| format!("invalid mixed Rust source: {error}"))?);
+            "--mixed-rust-request" if options.mixed_rust.is_none() => {
+                options.mixed_rust = Some(crate::adapter::read_mixed_request(Path::new(value))?);
             }
             "--shared-native" => options.shared_native = Some(PathBuf::from(value)),
             "--installed-native" => options.installed_native.store = Some(PathBuf::from(value)),
@@ -410,6 +418,21 @@ fn parse_dependencies(
         }
     }
     options.admit(unit, externs, checking)
+}
+
+/// Read one request file once within the shared Crumb envelope's 64 MiB boundary, including a growing file.
+pub(crate) fn native_request_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if u64::try_from(bytes.len()).map_err(|error| error.to_string())? > LIMIT {
+        return Err("native compile request exceeds its byte boundary".into());
+    }
+    Ok(bytes)
 }
 
 /// Decoded native command options before checking cross-option constraints and opening any graph pages.
@@ -466,8 +489,10 @@ impl ParsedNativeOptions<'_> {
         }
         // A library is compiled with records as a whole or not at all: its graph output reads the body records, its
         // plan pages and incremental session the products, so the two name one fact. A report alone only observes.
+        // A check stops before planning, so it reads the body records alone.
         let recorded = plan_record_products.is_some();
         if (library || unit.kind == UnitKind::Library)
+            && !checking
             && (graph_body_directory.is_some() != recorded || recorded && plan_record_report.is_none())
         {
             return Err(
@@ -586,25 +611,18 @@ mod plan_record_option_tests {
     use super::{UnitDescription, dependencies};
 
     /// A program unit with no inputs beyond its options.
-    fn probe_unit(root: &std::path::Path) -> Result<UnitDescription, serde_json::Error> {
-        serde_json::from_value(serde_json::json!({
-            "schema": "incan.unit/1",
-            "source": root.join("main.incn"),
-            "project_root": root,
-            "source_root": root,
-            "package": "selection_probe",
-            "version": "0.1.0",
-            "profile": "debug",
-            "declared_features": [],
-            "active_features": [],
-            "loaves": [],
-            "rust_crates": [],
-            "contract_models": [],
-            "c_headers": [],
-            "externs": [],
-            "search": [],
-            "rust_abi": [],
-        }))
+    fn probe_unit(root: &std::path::Path) -> Result<UnitDescription, incan_driver::error::CliError> {
+        let record = internal_models_native::UnitRecord {
+            kind: "program".into(),
+            source: root.join("main.incn").to_string_lossy().into_owned(),
+            project_root: root.to_string_lossy().into_owned(),
+            source_root: root.to_string_lossy().into_owned(),
+            package: "selection_probe".into(),
+            version: "0.1.0".into(),
+            profile: "debug".into(),
+            ..Default::default()
+        };
+        UnitDescription::from_record(record, &root.join("main.unit"))
     }
 
     /// The independent digest is a single canonical capability option on a native report and products request.
@@ -696,6 +714,8 @@ mod plan_record_option_tests {
 #[cfg(test)]
 mod checked_archive_count_tests;
 #[cfg(test)]
+mod library_check_tests;
+#[cfg(test)]
 mod library_record_tests;
 #[cfg(test)]
 mod provider_count_tests;
@@ -730,6 +750,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         return Err("ranked reader module is not project-relative".into());
     }
     let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let deps = dependencies(&unit, options)?;
     let rust = deps.rust_facts();
     let records = deps.graph_body_records();
@@ -765,7 +786,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         graph_body_output::encoded_body_value(&owner.facet, &fields, false).map_err(|refusal| refusal.reason)?;
     if !fields.rust_witnesses.is_empty() {
         crate::rust_record_export::write_witnesses(
-            &output.join(crate::rust_record_export::RUST_READ_WITNESSES),
+            &output.join(crate::rust_record_export::rust_read_witnesses_filename()),
             &fields.rust_witnesses,
             &[],
         )?;
@@ -809,7 +830,8 @@ pub(crate) fn compile_resident(
 }
 
 /// Check owned invocation inputs on the compiler stack and preserve the source refusal report on failure. The
-/// returned program owns checked facts; no invocation descriptor is copied to bridge the stack boundary.
+/// returned product owns checked facts; no invocation descriptor is copied across the stack boundary. A build
+/// receives its executable program, while a check receives only its requested planning inputs and observation.
 fn check_compilation_source(
     unit: UnitDescription,
     rust: RustFactsSetup,
@@ -820,11 +842,13 @@ fn check_compilation_source(
     collect_codegraph: bool,
     collected: Option<checked_program::CollectedAttempt>,
     test_layout: Option<crate::test_unit::TestLayout>,
-) -> Result<CheckedProgram, Box<dyn std::error::Error>> {
+    observation: Option<check_observation::CheckObservation>,
+) -> CheckedSource {
     let parent = tracing::Span::current();
     let check = incan_frontend::loaf_index::InstalledRecordReads::on_current_activation(move || {
         let _parent = parent.enter();
-        receipt.checked_warnings(|| {
+        let observation = observation.map(std::cell::RefCell::new);
+        let result = receipt.checked_warnings(|| {
             checked_program::check_collected_modules(
                 &unit,
                 &rust,
@@ -836,17 +860,27 @@ fn check_compilation_source(
                 false,
                 collected,
                 test_layout.as_ref(),
+                observation.as_ref(),
             )
-        })
+        });
+        (result, observation.map(std::cell::RefCell::into_inner))
     });
-    let checked = incan_frontend::compiler_stack::run_on_compiler_stack(check);
-    match checked {
+    let (result, observation) = incan_frontend::compiler_stack::run_on_compiler_stack(check);
+    let result = match result {
         Ok(program) => Ok(program),
-        Err(error) => {
-            write_refusal_report(std::slice::from_ref(&error))?;
-            Err(error.into())
-        }
-    }
+        Err(error) => match write_refusal_report(&[error.render()]) {
+            Ok(()) => Err(error),
+            Err(written) => Err(CheckFailure::Refused(written.to_string())),
+        },
+    };
+    CheckedSource { result, observation }
+}
+
+/// What the one checking route returns: the checked program or why checking stopped, and a check command's
+/// observation.
+struct CheckedSource {
+    result: Result<checked_program::CheckedProduct, CheckFailure>,
+    observation: Option<check_observation::CheckObservation>,
 }
 
 /// Select the same executable publication for a library build and its dependency report.
@@ -871,31 +905,50 @@ fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<
         .map_err(|error| error.to_string())
 }
 
-/// Lend each publishing fragment the exact source that the check retained for its module.
+/// The published name of each checked file: its key below `project_root`, or a relative file's own path with `/`.
+/// `None` for a file outside the project, which publishes no source.
+fn publication_keys(files: &[String], project_root: &Path) -> Vec<Option<String>> {
+    files
+        .iter()
+        .map(|file| {
+            let file = Path::new(file);
+            crate::frontend::source_keys::source_key(project_root, file)
+                .or_else(|| file.is_relative().then(|| incan_loaf_names::portable(file)))
+        })
+        .collect()
+}
+
+/// Lend each publishing fragment the exact source that the check retained for its module, under the published name
+/// [`publication_keys`] gave its file.
 fn publication_sources<'a>(
     authored: &'a [BodyIrModule],
-    files: &'a [String],
+    keys: &'a [Option<String>],
     sources: &'a [String],
-    project_root: &Path,
-) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
+    files: &'a [String],
+    positions: &'a crate::spans::NativeDocumentation,
+) -> Result<BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>>, String> {
     use incan_semantics_core::executable_representation::PublicationSource;
 
     authored
         .iter()
-        .zip(files.iter().zip(sources))
-        .filter_map(|(module, (file, text))| {
-            let file = Path::new(file);
-            let relative = file
-                .strip_prefix(project_root)
-                .ok()
-                .or_else(|| file.is_relative().then_some(file))?;
-            Some((
-                module.module_id.path(),
-                PublicationSource {
-                    file: relative.to_str()?,
-                    text,
-                },
-            ))
+        .zip(keys.iter().zip(sources).zip(files))
+        .filter_map(|(module, ((key, text), file))| {
+            let key = key.as_deref()?;
+            Some(
+                positions
+                    .get(file)
+                    .ok_or_else(|| format!("published source has no native position map: {file}"))
+                    .map(|positions| {
+                        (
+                            module.module_id.path(),
+                            PublicationSource {
+                                file: key,
+                                text,
+                                positions,
+                            },
+                        )
+                    }),
+            )
         })
         .collect()
 }
@@ -1089,7 +1142,7 @@ fn lower_authored_modules(
     receipt: &RefusalReceipt,
     defer_executables: bool,
     keep_source_facts: bool,
-) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
+) -> Result<incan_driver::body_ir::CompilationNamespacePlan, CheckFailure> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
@@ -1105,7 +1158,7 @@ fn lower_authored_modules(
     .map_err(|error| match error {
         incan_driver::body_ir::BodyIrError::CallableInputs(failure)
         | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
-        error => error.to_string(),
+        error => error.to_string().into(),
     })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)

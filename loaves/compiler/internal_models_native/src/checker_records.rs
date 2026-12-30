@@ -3,10 +3,10 @@
 pub use crate::checker_field_grammar::{CanonicalField, CodecFault};
 use crate::checker_field_grammar::{allocated_scope_index, full_digest, validate_field};
 pub use crate::checker_record_models::{
-    CheckedFamily, CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
-    CheckerFields, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue,
-    CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind,
-    SettledCallRead,
+    AdmittedCheckerRecord, AdmittedCheckerRecords, CheckedFamily, CheckedHeldStore, CheckedNativeCallback,
+    CheckedNativeLayout, CheckedRecord, CheckedReflection, CheckerFields, CompiledBodyDependencyRead,
+    CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields,
+    GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallRead,
 };
 use crate::crumb_rows::{
     ModelField, admit_rows_view, decode_rows, encode_rows, model_description, operation_budget, required_value,
@@ -28,8 +28,8 @@ use sha2::{Digest, Sha256};
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/21";
 /// A checked row containing independently selected typed reflection facts.
 pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/22";
-/// Current ownership-record profile; earlier graphs cannot represent typed holder stores or caller-visible roots.
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/32";
+/// Current checker profile; method references retain the declaring source module's signature-bearing key.
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/34";
 pub(crate) const MAX_FIELDS: usize = 4096;
 #[path = "checker_record_atoms.rs"]
 mod atoms;
@@ -43,6 +43,10 @@ mod native_layouts;
 const CHECKER_SELECTOR: &[u8] = b"chkat2\x00";
 const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkar2\x00";
 const SIGNATURE_REFLECTION_FIELD: &[u8] = b"sigref";
+#[path = "checker_graph_inputs.rs"]
+mod graph_inputs;
+pub use graph_inputs::{graph_body_checker_fields, graph_body_input};
+
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
 const PRIOR_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam2\x00";
@@ -50,6 +54,9 @@ const CALLS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam3\x00";
 const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
 const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
 const STORED_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam6\x00";
+/// A namespace whose package identities name rows of its package path table in place of their spans.
+const ENTRY_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam8\x00";
+const PATHS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam7\x00";
 const MAX_STORED_EVIDENCE_BYTES: usize = 1_048_576;
 const MAX_PROOF_BYTES: usize = 65_536;
 
@@ -324,6 +331,7 @@ fn graph_body_description() -> Description {
             ModelField::new(b"bodyir", "body_ir", "binary"),
             ModelField::new(b"final_", "final", "binary"),
             ModelField::new(b"ident_", "identity", "string"),
+            ModelField::new(b"item__", "item", "binary"),
             ModelField::new(b"local_", "local", "binary"),
         ],
     )
@@ -358,6 +366,30 @@ fn graph_namespace_description(version: i64) -> Description {
         ModelField::new(b"module", "module", "string"),
         ModelField::new(b"roots_", "package_roots", "list<string>"),
     ]);
+    if version >= 7 {
+        fields.insert(5, ModelField::new(b"paths_", "package_paths", "list<binary>"));
+        fields.extend([
+            ModelField::new(b"stores", "stored_callable_evidence", "binary"),
+            ModelField::new(b"warn__", "warnings", "binary"),
+            ModelField::new(b"zproof", "identity_proof", "binary"),
+        ]);
+        if version == 8 {
+            fields.insert(
+                fields.len() - 1,
+                ModelField::new(b"xexit_", "invalid_exit_status", "option<i64>"),
+            );
+            return model_description(
+                ENTRY_GRAPH_NAMESPACE_SELECTOR,
+                "incan.checker-graph-namespace/10/entry-status",
+                &fields,
+            );
+        }
+        return model_description(
+            PATHS_GRAPH_NAMESPACE_SELECTOR,
+            "incan.checker-graph-namespace/10/package-paths",
+            &fields,
+        );
+    }
     match version {
         2 => model_description(
             PRIOR_GRAPH_NAMESPACE_SELECTOR,
@@ -386,11 +418,15 @@ fn graph_namespace_description(version: i64) -> Description {
             if version == 6 {
                 model_description(
                     STORED_GRAPH_NAMESPACE_SELECTOR,
-                    "incan.checker-graph-namespace/6",
+                    "incan.checker-graph-namespace/10/stored-callables",
                     &fields,
                 )
             } else {
-                model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/5", &fields)
+                model_description(
+                    GRAPH_NAMESPACE_SELECTOR,
+                    "incan.checker-graph-namespace/10/warnings",
+                    &fields,
+                )
             }
         }
     }
@@ -689,6 +725,7 @@ pub fn encode_graph_body_values(values: &[GraphBodyValue]) -> Result<Vec<u8>, Co
                 required_value(b"bodyir", Value::Binary(value.body_ir.clone())),
                 required_value(b"final_", Value::Binary(value.r#final.clone())),
                 required_value(b"ident_", Value::Text(value.identity.clone())),
+                required_value(b"item__", Value::Binary(value.item.clone())),
                 required_value(b"local_", Value::Binary(value.local.clone())),
             ]),
         });
@@ -730,6 +767,7 @@ pub fn decode_graph_checking_inputs(encoded: &[u8]) -> Result<Vec<GraphBodyField
         local: decoded_checker_fields(&local),
         final_fields: decoded_checker_fields(&settled),
         body_ir: Vec::new(),
+        item: Vec::new(),
     }])
 }
 
@@ -748,24 +786,22 @@ pub fn decode_graph_body_values(encoded: &[u8]) -> Result<Vec<GraphBodyFields>, 
         let Value::Record(fields) = &row.value else {
             return Err(Malformed);
         };
-        if fields.len() != 4 {
+        if fields.len() != 5 {
             return Err(Malformed);
         }
         let value = GraphBodyValue {
             identity: text_value(&fields[2].value)?,
-            local: binary_value(&fields[3].value)?,
+            local: binary_value(&fields[4].value)?,
             r#final: binary_value(&fields[1].value)?,
             body_ir: binary_value(&fields[0].value)?,
+            item: binary_value(&fields[3].value)?,
         };
         if value.identity.is_empty() || value.identity <= previous {
             return Err(Malformed);
         }
-        selected.push(decode_graph_body_page(
-            &value.identity,
-            &value.local,
-            &value.r#final,
-            &value.body_ir,
-        )?);
+        let mut page = decode_graph_body_page(&value.identity, &value.local, &value.r#final, &value.body_ir)?;
+        page.item = value.item;
+        selected.push(page);
         previous = value.identity;
     }
     Ok(selected)
@@ -787,6 +823,7 @@ pub fn decode_graph_body_page(
         local: decoded_checker_fields(&pending),
         final_fields: decoded_checker_fields(&settled),
         body_ir: body_ir.to_vec(),
+        item: Vec::new(),
     })
 }
 
@@ -805,6 +842,25 @@ pub fn validate_package_roots(roots: &[String]) -> Result<(), CodecFault> {
     Ok(())
 }
 
+/// A namespace's package path table: each row one encoded path, none empty, within the record's field bound.
+pub fn validate_package_paths(paths: &[Vec<u8>]) -> Result<(), CodecFault> {
+    if paths.len() > MAX_FIELDS {
+        return Err(Limit);
+    }
+    if paths.iter().any(Vec::is_empty) {
+        return Err(Malformed);
+    }
+    Ok(())
+}
+
+/// Require one logical Crumb list of byte strings.
+fn binary_values(value: &Value) -> Result<Vec<Vec<u8>>, CodecFault> {
+    match value {
+        Value::List(items) => items.iter().map(binary_value).collect(),
+        _ => Err(Malformed),
+    }
+}
+
 /// Encode one checked namespace as one Crumb row while its compiler-owned payloads stay opaque.
 pub fn encode_graph_namespace_value(value: &GraphNamespaceValue) -> Result<Vec<u8>, CodecFault> {
     encode_graph_namespace_with_warnings(value, &[])
@@ -815,12 +871,7 @@ pub fn encode_graph_namespace_with_warnings(
     value: &GraphNamespaceValue,
     warnings: &[u8],
 ) -> Result<Vec<u8>, CodecFault> {
-    if !value.call_reads_known
-        || value.module.is_empty()
-        || value.interface.is_empty()
-        || value.body_ir.is_empty()
-        || value.lowering_inputs.len() > MAX_FIELDS
-    {
+    if !value.call_reads_known || value.module.is_empty() || value.interface.is_empty() || value.body_ir.is_empty() {
         return Err(Malformed);
     }
     validate_package_roots(&value.package_roots)?;
@@ -848,10 +899,37 @@ pub fn encode_graph_namespace_with_warnings(
         ),
     ];
     let (mut version, mut key) = (3, CALLS_GRAPH_NAMESPACE_SELECTOR);
-    if value.identity_proof.len() > MAX_PROOF_BYTES {
+    if value.identity_proof.len() > MAX_PROOF_BYTES || value.stored_callable_evidence.len() > MAX_STORED_EVIDENCE_BYTES
+    {
         return Err(Limit);
     }
-    if !value.identity_proof.is_empty() {
+    validate_package_paths(&value.package_paths)?;
+    if !value.package_paths.is_empty() && value.identity_proof.is_empty() {
+        return Err(Malformed);
+    }
+    if value.entry_exit_status_known {
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(5, required_value(b"paths_", Value::List(paths)));
+        fields.extend([
+            required_value(b"stores", Value::Binary(value.stored_callable_evidence.clone())),
+            required_value(b"warn__", Value::Binary(warnings.to_vec())),
+            required_value(
+                b"xexit_",
+                crate::namespace_headers::encode_exit_status(value.invalid_exit_status),
+            ),
+            required_value(b"zproof", Value::Binary(value.identity_proof.clone())),
+        ]);
+        (version, key) = (8, ENTRY_GRAPH_NAMESPACE_SELECTOR);
+    } else if !value.package_paths.is_empty() {
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(5, required_value(b"paths_", Value::List(paths)));
+        fields.extend([
+            required_value(b"stores", Value::Binary(value.stored_callable_evidence.clone())),
+            required_value(b"warn__", Value::Binary(warnings.to_vec())),
+            required_value(b"zproof", Value::Binary(value.identity_proof.clone())),
+        ]);
+        (version, key) = (7, PATHS_GRAPH_NAMESPACE_SELECTOR);
+    } else if !value.identity_proof.is_empty() {
         (version, key) = (4, PROOF_GRAPH_NAMESPACE_SELECTOR);
         if !value.stored_callable_evidence.is_empty() {
             if value.stored_callable_evidence.len() > MAX_STORED_EVIDENCE_BYTES {
@@ -887,12 +965,15 @@ pub fn encode_graph_namespace_with_warnings(
 pub fn decode_graph_namespace_value(encoded: &[u8]) -> Result<GraphNamespaceValue, CodecFault> {
     let value = decode_owned_namespace_view(encoded)?;
     Ok(GraphNamespaceValue {
+        entry_exit_status_known: value.entry_exit_status_known,
+        invalid_exit_status: value.invalid_exit_status,
         module: value.module,
         interface: view_bytes(&value.interface),
         identity_proof: value.identity_proof,
         stored_callable_evidence: value.stored_callable_evidence,
         body_ir: view_bytes(&value.body_ir),
         lowering_inputs: value.lowering_inputs,
+        package_paths: value.package_paths,
         package_roots: value.package_roots,
         call_reads: value.call_reads,
         call_reads_known: value.call_reads_known,
@@ -910,6 +991,8 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
 pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(8),
+        graph_namespace_description(7),
         graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
@@ -917,6 +1000,8 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
     ];
     let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     let width = match row_key(&rows, 0).as_slice() {
+        ENTRY_GRAPH_NAMESPACE_SELECTOR => 11,
+        PATHS_GRAPH_NAMESPACE_SELECTOR => 10,
         STORED_GRAPH_NAMESPACE_SELECTOR => 9,
         GRAPH_NAMESPACE_SELECTOR => 8,
         PROOF_GRAPH_NAMESPACE_SELECTOR => 7,
@@ -933,6 +1018,8 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(8),
+        graph_namespace_description(7),
         graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
@@ -944,14 +1031,22 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         return Err(Malformed);
     }
     let key = row_key(&rows, 0);
-    let has_storage = key == STORED_GRAPH_NAMESPACE_SELECTOR;
+    let entry_exit_status_known = key == ENTRY_GRAPH_NAMESPACE_SELECTOR;
+    let has_paths = key == PATHS_GRAPH_NAMESPACE_SELECTOR || entry_exit_status_known;
+    let has_storage = has_paths || key == STORED_GRAPH_NAMESPACE_SELECTOR;
     let has_warnings = has_storage || key == GRAPH_NAMESPACE_SELECTOR;
     let has_proof = has_warnings || key == PROOF_GRAPH_NAMESPACE_SELECTOR;
     let current = has_proof || key == CALLS_GRAPH_NAMESPACE_SELECTOR;
     if !current && key != PRIOR_GRAPH_NAMESPACE_SELECTOR {
         return Err(Malformed);
     }
-    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings) + i64::from(has_storage);
+    let width = 5
+        + i64::from(current)
+        + i64::from(has_proof)
+        + i64::from(has_warnings)
+        + i64::from(has_storage)
+        + i64::from(has_paths)
+        + i64::from(entry_exit_status_known);
     if row_field_count(&rows, 0) != width {
         return Err(Malformed);
     }
@@ -969,14 +1064,16 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let mut proof = Vec::new();
     if has_proof {
         let proof_view = binary(&mut budget, b"zproof").map_err(|_| Malformed)?;
-        if view_len(&proof_view) == 0 || view_len(&proof_view) > record_length(MAX_PROOF_BYTES) {
+        if (!entry_exit_status_known && view_len(&proof_view) == 0)
+            || view_len(&proof_view) > record_length(MAX_PROOF_BYTES)
+        {
             return Err(Malformed);
         }
         proof = view_bytes(&proof_view);
     }
     let stored_callable_evidence = if has_storage {
         let evidence = binary(&mut budget, b"stores").map_err(|_| Malformed)?;
-        if view_len(&evidence) == 0 || view_len(&evidence) > record_length(MAX_STORED_EVIDENCE_BYTES) {
+        if (!has_paths && view_len(&evidence) == 0) || view_len(&evidence) > record_length(MAX_STORED_EVIDENCE_BYTES) {
             return Err(Malformed);
         }
         view_bytes(&evidence)
@@ -994,6 +1091,16 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let module = text_value(&field(&mut budget, b"module").map_err(|_| Malformed)?)?;
     let roots = text_values(&field(&mut budget, b"roots_").map_err(|_| Malformed)?)?;
     validate_package_roots(&roots)?;
+    let package_paths = if has_paths {
+        let paths = binary_values(&field(&mut budget, b"paths_").map_err(|_| Malformed)?)?;
+        if paths.is_empty() && !entry_exit_status_known {
+            return Err(Malformed);
+        }
+        validate_package_paths(&paths)?;
+        paths
+    } else {
+        Vec::new()
+    };
     if module.is_empty() || view_len(&interface) == 0 || view_len(&body_ir) == 0 || flattened.len() % 2 != 0 {
         return Err(Malformed);
     }
@@ -1007,7 +1114,19 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         lowering_inputs.push(vec![identity.clone(), witness.clone()]);
         previous = identity;
     }
+    // A row identity is meaningful only under the proof that binds this namespace's path table.
+    if !package_paths.is_empty() && proof.is_empty() {
+        return Err(Malformed);
+    }
+    let invalid_exit_status = if entry_exit_status_known {
+        crate::namespace_headers::decode_exit_status(&field(&mut budget, b"xexit_").map_err(|_| Malformed)?)
+            .map_err(|_| Malformed)?
+    } else {
+        None
+    };
     Ok(GraphNamespaceView {
+        entry_exit_status_known,
+        invalid_exit_status,
         module,
         interface,
         identity_proof: proof,
@@ -1018,12 +1137,75 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         call_reads,
         call_reads_known: current,
         warnings,
+        package_paths,
     })
 }
 
 /// Read one validated checker record's position-free semantic root for its logical record key.
 pub fn record_root(encoded: &[u8]) -> Result<String, CodecFault> {
     Ok(decoded_record(encoded)?.root)
+}
+
+/// The field family whose selectors a publication binds as Rust lookup reads.
+const NATIVE_READ_FAMILY: &str = "native-read";
+/// The field family that carries an owner's checked Rust calls and argument conversions.
+const RUST_ARTIFACT_FAMILY: &str = "artifact-rust";
+
+/// Keep, from one owner's three decoded records, what its publication reads: each root, the Rust lookup reads of the
+/// declaration and final records, and the checked Rust calls and signature reflections of the local record.
+pub(crate) fn admitted_records(
+    declaration: CheckedRecord,
+    local: CheckedRecord,
+    settled: CheckedRecord,
+) -> AdmittedCheckerRecords {
+    AdmittedCheckerRecords {
+        declaration: admitted(declaration, NATIVE_READ_FAMILY, false),
+        local: admitted(local, RUST_ARTIFACT_FAMILY, true),
+        r#final: admitted(settled, NATIVE_READ_FAMILY, false),
+    }
+}
+
+/// Move one record's root, the fields of one family and, when kept, its reflections out of the decoded record.
+fn admitted(record: CheckedRecord, family: &str, reflections: bool) -> AdmittedCheckerRecord {
+    AdmittedCheckerRecord {
+        root: record.root,
+        fields: record
+            .fields
+            .into_iter()
+            .filter(|field| field.family == family)
+            .collect(),
+        reflections: if reflections { record.reflections } else { Vec::new() },
+    }
+}
+
+/// The admitted record of one family, or a refusal that names the owner and record a value was built without.
+fn admitted_record(value: &CompiledBodyValue, family: CheckedFamily) -> Result<&AdmittedCheckerRecord, String> {
+    let Some(records) = &value.admitted else {
+        return Err(format!(
+            "compiled owner {} carries no admitted {family:?} checker record",
+            value.identity
+        ));
+    };
+    Ok(match family {
+        CheckedFamily::Declaration => &records.declaration,
+        CheckedFamily::Local => &records.local,
+        CheckedFamily::Final => &records.r#final,
+    })
+}
+
+/// Read the semantic root of one of an owner's records from the decode that authenticated it.
+pub fn admitted_root(value: &CompiledBodyValue, family: CheckedFamily) -> Result<String, String> {
+    Ok(admitted_record(value, family)?.root.clone())
+}
+
+/// Read the publication-bound fields of one of an owner's records from the decode that authenticated it.
+pub fn admitted_fields(value: &CompiledBodyValue, family: CheckedFamily) -> Result<Vec<CanonicalField>, String> {
+    Ok(admitted_record(value, family)?.fields.clone())
+}
+
+/// Read the signature reflections of an owner's local record from the decode that authenticated it.
+pub fn admitted_reflections(value: &CompiledBodyValue) -> Result<Vec<CheckedReflection>, String> {
+    Ok(admitted_record(value, CheckedFamily::Local)?.reflections.clone())
 }
 
 /// Require a complete checked body transport to supply both the checking pair and executable frame.

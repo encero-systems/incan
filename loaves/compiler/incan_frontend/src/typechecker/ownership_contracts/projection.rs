@@ -22,12 +22,20 @@ mod storage_ends;
 mod transfers;
 pub(crate) use calls::{CheckedInputInvocation, CheckedInputSource};
 
+/// Storage endpoints and consuming captures from a source-only static-reader proof. This view cannot authorize
+/// argument access, authored ownership modes, snapshots or native signatures.
+pub(crate) struct CheckedStaticStorage<'a> {
+    storage_ends: storage_ends::StorageEnds<'a>,
+}
+
 /// A completed source proof belongs to one exact callable. The view never grants authority to a nested closure,
 /// default evaluator or another declaration that happens to reuse the same source range or display name.
 pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    /// Local capture lookup and reusable classifications shared by invocation and source validation.
+    closure_locals: locals::ClosureLocals<'a>,
     /// Checked storage-end candidates indexed by original source coordinates.
     storage_ends: storage_ends::StorageEnds<'a>,
     snapshot_captures: &'a BTreeSet<flow::LoanId>,
@@ -214,20 +222,26 @@ impl TypeCheckInfo {
             .then_some(call)
     }
 
+    /// Identify a selected binary hook through its canonical callable and exact receiver-first input frame.
+    /// Arithmetic and comparisons share named calls' invocation proof; an operator spelling grants no access.
+    pub(super) fn selected_binary_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some(call)
+    }
+
     /// Retain a selected Boolean comparison's exact canonical method and its single receiver-first slot.
     pub(super) fn selected_comparison_input_call(
         &self,
         span: crate::ast::Span,
     ) -> Option<(ComparisonDunderId, &InputCall)> {
-        let call = self.protocols.explicit_input_calls.get(&span)?;
-        let dispatch = self.resolved_operator_call(span)?;
-        let comparison = magic_methods::comparison_from_str(&dispatch.method)?;
-        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
-            && self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)
-            && self.resolved_identity(span) == Some(&call.callee)
-            && call.receiver.is_some()
-            && call.parameters.len() == 1)
-            .then_some((comparison, call))
+        let call = self.selected_binary_input_call(span)?;
+        let comparison = magic_methods::comparison_from_str(&self.resolved_operator_call(span)?.method)?;
+        (self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)).then_some((comparison, call))
     }
 
     /// Match the exact subject of the existing executable equality proof.
@@ -542,6 +556,17 @@ impl TypeCheckInfo {
                     return Err("ordinary invocation has no canonical source header");
                 }
             }
+            SemanticSourceTargetKind::Property
+                if call.receiver == Some(crate::ast::Receiver::Immutable) && call.parameters.is_empty() =>
+            {
+                let binding = self
+                    .declarations
+                    .body_ir_property_bindings
+                    .get(&call.callee.declaration_span)
+                    .filter(|binding| binding.callable.identity.as_ref() == Some(&call.callee))
+                    .ok_or("ordinary getter invocation has no canonical selected header")?;
+                &binding.callable
+            }
             SemanticSourceTargetKind::Method => {
                 let local = self
                     .declarations
@@ -629,6 +654,16 @@ impl TypeCheckInfo {
             }
             return Ok(());
         }
+        // `setdefault` returns an exclusive, writable view of the one entry its key selects in a dictionary place.
+        if super::builtins::selects_dictionary_entry(self, loan.span) {
+            if loan.kind != flow::LoanKind::Exclusive
+                || !loan.writable
+                || !matches!(loan.source.projection.last(), Some(flow::Projection::Element(_)))
+            {
+                return Err("setdefault entry differs from its checked dictionary loan");
+            }
+            return Ok(());
+        }
         let call = self
             .protocols
             .explicit_input_calls
@@ -699,8 +734,9 @@ impl TypeCheckInfo {
         if !analysis.settles(graph) || !analysis.conflicts.is_empty() {
             return Err("explicit input body has conflicting or foreign source flow evidence");
         }
+        let closure_locals = locals::ClosureLocals::new(self, graph);
         if !ordinary_places {
-            self.validate_input_invocations(owner, graph)?;
+            self.validate_input_invocations(owner, graph, &closure_locals)?;
         }
 
         // Current-source classifications are exact owner/type facts, checked here whether they are fresh or restored.
@@ -717,6 +753,7 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            closure_locals,
             storage_ends: storage_ends::StorageEnds::new(graph, analysis),
             snapshot_captures: &analysis.snapshot_captures,
             aliased_reads: aliased_reads(graph, analysis),
@@ -730,7 +767,12 @@ impl TypeCheckInfo {
 
     /// Bind invocation loans to the selected canonical source signature. A graph's access tag cannot authorize a
     /// different callee, slot, receiver, or a contract unavailable to this checked body.
-    fn validate_input_invocations(&self, owner: &CanonicalSymbolId, graph: &flow::Graph) -> Result<(), &'static str> {
+    fn validate_input_invocations(
+        &self,
+        owner: &CanonicalSymbolId,
+        graph: &flow::Graph,
+        closures: &locals::ClosureLocals<'_>,
+    ) -> Result<(), &'static str> {
         let mut marker_roles = std::collections::BTreeSet::new();
         for (span, invocation) in &graph.invocations {
             let call = self
@@ -815,6 +857,7 @@ impl TypeCheckInfo {
             call_evaluation::validate_invocation_events(
                 self,
                 graph,
+                closures,
                 *span,
                 invocation,
                 &call.parameters,
@@ -961,7 +1004,8 @@ fn callback_text_move(graph: &flow::Graph, argument: &flow::InvocationArgument) 
 }
 
 /// Each argument of a checked invocation has the access its selected parameter grants, or is an inferred slot the
-/// checker classified as a move, and a loan writes only through an exclusive mutable parameter.
+/// checker classified as a move, or is an inferred `mut` slot that borrows its caller's place exclusively. A loan
+/// writes only through an exclusive mutable parameter. Returns the first difference as the refusal.
 fn validate_argument_accesses(
     facts: &TypeCheckInfo,
     call: &InputCall,
@@ -969,26 +1013,30 @@ fn validate_argument_accesses(
     graph: &flow::Graph,
     invocation: &flow::Invocation,
 ) -> Result<(), &'static str> {
+    use incan_semantics_core::IncanInputAccess;
     for argument in &invocation.arguments {
         let access = facts.selected_input_access(call, contract, argument.slot)?;
+        let parameter = call
+            .parameters
+            .get(argument.slot)
+            .ok_or("invocation parameter is absent")?;
         let classified_move = graph
             .value_uses
             .get(&argument.span)
             .is_some_and(|value_use| value_use.kind == flow::ValueUseKind::Move);
+        let write_through = access == IncanInputAccess::Inferred
+            && parameter.is_mut
+            && argument.access == IncanInputAccess::Exclusive
+            && argument.loan.is_some();
         if argument.access != access
-            && !(access == incan_semantics_core::IncanInputAccess::Inferred
-                && argument.access == incan_semantics_core::IncanInputAccess::Owned
-                && classified_move)
+            && !(access == IncanInputAccess::Inferred && argument.access == IncanInputAccess::Owned && classified_move)
+            && !write_through
         {
             return Err("invocation argument access differs from the selected parameter");
         }
         if let Some(id) = argument.loan {
-            let parameter = call
-                .parameters
-                .get(argument.slot)
-                .ok_or("invocation parameter is absent")?;
             let loan = graph.loans.get(id.0).ok_or("invocation argument loan is absent")?;
-            let writable = access == incan_semantics_core::IncanInputAccess::Exclusive && parameter.is_mut;
+            let writable = argument.access == IncanInputAccess::Exclusive && parameter.is_mut;
             if writable != loan.writable {
                 return Err("invocation argument write permission differs from the selected parameter");
             }

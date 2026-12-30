@@ -1,5 +1,6 @@
 """A relink's compiler home names each registry artifact where its builds read it, so its admission finds them all."""
 
+from host_programs import program_name
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
@@ -67,6 +68,21 @@ def test_the_compiler_home_reads_an_installed_registry_through_its_own_link() ->
     assert adjacent_search == installed_toolchain.joinpath("registry-other").0, adjacent_search
     native_search = json_result(search[4].expect_str())?
     assert native_search == installed_toolchain.joinpath("native/final").0, native_search
+    # The optional memory member follows the selected generation, including its absence.
+    memory = toolchain.joinpath("compile-memory.crumb")
+    io_result(memory.write_bytes(b"measured generation"))?
+    assert prepare_compiler_home(installed, compiler)?
+    memory_alias = selected.joinpath("compile-memory.crumb")
+    assert memory_alias.is_symlink() and io_result(memory_alias.read_bytes())? == b"measured generation"
+    io_result(memory.unlink())?
+    assert prepare_compiler_home(installed, compiler)?, "an absent optional member kept the retired alias"
+    assert not memory_alias.exists() and not memory_alias.is_symlink()
+    assert not prepare_compiler_home(installed, compiler)?, "an already absent member requested admission again"
+    external = temporary.path().joinpath("external-prior.crumb")
+    io_result(external.write_bytes(b"external guidance"))?
+    io_result(memory_alias.symlink_to(external))?
+    assert not prepare_compiler_home(installed, compiler)?, "an absent member removed an external alias"
+    assert io_result(memory_alias.read_bytes())? == b"external guidance"
     # 3. An absolute registry outside the installation is not the compiler home's to rename.
     write_manifest(toolchain, MANIFEST_HEAD + "\"registry_units\":\"/elsewhere/closure.json\"}")?
     _ = prepare_compiler_home(installed, compiler)?
@@ -88,12 +104,12 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
     if installed_text == "":
         return Err("INCAN_HOME is required for the real compiler-home readmission regression")
     installed = io_result(Path(installed_text).resolve())?
-    builder = installed.joinpath("bin/incan")
+    builder = installed.joinpath(program_name("bin/incan"))
     if not builder.is_file():
         return Err(f"installed builder is missing: {builder.0}")
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
-    io_result(root.joinpath("oven").symlink_to(builder))?
+    io_result(root.joinpath(program_name("oven")).symlink_to(builder))?
     private_builder = root.joinpath("builder")
     executable(private_builder, handoff_builder())?
     compiler = root.joinpath("compiler-build")
@@ -200,7 +216,7 @@ def require_release_seed_runtime(scratch: Path) -> Result[None, str]:
     candidate_alias = candidate.joinpath("sysroot")
     assert manifest_path(candidate, "sysroot")? == candidate_alias.0
     assert io_result(candidate_alias.resolve())?.0 == root.0
-    assert manifest_path(candidate, "driver")? == seed.joinpath("bin/incan-rustc-driver-a").0
+    assert manifest_path(candidate, "driver")? == seed.joinpath(program_name("bin/incan-rustc-driver-a")).0
 
     compiler = candidate_home.joinpath("compiler-build")
     assert prepare_compiler_home(candidate_home, compiler)?

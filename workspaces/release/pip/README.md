@@ -2,7 +2,7 @@
 
 Incan is a statically typed, Pythonic programming language for writing clear high-level application code that compiles to native Rust. Learn more at [incan.io](https://incan.io).
 
-This package is a thin installer and command shim for the Incan toolchain. It provisions the matching signed host bundle through the native Incan installer.
+This package is a thin installer and command shim for the Incan toolchain. It provisions the matching signed host bundle through the native Incan installer. It installs the toolchain on Linux x64 and macOS arm64; on Windows its commands refuse and name the release's installer, `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1`, and inside WSL it installs the Linux toolchain.
 
 ```bash
 pipx install incan

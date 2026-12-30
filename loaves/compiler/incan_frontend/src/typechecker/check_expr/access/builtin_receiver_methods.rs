@@ -85,6 +85,45 @@ impl TypeChecker {
         None
     }
 
+    /// Validate the complete float method input contract before its native declaration is selected.
+    pub(super) fn check_float_method_inputs(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        base_ty: &ResolvedType,
+        arg_types: &[ResolvedType],
+    ) {
+        use incan_lang::lang::types::numerics::NumericTypeId;
+        if !matches!(base_ty, ResolvedType::Float | ResolvedType::Numeric(NumericTypeId::F32)) {
+            return;
+        }
+        let Some(method) = float_methods::from_str(call.method) else {
+            return;
+        };
+        let expected = match method {
+            float_methods::FloatMethodId::Powi => Some(ResolvedType::Numeric(NumericTypeId::I32)),
+            float_methods::FloatMethodId::Powf => Some(base_ty.clone()),
+            _ => None,
+        };
+        self.refuse_non_positional_builtin_args(call.method, call.args);
+        let count = usize::from(expected.is_some());
+        if call.args.len() != count {
+            self.errors.push(
+                errors::builtin_arity(call.method, count, call.args.len(), call.span)
+                    .with_hint(format!("Pass {count} argument(s) to value.{}(...).", call.method)),
+            );
+        }
+        if let (Some(expected), Some(actual), Some(argument)) = (expected, arg_types.first(), call.args.first())
+            && !self.types_compatible(&expected, actual)
+        {
+            self.errors.push(
+                self.type_mismatch(&expected, actual, Self::call_arg_expr(argument).span)
+                    .with_hint(
+                        "Use an i32 exponent for powi (for example 3i32), or the receiver's float type for powf.",
+                    ),
+            );
+        }
+    }
+
     /// Check text/bytes helpers and retain exact native carrier and codec identities for the executable boundary.
     ///
     /// Encoding yields bytes; decoding can fail and yields `Result[str, ValidationError]`. Frozen and runtime text
@@ -106,6 +145,15 @@ impl TypeChecker {
                 Self::explicit_type_argument_span(call.type_args, call.span),
             ));
             return Some(ResolvedType::Unknown);
+        }
+        if matches!(base_ty, ResolvedType::Bytes)
+            && bytes_methods::from_str(call.method) == Some(bytes_methods::BytesMethodId::Len)
+        {
+            if !call.args.is_empty() {
+                self.errors
+                    .push(errors::builtin_arity("bytes.len", 0, call.args.len(), call.span));
+            }
+            return Some(ResolvedType::Int);
         }
         if matches!(base_ty, ResolvedType::Bytes) && call.method == "as_slice" && call.args.is_empty() {
             let native = self.native_rust_signature_type("&[u8]", "std");
@@ -251,16 +299,13 @@ impl TypeChecker {
                 if let Some(default) = arg_types.first()
                     && !self.unwrap_or_default_fits_payload(default, &inner)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&inner),
-                        &self.diagnostic_type(default),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&inner, default, call.span));
                 }
                 Some(inner)
             }
             Some(option_methods::OptionMethodId::Unwrap) => Some(inner),
             Some(option_methods::OptionMethodId::IsSome | option_methods::OptionMethodId::IsNone) => {
+                self.note_uninhabited_option_observation(call.base, base_ty);
                 Some(ResolvedType::Bool)
             }
             Some(option_methods::OptionMethodId::Clone) => None,
@@ -297,11 +342,7 @@ impl TypeChecker {
                 if let Some(default) = arg_types.first()
                     && !self.unwrap_or_default_fits_payload(default, &ok_ty)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&ok_ty),
-                        &self.diagnostic_type(default),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&ok_ty, default, call.span));
                 }
                 if call.args.len() != 1 {
                     self.errors.push(errors::type_mismatch(
@@ -341,8 +382,9 @@ impl TypeChecker {
             CollectionTypeId::List => self.check_list_collection_method(call, arguments, arg_types),
             CollectionTypeId::Dict => self.check_dict_collection_method(call, arguments, arg_types),
             CollectionTypeId::Set => Some(match set_methods::from_str(call.method)? {
-                set_methods::SetMethodId::Add | set_methods::SetMethodId::Clear => ResolvedType::Unit,
-                set_methods::SetMethodId::Contains => ResolvedType::Bool,
+                set_methods::SetMethodId::Clear => ResolvedType::Unit,
+                // `add` answers whether the value was new, from the one search that inserts it.
+                set_methods::SetMethodId::Add | set_methods::SetMethodId::Contains => ResolvedType::Bool,
             }),
             CollectionTypeId::Option if call.method == "clone" => Some(self.check_option_clone_call(call, arguments)),
             _ => None,
@@ -363,6 +405,7 @@ impl TypeChecker {
                 Some(generator_ty(mapped))
             }
             Some(iterator_methods::IteratorMethodId::Filter) => {
+                self.check_retained_predicate_item(&element, call.span);
                 self.validate_generator_filter_arg(&element, call.args, arg_types, call.span);
                 Some(generator_ty(element))
             }
@@ -419,11 +462,7 @@ impl TypeChecker {
                 if let Some(argument) = arg_types.first()
                     && !self.types_compatible(argument, &element)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&element),
-                        &self.diagnostic_type(argument),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&element, argument, call.span));
                 } else if let (Some(argument), Some(CallArg::Positional(value))) =
                     (arg_types.first(), call.args.first())
                 {
@@ -453,11 +492,7 @@ impl TypeChecker {
                 if let Some(argument) = arg_types.first()
                     && !self.types_compatible(argument, &other_list)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&other_list),
-                        &self.diagnostic_type(argument),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&other_list, argument, call.span));
                 }
                 if !self.is_copy_type(&element) && !self.is_clone_type(&element) {
                     self.errors.push(errors::list_extend_requires_clone(
@@ -516,7 +551,7 @@ impl TypeChecker {
             dict_methods::DictMethodId::Keys => list_ty(key),
             dict_methods::DictMethodId::Values => list_ty(value),
             dict_methods::DictMethodId::Get if call.args.len() == 2 => {
-                self.validate_dict_get_with_default(&key, &value, call.args, arg_types);
+                self.validate_dict_key_and_default("Dict.get", &key, &value, call.args, arg_types);
                 self.note_dict_lookup_value(call.span, &value);
                 value
             }
@@ -538,15 +573,35 @@ impl TypeChecker {
                     && !self.check_stored_collection_write(call.base, entry, actual, &value, "dict value")
                     && !self.types_compatible(actual, &value)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&value),
-                        &self.diagnostic_type(actual),
-                        entry.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&value, actual, entry.span));
                 }
                 ResolvedType::Unit
             }
             dict_methods::DictMethodId::Clear => ResolvedType::Unit,
+            // The removed value moves out of the dict, so neither form copies it and neither needs a lookup fact.
+            dict_methods::DictMethodId::Pop if call.args.len() == 2 => {
+                self.validate_dict_key_and_default("Dict.pop", &key, &value, call.args, arg_types);
+                value
+            }
+            dict_methods::DictMethodId::Pop => {
+                self.refuse_non_positional_builtin_args("Dict.pop", call.args);
+                if call.args.is_empty() {
+                    self.errors.push(errors::builtin_arity("Dict.pop", 1, 0, call.span));
+                } else if call.args.len() > 2 {
+                    self.errors
+                        .push(errors::builtin_max_arity("Dict.pop", 2, call.args.len(), call.span));
+                }
+                option_ty(value.clone())
+            }
+            // The result is a writable view of the stored value; Body IR lowers it as an exclusive loan of the entry.
+            // The body's ownership graph refuses an access to the dict while that loan lives.
+            dict_methods::DictMethodId::SetDefault => {
+                self.validate_dict_key_and_default("Dict.setdefault", &key, &value, call.args, arg_types);
+                self.note_native_borrow_body();
+                value
+            }
+            // A list of copied pairs; a loop that destructures it reads the entries in place (Body IR).
+            dict_methods::DictMethodId::Items => list_ty(ResolvedType::Tuple(vec![key, value])),
             dict_methods::DictMethodId::ContainsKey => {
                 self.validate_membership_probe_call("Dict.contains_key", &key, false, call.args, arg_types);
                 ResolvedType::Bool

@@ -12,6 +12,8 @@ members = [
     "scripts",
     "scripts/archive_unpack",
     "scripts/namespace_projection",
+    "scripts/reference_cache_maintenance",
+    "scripts/reference_cache_storage",
     "workspaces/benchmarks/plan_spans",
     "workspaces/comic-conformance",
     "workspaces/contracts",

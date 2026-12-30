@@ -1,0 +1,24 @@
+"""Declare each model once for all facade paths."""
+
+pub model Direct:
+    """Expose the direct reexport control."""
+
+    pub name: str
+
+
+pub model Middle:
+    """Expose one intermediate reexport."""
+
+    pub name: str
+
+
+pub model Deep:
+    """Expose two intermediate reexports."""
+
+    pub name: str
+
+
+pub model Original:
+    """Expose the declaration renamed at the root."""
+
+    pub name: str

@@ -30,7 +30,8 @@ fn activation(root: &Path, decisions: &[(&str, &str)]) -> std::io::Result<Native
     std::fs::create_dir_all(&runtime.directory)?;
     let mut modules: BTreeMap<String, Vec<VocabularyReplyRow>> = BTreeMap::new();
     for (module, reply) in decisions {
-        std::fs::write(runtime.directory.join(format!("{reply}.json")), b"{}")?;
+        std::fs::write(super::super::cache::path(&runtime.directory, reply), b"typed fixture")?;
+        std::fs::write(runtime.directory.join(format!("{reply}.json")), b"earlier fixture")?;
         modules
             .entry((*module).to_owned())
             .or_default()
@@ -60,7 +61,7 @@ fn publication_retires_removed_modules_and_a_failed_one_keeps_references() -> Re
     }
     let digest = |seed: u8| format!("{seed:064x}");
     let (kept, removed, shared, replacement) = (digest(1), digest(2), digest(3), digest(4));
-    let reply = |runtime: &NativeDesugarerRuntime, digest: &str| runtime.directory.join(format!("{digest}.json"));
+    let reply = |runtime: &NativeDesugarerRuntime, digest: &str| super::super::cache::path(&runtime.directory, digest);
 
     let mut first = activation(
         root.path(),
@@ -77,6 +78,10 @@ fn publication_retires_removed_modules_and_a_failed_one_keeps_references() -> Re
     assert!(
         !reply(&second, &removed).exists(),
         "the removed module's reply is retired"
+    );
+    assert!(
+        !directory.join(format!("{removed}.json")).exists(),
+        "the earlier form is retired too"
     );
     assert!(reply(&second, &kept).exists() && reply(&second, &shared).exists());
     let expected = vec![

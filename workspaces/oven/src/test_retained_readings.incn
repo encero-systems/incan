@@ -1,4 +1,4 @@
-"""Private retained facts preserve their exact typed data and remain compatible with earlier home caches."""
+"""Private retained readings use only their current typed record for an exact file generation."""
 
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -6,10 +6,24 @@ from std.hash import sha256
 from std.json import JsonValue
 from home_paths import home
 from retained_reading_records import DESUGARER, ReadingKind
-from retained_readings import recall, retain_content
+from observation import PROVEN_STAMP_PREFIX, observe, observed_metadata
+from publication import place
+from retained_readings import (
+    INSTALLED_DIGEST, file_reading, installed_content, recall, retain_content, retain_placed_digest,
+)
+from pub::internal_models.toolchain_search import decode_search_paths
+from registry_units import RegistryUnits
+from search_index import search_index
+from toolchain import Toolchain, toolchain_file
 from scratch import scratch_directory
 from files import json_text, parse_json, read_bytes
 from pub::incan_platform.error_text import io_result
+
+from pub::internal_models.caller_protocol import StoredCallerReferences
+from pub::internal_models.caller_eligibility import StoredCallerEligibility
+from caller_readings import recalled_references, retain_references, recalled_eligibility, retain_eligibility
+from caller_record_fixtures import caller_eligibility
+from retained_readings import reading_record
 
 
 pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Result[None, str]:
@@ -20,6 +34,12 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
     assert ReadingKind.SearchPath.decode(scalar, "file", "selector", "stamp").is_err()
     lock = JsonValue.object({"manifest": JsonValue.string("/project/loaf.toml"), "digest": JsonValue.string("sha256:abc")})
     round_trip(ReadingKind.ProjectLock, lock)?
+    inventory = JsonValue.array([JsonValue.string("Box.open"), JsonValue.string("pick")])
+    round_trip(ReadingKind.CallerInventory, inventory)?
+    round_trip(ReadingKind.CallerInventory, JsonValue.array([]))?
+    assert ReadingKind.CallerInventory.encode("file", "selector", "stamp", lock).is_err()
+    locked = ReadingKind.ProjectLock.encode("file", "selector", "stamp", lock)?
+    assert ReadingKind.CallerInventory.decode(locked, "file", "selector", "stamp").is_err()
     for source in ["{}", "{\"artifact_kind\":\"NativeWorker\"}",
         "{\"unit_identity\":\"unit\",\"artifact_kind\":\"NativeWorker\",\"abi_version\":2,\"relative_path\":\"worker\",\"sha256\":\"bytes\"}"]:
         artifact = parse_json(source)?
@@ -31,7 +51,7 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
         DESUGARER: JsonValue.object({"new_field": JsonValue.string("preserve")}),
     })})
     assert ReadingKind.Vocabulary.encode("file", "selector", "stamp", future).is_err()
-    return Ok(None)
+    return verify_search_generation()
 
 
 def round_trip(kind: ReadingKind, value: JsonValue) -> Result[None, str]:
@@ -48,33 +68,196 @@ def round_trip(kind: ReadingKind, value: JsonValue) -> Result[None, str]:
     return Ok(None)
 
 
-pub def test_home_cache_reads_legacy_lock_and_publishes_typed_replacement() -> Result[None, str]:
-    """Exercise the actual cache locator, old JSON, atomic new publication, and fail-closed corrupt replacement."""
+pub def test_home_cache_ignores_older_forms_and_recomputes_each_family() -> Result[None, str]:
+    """Each older cache is absent; the source reader supplies a new value through the current typed writer."""
     scratch = scratch_directory()?
-    source = scratch.path().joinpath("loaf.lock")
-    selected = "settled fixture"
-    stamp = "locked-inputs"
-    name = hexlify(sha256.digest(f"{source.0}\n{selected}".encode("utf-8")))[:32]
+    source = scratch.path().joinpath("source")
+    families = [
+        ReadingKind.Digest, ReadingKind.SearchPath, ReadingKind.RustProbe, ReadingKind.CrateMetadata,
+        ReadingKind.ProjectLock, ReadingKind.CallerInventory, ReadingKind.Vocabulary,
+    ]
     directory = home()?.joinpath("cache").joinpath("retained-readings")
     io_result(directory.mkdir(true, true))?
-    legacy = directory.joinpath(name + ".json")
-    value = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:old")})
-    record = JsonValue.object({
-        "schema": JsonValue.string("incan.oven.retained-reading/2"), "source": JsonValue.string(source.0),
-        "selection": JsonValue.string(selected), "stamp": JsonValue.string(stamp), "value": value,
-    })
-    io_result(legacy.write_bytes(json_text(record)?.encode("utf-8")))?
-    assert recall(source, selected, stamp, ReadingKind.ProjectLock) is not None
-    assert recall(source, selected, "changed", ReadingKind.ProjectLock) is None
-    newer = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:new")})
-    retain_content(source, selected, stamp, newer)
-    typed = directory.joinpath(name + ".crumb")
-    assert read_bytes(typed)?[:4] == b"CRMB"
-    match recall(source, selected, stamp, ReadingKind.ProjectLock):
-        None => return Err("new lock generation is missing")
-        Some(found) => assert json_text(found)? == json_text(newer)?
-    io_result(typed.write_bytes(b"incomplete"))?
-    assert recall(source, selected, stamp, ReadingKind.ProjectLock) is None
-    io_result(typed.unlink())?
-    io_result(legacy.unlink())?
+    for index in range(len(families)):
+        kind = families[index]
+        selected = f"family-{index}"
+        stamp = "content identity"
+        name = hexlify(sha256.digest(f"{source.0}\n{selected}".encode("utf-8")))[:32]
+        value = match kind:
+            ReadingKind.ProjectLock => JsonValue.object({
+                "manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:new"),
+            })
+            ReadingKind.CallerInventory => JsonValue.array([JsonValue.string("fresh.call")])
+            ReadingKind.Vocabulary => JsonValue.object({
+                "digest": JsonValue.string("new"), "fields": JsonValue.object({}),
+            })
+            _ => JsonValue.string("fresh reading")
+        older = directory.joinpath(name + ".json")
+        previous = JsonValue.object({
+            "schema": JsonValue.string("incan.oven.retained-reading/2"), "source": JsonValue.string(source.0),
+            "selection": JsonValue.string(selected), "stamp": JsonValue.string(stamp), "value": value,
+        })
+        io_result(older.write_bytes(json_text(previous)?.encode("utf-8")))?
+        assert recall(source, selected, stamp, kind) is None
+        retain_content(source, selected, stamp, value, kind)
+        typed = directory.joinpath(name + ".crumb")
+        assert read_bytes(typed)?[:4] == b"CRMB"
+        match recall(source, selected, stamp, kind):
+            None => return Err("recomputed reading is missing")
+            Some(found) => assert json_text(found)? == json_text(value)?
+        assert recall(source, selected, "changed", kind) is None
+        io_result(typed.write_bytes(b"incomplete"))?
+        assert recall(source, selected, stamp, kind) is None
+        io_result(typed.unlink())?
+        io_result(older.unlink())?
+    prove_old_caller_readings_are_absent_and_replaced_once()?
+    return Ok(None)
+
+
+pub def test_installed_content_hashes_each_file_generation_once() -> Result[None, str]:
+    """The bytes come with their digest; a retained generation is not hashed again, and a rewrite is."""
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("archive.a")
+    io_result(source.write_bytes(b"first generation"))?
+    content, digest = installed_content(source)?
+    assert content == b"first generation"
+    assert digest == hexlify(sha256.digest(content))
+    stamp = PROVEN_STAMP_PREFIX + observe(source)?.stamp
+    match recall(source, INSTALLED_DIGEST, stamp):
+        None => return Err("the first read retained no digest for its file generation")
+        Some(found) => assert found.as_str() == Some(digest)
+    # A retained value that no hash could give shows that the unchanged generation is not hashed again.
+    record = reading_path(source)?
+    marker = "00000000000000000000000000000000" + "00000000000000000000000000000000"
+    io_result(record.write_bytes(ReadingKind.Digest.encode(source.0, INSTALLED_DIGEST, stamp, JsonValue.string(marker))?))?
+    again, recalled = installed_content(source)?
+    assert again == content and recalled == marker
+    io_result(source.write_bytes(b"second generation"))?
+    rewritten, renewed = installed_content(source)?
+    assert rewritten == b"second generation"
+    assert renewed == hexlify(sha256.digest(rewritten))
+    io_result(record.unlink())?
+    return Ok(None)
+
+
+pub def test_a_placed_file_keeps_the_digest_hashed_before_its_move() -> Result[None, str]:
+    """A moved file keeps the digest of its staged bytes; a file written again after its hash does not."""
+    scratch = scratch_directory()?
+    staged = scratch.path().joinpath("staged.o")
+    placed = scratch.path().joinpath("placed.o")
+    io_result(staged.write_bytes(b"object bytes"))?
+    hashed = observed_metadata(staged)?
+    digest = hexlify(sha256.digest(b"object bytes"))
+    place(staged, placed)?
+    retain_placed_digest(placed, hashed, digest)
+    match recall(placed, INSTALLED_DIGEST, PROVEN_STAMP_PREFIX + observe(placed)?.stamp):
+        None => return Err("the placed file kept no digest")
+        Some(found) => assert found.as_str() == Some(digest)
+    rewritten = scratch.path().joinpath("rewritten.o")
+    changed = scratch.path().joinpath("changed.o")
+    io_result(rewritten.write_bytes(b"object bytes"))?
+    earlier = observed_metadata(rewritten)?
+    io_result(rewritten.write_bytes(b"other object bytes"))?
+    place(rewritten, changed)?
+    retain_placed_digest(changed, earlier, digest)
+    assert recall(changed, INSTALLED_DIGEST, PROVEN_STAMP_PREFIX + observe(changed)?.stamp) is None
+    io_result(reading_path(placed)?.unlink())?
+    return Ok(None)
+
+
+def reading_path(source: Path) -> Result[Path, str]:
+    """Where the home keeps the installed digest retained for `source`."""
+    name = hexlify(sha256.digest(f"{source.0}\n{INSTALLED_DIGEST}".encode("utf-8")))[:32]
+    return Ok(home()?.joinpath("cache").joinpath("retained-readings").joinpath(name + ".crumb"))
+
+
+def verify_search_generation() -> Result[None, str]:
+    """Discard old retained paths, publish one typed index, then reuse it until the selected generation changes."""
+    scratch = scratch_directory()?
+    registry = scratch.path().joinpath("registry")
+    io_result(registry.write_bytes(b"caller supplies the decoded registry"))?
+    known = RegistryUnits(units=[], search=["/registry", "/same"])
+    toolchain = Toolchain(
+        driver="driver", sysroot="sysroot", rust_abi=[], externs=[], search=["/same", "/own"],
+        registry_units=registry.0, registry_units_identity=registry.0,
+    )
+    description = toolchain_file()?
+    old = scratch.path().joinpath("old.json")
+    io_result(old.write_bytes(b'{"schema":"incan.search-index/1","search":["/old"]}'))?
+    # The current selection also refuses an older retained path: it cannot select a JSON index by accident.
+    selection = "search-index/2 " + registry.0
+    mut receipt = file_reading(description, selection, ReadingKind.SearchPath)?
+    receipt.before_read()
+    receipt.retain(JsonValue.string(old.0))
+    assert receipt.recalled() is not None, "the fixture did not retain the old path"
+    current = search_index(toolchain, Some(known))?
+    assert current.endswith(".crumb") and current != old.0
+    encoded = read_bytes(Path(current))?
+    assert decode_search_paths(encoded)? == ["/own", "/registry", "/same"]
+    assert Path(current).name() == hexlify(sha256.digest(encoded)) + ".crumb"
+    stamp = observe(Path(current))?.stamp
+    # The invalid registry bytes would refuse decoding if this read did not reuse the complete selected generation.
+    assert search_index(toolchain)? == current
+    assert observe(Path(current))?.stamp == stamp, "the unchanged generation wrote its index again"
+    mut changed = toolchain.clone()
+    changed.registry_units_identity = registry.0 + "-next"
+    other = RegistryUnits(units=[], search=["/new-registry"])
+    selected = search_index(changed, Some(other))?
+    assert selected != current
+    assert decode_search_paths(read_bytes(Path(selected))?)? == ["/new-registry", "/own", "/same"]
+    assert search_index(changed)? == selected
+    return Ok(None)
+
+
+def prove_old_caller_readings_are_absent_and_replaced_once() -> Result[None, str]:
+    """The former retained JSON response bytes miss; one typed replacement is reused and current damage is refused."""
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("caller.rs")
+    io_result(source.write_bytes(b"caller source"))?
+    mut references = file_reading(source, "caller-reference-fixture")?
+    references.before_read()
+    path = match reading_record(source, references.selection):
+        Some(selected) => selected
+        None => return Err("caller reading fixture has no home")
+    io_result(path.parent().mkdir(true, true))?
+    # These are the earlier driver's println bytes, inside the earlier retained RustProbe string cell.
+    typed_references = {"callee": {"evaluate": source.0}}
+    old_response = JsonValue.object({"callee": JsonValue.object({"evaluate": JsonValue.string(source.0)})})
+    previous = ReadingKind.RustProbe.encode(
+        source.0, references.selection, references.key(), JsonValue.string(json_text(old_response)? + "\n"),
+    )?
+    io_result(path.write_bytes(previous))?
+    assert recalled_references(references).is_none()
+    mut produced = 0
+    for _index in range(2):
+        if recalled_references(references).is_none():
+            produced += 1
+            retain_references(references, typed_references)
+    assert produced == 1 and recalled_references(references).is_some()
+    current = read_bytes(path)?
+    assert StoredCallerReferences.decode(current)?.references == typed_references
+    assert StoredCallerReferences.decode(current[:len(current) - 1]).is_err()
+    io_result(path.write_bytes(current[:len(current) - 1]))?
+    assert recalled_references(references).is_none()
+    io_result(path.unlink())?
+    mut eligibility = file_reading(source, "caller-eligibility-fixture")?
+    eligibility.before_read()
+    retained = match reading_record(source, eligibility.selection):
+        Some(selected) => selected
+        None => return Err("caller eligibility fixture has no home")
+    # The previous eligibility query was a default retained string, including the driver's newline.
+    earlier_eligibility = ReadingKind.Digest.encode(source.0, eligibility.selection, eligibility.key(), JsonValue.string(
+        '{"eligible":{},"ineligible":{},"package":"library","version":"1"}\n',
+    ))?
+    io_result(retained.write_bytes(earlier_eligibility))?
+    assert recalled_eligibility(eligibility).is_none()
+    produced = 0
+    for _index in range(2):
+        if recalled_eligibility(eligibility).is_none():
+            produced += 1
+            retain_eligibility(eligibility, caller_eligibility())
+    assert produced == 1 and recalled_eligibility(eligibility) == Some(caller_eligibility())
+    current_eligibility = read_bytes(retained)?
+    assert StoredCallerEligibility.decode(current_eligibility[:len(current_eligibility) - 1]).is_err()
+    io_result(retained.unlink())?
     return Ok(None)

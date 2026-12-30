@@ -6,9 +6,8 @@ use super::{
     CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, ClassDecl, ClassInfo, DefaultPathContext, EnumDecl,
     FunctionDecl, FunctionInfo, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo, ResolvedType, SemanticSourceTargetKind,
     Span, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeAliasDecl, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam,
-    VariableInfo, canonicalize_library_declaration_module_path, checked_param_default, map_fields,
-    map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, sorted_vec,
-    substitute_resolved_type, type_param_subst_map,
+    VariableInfo, checked_param_default, map_fields, map_method_overloads_with_defaults, map_methods_with_defaults,
+    map_public_properties, map_trait_properties, sorted_vec, substitute_resolved_type, type_param_subst_map,
 };
 
 /// Build checked export metadata for a function or callable-valued decorated function binding.
@@ -224,6 +223,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
     let SymbolKind::Trait(TraitInfo {
         requires,
         methods,
+        properties,
         supertraits,
         ..
     }) = &symbol.kind
@@ -243,10 +243,11 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
                 .traits
                 .iter()
                 .zip(supertraits)
-                .map(|(bound, (_, type_args))| checked_trait_bound(&bound.node, type_args.clone(), checker))
+                .map(|(bound, supertrait)| checked_trait_bound(&bound.node, supertrait.type_args.clone(), checker))
                 .collect(),
         ),
         requires: sorted_requires,
+        properties: map_trait_properties(properties, checker),
         methods: map_methods_with_defaults(methods, &trait_decl.methods, checker),
     })
 }
@@ -433,12 +434,6 @@ pub(super) fn checked_trait_adoption_closure(
 
     for adoption in adoptions {
         let mut direct = map_type_bound_infos(std::slice::from_ref(adoption));
-        if let Some(bound) = direct.first_mut() {
-            bound.module_path = bound
-                .module_path
-                .take()
-                .map(|path| canonicalize_library_declaration_module_path(&path));
-        }
         let Some(trait_info) = checker.lookup_trait_adoption_info(adoption) else {
             checked.extend(direct);
             continue;
@@ -457,14 +452,20 @@ pub(super) fn checked_trait_adoption_closure(
             continue;
         }
         let substitutions = type_param_subst_map(&trait_info.type_params, &direct_args);
-        for (name, type_args) in checker.semantic_supertrait_closure(&adoption.name) {
-            let source_name = checker.trait_bound_source_name(&name);
+        // Each implied supertrait is published by its declaration, as the adopted trait records it: a supertrait this
+        // module never names still carries its own module, so a consumer that declares a same-named trait reads it as
+        // the supertrait's declaration.
+        for supertrait in checker.supertrait_declarations_of(trait_info) {
+            let name = supertrait.name;
             let implied = CheckedTypeBound {
-                module_path: checker
-                    .trait_bound_module_path(&name)
-                    .map(|path| canonicalize_library_declaration_module_path(&path)),
-                source_name,
-                type_args: type_args
+                module_path: supertrait
+                    .module_path
+                    .or_else(|| checker.trait_bound_module_path(&name)),
+                source_name: supertrait
+                    .source_name
+                    .or_else(|| checker.trait_bound_source_name(&name)),
+                type_args: supertrait
+                    .type_args
                     .iter()
                     .map(|arg| substitute_resolved_type(arg, &substitutions))
                     .collect(),

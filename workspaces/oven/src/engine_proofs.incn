@@ -21,7 +21,8 @@ from pub::incan_platform.store.history_state import default_policy
 from pub::incan_platform.store.replay_control import retain_locator, retained_locator
 from store_path_conversion import snapshot, store_path
 from pub::incan_platform.error_text import store_result
-from files import json_text, parse_json
+from files import json_text
+from engine_worker_reasons import WorkerReasons
 from trace_adapter import worker_retirements, worker_waits
 
 
@@ -98,8 +99,8 @@ pub def prepare_report(
     mut transaction = begin_proof(selected, run)?
     for field, reasons in [("worker-retirements", worker_retirements()), ("worker-waits", worker_waits())]:
         if len(reasons) != 0:
-            encoded = json_text(JsonValue.array([JsonValue.string(reason) for reason in reasons]))?
-            transaction = put(transaction, worker_evidence_key(run, field), encoded.encode())
+            encoded = WorkerReasons(reasons=reasons).encoded()?
+            transaction = put(transaction, worker_evidence_key(run, field), encoded)
     mut lowering: Option[LoweringWork] = None
     if let Some(work) = produced.lowering_work:
         if work.complete():
@@ -188,6 +189,8 @@ def append_worker_evidence(selected: Snapshot, run: str, mut report: Dict[str, J
     """Add only the worker evidence this run published alongside its proof before rendering the report."""
     for field in ["worker-retirements", "worker-waits"]:
         if let Some(encoded) = store_result(get(selected, worker_evidence_key(run, field)))?:
-            reasons = parse_json(str(from_utf8(encoded).map_err((error) => str(error))?))?
-            report[field.replace("-", "_")] = reasons
+            if let Some(record) = WorkerReasons.decode(encoded)?:
+                report[field.replace("-", "_")] = JsonValue.array([
+                    JsonValue.string(reason) for reason in record.reasons
+                ])
     return Ok(None)

@@ -11,16 +11,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use incan_frontend::loaf_index::LoafIndex;
-use incan_frontend::rust_abi_cache::{NativeFacts, RustPublicRoot, RustTypeIdentity, select_rust_type};
+use incan_frontend::rust_abi_cache::{
+    NativeFacts, RustCrateIdentity, RustPublicRoot, RustTypeIdentity, select_rust_type,
+};
 use incan_lang::interop::{
     RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
     RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind, RustModuleInfo, RustParam,
     RustPayloadCarrier, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo, RustTypeMetadataCompleteness,
     RustTypeShape, RustVariantInfo, RustVisibility,
 };
+pub(crate) use public_paths::ObservationPaths;
 use rustc_hir::def::{DefKind, MacroKinds};
 use rustc_hir::def_id::DefId;
 use rustc_interface::interface;
+
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeFoldable, TypeFolder};
 use rustc_session::config::Input;
 use rustc_span::{FileName, sym};
@@ -29,11 +33,16 @@ mod crate_discovery;
 #[cfg(test)]
 mod declaration_tests;
 mod declarations;
+mod definition_paths;
+#[cfg(test)]
+mod extension_trait_tests;
 mod headers;
 #[cfg(test)]
 mod implementation_tests;
 mod item_descriptions;
 mod public_paths;
+#[cfg(test)]
+mod reexport_tests;
 mod thread_safety;
 
 use crate_discovery::{
@@ -57,28 +66,51 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
     let _source_crate = crate_discovery::SourceCrate::enter(local.as_def_id());
     let name = tcx.crate_name(local).to_string();
     let mut entries = public_items(tcx, local.as_def_id(), &name);
-    entries.retain(|(_, def)| {
-        !def.as_local()
+    entries.retain(|entry| {
+        !entry
+            .definition
+            .as_local()
             .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
     });
-    let paths = public_paths::LocalExportPaths::enter(tcx, &entries);
+    let paths = public_paths::LocalExportPaths::enter_public(tcx, &entries);
     let _templates = item_descriptions::ImplTemplateScope::enter();
     let mut definitions = BTreeMap::new();
     let mut layouts = HashMap::new();
-    let items = describe_crate_items(tcx, entries, false, &mut definitions, &mut layouts);
+    // A public item another crate defines is that crate's fact set's to describe; this set forwards its path there.
+    let mut forwards = BTreeMap::new();
+    let items = describe_crate_items(tcx, entries, false, Some(&mut forwards), &mut definitions, &mut layouts);
+    // A member of a re-exported type is read through the type's own set; one pointer, for the type, is enough.
+    let owners = forwards.keys().cloned().collect::<BTreeSet<_>>();
+    forwards.retain(|path, _| path.rsplit_once("::").is_none_or(|(owner, _)| !owners.contains(owner)));
     let mut facts = NativeFacts {
         items,
+        forwards,
+        producer: Some(RustCrateIdentity {
+            library: name.clone(),
+            crate_id: format!("{:016x}", tcx.stable_crate_id(local).as_u64()),
+        }),
         ..NativeFacts::new()
     };
     let mut graph_bindings = HashMap::new();
     for (path, &def) in &definitions {
-        if !path.starts_with('\0')
-            && incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none()
+        if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none()
             && def.is_local()
+            && !def
+                .as_local()
+                .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
             && crate::rust_graph_records::represented_declaration(tcx.def_kind(def))
-            && declarations::definition_key(tcx, def).is_some()
+            && declarations::definition_kind(tcx, def).is_some()
         {
-            graph_bindings.entry(def).or_insert_with(|| path.clone());
+            // Reuse complete API descriptions for the graph, including compiler-only bindings. Prefer a public route
+            // when one exists; the graph never grants source access through an unspellable selector.
+            graph_bindings
+                .entry(def)
+                .and_modify(|binding: &mut String| {
+                    if binding.starts_with('\0') && !path.starts_with('\0') {
+                        binding.clone_from(path);
+                    }
+                })
+                .or_insert_with(|| path.clone());
         }
     }
 
@@ -91,17 +123,17 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
         if !crate::rust_graph_records::represented_declaration(tcx.def_kind(def)) || graph_bindings.contains_key(&def) {
             continue;
         }
-        let Some(key) = declarations::definition_key(tcx, def) else {
+        if declarations::definition_kind(tcx, def).is_none() {
             continue;
-        };
-        let path = format!("\0source:{}", key.identity);
+        }
+        let path = definition_paths::private_binding(tcx, def);
         let mut item = describe(tcx, def, &path, &mut HashSet::new());
         item.visibility = RustVisibility::Restricted;
         facts.items.insert(path.clone(), item);
         definitions.insert(path.clone(), def);
         graph_bindings.insert(def, path);
     }
-    declarations::project(tcx, &mut facts, definitions, layouts);
+    declarations::project(tcx, &mut facts, definitions, layouts, false);
     facts.type_names = paths.type_names(BTreeMap::from([(name, public_paths::crate_public_root(tcx, local))]));
     (facts, graph_bindings)
 }
@@ -464,7 +496,7 @@ impl rustc_driver::Callbacks for FactsCallbacks<'_> {
             }
             now
         });
-        declarations::project(tcx, &mut self.facts, definitions, layouts);
+        declarations::project(tcx, &mut self.facts, definitions, layouts, true);
         self.facts.type_names = scope.type_names(public_roots);
         if let Some(loaded) = &mut self.loaded {
             for &krate in tcx.crates(()) {

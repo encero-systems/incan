@@ -51,6 +51,50 @@ pub(crate) fn verify_fixture_with_loaves(
     verify_checked_fixture(source, &mut fields, program, checker, owner)
 }
 
+/// Round-trip only the ownership protocol rows and recompute their conflicts from the restored graph. Other
+/// body families keep their own fixture checks; no unrelated native fact can mask a lost transfer or loan.
+#[cfg(test)]
+pub(crate) fn verify_input_fixture_with_loaves(
+    source: &str,
+    name: &str,
+    loaves: Arc<crate::loaf_index::LoafIndex>,
+) -> Result<(), NodeBindingError> {
+    use crate::typechecker::ownership_contracts::InputFlow;
+
+    let (program, checker, owner) = fixture_with_context(source, name, Some((loaves, Vec::new())))?;
+    let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let mut rows = Vec::new();
+    inputs::project(&positions, &view.local, &mut rows)?;
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    for row in &rows {
+        admitted_row(row)
+            .map_err(|error| NodeBindingError::InvalidField(format!("ownership row admission: {error}")))?;
+        inputs::restore(&positions, &mut restored, row, &[])?;
+    }
+    for (identity, expected) in &view.local.protocols.explicit_input_flow {
+        let InputFlow::Checked { analysis: expected, .. } = expected else {
+            return Err(NodeBindingError::Unsupported("ownership fixture has no checked graph"));
+        };
+        let Some(InputFlow::Checked { analysis: actual, .. }) = restored.protocols.explicit_input_flow.get(identity)
+        else {
+            return Err(NodeBindingError::MissingOwner);
+        };
+        if actual.conflicts != expected.conflicts {
+            return Err(NodeBindingError::BaselineDifference("ownership conflict replay".into()));
+        }
+    }
+    let mut replayed = Vec::new();
+    inputs::project(&positions, &restored, &mut replayed)?;
+    if replayed != rows {
+        return Err(NodeBindingError::BaselineDifference("ownership record replay".into()));
+    }
+    Ok(())
+}
+
 /// Admit one projected row as the record schema does when a build publishes it.
 #[cfg(test)]
 pub(super) fn admitted_row(row: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -215,7 +259,7 @@ pub(crate) fn produce_local_record(
         .ok_or_else(|| NodeBindingError::InvalidField("projected local record is absent".into()))
 }
 
-/// Recover the project module of a top-level function from the selected record's stable owner. Both producers
+/// Recover a source function's package and module from the selected record's stable owner. Both producers
 /// subsequently bind the complete identity and syntax root against the freshly collected owner before using it.
 fn projected_checker(name: &str, fields: &Fields) -> Result<TypeChecker, NodeBindingError> {
     let identity = fields
@@ -230,10 +274,20 @@ fn projected_checker(name: &str, fields: &Fields) -> Result<TypeChecker, NodeBin
         .strip_prefix("function:")
         .ok_or(NodeBindingError::WrongOwner)?;
     let (module, function) = qualified.rsplit_once("::").ok_or(NodeBindingError::WrongOwner)?;
-    if function != name || module.starts_with("pub::") || module.starts_with("rust::") {
+    if function != name || module.starts_with("rust::") {
         return Err(NodeBindingError::WrongOwner);
     }
     let mut checker = TypeChecker::new();
+    let module = if let Some(published) = module.strip_prefix("pub::") {
+        let (package, module) = published.split_once("::").unwrap_or((published, ""));
+        if package.is_empty() {
+            return Err(NodeBindingError::WrongOwner);
+        }
+        checker.set_current_package_identity(Some(package.to_owned()));
+        module
+    } else {
+        module
+    };
     if !module.is_empty() {
         let path: Vec<_> = module.split("::").map(str::to_owned).collect();
         if path.iter().any(String::is_empty) {
@@ -373,13 +427,23 @@ fn projected_local_checker(
 pub(crate) fn selected_declaration_survives_local_projection(source: &str, name: &str) -> Result<(), NodeBindingError> {
     let declaration = fixture_record(source, name, true)?;
     let expected = declaration.clone();
-    let (checker, owner) = projected_local_checker(source, name, declaration, Vec::new())?;
-    if checker.available_declaration_record(owner) == Some(&expected) {
-        return Ok(());
+    let (mut checker, owner) = projected_local_checker(source, name, declaration, Vec::new())?;
+    if checker.available_declaration_record(owner) != Some(&expected) {
+        return Err(NodeBindingError::InvalidField(
+            "selected declaration record was not retained for publication".into(),
+        ));
     }
-    Err(NodeBindingError::InvalidField(
-        "selected declaration record was not retained for publication".into(),
-    ))
+    let local = checker
+        .available_local_record(owner)
+        .cloned()
+        .ok_or(NodeBindingError::MissingOwner)?;
+    checker.retain_local_record(owner, local);
+    if checker.restored_body_record(owner) {
+        return Err(NodeBindingError::InvalidField(
+            "a retained scalar header hid the freshly produced local body".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Install one authenticated sibling signature without requiring its source declaration in the projected program.

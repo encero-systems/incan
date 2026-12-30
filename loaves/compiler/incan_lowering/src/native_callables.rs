@@ -34,8 +34,9 @@ pub fn native_callable_storage(
 }
 
 /// Refine only the declared generic position, preserving the signature and any previous selection of that position.
-/// A parameter or type argument the call's own checked type arguments already close at the held storage, such as a
-/// Callable input forwarded to the callback slot, is that selection.
+/// A native template keeps its required auto traits when the held consuming box satisfies them; the actual FnOnce
+/// carrier replaces the template without a conversion to Fn. A parameter or type argument already closed at the held
+/// storage, such as a Callable input forwarded to the callback slot, is that selection.
 fn refine_callback(
     positions: &NativeCallableParameter,
     held: &PlanType,
@@ -60,7 +61,11 @@ fn refine_callback(
         return Ok(());
     }
     let selectable = |carrier: &PlanType| {
-        carrier == held || matches!(carrier, PlanType::FunctionPointer(checked) if checked == signature)
+        carrier == held
+            || matches!(carrier, PlanType::FunctionPointer(checked) if checked == signature)
+            || matches!((carrier, held),
+                (PlanType::NativeClosure(checked, send, sync), PlanType::NativeClosureOnce(_, actual_send, actual_sync))
+                    if checked == signature && (!send || *actual_send) && (!sync || *actual_sync))
     };
     if !selectable(input) || !selectable(generic) {
         return Err(format!(
@@ -123,7 +128,12 @@ fn callback_signature(ty: &PlanType) -> Option<&[PlanType]> {
     match ty {
         PlanType::Closure(signature)
         | PlanType::NativeClosure(signature, ..)
-        | PlanType::BorrowingClosure(signature) => Some(signature),
+        | PlanType::NativeClosureOnce(signature, ..)
+        | PlanType::BorrowingClosure(signature)
+        | PlanType::ExclusiveClosure(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosureOnce(signature) => Some(signature),
         _ => None,
     }
 }
@@ -171,7 +181,7 @@ mod tests {
     /// storage, a slot the call's type arguments already closed at the held storage keeps it, and a slot of another
     /// signature is refused.
     #[test]
-    fn a_callback_slot_takes_or_keeps_the_held_storage() {
+    fn a_callback_slot_takes_or_keeps_the_held_storage() -> Result<(), String> {
         let signature = vec![PlanType::String, PlanType::String];
         let held = PlanType::Closure(signature.clone());
         let positions = NativeCallableParameter {
@@ -194,7 +204,73 @@ mod tests {
                 Ok((vec![PlanType::Int, held.clone()], vec![held.clone()]))
             );
         }
+        // A consuming or mutable environment retains its own invocation carrier, never a pointer or shared view.
+        for signature in [
+            vec![PlanType::Unit],
+            vec![PlanType::Int],
+            vec![PlanType::Enum(0, "Result".into())],
+        ] {
+            for held in [
+                PlanType::Closure(signature.clone()),
+                PlanType::NativeClosure(signature.clone(), false, false),
+                PlanType::BorrowingClosure(signature.clone()),
+                PlanType::ExclusiveClosure(signature.clone()),
+                PlanType::LendingClosure(signature.clone()),
+                PlanType::ClosureOnce(signature.clone()),
+                PlanType::BorrowingClosureOnce(signature.clone()),
+            ] {
+                let mut inputs = vec![PlanType::Int, PlanType::FunctionPointer(signature.clone())];
+                let mut generics = vec![PlanType::FunctionPointer(signature.clone())];
+                assert_eq!(refine_callback(&positions, &held, &mut inputs, &mut generics), Ok(()));
+                assert_eq!(inputs[1], held);
+                assert_eq!(generics[0], held);
+            }
+        }
+        for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+            let signature = vec![PlanType::Int];
+            let held = PlanType::NativeClosureOnce(signature.clone(), send, sync);
+            let span = incan_mir_plan_native::source_span("native_once.incn", 1, 1);
+            let mut constructor = crate::ClosureConstructor::new(
+                "new",
+                "body",
+                &[PlanType::String],
+                &signature,
+                true,
+                &span,
+                send,
+                sync,
+                false,
+            );
+            constructor.retain_native_result(send, sync);
+            let constructor = constructor.lower();
+            assert_eq!(constructor.return_type, held);
+            let incan_mir_plan_native::TerminatorKind::Call(callee, operands, ..) =
+                &constructor.blocks[0].terminator.kind
+            else {
+                return Err("constructor must contain its capture transfer".into());
+            };
+            assert!(matches!(
+                callee.kind,
+                incan_mir_plan_native::CalleeKind::ClosureBodyOnce(..)
+            ));
+            assert!(matches!(operands[0].kind, incan_mir_plan_native::OperandKind::Move(_)));
+            assert!(crate::closures::owned_capture(&held));
+            assert!(crate::closures::closure_capture_type(&held, true));
+            assert!(!crate::closures::closure_capture_type(&held, false));
+            for (required_send, required_sync) in [(false, false), (true, false), (false, true), (true, true)] {
+                let template = PlanType::NativeClosure(signature.clone(), required_send, required_sync);
+                let mut inputs = vec![PlanType::Int, template.clone()];
+                let mut generics = vec![template];
+                let selected = refine_callback(&positions, &held, &mut inputs, &mut generics);
+                assert_eq!(selected.is_ok(), (!required_send || send) && (!required_sync || sync));
+                if selected.is_ok() {
+                    assert_eq!(inputs[1], held);
+                    assert_eq!(generics[0], held);
+                }
+            }
+        }
         let other = PlanType::FunctionPointer(vec![PlanType::Int, PlanType::String]);
         assert!(refined(other.clone(), other).is_err());
+        Ok(())
     }
 }

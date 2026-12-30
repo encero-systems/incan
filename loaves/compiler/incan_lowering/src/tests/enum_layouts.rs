@@ -9,7 +9,8 @@ use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
 };
 
-use crate::enum_instances::specialized_enum_layouts;
+use crate::enum_instances::EnumLayouts;
+use crate::nominal_instances::nominal_symbol;
 
 fn identity(name: &str, kind: SemanticSourceTargetKind) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
@@ -116,7 +117,8 @@ fn a_closed_use_instantiates_the_first_generic_enum_of_its_name() -> Result<(), 
         vec![plain.clone(), generic.clone(), later.clone()],
         closed(&base, vec![IncanType::Primitive(IncanPrimitiveType::Int)]),
     );
-    let layouts = specialized_enum_layouts(&used)?;
+    let selected = EnumLayouts::of_module(&used)?;
+    let layouts = selected.layouts();
     // The nongeneric declaration is its own layout; the use closes the first generic one, over one argument.
     assert_eq!(
         layouts.len(),
@@ -145,7 +147,7 @@ fn a_closed_use_instantiates_the_first_generic_enum_of_its_name() -> Result<(), 
         ),
     );
     assert_eq!(
-        specialized_enum_layouts(&arity).err(),
+        EnumLayouts::of_module(&arity).err(),
         Some(format!("unsupported Body IR enum type argument arity on {base}"))
     );
     // A use of a name no generic enum carries closes nothing.
@@ -153,7 +155,7 @@ fn a_closed_use_instantiates_the_first_generic_enum_of_its_name() -> Result<(), 
         vec![source_enum("Other", &["T"], Vec::new())],
         closed(&base, vec![IncanType::Primitive(IncanPrimitiveType::Int)]),
     );
-    assert!(specialized_enum_layouts(&unused)?.is_empty());
+    assert!(EnumLayouts::of_module(&unused)?.layouts().is_empty());
     Ok(())
 }
 
@@ -169,8 +171,9 @@ fn an_enum_holding_itself_closes_until_its_payload_grows() -> Result<(), String>
         vec![slot.clone()],
         closed("Option", vec![closed(&base, vec![inner.clone()])]),
     );
-    let payloads: Vec<_> = specialized_enum_layouts(&nested)?
-        .into_iter()
+    let payloads: Vec<_> = EnumLayouts::of_module(&nested)?
+        .layouts()
+        .iter()
         .map(|layout| layout.variants[0].fields.clone())
         .collect();
     assert_eq!(payloads, vec![vec![int.clone()], vec![inner]]);
@@ -178,10 +181,60 @@ fn an_enum_holding_itself_closes_until_its_payload_grows() -> Result<(), String>
     let widened = closed("list", vec![IncanType::TypeVar("T".into())]);
     let growing = source_enum("Slot", &["T"], vec![closed(&base, vec![widened])]);
     assert_eq!(
-        specialized_enum_layouts(&module(vec![growing], closed(&base, vec![int]))).err(),
+        EnumLayouts::of_module(&module(vec![growing], closed(&base, vec![int]))).err(),
         Some(format!(
             "unsupported Body IR recursive enum payload instantiation on {base}"
         ))
+    );
+    Ok(())
+}
+
+/// A frame use closes only the layouts no earlier selection closed: a payload two frames share is closed by the first,
+/// a layout the module already uses is not closed again, and the installed module holds each layout once.
+#[test]
+fn each_enum_layout_is_closed_once_per_specialization() -> Result<(), String> {
+    let int = IncanType::Primitive(IncanPrimitiveType::Int);
+    let text = IncanType::Primitive(IncanPrimitiveType::Str);
+    let slot = source_enum("Slot", &["T"], vec![IncanType::TypeVar("T".into())]);
+    let base = slot.carrier_name();
+    let wrap = source_enum(
+        "Wrap",
+        &["T"],
+        vec![closed(&base, vec![IncanType::TypeVar("T".into())])],
+    );
+    let other = source_enum(
+        "Other",
+        &["T"],
+        vec![closed(&base, vec![IncanType::TypeVar("T".into())])],
+    );
+    let name = |carrier: &str, argument: &IncanType| nominal_symbol(carrier, std::slice::from_ref(argument));
+    let names = |layouts: &[EnumDeclaration]| layouts.iter().map(|layout| layout.name.clone()).collect::<Vec<_>>();
+    let (wrapped, othered) = (wrap.carrier_name(), other.carrier_name());
+    let used = module(vec![slot, wrap, other], closed(&base, vec![text.clone()]));
+    let mut selected = EnumLayouts::of_module(&used)?;
+    assert_eq!(names(selected.layouts()), vec![name(&base, &text)]);
+    let first = selected.close_frame_uses(&used, [&closed(&wrapped, vec![int.clone()])])?;
+    assert_eq!(
+        names(&selected.layouts()[first]),
+        vec![name(&wrapped, &int), name(&base, &int)]
+    );
+    let again = [
+        closed(&othered, vec![int.clone()]),
+        closed(&wrapped, vec![int.clone()]),
+        closed(&base, vec![text.clone()]),
+    ];
+    let second = selected.close_frame_uses(&used, &again)?;
+    assert_eq!(names(&selected.layouts()[second]), vec![name(&othered, &int)]);
+    let mut installed = used.clone();
+    selected.install(&mut installed)?;
+    assert_eq!(
+        names(&installed.enum_declarations),
+        vec![
+            name(&wrapped, &int),
+            name(&othered, &int),
+            name(&base, &text),
+            name(&base, &int),
+        ]
     );
     Ok(())
 }

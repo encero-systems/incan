@@ -1,5 +1,8 @@
-"""Ranked compiler graph records publish their value, receipt and both edge directions atomically."""
+"""Ranked compiler graph records publish their value, receipt and incoming edges atomically."""
 
+from compiler_graph_readers import REVERSE_EDGE
+from compiler_stored_receipts import RECEIPT_PREFIX
+from compiler_graph_rows import EVALUATION_PREFIX
 from compiler_graph_record_fixtures import count_prefix, family_key, key, projected_owner, record_request, request, required
 from compiler_graph_record_fixtures import verify_documentation_changes_no_record, verify_statement_boundaries
 from std.encoding.hex import hexlify
@@ -59,12 +62,15 @@ from pub::internal_models.namespace_references import (
     namespace_layout_reference_filename,
     namespace_reference_filename,
 )
+from compiler_stored_receipts import stored_receipt, snapshot_record
+from compiler_compact_receipt_fixtures import verify_compact_receipt, witnessed_receipt
+from compiler_receipt_projections import authenticated_receipt
+from std.primitives.views import MappedFile
 from compiler_graph_records import (
     EditCutoff,
     authenticated_bytes,
     OutputSlots,
     PublishedEvaluation,
-    ReceiptProjectionCache,
     prepare_evaluation,
     edit_cutoff,
     publish_evaluation,
@@ -75,7 +81,9 @@ from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_source_staging import stage_editable_dependency
 from compiler_ranked_build import RankedBuildInputs, contextual_ranked_pages
 from compiler_body_keys import body_key, namespace_header_key, namespace_key
-from compiler_plan_values import LOWERING_PROFILE, select_plan_modules, stage_plan_selection
+from compiler_plan_values import LOWERING_PROFILE, select_plan_modules
+from plan_restore_fixtures import publish_fixture_plan_member
+from compiler_plan_summaries import stage_selected_summaries
 from compiler_plan_modules import plan_module_key
 from pub::incan_mir_plan import PlanModuleFunction, PlanModuleValue, decode_plan_module_selection, encode_plan_module
 from compiler_owner_records import encode_body_frame, read_body_frame
@@ -108,7 +116,8 @@ pub def test_selected_namespaces_offer_their_headers_beside_their_frames() -> Re
 def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     """
     Offer only the selected namespace and its header and layout. Across generations, preserve their exact pages
-    without reopening unchanged receipts or witnesses. A cached receipt cannot mask damage.
+    without reopening unchanged receipts or witnesses: their certificates are recorded beside their evaluations. A
+    receipt the index no longer holds is still refused.
     """
     origin = "coverage"
     left = "src/left.incn"
@@ -140,9 +149,8 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
             published_layout = prepare_evaluation(transaction, "layout-" + file, rank, b"selected namespace layout", layout)?
             selected_receipts = [published.receipt_key, published_header.receipt_key, published_layout.receipt_key]
         graph = store_result(commit(transaction))?
-    mut projections = ReceiptProjectionCache.empty()
     unchanged = EditCutoff(active=true)
-    offered = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true)?
+    offered = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], true, unchanged, true)?
     pages = {page.key: page.value for page in offered.pages}
     assert len(pages) == 3, "the selected namespace must offer one page for each product"
     frames = decode_namespace_references(pages[namespace_reference_filename()].clone())?
@@ -156,12 +164,12 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     assert later.generation > graph.generation, "the unrelated commit must publish a new generation"
     measure_frame_reads(true)
     decoded = read_counts().decoded
-    warm = select_namespace_inventory_except(later, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true)
+    warm = select_namespace_inventory_except(later, CHECKER_PROFILE, origin, [right], true, unchanged, true)
     copied = read_counts().decoded - decoded
     observed = finish_frame_reads()
     inventory = warm?
     assert set(inventory.complete.keys()) == set([left]), "the compact selection must retain the certified cycle"
-    assert projections.generation_observations() == 1, "three warm receipts need one segment observation in an ordinary Bakery"
+    assert len(inventory.healed) == 0, "a namespace whose certificate is recorded was read through its receipt"
     assert len(inventory.pages) == len(pages), "unchanged receipts must preserve the page inventory"
     for page in inventory.pages:
         assert page.value == pages[page.key], f"unchanged receipt altered {page.key}"
@@ -174,16 +182,13 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     changed = store_result(commit(put(begin(later), input_key, b"after")))?
     cutoff = edit_cutoff(changed, [dependency.key], [CHECKER_PROFILE])?
     assert cutoff.revalidates(encode_record_key(namespace_key(origin, left))?)
-    assert len(select_namespace_inventory_except(changed, CHECKER_PROFILE, origin, [right], projections, true, cutoff, true)?.complete) == 0
+    revalidated = select_namespace_inventory_except(changed, CHECKER_PROFILE, origin, [right], true, cutoff, true)?
+    assert len(revalidated.complete) == 0
     assert reusable_evaluation(later, namespace_key(origin, "missing.incn"), CHECKER_PROFILE, unchanged)? is None
     incomplete = store_result(commit(delete(begin(changed), selected_receipts[0])))?
-    match select_namespace_inventory_except(incomplete, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true):
+    match select_namespace_inventory_except(incomplete, CHECKER_PROFILE, origin, [right], true, unchanged, true):
         Ok(_) => return Err("unchanged namespace selection accepted a missing receipt")
         Err(reason) => assert reason == "selected compiler evaluation is incomplete", reason
-    damage_graph_frame(later, selected_receipts[0])?
-    match select_namespace_inventory_except(later, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true):
-        Ok(_) => return Err("unchanged namespace selection accepted a damaged receipt")
-        Err(reason) => assert "digest" in reason or "integrity" in reason, reason
     assert copied <= other_values, f"unchanged namespace selection copied {copied - other_values} receipt payload bytes"
     return Ok(None)
 
@@ -201,16 +206,15 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
     for file in [left, right]:
         scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
-        source = PreparedBodyRecordSource.open(scope)
+        mut source = PreparedBodyRecordSource.open(scope)
         receipt = source.receipt(scope, namespace_key(origin, file), [], order[file].evidence)?
         graph = publish_evaluation(graph, file, rank, b"selected namespace page", receipt)?.snapshot
-    mut projections = ReceiptProjectionCache.empty()
-    namespaces = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [], projections)?
+    namespaces = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [])?
     assert len(namespaces.pages) == 2 and set(namespaces.complete.keys()) == set([left, right])
-    incomplete = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections)?
+    incomplete = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right])?
     assert len(incomplete.pages) == 1 and len(incomplete.complete) == 0
     measure_frame_reads(true)
-    reference_selection = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections, true)
+    reference_selection = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], true)
     reference_reads = finish_frame_reads()
     offered = reference_selection?
     assert len(offered.pages) == 1 and len(offered.complete) == 0
@@ -231,9 +235,10 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     for product in [function, member]:
         key = body_key("plan-function", origin, product.identity, "body:" + product.function, token)
         encoded = encode_record_key(key)?
-        graph = store_result(commit(put(begin(graph), encoded, b"product")))?
+        graph = publish_fixture_plan_member(graph, origin, product)?
         staged_source.add(encoded, b"product")
         reads.append(prepared_product_request(key))
+    graph = publish_fixture_plan_member(graph, origin, extra)?
     receipt = staged_source.receipt(scope, plan_module_key(origin, left, value), reads)?
     graph = publish_evaluation(graph, "plan", rank, value, receipt)?.snapshot
     unchanged_positions: set[str] = set()
@@ -254,7 +259,7 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     event.role = "entry"
     assert selection.covered.lowering_demands([event], set(), set(["left"])) == [owner]
     checking = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
-    checked = PreparedBodyRecordSource.open(checking)
+    mut checked = PreparedBodyRecordSource.open(checking)
     for declaration in [owner, "function:other::read|signature"]:
         for family in ["local", "final", "body-ir"]:
             key = body_key(family, origin, declaration, "checked", token)
@@ -294,13 +299,20 @@ pub def test_value_evaluation_and_edges_publish_in_one_generation() -> Result[No
     assert store_result(get(published.snapshot, published.value_key))? == Some(b"checked local")
     receipt_bytes = required(before=published.snapshot, key=published.receipt_key)?
     assert receipt_bytes[:4] == b"CRMB"
-    assert decode_read_receipt(receipt_bytes)?.operations == receipt.operations
-    assert decode_read_receipt(receipt_bytes[:-1].clone()).is_err()
+    stored = authenticated_receipt(published.snapshot, published.receipt_root)?
+    decoded = stored_receipt(stored, (key) => snapshot_record(published.snapshot, key))?
+    assert decoded == receipt
+    truncated = MappedFile.owned(receipt_bytes[:-1].clone())?
+    if let Some(view) = truncated.view(0, truncated.len()):
+        assert stored_receipt(view, (key) => snapshot_record(published.snapshot, key)).is_err()
+    else:
+        return Err("truncated receipt fixture has no view")
     assert required(before=published.snapshot, key=published.evaluation_key)?[:4] == b"CRMB"
     selected = store_result(keys(published.snapshot))?
     assert count_prefix(selected, "incan.engine.edge-out/3\t") == 0
-    assert count_prefix(selected, "incan.engine.edge-in/3\t") == 4
+    assert count_prefix(selected, REVERSE_EDGE + "\t") == 4
     assert published.edge_count == 4
+    verify_compact_receipt(before, published, receipt)?
     return Ok(None)
 
 
@@ -371,6 +383,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     dependency = record_request(seeded)
     for name in ["left", "right"]:
         function = PlanModuleFunction(identity=f"function:{name}::read|signature", symbol=f"native-{name}", function="read", key=token, event=b"event")
+        graph = publish_fixture_plan_member(graph, origin, function)?
         value = encode_plan_module(PlanModuleValue(module=name, functions=[function])).map_err((_) => "plan")?
         receipt = lowering_receipt(graph, plan_module_key(origin, f"src/{name}.incn", value), dependency)?
         graph = publish_evaluation(graph, "plan-" + name, rank, value, receipt)?.snapshot
@@ -379,18 +392,18 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     no_namespaces: Dict[str, str] = {}
     first = select_plan_modules(graph, origin, [], [], no_namespaces, nothing, unchanged)?
     assert len(first.pages) == 2 and len(first.records) == 2 and first.authority is None
-    assert not first.kept_unchanged
+    assert len(first.refreshed) == 2, "a slot with no summary was not summarized"
     capable = select_plan_modules(graph, origin, [], [], no_namespaces, nothing, unchanged, compact_authority=true)?
     assert capable.authority is not None, "the capable selector produced 0 authority pages, expected 1"
     mut recording = begin(graph)
-    stage_plan_selection(recording, origin, first.kept)?
+    stage_selected_summaries(recording, graph, origin, first.refreshed)?
     graph = store_result(commit(recording))?
     measure_frame_reads(true)
     kept = select_plan_modules(graph, origin, [], [], no_namespaces, nothing, unchanged)
     mut reads = finish_frame_reads()
     again = kept?
     assert again.outputs == first.outputs and len(again.records) == 2 and again.authority is None
-    assert again.kept_unchanged, "the same kept slots would rewrite the stored selection"
+    assert len(again.refreshed) == 0, "a slot with a current summary was summarized again"
     selected_again = select_plan_modules(
         graph, origin, [], [], no_namespaces, nothing, unchanged, compact_authority=true,
     )?
@@ -405,8 +418,8 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
             assert [row.module for row in decoded.modules] == ["left", "right"]
         _ => return Err("the same modules under another selected graph generation lost their authority")
     for read in reads:
-        assert not read.key.startswith("incan.engine.evaluation\t"), "an unchanged slot's evaluation was read again"
-        assert not read.key.startswith("incan.engine.receipt\t"), "an unchanged slot's receipt was read again"
+        assert not read.key.startswith(EVALUATION_PREFIX), "an unchanged slot's evaluation was read again"
+        assert not read.key.startswith(RECEIPT_PREFIX), "an unchanged slot's receipt was read again"
     # Republish one module's plan: only its slot is selected again.
     function = PlanModuleFunction(identity="function:right::read|signature", symbol="native-right", function="read", key=token, event=b"other event")
     value = encode_plan_module(PlanModuleValue(module="right", functions=[function])).map_err((_) => "plan")?
@@ -417,8 +430,8 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     reads = finish_frame_reads()
     third = changed?
     assert len(third.pages) == 2 and len(third.records) == 2
-    assert not third.kept_unchanged, "a changed Plan module would leave the old stored selection"
-    evaluations = [read.key for read in reads if read.key.startswith("incan.engine.evaluation\t")]
+    assert [entry.module for entry in third.refreshed] == ["right"], "only the republished slot's stale summary is replaced"
+    evaluations = [read.key for read in reads if read.key.startswith(EVALUATION_PREFIX)]
     assert len(evaluations) == 1, f"{len(evaluations)} evaluations were read for one republished slot"
     return verify_returned_plan_product_copy()
 
@@ -441,7 +454,7 @@ pub def test_build_admits_a_settled_checker_pair_while_body_ir_is_pending() -> R
 
 
 pub def test_selected_checker_products_supply_later_witnesses_once() -> Result[None, str]:
-    """Reading one complete owner opens each selected product once, including the inputs of later phases."""
+    """An earlier profile is absent; current products are produced and reused with one selected read per value."""
     empty = store_result(store_snapshot(memory_root()))?
     mut graph = store_result(commit(put(begin(empty), "seed", b"present")))?
     mut local = family_key("local", "shared-products")
@@ -452,17 +465,19 @@ pub def test_selected_checker_products_supply_later_witnesses_once() -> Result[N
     first_rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     final_rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=1)
     body_rank = ProducerRank(namespace=0, stage=ProducerStage.BodyIr, dependency=0)
-    scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
-    mut source = PreparedBodyRecordSource.open(scope)
-    local_value = b"local bytes"
-    final_value = b"final bytes"
-    source.add(encode_record_key(local)?, local_value)
-    source.add(encode_record_key(final)?, final_value)
-    graph = publish_evaluation(graph, "local", first_rank, local_value, source.receipt(scope, local, [])?)?.snapshot
-    graph = publish_evaluation(graph, "final", final_rank, final_value, source.receipt(scope, final, [prepared_product_request(local)])?)?.snapshot
-    frame = encode_body_frame(body, CHECKER_PROFILE, b"native bytes")?
-    graph = publish_evaluation(graph, "body", body_rank, frame, source.receipt(scope, body, [prepared_product_request(final)])?)?.snapshot
-
+    for profile, is_current in [("incan.checker-free-functions/33", false), (CHECKER_PROFILE, true)]:
+        scope = ReadScope(snapshot=graph.digest, profile=profile)
+        mut source = PreparedBodyRecordSource.open(scope)
+        local_value = b"local bytes"
+        final_value = b"final bytes"
+        source.add(encode_record_key(local)?, local_value)
+        source.add(encode_record_key(final)?, final_value)
+        graph = publish_evaluation(graph, "local", first_rank, local_value, source.receipt(scope, local, [])?)?.snapshot
+        graph = publish_evaluation(graph, "final", final_rank, final_value, source.receipt(scope, final, [prepared_product_request(local)])?)?.snapshot
+        frame = encode_body_frame(body, profile, b"native bytes")?
+        graph = publish_evaluation(graph, "body", body_rank, frame, source.receipt(scope, body, [prepared_product_request(final)])?)?.snapshot
+        if not is_current:
+            assert len(select_body_inventory_except(graph, CHECKER_PROFILE, local.origin, [])?) == 0
     measure_frame_reads(true)
     selected = select_body_inventory_except(graph, CHECKER_PROFILE, local.origin, [])?
     opened = finish_frame_reads()
@@ -518,6 +533,7 @@ pub def test_an_edit_validates_only_the_readers_of_what_it_changed() -> Result[N
 
     cutoff = edit_cutoff(graph, [edited_input.key], ["profile"])?
     assert cutoff.active and len(cutoff.stale) == 2, f"the edit named {len(cutoff.stale)} stale evaluations"
+    assert cutoff.reader_origins == set([key("cutoff-edited-owner").origin])
     assert cutoff.revalidates(encode_record_key(key("cutoff-edited-owner"))?)
     assert cutoff.revalidates(encode_record_key(key("cutoff-edited-reader"))?)
     assert not cutoff.revalidates(encode_record_key(key("cutoff-kept-owner"))?)
@@ -783,7 +799,19 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
 
     selected = store_result(store_snapshot(memory_root()))?
     published = publish_source_projection(selected, before)?
-    assert len(published.keys) == 20
+    mut expected_keys = [encode_record_key(record.key)? for record in [before.header, before.declarations, before.census, before.positioned]]
+    for facet in before.placements.keys():
+        expected_keys.append(encode_record_key(before.placements[facet].key)?)
+    for owner in before.owners:
+        expected_keys.append(encode_record_key(owner.key)?)
+        expected_keys.append(encode_record_key(compiler_source_projection.owner_signature_key(owner.key))?)
+    for owner in ["first", "model:Item", "second"]:
+        expected_keys.append(encode_record_key(
+            compiler_source_projection.reflected_documentation_key("package", "src/main.incn", owner),
+        )?)
+    expected_keys.append(encode_record_key(before.documentation_key())?)
+    assert len(published.keys) == 23, f"published keys: {published.keys}"
+    assert sorted(published.keys) == sorted(expected_keys), f"published keys: {published.keys}"
     assert before.placements["first"].key == after.placements["first"].key
     assert before.placements["first"].text != after.placements["first"].text
     assert before.placements["second"].text == after.placements["second"].text
@@ -1257,42 +1285,3 @@ def reused_value(selected: Snapshot, identity: str) -> Result[Option[bytes], str
     match reusable_evaluation(selected, key(identity), "profile")?:
         Some(value) => return Ok(Some(value.value))
         None => return Ok(None)
-
-
-def witnessed_receipt() -> ReadReceipt:
-    """Build one complete receipt containing present, deleted, absent and member witnesses."""
-    scope = ReadScope(snapshot="snapshot", profile="profile")
-    present = request("present", RecordSelection.Payload(PayloadSelection(reference="payload", offset=0, length=2)))
-    deleted = request("deleted", RecordSelection.Field("value"))
-    absent = request("absent", RecordSelection.Field("value"))
-    members = request(
-        "members",
-        RecordSelection.Members(
-            MemberSelection(selector="children", order="canonical", lower="", upper="", continuation=""),
-        ),
-    )
-    return ReadReceipt(
-        schema=READ_SCHEMA,
-        scope=scope,
-        preparation=PreparationEvidence(
-            output=key("output"),
-            rank_certificate="rank-certificate",
-            selector_witnesses="selector-witnesses",
-        ),
-        witnesses=[
-            ReadWitness.Found(
-                RevisionEvidence(
-                    scope=scope,
-                    request=present,
-                    revision="present-revision",
-                    semantic_digest="value-digest",
-                ),
-                "selection-digest",
-            ),
-            ReadWitness.Deleted(DeletedFact(scope=scope, request=deleted, revision="tombstone-revision")),
-            ReadWitness.Absent(AbsentFact(scope=scope, request=absent, exclusion_digest="exclusion-digest")),
-            ReadWitness.Members(scope, members, "membership-digest", "end"),
-        ],
-        operations=4,
-        response_bytes=2,
-    )

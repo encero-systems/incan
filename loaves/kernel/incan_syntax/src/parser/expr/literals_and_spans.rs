@@ -45,20 +45,21 @@ impl<'a> Parser<'a> {
     }
 
     /// Convert lexer f-string segments into parsed AST parts while preserving interpolation spans and format markers.
-    fn convert_fstring_parts(&self, parts: &[LexFStringPart]) -> Vec<FStringPart> {
+    /// An interpolation holds one expression, optionally followed by a format spec; anything else in its braces is
+    /// refused at its first token.
+    fn convert_fstring_parts(&self, parts: &[LexFStringPart]) -> Result<Vec<FStringPart>, CompileError> {
         parts
             .iter()
             .map(|p| match p {
-                LexFStringPart::Literal(s) => FStringPart::Literal(s.clone()),
+                LexFStringPart::Literal(s) => Ok(FStringPart::Literal(s.clone())),
                 LexFStringPart::Expr { text, offset } => {
                     let expr_span = Span::new(*offset, offset + text.len() + 2);
-                    let (expr_text, format) = split_fstring_format(text);
-                    let mut expr = self.parse_fstring_expr(expr_text);
-                    self.shift_expr_spans(&mut expr, offset + 1);
-                    FStringPart::Expr {
+                    let (expr_text, format) = split_fstring_format(text, offset + 1)?;
+                    let expr = self.parse_fstring_expr(expr_text, offset + 1, expr_span)?;
+                    Ok(FStringPart::Expr {
                         expr: Spanned::new(expr, expr_span),
                         format,
-                    }
+                    })
                 }
             })
             .collect()
@@ -369,32 +370,52 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Lex and parse the text of one f-string interpolation as an expression, with spans relative to that text. Text
-    /// that does not lex or parse falls back to an identifier holding it, so no error is reported here.
-    fn parse_fstring_expr(&self, s: &str) -> Expr {
-        // Properly parse the expression string by lexing and parsing it
-        use crate::lexer;
-
-        // Try to lex and parse the expression
-        if let Ok(mut tokens) = lexer::lex(s) {
-            // Ensure we have an EOF token at the end for the parser
-            if tokens.is_empty() || !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
-                tokens.push(Token {
-                    kind: TokenKind::Eof,
-                    span: Span::default(),
-                });
-            }
-
-            if tokens.len() > 1 {
-                // At least one real token plus EOF
-                let mut parser = Parser::new(&tokens);
-                if let Ok(expr) = parser.expression() {
-                    return expr.node;
-                }
-            }
+    /// Lex and parse the expression text of one f-string interpolation, which starts at byte `text_start` of the
+    /// source, and return the expression with its spans in source coordinates. Empty text, text that does not lex or
+    /// parse, and any token after the one expression are refused with a span inside the interpolation.
+    fn parse_fstring_expr(&self, text: &str, text_start: usize, interpolation: Span) -> Result<Expr, CompileError> {
+        let trimmed = text.trim_start();
+        if trimmed.trim_end().is_empty() {
+            return Err(errors::empty_fstring_interpolation(interpolation));
         }
+        let start = text_start + (text.len() - trimmed.len());
+        let in_source = |mut error: CompileError| {
+            error.span = Span::new(start + error.span.start, start + error.span.end);
+            error
+        };
+        let mut tokens = crate::lexer::lex(trimmed).map_err(|lex_errors| {
+            lex_errors.into_iter().next().map_or_else(
+                || errors::expected_expression(&format!("`{}`", trimmed.trim_end()), interpolation),
+                in_source,
+            )
+        })?;
+        // The lexer closes the text as a line of its own; the interpolation ends where its text does.
+        tokens.retain(|token| !matches!(token.kind, TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof));
+        tokens.push(Token::new(TokenKind::Eof, Span::new(trimmed.len(), trimmed.len())));
 
-        // Fallback: treat as simple identifier
-        Expr::Ident(s.to_string())
+        let mut parser = Parser::new(&tokens);
+        let mut expr = parser.expression().map_err(in_source)?;
+        if let Some(error) = parser.errors.drain(..).next() {
+            return Err(in_source(error));
+        }
+        if let Some(leftover) = tokens.get(parser.pos).filter(|token| token.kind != TokenKind::Eof) {
+            let found = trimmed.get(leftover.span.start..leftover.span.end).unwrap_or_default();
+            let error = if leftover.kind == TokenKind::Keyword(KeywordId::If) {
+                errors::conditional_expression_in_fstring_interpolation(leftover.span)
+            } else {
+                errors::fstring_interpolation_trailing_token(found, leftover.span)
+            };
+            return Err(in_source(error));
+        }
+        // Text the lexer gives no token for, such as a comment, is left over too.
+        let parsed_end = tokens[..parser.pos].last().map_or(0, |token| token.span.end);
+        let rest = &trimmed[parsed_end..];
+        if let Some(found) = rest.split_whitespace().next() {
+            let found_start = parsed_end + (rest.len() - rest.trim_start().len());
+            let span = Span::new(found_start, found_start + found.len());
+            return Err(in_source(errors::fstring_interpolation_trailing_token(found, span)));
+        }
+        self.shift_spanned_expr(&mut expr, start);
+        Ok(expr.node)
     }
 }

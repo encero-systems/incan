@@ -1,0 +1,20 @@
+# behavior: a native parameter that may invoke its Callable repeatedly refuses a consuming environment
+# expect-diagnostic: INCAN-T0001
+
+"""A reusable native callback contract cannot take ownership from its capture on each invocation."""
+
+from rust::std::iter import repeat_with
+
+
+def consume(value: Owned[str]) -> int:
+    """Consume one captured owner."""
+    return len(value)
+
+
+def main() -> None:
+    """Refuse the same consuming body in named and inline Callables at the reusable parameter."""
+    text = "named"
+    callback = () => consume(text)
+    named = repeat_with(callback)
+    other = "inline"
+    inline = repeat_with(() => consume(other))

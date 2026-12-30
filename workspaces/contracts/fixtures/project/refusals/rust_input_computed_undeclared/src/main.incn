@@ -1,0 +1,15 @@
+# behavior: a local Rust Loaf that computes the path of an undeclared file is refused when it is admitted, with the declaration to add (#3731)
+# fresh-project:
+# cli-commands:
+#   oven build .
+# expect-exit: 1
+# expect-stderr-contains:
+#   <project>/leaf: src/lib.rs:3: `include_str!` computes its path, and `data/value.txt` is not among the declared Rust inputs
+#   write inputs = ["data/value.txt"] under [rust.source] in loaf.toml, keeping any other inputs
+
+from rust::leaf import value
+
+
+def main() -> None:
+    """Reach the Rust Loaf that is admitted by copy."""
+    println(value())

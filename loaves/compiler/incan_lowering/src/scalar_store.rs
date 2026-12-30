@@ -38,10 +38,10 @@ use crate::trace_channel::emit;
 
 /// A record whose key is its checked meaning; its spans name Body IR nodes by ordinal through a request-local position
 /// map.
-pub const RECORD_FUNCTION: &str = "incan.record-function/8";
+pub const RECORD_FUNCTION: &str = "incan.record-function/9";
 
 /// The first input of an ordinary keyed product.
-const SCALAR_FUNCTION: &str = "incan.scalar-function/10";
+const SCALAR_FUNCTION: &str = "incan.scalar-function/11";
 
 /// A restored product: its function, runtime demand, resolved declarations, helper frames and its still-encoded
 /// generic instance requests.
@@ -907,10 +907,11 @@ impl PendingRecord {
         }
     }
 
-    /// Disarm cleanup only after rename succeeds.
+    /// Disarm cleanup only after the rename succeeds, which on Windows waits for a program that holds either file for a
+    /// moment.
     fn publish(mut self, destination: &Path) -> std::io::Result<()> {
         if let Some(temporary) = self.0.as_ref() {
-            std::fs::rename(temporary, destination)?;
+            incan_std_primitives::held_files::replace_file_when_free(temporary, destination)?;
             self.0 = None;
         }
         Ok(())
@@ -967,7 +968,7 @@ mod tests {
         assert_eq!(
             inputs,
             [
-                "incan.scalar-function/10",
+                super::SCALAR_FUNCTION,
                 "sha256:ab",
                 "main",
                 "src/main.incn",

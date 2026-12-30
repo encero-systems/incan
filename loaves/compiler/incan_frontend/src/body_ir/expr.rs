@@ -396,12 +396,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(value) = self.lower_checked_rust_function_value(expr, scope, out) {
             return Some(value);
         }
-        if let Some(path) = self.type_info.rust.checked_constants.get(&expr.span) {
+        if let Some((path, native)) = self.native_constant(expr.span) {
+            let constant = bir::Constant::RustItem(path.to_owned(), native);
+            // Its literal retains the native ABI; source text storage owns the checked adaptation at this ingress.
             return Some(self.push_assign_temp(
-                bir::Rvalue::Use(bir::Operand::Constant(bir::Constant::RustItem(
-                    path.clone(),
-                    self.resolve_ty(expr.span),
-                ))),
+                bir::Rvalue::Use(bir::Operand::Constant(constant)),
                 self.resolve_ty(expr.span),
                 scope,
                 span,

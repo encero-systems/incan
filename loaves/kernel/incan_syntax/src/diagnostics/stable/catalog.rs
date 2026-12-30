@@ -1,62 +1,25 @@
 //! The stable diagnostic catalog entries and their lookup.
 
+mod bound_static_calls;
+mod grant_policy;
+mod host_capabilities;
+mod local_inference;
+mod rust_source;
+mod source_text;
+use grant_policy::UNQUALIFIED_CAPABILITY;
+use host_capabilities::RESERVED_HOST_CAPABILITY;
+pub use host_capabilities::RESERVED_HOST_CAPABILITY_CODE;
+use local_inference::LOCAL_TYPE_NOT_INFERRED;
+pub use local_inference::LOCAL_TYPE_NOT_INFERRED_CODE;
+pub use rust_source::RUST_SOURCE_REFUSED_CODE;
+
 use super::DiagnosticCatalogEntry;
-
-pub(super) const PARSER_SYNTAX: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
-    code: "INCAN-P0001",
-    title: "Syntax error",
-    severity: "error",
-    phase: "parse",
-    summary: "The source text does not match Incan syntax.",
-    explanation: "The lexer or parser could not turn the source into a valid Incan AST. The primary span points at the token or source region where parsing stopped.",
-    examples: &["def broken(:", "if value"],
-    common_causes: &[
-        "A missing expression, colon, delimiter, or indentation boundary.",
-        "Using vocabulary syntax without the required imported vocabulary surface.",
-    ],
-    fixes: &[
-        "Check the source around the highlighted span.",
-        "Run `incan fmt --check` after the file parses if the intended syntax is valid.",
-    ],
-    docs_url: Some("https://encero-systems.github.io/incan/language/reference/syntax/"),
-};
-
-pub(super) const BIDIRECTIONAL_CONTROL_IN_SOURCE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
-    code: "INCAN-P0101",
-    title: "Bidirectional control in source",
-    severity: "error",
-    phase: "parse",
-    summary: "Source contains a Unicode bidirectional control that can make displayed text differ from compiled text.",
-    explanation: "Incan refuses every Unicode Bidi_Control character in authored source, including code, comments, strings, f-strings and docstrings. A string value that needs one uses a visible Unicode scalar escape instead.",
-    examples: &["label = \"\\u{200f}שלום\""],
-    common_causes: &[
-        "Text copied from a right-to-left document carried an invisible directional mark.",
-        "A comment or string contains an explicit embedding, override or isolate control.",
-    ],
-    fixes: &[
-        "Delete the control from code or a comment.",
-        "In a string value, replace it with the escape named by the diagnostic, such as `\\u{202e}`.",
-    ],
-    docs_url: Some("https://encero-systems.github.io/incan/language/reference/source_security/"),
-};
-
-/// Stable identity shared by source-wide lexer diagnostics and parser reconciliation.
-pub(in crate::diagnostics) const BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE: &str = BIDIRECTIONAL_CONTROL_IN_SOURCE.code;
-
-pub(super) const MALFORMED_UNICODE_SCALAR_ESCAPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
-    code: "INCAN-P0102",
-    title: "Malformed Unicode scalar escape",
-    severity: "error",
-    phase: "parse",
-    summary: "A string's `\\u{...}` escape does not name one Unicode scalar value.",
-    explanation: "A Unicode scalar escape contains one to six hexadecimal digits between braces. Surrogates and values above U+10FFFF are not Unicode scalar values and are refused.",
-    examples: &["label = \"\\u{1f388}\""],
-    common_causes: &[
-        "The braces are empty or contain a non-hexadecimal character.",
-        "The number is a surrogate or exceeds U+10FFFF.",
-    ],
-    fixes: &["Write one to six hexadecimal digits naming a Unicode scalar, followed by `}`."],
-    docs_url: Some("https://encero-systems.github.io/incan/language/reference/strings/"),
+use bound_static_calls::RUST_BOUND_STATIC_CALL;
+pub use bound_static_calls::RUST_BOUND_STATIC_CALL_CODE;
+pub(in crate::diagnostics) use source_text::BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE;
+pub(super) use source_text::{
+    BIDIRECTIONAL_CONTROL_IN_SOURCE, CONTROL_CHARACTER_IN_CODE, MALFORMED_UNICODE_SCALAR_ESCAPE, PARSER_SYNTAX,
+    STRAY_CARRIAGE_RETURN,
 };
 
 pub(super) const TYPECHECK: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
@@ -221,14 +184,24 @@ pub(super) const COLLECTION_ANNOTATION_REQUIRES_TYPE_ARGUMENTS: DiagnosticCatalo
 
 pub(super) const ITERATED_PLACE_REPLACEMENT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0121",
-    title: "Replacement of an iterated collection",
+    title: "Change to an iterated collection",
     severity: "error",
     phase: "typecheck",
-    summary: "A statement loop still borrows a list whose storage an assignment would replace.",
-    explanation: "Direct list iteration borrows the existing collection. Replacing that collection or its parent invalidates the iterator and its item views. Duckborrowing cannot repair the conflict with an implicit clone because that would change which storage the loop observes.",
-    examples: &["for item in client.pending:\n    client.pending = []"],
-    common_causes: &["Replacing a list field inside a loop over the same field."],
-    fixes: &["Finish the borrowed iteration before replacing the collection, or iterate an explicit clone."],
+    summary: "A statement loop still holds a list, dict or set that its body would replace, add to or remove from.",
+    explanation: "Direct iteration over a list, a dict or a set holds the existing collection until the loop ends. Replacing that collection or its parent invalidates the iterator and its item views, and adding to or removing from a dict or set changes which entries are left to visit. A loop over a dict may change the value of the entry it visits by its own key; it then holds the dict exclusively, so its body reaches the dict only through that entry and fields beside it. Duckborrowing cannot repair the conflict with an implicit clone because that would change which storage the loop observes.",
+    examples: &[
+        "for item in client.pending:\n    client.pending = []",
+        "for key in table:\n    table[key + \"!\"] = 1",
+        "for key in table:\n    table[key] = len(table)",
+    ],
+    common_causes: &[
+        "Replacing a list field inside a loop over the same field.",
+        "Adding or removing dict entries or set items inside a loop over the same collection.",
+    ],
+    fixes: &[
+        "Finish the borrowed iteration before replacing the collection, or iterate an explicit clone.",
+        "Loop over a copy of the keys, `for key in table.keys():`, or collect the changes and apply them after the loop.",
+    ],
     docs_url: None,
 };
 
@@ -633,6 +606,22 @@ pub(super) const PACKAGE_FEATURE_DISABLED: DiagnosticCatalogEntry = DiagnosticCa
     ],
     fixes: &["Add the suggested public feature set to the dependency declaration in `loaf.toml`."],
     docs_url: Some("https://encero-systems.github.io/incan/tooling/reference/sdk_components_and_package_features/"),
+};
+
+/// A producer must never authenticate a declaration-only non-unit body as a complete callable implementation.
+pub(super) const INCOMPLETE_CHECKED_PUBLICATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-I0105",
+    title: "Incomplete checked library body",
+    severity: "error",
+    phase: "import",
+    summary: "A library producer received a checked body or parameter default without its executable statements.",
+    explanation: "A restored declaration roster holds neither executable bodies nor the statements of parameter defaults. Publication must acquire each checked role before projecting or archiving it; otherwise a consumer would receive an incomplete implementation, or a default that reads a value nothing computed. This is a compiler failure, not a source-level type error.",
+    examples: &[],
+    common_causes: &["A compiler stage passed a retained declaration without acquiring its executable body."],
+    fixes: &[
+        "Report the named body and producer source together with the retained-body records to the compiler maintainer.",
+    ],
+    docs_url: None,
 };
 
 pub(super) const IMPORT_LINK_LOOP: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
@@ -1084,7 +1073,87 @@ const CONSTRAINED_SCALAR_VALUE: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
 /// Stable diagnostic identity for a known value that violates a constrained scalar bound.
 pub const CONSTRAINED_SCALAR_VALUE_CODE: &str = CONSTRAINED_SCALAR_VALUE.code;
 
+const RETIRED_RUST_IMPORT_PATH: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0150",
+    title: "Removed Rust import path",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A `rust::` import spells a path an earlier release documented and this release removed.",
+    explanation: "Incan 0.5 documented `TestEnv` under `rust::incan_stdlib::testing`. The standard testing crate is now `rust::incan_std_testing`, and the earlier path is refused wherever the file is checked, tested or built. The diagnostic names the path to write instead.",
+    examples: &["from rust::incan_stdlib::testing import TestEnv"],
+    common_causes: &["A test written for Incan 0.5 that imports `TestEnv` from its earlier path."],
+    fixes: &["Import from `rust::incan_std_testing`, for example `from rust::incan_std_testing import TestEnv`."],
+    docs_url: None,
+};
+
+const ENTRY_ERROR_NOT_REPORTABLE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0151",
+    title: "Entry error is not reportable",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A module-level `def main` returns a `Result` whose error type has no Debug form.",
+    explanation: "A program entry that returns `Err` reports the error by printing its Debug form and exits with a failure status, so its error type must support Debug. Text, the standard library's error types, models, classes and enums, and unions of such types all do. A callable or generator value, or a Rust type that does not implement `Debug`, has none, and the diagnostic names the type inside the error that lacks it.",
+    examples: &["def main() -> Result[None, Callable[() -> int]]:\n    return Ok(None)"],
+    common_causes: &["Returning a value without a Debug form, such as a callable, as the error of `main`."],
+    fixes: &[
+        "Derive Debug for the type the diagnostic names with `@derive(Debug)`.",
+        "Return an error type that supports Debug, such as `str`, and convert the error where it is raised.",
+    ],
+    docs_url: None,
+};
+
+const MAP_ENTRY: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0152",
+    title: "Dict test before an insert or an index",
+    severity: "hint",
+    phase: "typecheck",
+    summary: "A presence test on a dict key is followed by an insert or an index of the same key, where one dict method does both.",
+    explanation: "`if key not in table: table[key] = default` and `if key in table: table[key] ...` look the key up twice. `table.setdefault(key, default)` inserts the default only when the key is absent and returns the stored value, and `table.get(key)` answers presence and lends the value in one call.",
+    examples: &[
+        "def bump(mut counts: dict[str, int], key: str) -> None:\n    if key not in counts:\n        counts[key] = 0\n    counts[key] += 1",
+    ],
+    common_causes: &[
+        "Code written before `setdefault` and `pop` were available, or carried over from a language without them.",
+    ],
+    fixes: &[
+        "Write `table.setdefault(key, default)` for test-then-insert, and `match table.get(key)` for test-then-index.",
+    ],
+    docs_url: None,
+};
+
+/// Stable diagnostic identity for the preview lint that names a dict test before an insert or an index.
+pub const MAP_ENTRY_CODE: &str = MAP_ENTRY.code;
+
+const VALUE_BODY_FALLS_THROUGH: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0155",
+    title: "Function can end without a value",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A function declared to return a value has a path that reaches the end of its body without one.",
+    explanation: "A function's result is a `return`, or the expression its body ends with: an expression, an `if` with an `else` whose branches end in values, or a `match` with value arms. A path that ends past an `if` with no `else`, after a `for` or `while` loop, or at a statement that gives no value returns nothing, which the declared type does not allow, an `Option` or `Result` type included. An `if` chain whose `isinstance` tests cover every member of a union, a branch on the literal `true`, `assert false`, and a call that never returns leave no path past them. The diagnostic points at the statement where that path ends.",
+    examples: &[
+        "def first_even(values: list[int]) -> int:\n    for value in values:\n        if value % 2 == 0:\n            return value",
+    ],
+    common_causes: &[
+        "A loop that returns when it finds something, with nothing returned when it finds nothing.",
+        "An `if` that returns, with no `else` and no `return` after it.",
+    ],
+    fixes: &[
+        "Return a value on the path the diagnostic names, such as a default or `None` for an `Option` result.",
+        "Give the final `if` an `else` that ends in a value.",
+    ],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    RUST_BOUND_STATIC_CALL,
+    UNQUALIFIED_CAPABILITY,
+    RESERVED_HOST_CAPABILITY,
+    LOCAL_TYPE_NOT_INFERRED,
+    VALUE_BODY_FALLS_THROUGH,
+    MAP_ENTRY,
+    ENTRY_ERROR_NOT_REPORTABLE,
+    RETIRED_RUST_IMPORT_PATH,
     CONSTRAINED_SCALAR_VALUE,
     STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,
     BARE_CALLABLE_SIGNATURE,
@@ -1111,6 +1180,8 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     PARSER_SYNTAX,
     BIDIRECTIONAL_CONTROL_IN_SOURCE,
     MALFORMED_UNICODE_SCALAR_ESCAPE,
+    STRAY_CARRIAGE_RETURN,
+    CONTROL_CHARACTER_IN_CODE,
     TYPECHECK,
     UNREACHABLE_CODE,
     CONFUSABLE_IDENTIFIER,
@@ -1142,7 +1213,9 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     SDK_COMPONENT_UNAVAILABLE,
     PACKAGE_FEATURE_DISABLED,
     IMPORT_LINK_LOOP,
+    INCOMPLETE_CHECKED_PUBLICATION,
     TOOLING,
+    rust_source::RUST_SOURCE_REFUSED,
     UNKNOWN,
 ];
 

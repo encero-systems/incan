@@ -1,0 +1,9 @@
+[project]
+name = "host_program_fixtures"
+version = "0.1.0"
+
+[project.scripts]
+fixture-success = "success.incn"
+fixture-environment = "environment.incn"
+fixture-graph = "graph.incn"
+fixture-registry-lock-inputs = "registry-lock-inputs.incn"

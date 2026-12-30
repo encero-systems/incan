@@ -46,7 +46,8 @@ fn a_program_reads_the_type_scope_of_the_module_it_calls_into() -> Result<(), Bo
 /// Keep the predecessor projection and absent-parent semantics for an independently addressed nominal scope.
 fn check_scope_record_projections(catalog: &LibraryManifest) -> Result<(), Box<dyn std::error::Error>> {
     use crate::library_manifest::{fact_value, type_scope::module_type_scopes};
-    use internal_models_native::library_fact_values::{encode_value, read_value};
+    use internal_models_native::library_fact_values::{canonical_digest, read_value};
+    use sha2::{Digest, Sha256};
 
     const SOURCE_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     let contract = &catalog.contract_metadata;
@@ -83,7 +84,10 @@ fn check_scope_record_projections(catalog: &LibraryManifest) -> Result<(), Box<d
             .iter()
             .find(|record| record.family == family && record.name == "money")
             .ok_or_else(|| format!("missing current {} record", family.as_str()))?;
-        assert_eq!(encode_value(&read_value(&current.value)?)?, prior);
+        assert_eq!(
+            canonical_digest(read_value(&current.value)?)?,
+            Sha256::digest(&prior).to_vec()
+        );
         println!(
             "{} logical bytes {} -> {}",
             family.as_str(),

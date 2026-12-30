@@ -36,8 +36,24 @@ async def total(mut buffer: BorrowedMut[Buffer]) -> int:
     return first + grown + named + sized
 
 
+async def combined(first: Borrowed[Buffer], second: Borrowed[Buffer]) -> int:
+    """Keep both checked loans until the coroutine completes."""
+    return len(first.items) + len(second.items)
+
+
+async def append_label(mut label: str) -> int:
+    """Hold the same exclusive text storage as the ordinary evaluator."""
+    label += "x"
+    return len(label)
+
+
 pub async def main() -> None:
     mut buffer = Buffer(items=[1, 2, 3], label="ab")
+    other = Buffer(items=[4], label="c")
+    assert await combined(buffer, other) == 4
+    mut text = "a"
+    assert await append_label(text) == 2
+    assert text == "ax"
     println(await total(buffer))
     println(len(buffer.items))
     label = await buffer.label_view()

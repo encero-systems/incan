@@ -1,0 +1,143 @@
+"""The installed registry keeps a closure's units with the facts a release settled, and refuses an incomplete record."""
+
+from oven_samples import sample_unit
+from pub::records import (
+    ClosureCompiler, ClosureExtern, ClosureResult, InstalledRegistry, InstalledSelection, InstalledUnit, RecordCodec,
+    RegistryRequest, SelectedUnit, unit_revision,
+)
+from pub::records.declared_supply import RegistryOffer
+
+
+pub def test_an_installed_registry_round_trips_and_refuses_unmatched_facts() -> Result[None, str]:
+    """
+    1. Every unit, fact and offer survives, and a listing without offers stays distinct from one that offers nothing.
+    2. A missing fact row, a fact row of another unit and an unknown mode are refused, as is a plain closure result.
+    3. A repeated unit or extern, and a payload digest in any other spelling, are refused by the record and the field.
+    4. Every library needs its own digest and exactly one extern with the same entry, path and digest.
+    5. Artifactless refusal rows and extern-only receipts remain valid.
+    """
+    # 1. One complete unit with its offer.
+    unit = sample_unit()
+    request = RegistryRequest(loaf=unit.loaf, requirement="^1", features=["a"], default_features=false)
+    installed = InstalledRegistry(
+        closure=ClosureResult(profile="", toolchain=ClosureCompiler(rustc="", target="", compiler=""), locks=[],
+            units=[unit], externs=[ClosureExtern(unit=unit.entry, path=unit.artifact,
+                payload_digest=unit.payload_digest)], refused=[], release_roots=None),
+        facts=[InstalledUnit(entry=unit.entry, modes=Some(["lowest", "newest"]), source="sources/one.loaf",
+            recorded=true, publisher="example/one maintainers",
+            adopted_archives=["sha256:" + "".join(list.repeat("a", 64))])],
+        offers=Some([RegistryOffer(request=request, version=unit.version, defines_default=true)]),
+    )
+    decoded = InstalledRegistry.read(installed.comic()?)?
+    assert decoded.closure.units[0].entry == unit.entry and decoded.closure.externs[0].path == unit.artifact
+    assert decoded.facts[0].modes == Some(["lowest", "newest"]) and decoded.facts[0].source == "sources/one.loaf"
+    assert decoded.facts[0].publisher == "example/one maintainers"
+    assert decoded.facts[0].adopted_archives == installed.facts[0].adopted_archives
+    mut repeated_archives = installed.clone()
+    repeated_archives.facts[0].adopted_archives = (
+        installed.facts[0].adopted_archives + installed.facts[0].adopted_archives
+    )
+    assert repeated_archives.admit().is_err(), "a repeated adopted archive was admitted"
+    offers = match decoded.offers:
+        Some(rows) => rows
+        None => return Err("the declared offers were lost")
+    assert offers[0].request.requirement == "^1" and not offers[0].request.default_features
+    assert offers[0].defines_default and unit_revision(decoded.closure.units[0]) == "2"
+    mut listing = installed.clone()
+    listing.offers = None
+    assert InstalledRegistry.read(listing.comic()?)?.offers.is_none()
+    # 2. Every refusal is made on writing and on reading.
+    mut missing = installed.clone()
+    missing.facts = []
+    assert missing.comic().is_err()
+    assert InstalledRegistry.read(RecordCodec.comic([missing])?).is_err()
+    mut other = installed.clone()
+    other.facts[0].entry = "sha256:other"
+    assert other.comic().is_err()
+    mut unknown = installed.clone()
+    unknown.facts[0].modes = Some(["latest"])
+    assert unknown.comic().is_err()
+    assert InstalledRegistry.read(RecordCodec.comic([installed.closure])?).is_err()
+    # 3. A digest nothing equals must not read as one that was never recorded.
+    mut repeated = installed.clone()
+    repeated.closure.externs = installed.closure.externs + installed.closure.externs
+    assert_binding_refused(repeated, unit.entry, "repeats extern")?
+    mut twice = installed.clone()
+    twice.closure.units = installed.closure.units + installed.closure.units
+    twice.facts = installed.facts + installed.facts
+    assert InstalledRegistry.read(RecordCodec.comic([twice])?).is_err()
+    for spelling in [unit.payload_digest[7:], unit.payload_digest.upper(), "sha256:bb"]:
+        mut bare = installed.clone()
+        bare.closure.externs[0].payload_digest = spelling
+        assert_binding_refused(bare, unit.entry, f"extern {unit.entry} has the malformed payload_digest `{spelling}`")?
+        mut malformed = installed.clone()
+        malformed.closure.units[0].payload_digest = spelling
+        assert_binding_refused(malformed, unit.entry,
+            f"unit {unit.entry} has the malformed payload_digest `{spelling}`")?
+    # 4. Neither writing nor reading can turn missing or unrelated evidence into an admitted library.
+    mut undigested = installed.clone()
+    undigested.closure.units[0].payload_digest = ""
+    assert_binding_refused(undigested, unit.entry, "no payload_digest")?
+    mut unattested = installed.clone()
+    unattested.closure.externs[0].payload_digest = ""
+    assert_binding_refused(unattested, unit.entry, "no payload_digest")?
+    mut absent = installed.clone()
+    absent.closure.externs = []
+    assert_binding_refused(absent, unit.entry, "no extern")?
+    mut unrelated = installed.clone()
+    unrelated.closure.externs[0].unit = "sha256:another-entry"
+    assert_binding_refused(unrelated, unit.entry, "no extern")?
+    mut relocated = installed.clone()
+    relocated.closure.externs[0].path = "entries/other/artifacts/libfixture.dylib"
+    assert_binding_refused(relocated, unit.entry, "another artifact")?
+    mut changed = installed.clone()
+    changed.closure.externs[0].payload_digest = unit.registry
+    assert_binding_refused(changed, unit.entry, "another payload_digest")?
+    # 5. Rows that name no library need no payload attestation; receipts may attest a payload without a unit row.
+    mut refused = installed.clone()
+    refused.closure.units[0].artifact = ""
+    refused.closure.units[0].payload_digest = ""
+    refused.closure.units[0].refusal = Some("the producer refused this unit")
+    refused.closure.externs = []
+    assert InstalledRegistry.read(refused.comic()?)?.closure.units[0].artifact == ""
+    mut receipt = installed.clone()
+    receipt.closure.units = []
+    receipt.facts = []
+    assert InstalledRegistry.read(receipt.comic()?)?.closure.externs[0].payload_digest == unit.payload_digest
+    mut unverified = receipt.clone()
+    unverified.closure.externs[0].payload_digest = ""
+    assert_binding_refused(unverified, unit.entry, "no payload_digest")?
+    mut legacy = installed.clone()
+    legacy.closure.units[0].artifact = ""
+    legacy.closure.externs[0].payload_digest = ""
+    assert_binding_refused(legacy, unit.entry, "no payload_digest")?
+    return Ok(None)
+
+
+pub def test_an_installed_selection_round_trips_and_refuses_an_unknown_domain() -> Result[None, str]:
+    """The producer choices keep their order, domain and note."""
+    selection = InstalledSelection(producer="first release", units=[
+        SelectedUnit(domain="target", entry="sha256:b"), SelectedUnit(domain="host", entry="sha256:a"),
+    ])
+    decoded = InstalledSelection.read(selection.comic()?)?
+    assert decoded.producer == "first release"
+    assert [unit.domain + " " + unit.entry for unit in decoded.units] == ["target sha256:b", "host sha256:a"]
+    mut wrong = selection.clone()
+    wrong.units[0].domain = "elsewhere"
+    assert wrong.comic().is_err()
+    assert InstalledSelection.read(RecordCodec.comic([wrong])?).is_err()
+    return Ok(None)
+
+
+def assert_binding_refused(registry: InstalledRegistry, entry: str, cause: str) -> Result[None, str]:
+    """Both record boundaries refuse incomplete attestation with its code, entry, cause and repair instruction."""
+    for result in [
+        registry.comic().map((_) => true),
+        InstalledRegistry.read(RecordCodec.comic([registry])?).map((_) => true),
+    ]:
+        match result:
+            Ok(_) => return Err(f"the installed registry admitted {entry}: {cause}")
+            Err(reason) =>
+                assert "INCAN-REGISTRY-PAYLOAD" in reason and entry in reason, reason
+                assert cause in reason and "regenerate" in reason, reason
+    return Ok(None)

@@ -34,9 +34,8 @@ pub fn lower_validated_constructor(
     let Some((owner, model_type)) = validated_model_owner(builder, target)? else {
         return Ok(false);
     };
-    let Some(contract) = builder.nominals()[owner].validated_constructor.clone() else {
-        return Err("invalid Body IR validated constructor without a retained contract".into());
-    };
+    let program = builder.program.clone();
+    let contract = program.take_validated_constructor(owner)?;
     let required = validated_required_operands(builder, owner, &contract, &target.binding, arguments, span)?;
     let fields = validated_model_fields(module, builder, owner, &contract, required, span)?;
     let value = temporary(builder, model_type, span);
@@ -264,7 +263,8 @@ fn validated_model_fields(
     required: Vec<Operand>,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
-    let declaration = builder.nominals()[owner].clone();
+    let program = builder.program.clone();
+    let declaration = &program.nominals[owner];
     let required_count = required.len();
     let mut required = required.into_iter();
     let mut fields = Vec::with_capacity(declaration.fields.len());
@@ -292,7 +292,7 @@ fn validated_model_fields(
             builder.nominals(),
             builder.enums(),
             &builder.unions,
-            &declaration,
+            declaration,
             slot,
             &builder.intrinsics,
         )?;
@@ -383,6 +383,7 @@ pub(crate) fn compiled_validator(
         .ok_or("invalid Body IR compiled Validate declaration frame")?;
     let return_type = return_representation(frame, resolve(&callable.return_type)?)?;
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: callable.item.clone(),
         parameters: vec![receiver],
         return_type,

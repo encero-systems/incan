@@ -29,12 +29,10 @@ pub(super) struct SelectedPages {
 }
 
 /// A module page that the unit admitted whole, and where the unit's source places its members.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ModuleLease {
     owner: String,
     file: String,
     digest: [u8; 32],
-    #[serde(skip)]
     page: Option<Arc<ModulePage>>,
 }
 
@@ -278,6 +276,35 @@ impl PreparedOrdinaryFrames {
 }
 
 impl ModuleLease {
+    /// Capture only the selected module's identity and placement metadata, leaving its shared page unopened.
+    pub(crate) fn capture_receipt(&self) -> internal_models::NativeModuleLease {
+        // The live shared page cache is reopened under the independently verified module selection.
+        let Self {
+            owner,
+            file,
+            digest,
+            page: _,
+        } = self;
+        internal_models::NativeModuleLease {
+            owner: owner.clone(),
+            file: file.clone(),
+            digest: digest.to_vec(),
+        }
+    }
+
+    /// Restore a selected lease without a page owner; reopening must verify the independently accepted selection.
+    pub(crate) fn restore_receipt(value: internal_models::NativeModuleLease) -> Result<Self, String> {
+        Ok(Self {
+            owner: value.owner,
+            file: value.file,
+            digest: value
+                .digest
+                .try_into()
+                .map_err(|_| "native module lease digest must have 32 bytes; rebuild the native request")?,
+            page: None,
+        })
+    }
+
     /// Reopen the page in a worker, under the same selection and the same content.
     pub(super) fn reopen(
         &mut self,

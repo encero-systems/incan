@@ -58,7 +58,7 @@ def key(text: str) -> Result[Key, str]:
 
 def signature(text: str) -> Result[Signature, str]:
     """Build an Ed25519 registry signature."""
-    return Ok(Signature(raw=octets(text)?, r=b"", s=b""))
+    return Ok(Signature(raw=octets(text)?))
 
 
 def changed(value: bytes) -> bytes:
@@ -125,8 +125,10 @@ pub def test_registry_identity_delegation_and_statement_tampering_are_refused() 
     match pin("sha256:another-registry", root_key):
         Ok(_) => return Err("a false registry pin was admitted")
         Err(reason) => assert reason == "the registry root key does not match its pinned identity"
+    assert pin(REGISTRY, Key(kind=KeyKind.Ed25519, material=b"short")).is_err()
     root = pin(REGISTRY, key(ROOT_KEY)?)?
-    altered_delegation = Signature(raw=changed(octets(DELEGATION_SIGNATURE)?), r=b"", s=b"")
+    assert delegate(root, Key(kind=KeyKind.Ed25519, material=b"short"), signature(DELEGATION_SIGNATURE)?).is_err()
+    altered_delegation = Signature(raw=changed(octets(DELEGATION_SIGNATURE)?))
     match delegate(root, key(DELEGATED_KEY)?, altered_delegation):
         Ok(_) => return Err("a changed root delegation was admitted")
         Err(reason) => assert reason == "the registry root did not authorize its signing key"
@@ -134,8 +136,9 @@ pub def test_registry_identity_delegation_and_statement_tampering_are_refused() 
     match verify_statement(trust, StatementKind.Index, 7, b"changed catalog entry", signature(STATEMENT_SIGNATURE)?):
         Ok(_) => return Err("a changed registry statement was admitted")
         Err(reason) => assert reason == "the registry statement signature does not verify"
-    changed_signature = Signature(raw=changed(octets(STATEMENT_SIGNATURE)?), r=b"", s=b"")
+    changed_signature = Signature(raw=changed(octets(STATEMENT_SIGNATURE)?))
     assert verify_statement(trust, StatementKind.Index, 7, b"catalog entry", changed_signature).is_err()
+    assert verify_statement(trust, StatementKind.Index, -1, b"catalog entry", signature(STATEMENT_SIGNATURE)?).is_err()
     return Ok(None)
 
 
@@ -144,6 +147,16 @@ pub def test_a_signed_checkpoint_is_fresh_online_and_unbounded_offline() -> Resu
     signed = signature(CHECKPOINT_SIGNATURE)?
     current = checkpoint()
     week = 7 * 24 * 60 * 60
+    assert verify_checkpoint(trusted()?, current, signed, None, -1).is_err()
+    assert verify_checkpoint(trusted()?, current, signed, None, current.timestamp, -1).is_err()
+    assert verify_checkpoint(trusted()?, current, signed, None, current.timestamp - 300).is_ok()
+    assert verify_checkpoint(trusted()?, current, signed, None, current.timestamp - 301).is_err()
+    assert verify_checkpoint(trusted()?, Checkpoint(head="invalid", length=12, timestamp=current.timestamp),
+        signed, None, current.timestamp).is_err()
+    assert verify_checkpoint(trusted()?, Checkpoint(head=current.head, length=-1, timestamp=current.timestamp),
+        signed, None, current.timestamp).is_err()
+    assert verify_checkpoint(trusted()?, Checkpoint(head=current.head, length=12, timestamp=-1),
+        signed, None, current.timestamp).is_err()
     accepted = verify_checkpoint(trusted()?, current, signed, None, current.timestamp + week, week, true)?
     assert accepted.length == 12
     match verify_checkpoint(trusted()?, current, signature(CHECKPOINT_SIGNATURE)?, None, current.timestamp + week + 1, week, true):
@@ -242,6 +255,10 @@ pub def test_a_signed_advisory_fails_audit_until_its_signed_withdrawal() -> Resu
 
 pub def test_an_unsigned_or_retargeted_advisory_is_refused() -> Result[None, str]:
     """The delegated signature covers identifier, target, action, reason and event sequence."""
+    assert verify_advisory(trusted()?, advisory(AdvisoryAction.Publish, -1, "unsafe fixture"),
+        signature(ADVISORY_SIGNATURE)?).is_err()
+    assert verify_advisory(trusted()?, advisory(AdvisoryAction.Publish, 20, ""),
+        signature(ADVISORY_SIGNATURE)?).is_err()
     retargeted = Advisory(
         identifier="INCAN-2026-0001",
         package="example/loaf",
@@ -251,7 +268,7 @@ pub def test_an_unsigned_or_retargeted_advisory_is_refused() -> Result[None, str
         sequence=20,
     )
     assert verify_advisory(trusted()?, retargeted, signature(ADVISORY_SIGNATURE)?).is_err()
-    changed_signature = Signature(raw=changed(octets(ADVISORY_SIGNATURE)?), r=b"", s=b"")
+    changed_signature = Signature(raw=changed(octets(ADVISORY_SIGNATURE)?))
     assert verify_advisory(
         trusted()?,
         advisory(AdvisoryAction.Publish, 20, "unsafe fixture"),
@@ -263,6 +280,10 @@ pub def test_an_unsigned_or_retargeted_advisory_is_refused() -> Result[None, str
 pub def test_only_the_root_can_revoke_a_registry_signing_key() -> Result[None, str]:
     """A root-signed key revocation disables its delegated authority; a delegated signature cannot do so."""
     trust = trusted()?
+    foreign = Trust(registry="other", key=trust.key, key_id=trust.key_id, verifier=trust.verifier)
+    assert verify_key_revocation(rooted()?, foreign, 30, "fixture", signature(KEY_REVOCATION_SIGNATURE)?).is_err()
+    assert verify_key_revocation(rooted()?, trust, -1, "fixture", signature(KEY_REVOCATION_SIGNATURE)?).is_err()
+    assert verify_key_revocation(rooted()?, trust, 30, "", signature(KEY_REVOCATION_SIGNATURE)?).is_err()
     revoked = verify_key_revocation(
         rooted()?,
         trust,
@@ -286,6 +307,12 @@ pub def test_only_the_root_can_revoke_a_registry_signing_key() -> Result[None, s
 pub def test_a_signed_artifact_revocation_is_enforced_and_cannot_be_retargeted() -> Result[None, str]:
     """A delegated registry event revokes exactly its signed artifact target and states the reason."""
     target = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    assert verify_revocation(trusted()?, Revocation(kind=RevocationKind.SigningKey, target=target,
+        reason="fixture", sequence=31), signature(ARTIFACT_REVOCATION_SIGNATURE)?).is_err()
+    assert verify_revocation(trusted()?, Revocation(kind=RevocationKind.Artifact, target="",
+        reason="fixture", sequence=31), signature(ARTIFACT_REVOCATION_SIGNATURE)?).is_err()
+    assert verify_revocation(trusted()?, Revocation(kind=RevocationKind.Artifact, target=target,
+        reason="fixture", sequence=-1), signature(ARTIFACT_REVOCATION_SIGNATURE)?).is_err()
     event = Revocation(kind=RevocationKind.Artifact, target=target, reason="malicious fixture", sequence=31)
     revoked = verify_revocation(trusted()?, event, signature(ARTIFACT_REVOCATION_SIGNATURE)?)?
     match require_not_revoked(RevocationKind.Artifact, target, [revoked]):

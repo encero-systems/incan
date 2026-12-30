@@ -11,9 +11,9 @@ use crate::namespace_rows::NamespaceAtom;
 use crate::plan_wire_rows::{enum_schema, variant_schema};
 
 static ARCHIVE: LazyLock<Result<TypedArchiveRow, String>> =
-    LazyLock::new(|| TypedArchiveRow::prepare(b"libins\0", b"instal", "compiler.library.install/1", "install"));
+    LazyLock::new(|| TypedArchiveRow::prepare(b"libins\0", b"instal", "compiler.library.install/2", "install"));
 static PROJECTION: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| {
-    let mut schemas = crate::namespace_schema::namespace_descriptions();
+    let mut schemas = crate::namespace_schema::library_signature_descriptions(false);
     schemas.push(shape_function_export(true));
     schemas.extend(descriptions());
     TypedLibraryProjection::prepare(ROOT, &schemas, "Loaf install record")
@@ -339,4 +339,9 @@ fn shape_export_projection() -> Description {
             ),
         ],
     )
+}
+
+/// Borrow the registered current root and its exact description for publication field-index admission.
+pub(crate) fn publication_model() -> Result<(&'static [u8], &'static Description), String> {
+    Ok(ARCHIVE.as_ref().map_err(Clone::clone)?.publication_model())
 }

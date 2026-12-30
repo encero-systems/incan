@@ -1,0 +1,15 @@
+# behavior: A test run whose host ceiling cannot hold a contained launch's private temporary directory is refused once, before its first launch, by the run's own check (#4698).
+# cli-commands:
+#   test .
+# environment:
+#   INCAN_AUTHORITY_CEILING_FILE=ceiling.txt
+# expect-stderr-contains:
+#   incan-test-provision
+#   does not allow reading it, writing it, reading TMPDIR
+# expect-stderr-once:
+#   does not allow reading it, writing it, reading TMPDIR
+# expect-exit: 1
+
+def main() -> None:
+    """The project's program; the cases are its tests."""
+    println("test provision fixture")

@@ -1,19 +1,60 @@
 """A file lock holds the entry that its path names, also when an earlier holder removed the entry it waited on."""
 
-from rust::std::env import temp_dir
-from rust::std::fs import create_dir, remove_dir_all, remove_file
+from rust::std::env import var as env_var
+from rust::std::env::consts import OS
+from rust::std::path import PathBuf
+from rust::std::fs import create_dir, read, remove_dir_all, remove_file, write
 from rust::std::mem import drop
 from rust::std::process import id
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from loaf.primitives.fs.locking import exclusive, shared, try_exclusive, try_shared
 from loaf.primitives.fs.path import PrimitivePath
+from loaf.runtime.host.fs import read as file_read, write as file_write
+from loaf.runtime.host.env import read as environment_read
+from std.runtime import CapabilityDenied
+
+
+@provider_operation(file_write)
+def scratch_folder(path: str) -> Result[Result[None, str], CapabilityDenied]:
+    """
+    Create the test's scratch folder through its declared write operation. The environment and read operations below
+    complete the declarations needed for a contained test to receive a private temporary directory.
+    """
+    return Ok(create_dir(path).map_err((error) => str(error)))
+
+
+@provider_operation(environment_read)
+def scratch_environment(key: str) -> Result[Result[str, str], CapabilityDenied]:
+    """Read the platform's temporary-directory variable through the operation the test actually uses."""
+    return Ok(env_var(key).map_err((error) => str(error)))
+
+
+@provider_operation(file_read)
+def read_protected(path: str) -> Result[Result[bytes, str], CapabilityDenied]:
+    """Read the protected file through the test's declared read operation."""
+    return Ok(read(path).map_err((error) => str(error)))
+
+
+def host_result[T](result: Result[Result[T, str], CapabilityDenied]) -> Result[T, str]:
+    """Keep a capability refusal distinct from the host operation's own failure."""
+    return result.map_err((denied) => f"{denied.operation} requires {denied.capability} ({denied.reason})")?
+
+
+def new_scratch(name: str) -> Result[str, str]:
+    """A new folder named `name` and this process inside the runner's private temporary directory."""
+    variable = match OS:
+        "windows" => "TEMP"
+        _ => "TMPDIR"
+    temporary = host_result(scratch_environment(variable))?
+    path = str(PathBuf.from(temporary).join(f"{name}-{id()}").display())
+    host_result(scratch_folder(path))?
+    return Ok(path)
 
 
 def test_a_reader_that_waited_on_a_retired_entry_excludes_writers() -> Result[None, str]:
     """Retire the entry while a reader waits for it. The reader then keeps out writers and admits other readers."""
-    scratch = str(temp_dir().join(f"incan-lock-retirement-{id()}").display())
-    create_dir(scratch).map_err((error) => str(error))?
+    scratch = new_scratch("incan-lock-retirement")?
     claim = f"{scratch}/claim"
     entry = f"{scratch}/.claim.incan.lock"
     held = exclusive(PrimitivePath(value=claim))?
@@ -27,4 +68,20 @@ def test_a_reader_that_waited_on_a_retired_entry_excludes_writers() -> Result[No
     assert try_shared(PrimitivePath(value=claim))?.is_some()
     drop(guard)
     assert try_exclusive(PrimitivePath(value=claim))?.is_some()
+    return remove_dir_all(scratch).map_err((error) => str(error))
+
+
+def test_a_held_lock_leaves_the_protected_file_readable_and_writable() -> Result[None, str]:
+    """
+    The lock is on the sibling entry, so while an exclusive lock is held the protected file opens for reading and
+    writing through other handles; Windows would refuse both if the protected file itself were locked.
+    """
+    scratch = new_scratch("incan-lock-protected")?
+    claim = f"{scratch}/claim"
+    write(claim, b"before").map_err((error) => str(error))?
+    held = exclusive(PrimitivePath(value=claim))?
+    assert host_result(read_protected(claim))? == b"before"
+    write(claim, b"after").map_err((error) => str(error))?
+    assert host_result(read_protected(claim))? == b"after"
+    drop(held)
     return remove_dir_all(scratch).map_err((error) => str(error))

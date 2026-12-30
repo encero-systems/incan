@@ -1,0 +1,409 @@
+"""Count the pages a view's batched replacements write and preserve their exact encoded content."""
+
+from loaf.error_text import io_result, store_io_result, store_result
+from std.tempfile import TemporaryDirectory
+from loaf.store.disk import root as disk_root
+from loaf.store import begin, commit, get, snapshot, stage_put
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
+from loaf.store.pending import stage_remove_binding
+from rust::std::rc import Rc
+from loaf.store.files import index_failure, observe_work
+from loaf.store.index import (
+    Entry, Location, REFERENCE_DIGEST_PART, entries, insert, installed_reference, page_directory,
+    find, find_many, page_reads, pages_written, read_page, write_index,
+)
+from loaf.store.index_page_encoding import encode_page
+from loaf.store.index_packs import PageWriter, install_pack
+from loaf.store.memory import root
+from loaf.store.path import StorePath
+from loaf.store.frame_order import FrameOrder
+from loaf.store.collection_page_runs import VisitStream
+from loaf.store.publication_index import PublicationIndex, removal_location
+from loaf.store.work_budget import WorkBudget, inventory_bytes
+from loaf.store.pending_payloads import held_pending_bytes, stage_pending
+from loaf.store.segment_data import payload_copy_work
+from loaf.store.payloads import payload_work
+from loaf.store.publication_index import PUBLICATION_PACK_BYTES
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static publication_pending_segments: int = 0
+static publication_segments: int = 0
+static publication_runs: int = 0
+static publication_merges: int = 0
+static publication_run_bytes: int = 0
+static publication_index_bytes: int = 0
+static publication_run_rows: int = 0
+
+
+pub def test_batched_replacements_write_each_affected_page_once() -> Result[None, str]:
+    """
+    Publish clustered and scattered changes through the normal view-staging path, then check page content identity.
+
+    1. Sixteen replacements in one leaf write that leaf and its root, once each.
+    2. Replacements in all three leaves write three leaves and one root, once each.
+    3. A leaf built in a batch has the same final bytes and digest as entry-by-entry replacement.
+    4. A lookup batch reads the union of its paths once and agrees with independent point answers.
+    """
+    # 1. Ninety-six keys fill three leaves under one root; none of these replacements splits a page.
+    store = root()
+    mut initial = begin(store_result(snapshot(store))?)
+    for number in range(96):
+        stage_put(initial, entry_key(number), b"before")
+    first = store_result(commit(initial))?
+    mut clustered = begin(first)
+    for number in range(8, 24):
+        stage_put(clustered, entry_key(number), b"clustered")
+    mut before = pages_written()
+    second = store_result(commit(clustered))?
+    assert pages_written() - before == 2, "clustered replacements rewrote a shared index path"
+    assert store_result(get(first, entry_key(8)))? == Some(b"before"), "publication changed the pinned reader"
+
+    # 2. One batch touches every old leaf, sharing their ancestor rather than writing it per entry.
+    mut scattered = begin(second)
+    for number in [1, 2, 33, 34, 65, 66]:
+        stage_put(scattered, entry_key(number), b"scattered")
+    before = pages_written()
+    third = store_result(commit(scattered))?
+    assert pages_written() - before == 4, "scattered replacements rewrote a shared ancestor"
+    for number in range(96):
+        mut expected = b"before"
+        if 8 <= number and number < 24:
+            expected = b"clustered"
+        if number in [1, 2, 33, 34, 65, 66]:
+            expected = b"scattered"
+        assert store_result(get(third, entry_key(number)))? == Some(expected)
+
+    # 3. Fixed frame locations separate page content from the segments and generations different commits create.
+    leaf_digest_equivalence()?
+    # 4. Repeated, absent and out-of-order requests still open only the root and its three selected leaves.
+    batched_lookup_matches_point_paths(store, third.views.as_ref()[0].root)?
+    bounded_publication_groups()?
+    ordinary_groups_keep_key_order()?
+    interleaved_removals_keep_one_group()?
+    spilled_removals()?
+    ordered_publication_rejects_mistakes()?
+    journal_input_merges_without_rewriting_runs()?
+    return Ok(None)
+
+
+def batched_lookup_matches_point_paths(store: StorePath, top: str) -> Result[None, str]:
+    """Count mapped-page steps rather than a clock; requests sharing a root must not repeat its search path."""
+    mut wanted = [entry_key(number) for number in range(95, -1, -1)]
+    wanted.extend([entry_key(9), "before", "missing"])
+    before = page_reads()
+    found = store_result(find_many(store, top, wanted).map_err(index_failure))?
+    batched = page_reads() - before
+    assert len(found) == 96
+    before_points = page_reads()
+    for key in wanted:
+        expected = store_result(find(store, top, key).map_err(index_failure))?
+        match expected:
+            Some(location) =>
+                actual = found[key]
+                assert actual.segment == location.segment and actual.offset == location.offset
+                assert actual.length == location.length and actual.digest == location.digest
+                assert actual.tombstone == location.tombstone and actual.inline_value == location.inline_value
+            None => assert key not in found
+    points = page_reads() - before_points
+    println(f"batched lookup: requests={len(wanted)}; page steps={batched}; point steps={points}")
+    assert batched == 4 and batched < points, "a lookup batch repeated a shared mapping path"
+    return Ok(None)
+
+
+def entry_key(number: int) -> str:
+    """Use equal-width lexical keys with predictable leaf boundaries."""
+    return f"key-{1000 + number}"
+
+
+def leaf_digest_equivalence() -> Result[None, str]:
+    """Batching changes neither final leaf encoding nor its content digest, including removals and duplicate keys."""
+    store = root()
+    store_io_result(page_directory(store).store_mkdir(true, true))?
+    original = [index_entry(number, 0) for number in range(16)]
+    initial = store_result(write_index(store, store.joinpath("initial"), original).map_err(index_failure))?
+    mut changes = [index_entry(number, 1) for number in range(16)]
+    changes.append(index_entry(4, 2))
+    changes.append(Entry(key=entry_key(9), location=None, child=""))
+    mut before = pages_written()
+    batched = merge_entries(store, initial, changes, "batch")?
+    assert pages_written() - before == 1, "one leaf's replacements wrote intermediate page versions"
+    mut separate = initial.clone()
+    before = pages_written()
+    for position in range(len(changes)):
+        separate = merge_entries(store, separate, [changes[position]], f"separate-{position}")?
+    assert pages_written() - before == len(changes)
+    batch = store_result(read_page(store, batched).map_err(index_failure))?
+    single = store_result(read_page(store, separate).map_err(index_failure))?
+    assert batch.level == 0 and single.level == 0
+    assert batched.split(":")[REFERENCE_DIGEST_PART] == separate.split(":")[REFERENCE_DIGEST_PART]
+    assert encode_page(batch)? == encode_page(single)?, "batching changed the final leaf bytes"
+    assert len(batch.entries) == 15
+    # The original index remains readable; none of its frame locations were replaced in place.
+    assert len(store_result(entries(store, initial).map_err(index_failure))?) == 16
+    return Ok(None)
+
+
+def merge_entries(store: StorePath, top: str, changes: list[Entry], label: str) -> Result[str, str]:
+    """Install exactly one batch while leaving every earlier root independently readable."""
+    writer = PageWriter()
+    next = store_result(insert(store, top, writer, changes).map_err(index_failure))?
+    pack = store_result(install_pack(store, writer, store.joinpath(label)).map_err(index_failure))?
+    again = store_result(install_pack(store, writer, store.joinpath(label)).map_err(index_failure))?
+    assert again == pack, "installing a closed pack lost its recorded name"
+    assert writer.place(b"new page after installation").is_err(), "a closed pack admitted an unwritten page"
+    return Ok(installed_reference(next, pack))
+
+
+def index_entry(number: int, revision: int) -> Entry:
+    """Give every logical key a stable, known frame location independent of the test's index placement."""
+    location = Location(
+        segment="".join(list.repeat("0", 64)), offset=number * 10 + revision, length=1,
+        digest=list.repeat(0u8, 32), tombstone=false,
+    )
+    return Entry(key=entry_key(number), location=Some(location), child="")
+
+
+def bounded_publication_groups() -> Result[None, str]:
+    """Publish enough long keys for several delta groups and page packs, then share unchanged subtrees on an edit."""
+    store = root()
+    mut transaction = begin(store_result(snapshot(store))?)
+    suffix = "".join(list.repeat("x", 600))
+    total = 65536
+    # An odd multiplier permutes this power-of-two inventory without keeping a second key/value collection.
+    for position in range(total):
+        number = (position * 8191) % total
+        stage_put(transaction, f"{100000 + number}-{suffix}", b"before")
+    store_result(stage_pending(transaction))?
+    assert held_pending_bytes(transaction) == 0, "ordering handles must not restore all prepared payload owners"
+    publication_runs = 0
+    publication_merges = 0
+    publication_run_bytes = 0
+    publication_index_bytes = 0
+    publication_run_rows = 0
+    observe_work(WorkObserver(start=Some(start_publication_work), finish=Some(count_publication_work)))
+    published = commit(transaction)
+    observe_work(WorkObserver())
+    first = store_result(published)?
+    assert held_pending_bytes(transaction) == 0, "publication restored all prepared value owners"
+    assert publication_runs >= 4, "the shuffled fixture did not exercise at least four private runs"
+    assert publication_merges == 0, "key-ordered publication merged disjoint runs"
+    assert 0 < publication_run_bytes and publication_run_bytes <= publication_index_bytes
+    row_charge = inventory_bytes(f"100000-{suffix}") + 512
+    assert 0 < publication_run_rows and publication_run_rows <= 8 * PUBLICATION_PACK_BYTES // row_charge
+    assert publication_run_rows < total, "ordering materialized every publication Entry"
+    println(
+        f"publication ordering: runs={publication_runs}; merges={publication_merges}; "
+        + f"run bytes={publication_run_bytes}; index bytes={publication_index_bytes}; "
+        + f"largest run rows={publication_run_rows}; held value bytes=0",
+    )
+    assert len(store_result(entries(store, first.index).map_err(index_failure))?) == total
+    mut edited = begin(first)
+    stage_put(edited, f"100000-{suffix}", b"after")
+    stage_put(edited, f"100001-{suffix}", b"before")
+    before_staging = payload_work()
+    store_result(stage_pending(edited))?
+    staged_bytes = payload_work().written_bytes - before_staging.written_bytes
+    prepared = match edited.writes[0].as_ref().prepared_location():
+        Some(location) => location
+        None => return Err("the edit measurement lost its prepared group")
+    unchanged = match edited.writes[1].as_ref().prepared_location():
+        Some(location) => location
+        None => return Err("the unchanged edit measurement lost its prepared frame")
+    assert prepared.segment != unchanged.segment, "an equal installed row was written into the pending group"
+    owner = match edited.writes[1].as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("the unchanged edit lost its installed custody")
+    assert owner.installed is not None and owner.source is None
+    second = store_result(commit(edited))?
+    retained = store.joinpath("segments").joinpath(f"{prepared.segment}.seg")
+    retained_bytes = store_io_result(retained.store_stat().and_then((info) => info.store_size()))?
+    kept = store_result(find(store, second.index, f"100001-{suffix}").map_err(index_failure))?
+    match kept:
+        Some(location) => assert location.segment != prepared.segment, "the equal row was not dropped"
+        None => return Err("the equal edit lost its prior binding")
+    assert staged_bytes == retained_bytes and retained_bytes > prepared.length
+    assert held_pending_bytes(edited) == 0
+    println(
+        f"edited preparation: staged segment bytes={staged_bytes}; retained segment bytes={retained_bytes}; "
+        + "staged value bytes=5; kept value bytes=5; reused installed bytes=6; held value bytes=0",
+    )
+    assert store_result(get(first, f"100000-{suffix}"))? == Some(b"before")
+    assert store_result(get(second, f"100000-{suffix}"))? == Some(b"after")
+    assert store_result(get(second, f"{100000 + total - 1}-{suffix}"))? == Some(b"before")
+    assert len(store_result(entries(store, second.index).map_err(index_failure))?) == total
+    return Ok(None)
+
+
+def spilled_removals() -> Result[None, str]:
+    """Frame-free removals survive a disk spill and remove existing entries without manufacturing tombstone frames."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    work = store_result(WorkBudget.open(268435456))?
+    store_io_result(page_directory(store).store_mkdir(true, true))?
+    original = [index_entry(number, 0) for number in range(96)]
+    initial = store_result(write_index(store, store.joinpath("initial"), original).map_err(index_failure))?
+    mut changes = FrameOrder.open(store.joinpath("spilled-changes"), 8192, work)
+    for number in range(96):
+        mut entry = index_entry(number, 1)
+        if number % 2 == 0:
+            entry.location = Some(removal_location())
+        store_result(changes.append(entry))?
+    assert changes.run_count() > 0, "the removal fixture did not spill to disk"
+    stream = store_result(VisitStream.open(changes, work))?
+    mut merging = store_result(PublicationIndex.open(store, store.joinpath("published"), stream, work))?
+    top = store_result(merging.merge(initial))?
+    found = store_result(entries(store, top).map_err(index_failure))?
+    assert len(found) == 48, "a spilled removal was published as a frame"
+    for number in range(96):
+        selected = store_result(find(store, top, entry_key(number)).map_err(index_failure))?
+        if number % 2 == 0:
+            assert selected is None, "a frame-free removal retained its old binding"
+        else:
+            match selected:
+                Some(location) => assert location.offset == number * 10 + 1 and not location.tombstone
+                None => return Err("a spilled removal removed its unchanged neighbor")
+    assert len(store_result(entries(store, initial).map_err(index_failure))?) == 96
+    return Ok(None)
+
+
+def start_publication_work() -> Option[Clock]:
+    """Enable existing storage spans only while the shuffled publication's functional counts are observed."""
+    return begin_span(true)
+
+
+def count_publication_work(
+    operation: Operation, key: str, clock: Option[Clock], written_bytes: int, records: int,
+) -> None:
+    """Count original runs, merge rewrites, bounded run rows and final index bytes without retaining their entries."""
+    if clock is None:
+        return
+    path = key.replace("\\", "/")
+    if operation == Operation.StoreDeltaStage:
+        publication_segments += 1
+    if operation == Operation.StoreFileWrite and path.endswith(".0.tmp"):
+        publication_pending_segments += 1
+    if operation == Operation.StorePagesStage and "/changes/run-" in path:
+        publication_runs += 1
+        publication_run_bytes += written_bytes
+        publication_run_rows = max([publication_run_rows, records])
+    if operation == Operation.StorePagesStage and "/changes/merge-" in path:
+        publication_merges += 1
+    if operation == Operation.StoreFileWrite and path.startswith("indexes/"):
+        publication_index_bytes += written_bytes
+
+
+def ordered_publication_rejects_mistakes() -> Result[None, str]:
+    """A declared monotone producer cannot silently publish repeated or decreasing keys."""
+    store = root()
+    work = store_result(WorkBudget.open(268435456))?
+    available = work.remaining()
+    mut ordered = FrameOrder.open(store.joinpath("invalid-order"), 8192, work, ordered=true)
+    store_result(ordered.append(index_entry(2, 0)))?
+    for number in [2, 1]:
+        match ordered.append(index_entry(number, 0)):
+            Err(error) =>
+                assert error.object == entry_key(number) and "INCAN-I0108" in error.detail
+                assert "retain the store" in error.detail and "report the producer" in error.detail
+            Ok(_) => return Err("a declared ordered input accepted a repeated or decreasing key")
+    mut stream = store_result(VisitStream.open(ordered, work))?
+    store_result(stream.close())?
+    assert work.remaining() == available, "the rejected ordered input retained a working reservation"
+    return Ok(None)
+
+
+def journal_input_merges_without_rewriting_runs() -> Result[None, str]:
+    """The later journal input joins key order and replaces an equal main key through the production merger."""
+    store = root()
+    work = store_result(WorkBudget.open(268435456))?
+    available = work.remaining()
+    mut main = FrameOrder.open(store.joinpath("main"), 8192, work, ordered=true)
+    for number in [0, 2, 4]:
+        store_result(main.append(index_entry(number, 0)))?
+    mut journal = FrameOrder.open(store.joinpath("journal"), 8192, work)
+    for number in [3, 2, 1]:
+        store_result(journal.append(index_entry(number, 1)))?
+    changes = store_result(VisitStream.open(main, work))?
+    history = store_result(VisitStream.open(journal, work))?
+    mut merging = store_result(PublicationIndex.open(
+        store, store.joinpath("published"), changes, work, Some(history),
+    ))?
+    top = store_result(merging.merge(""))?
+    found = store_result(entries(store, top).map_err(index_failure))?
+    assert [entry.key for entry in found] == [entry_key(number) for number in range(5)]
+    match found[2].location:
+        Some(location) => assert location.offset == 21
+        None => return Err("the journal's replacement lost its frame location")
+    assert work.remaining() == available, "the two input streams retained a working reservation"
+    return Ok(None)
+
+
+def ordinary_groups_keep_key_order() -> Result[None, str]:
+    """Ordinary locator-ordered groups retain logical order around removals, shared values and prepared entries."""
+    store = root()
+    mut seed = begin(store_result(snapshot(store))?)
+    stage_put(seed, "b", b"pinned")
+    prior = store_result(commit(seed))?
+    mut transaction = begin(prior)
+    stage_put(transaction, "e", b"prepared")
+    store_result(stage_pending(transaction))?
+    for key in ["f", "a2", "d", "a0", "a3", "a1", "a"]:
+        stage_put(transaction, key, key.encode("utf-8"))
+    store_result(stage_remove_binding(transaction, "b"))?
+    transaction.writes.append(Rc.new(Write.create(
+        key="c", kind=KIND_VALUE, value=b"shared", expect=EXPECT_ANY, shared=true,
+    )))
+    copies = payload_copy_work()
+    published = store_result(commit(transaction))?
+    assert payload_copy_work() == copies, "ordering the write handles copied value bytes"
+    found = store_result(entries(store, published.index).map_err(index_failure))?
+    assert [entry.key for entry in found] == ["a", "a0", "a1", "a2", "a3", "c", "d", "e", "f"]
+    for key in ["a", "a0", "a1", "a2", "a3", "d", "f"]:
+        assert store_result(get(published, key))? == Some(key.encode("utf-8"))
+    assert store_result(get(published, "b"))? is None
+    assert store_result(get(published, "c"))? == Some(b"shared")
+    assert store_result(get(published, "e"))? == Some(b"prepared")
+    assert store_result(get(prior, "b"))? == Some(b"pinned")
+    return Ok(None)
+
+
+def interleaved_removals_keep_one_group() -> Result[None, str]:
+    """Ordinary and prepared rows each retain one segment across one thousand interleaved removals."""
+    for prepared in [false, true]:
+        interleaved_removal_group(prepared)?
+    return Ok(None)
+
+
+def interleaved_removal_group(prepared: bool) -> Result[None, str]:
+    """Count both early preparation and final placement so one retained group always means one new segment."""
+    store = root()
+    mut seed = begin(store_result(snapshot(store))?)
+    for number in range(1000):
+        stage_put(seed, entry_key(number * 2 + 1), b"retired")
+    prior = store_result(commit(seed))?
+    mut transaction = begin(prior)
+    for number in range(999, -1, -1):
+        stage_put(transaction, entry_key(number * 2), b"prepared for publication")
+        store_result(stage_remove_binding(transaction, entry_key(number * 2 + 1)))?
+    publication_segments = 0
+    publication_pending_segments = 0
+    observe_work(WorkObserver(start=Some(start_publication_work), finish=Some(count_publication_work)))
+    if prepared:
+        staging = stage_pending(transaction)
+        if let Err(error) = staging:
+            observe_work(WorkObserver())
+            return Err(error.message())
+        assert held_pending_bytes(transaction) == 0
+    result = commit(transaction)
+    observe_work(WorkObserver())
+    published = store_result(result)?
+    assert publication_segments + publication_pending_segments == 1, "interleaved removals split the payload group"
+    assert len(store_result(entries(store, published.index).map_err(index_failure))?) == 1000
+    for number in [0, 499, 999]:
+        assert store_result(get(published, entry_key(number * 2)))? == Some(b"prepared for publication")
+        assert store_result(get(published, entry_key(number * 2 + 1)))? is None
+        assert store_result(get(prior, entry_key(number * 2 + 1)))? == Some(b"retired")
+    println(
+        f"interleaved publication: prepared={prepared}; payload rows=1000; removals=1000; "
+        + "new segments=1; group rows=2000",
+    )
+    return Ok(None)

@@ -31,7 +31,7 @@ const SPELLING: &[u8] = b"libspl\0";
 const REPLACEMENTS: &[u8] = b"replce";
 pub(crate) const BOUND_LAYOUT: &str = "list<tuple<string,string,list<string>,list<tuple<string,string>>>>";
 
-static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
+pub(crate) static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
         ROOT,
         "compiler.library.rust-implementation-template/1",
@@ -103,39 +103,37 @@ pub fn decode_spellings(bytes: &[u8]) -> Result<Vec<(u32, String)>, String> {
 
 /// Store one checked implementation independent of its declaration key or consumers.
 pub fn encode(template: &RustImplTemplate) -> Result<Vec<u8>, String> {
-    let bounds = encode_bounds(&template.bounds);
-    encode_graph_row(
-        ROOT,
-        &DESCRIPTION,
-        vec![
-            required_value(ASSOCIATED, associated(&template.associated_type_bindings)),
-            required_value(BOUNDS, bounds),
-            required_value(CONSTS, texts(&template.const_params)),
-            required_value(EVIDENCE, option(template.predicate_evidence.as_ref().map(evidence))),
-            required_value(MUTABLE, Value::Boolean(template.mutable_reference)),
-            required_value(PATH, text(&template.path)),
-            required_value(SELF_TYPE, text(&template.self_type)),
-            required_value(ARGUMENTS, texts(&template.type_arguments)),
-            required_value(PARAMETERS, texts(&template.type_params)),
-        ],
-    )
+    encode_graph_row(ROOT, &DESCRIPTION, template_fields(template))
 }
 
-/// Reopen a checked implementation or a predecessor's admitted metadata cell for spelling projection.
+/// Project a template once for either its declaration row or a metadata-only owner's nested typed record.
+pub(crate) fn template_fields(template: &RustImplTemplate) -> Vec<internal_models_bindings::ValueField> {
+    vec![
+        required_value(ASSOCIATED, associated(&template.associated_type_bindings)),
+        required_value(BOUNDS, encode_bounds(&template.bounds)),
+        required_value(CONSTS, texts(&template.const_params)),
+        required_value(EVIDENCE, option(template.predicate_evidence.as_ref().map(evidence))),
+        required_value(MUTABLE, Value::Boolean(template.mutable_reference)),
+        required_value(PATH, text(&template.path)),
+        required_value(SELF_TYPE, text(&template.self_type)),
+        required_value(ARGUMENTS, texts(&template.type_arguments)),
+        required_value(PARAMETERS, texts(&template.type_params)),
+    ]
+}
+
+/// Reopen the selected typed implementation for spelling projection; earlier metadata cells have no reader.
 pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
-    if bytes.starts_with(b"CRMB\x01") {
-        crate::library_fact_values::project(&decode(&bytes)?)
-    } else {
-        crate::library_fact_values::read_embedded(bytes)
-    }
+    crate::library_fact_values::project(&decode(&bytes)?)
 }
 
 /// Interpret one typed template while keeping its declaration identity outside its signature.
 fn decode(bytes: &[u8]) -> Result<RustImplTemplate, String> {
-    let fields = decode_graph_row(bytes, ROOT, &DESCRIPTION, 9)?
-        .into_iter()
-        .map(|field| field.value)
-        .collect::<Vec<_>>();
+    restore_fields(decode_graph_row(bytes, ROOT, &DESCRIPTION, 9)?)
+}
+
+/// Restore the same complete template from a declaration or an admitted nested metadata record.
+pub(crate) fn restore_fields(fields: Vec<internal_models_bindings::ValueField>) -> Result<RustImplTemplate, String> {
+    let fields = fields.into_iter().map(|field| field.value).collect::<Vec<_>>();
     let Ok(
         [
             associated,

@@ -5,8 +5,9 @@
 //! together.
 
 use super::schema_function_records::{
-    CALL_EXCLUSIVE_CLOSURE, CALL_LENDING_CLOSURE, COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK,
-    MODULE_COMPLETE, MODULE_INITIALIZED, SHAPE_METADATA, SPAWN_GENERATOR, YIELD_GENERATOR,
+    CALL_BORROWING_CLOSURE_ONCE, CALL_EXCLUSIVE_CLOSURE, CALL_LENDING_CLOSURE, CALL_NATIVE_CLOSURE_ONCE,
+    COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK, MODULE_COMPLETE, MODULE_INITIALIZED,
+    SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA, SPAWN_GENERATOR, YIELD_GENERATOR,
 };
 use super::wire_layout_type_records::{read_list_leaf, wire_list_leaf};
 use super::wire_shape_metadata::{read_shape, wire_shape};
@@ -171,6 +172,8 @@ fn read_stored_exit_alternative(
 /// The stored form of `StoredExternal` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoredExternal {
+    pub(crate) payloads: Vec<i64>,
+    pub(crate) result_source: i64,
     pub(crate) path: String,
     pub(crate) arguments: Vec<StoredType>,
     pub(crate) parameters: Vec<StoredType>,
@@ -186,18 +189,26 @@ pub(crate) fn wire_stored_external(value: &StoredExternal) -> Result<Wire, Strin
         required(b"\xf5(!*Im", list(&value.parameters, wire_stored_type)?),
         required(b"\xf6\xa2\x14\xf7\xa5\xfc", wire_stored_type(&value.result)?),
         required(b"7\xa0\x02Z\xa1\xf2", wire_stored_span(&value.span)?),
+        required(b"paylds", list(&value.payloads, |slot| Ok(Wire::integer(*slot)))?),
+        required(b"rsrc__", Wire::integer(value.result_source)),
     ]))
 }
 
-/// Read one `StoredExternal` record in its identity-ordered field slots.
+/// Read one external's payload roles and borrow flow from identity-ordered fields; absent evidence is refused.
 pub(crate) fn read_stored_external(value: &Wire, positions: &WirePositions) -> Result<StoredExternal, String> {
-    let fields = wire_fields(value, 5)?;
+    let fields = wire_fields(value, 7)?;
+    let result_source = number(&fields[2].value)?;
+    if result_source < -1 {
+        return Err("invalid external result source".into());
+    }
     Ok(StoredExternal {
-        path: text(&fields[1].value)?,
-        arguments: read_list(&fields[2].value, |item0| read_stored_type(item0, positions))?,
-        parameters: read_list(&fields[3].value, |item0| read_stored_type(item0, positions))?,
-        result: read_stored_type(&fields[4].value, positions)?,
+        path: text(&fields[3].value)?,
+        arguments: read_list(&fields[4].value, |item| read_stored_type(item, positions))?,
+        parameters: read_list(&fields[5].value, |item| read_stored_type(item, positions))?,
+        result: read_stored_type(&fields[6].value, positions)?,
         span: read_stored_span(&fields[0].value, positions)?,
+        payloads: read_list(&fields[1].value, number)?,
+        result_source,
     })
 }
 
@@ -383,6 +394,7 @@ pub(crate) enum StoredTarget {
     CallBorrowingClosure(Vec<StoredType>),
     CallExclusiveClosure(Vec<StoredType>),
     CallLendingClosure(Vec<StoredType>),
+    CallBorrowingClosureOnce(Vec<StoredType>),
     SharedCallableBody(Vec<StoredType>),
     CloneClosure(Vec<StoredType>),
     Value(StoredOperand),
@@ -400,6 +412,8 @@ pub(crate) enum StoredTarget {
     CollectGenerator(ListLeaf, i64),
     FieldMetadata(i64, i64),
     ShapeMetadata(String, i64, SharedShape),
+    /// A native FnOnce call retains both auto traits in its exact receiver contract.
+    CallNativeClosureOnce(Vec<StoredType>, bool, bool),
 }
 
 /// Project one `StoredTarget` alternative onto its identity and positional payload.
@@ -422,6 +436,17 @@ pub(crate) fn wire_stored_target(value: &StoredTarget) -> Result<Wire, String> {
         }
         StoredTarget::CallClosure(field0) => {
             alternative(b"\xb7i\xac\x8f\xcd\xa0", vec![list(field0, wire_stored_type)?])
+        }
+        StoredTarget::CallNativeClosureOnce(signature, send, sync) => alternative(
+            CALL_NATIVE_CLOSURE_ONCE,
+            vec![
+                list(signature, wire_stored_type)?,
+                Wire::Boolean(*send),
+                Wire::Boolean(*sync),
+            ],
+        ),
+        StoredTarget::CallBorrowingClosureOnce(signature) => {
+            alternative(CALL_BORROWING_CLOSURE_ONCE, vec![list(signature, wire_stored_type)?])
         }
         StoredTarget::CallClosureOnce(field0) => {
             alternative(b"\xc4i\xacQ\xb1\x89", vec![list(field0, wire_stored_type)?])
@@ -520,6 +545,16 @@ fn read_stored_target_alternative(
         }
         CALL_EXCLUSIVE_CLOSURE if fields.len() == 1 => {
             StoredTarget::CallExclusiveClosure(read_list(&fields[0].value, |item| read_stored_type(item, positions))?)
+        }
+        CALL_NATIVE_CLOSURE_ONCE if fields.len() == 3 => StoredTarget::CallNativeClosureOnce(
+            read_list(&fields[0].value, |item| read_stored_type(item, positions))?,
+            boolean_value(&fields[1].value)?,
+            boolean_value(&fields[2].value)?,
+        ),
+        CALL_BORROWING_CLOSURE_ONCE if fields.len() == 1 => {
+            StoredTarget::CallBorrowingClosureOnce(read_list(&fields[0].value, |item| {
+                read_stored_type(item, positions)
+            })?)
         }
         CALL_LENDING_CLOSURE if fields.len() == 1 => {
             StoredTarget::CallLendingClosure(read_list(&fields[0].value, |item| read_stored_type(item, positions))?)

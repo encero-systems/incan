@@ -30,9 +30,9 @@ const ZIP_ROOT: &[u8] = b">i\xa6U\x16 \x00";
 /// The root selector of one whole checked carrier type.
 const CHECKED_LAYOUT_ROOT: &[u8] = b"\xd3\x06\xf4\xa0\x6a\xec\x00";
 /// The root selector of one generic instance request.
-const INSTANCE_REQUEST_ROOT: &[u8] = b"\x78\x18\xc1\xb2\x6b\x0b\x00";
+pub(super) const INSTANCE_REQUEST_ROOT: &[u8] = b"\x78\x18\xc1\xb2\x6b\x0b\x00";
 /// A separate selector for the new request shape preserves ordinary instance records byte-for-byte.
-const CALLABLE_DEFAULT_INSTANCE_ROOT: &[u8] = b"\xce\x30\x4c\xfd\xe4\x96\x00";
+pub(super) const CALLABLE_DEFAULT_INSTANCE_ROOT: &[u8] = b"\xce\x30\x4c\xfd\xe4\x96\x00";
 
 /// One specialized parameter's checked provider of omitted callable arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +143,12 @@ pub fn encode_checked_layout(value: &CheckedType) -> Result<Vec<u8>, String> {
     )
 }
 
+/// Restore the exact checked carrier admitted by its native-plan schema; malformed or earlier descriptions refuse.
+pub fn decode_checked_layout(encoded: &[u8]) -> Result<CheckedType, String> {
+    let row = read_wire(encoded, CHECKED_LAYOUT_ROOT, &STORED_LAYOUT_CHECKED_TYPE_SCHEMA)?;
+    read_checked_type(&row, &WirePositions::preserve())
+}
+
 /// Retain the declaration identity, closed argument structures, callable slots and role together.
 pub fn encode_instance_request(
     declaration: &str,
@@ -206,7 +212,12 @@ pub fn decode_callable_default_instance(encoded: &[u8]) -> Result<CallableDefaul
         CALLABLE_DEFAULT_INSTANCE_ROOT,
         &STORED_CALLABLE_DEFAULT_INSTANCE_SCHEMA,
     )?;
-    let fields = wire_fields(&row, 2)?;
+    read_callable_default_instance(&row)
+}
+
+/// Project a default-specialized request after its exact root and declaration closure have been admitted.
+pub(super) fn read_callable_default_instance(row: &Wire) -> Result<CallableDefaultInstanceRecord, String> {
+    let fields = wire_fields(row, 2)?;
     let default_sources = read_list(&fields[0].value, read_callable_default_source)?;
     if default_sources.is_empty() {
         return Err("native callable default instance has no declaration sources".into());

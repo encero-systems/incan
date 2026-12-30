@@ -1,0 +1,115 @@
+# behavior: Under a host ceiling, a program's child runs under exactly the parent's policy, ceiling included, and a restriction at the call narrows it further; a variable the ceiling excludes reaches neither (#4701).
+# cli-commands:
+#   run src/main.incn
+# environment:
+#   INCAN_AUTHORITY_CEILING_FILE=ceiling.txt
+#   INCAN_CEILING_KEPT=kept-value
+#   INCAN_CEILING_DROPPED=dropped-value
+# expect-stdout-contains:
+#   parent INCAN_CEILING_KEPT present
+#   parent INCAN_CEILING_DROPPED absent
+#   child policy same
+#   child INCAN_CEILING_KEPT present
+#   child INCAN_CEILING_KEPT read ok
+#   child INCAN_CEILING_DROPPED absent
+#   child clock refused
+#   restricted policy different
+#   restricted INCAN_CEILING_KEPT absent
+#   restricted INCAN_CEILING_KEPT read denied
+# expect-exit: 0
+
+from rust::std::env import current_exe, var
+from std.async import spawn
+from std.environ import EnvironError, args, get
+from std.fs import Path
+from std.io import IoError
+from std.process import run
+from std.runtime import CapabilityDenied, Restriction, host
+from std.uuid import UUID
+
+const KEPT: str = "INCAN_CEILING_KEPT"
+const DROPPED: str = "INCAN_CEILING_DROPPED"
+const POLICY: str = "INCAN_PROGRAM_AUTHORITY"
+# A child that is this program runs as `env <this program> child`: the grant and the ceiling name `env`, and the
+# containment admits the launched program's own file.
+const ENV: str = "/usr/bin/env"
+
+
+def presence(name: str) -> str:
+    """Whether the variable is in this process's environment, read natively, past every capability check."""
+    return match var(name).is_ok():
+        true => "present"
+        false => "absent"
+
+
+def report() -> list[str]:
+    """The child's policy, the two variables, and the clock, which the ceiling does not name."""
+    read = match get(KEPT):
+        Ok(_) => "ok"
+        Err(CapabilityDenied(_)) => "denied"
+        Err(EnvironError(_)) => "missing"
+    clock = match UUID.v7():
+        Err(CapabilityDenied(_)) => "refused"
+        _ => "allowed"
+    return [
+        f"policy={var(POLICY).unwrap_or("none")}",
+        f"{KEPT} {presence(KEPT)}",
+        f"{KEPT} read {read}",
+        f"{DROPPED} {presence(DROPPED)}",
+        f"clock {clock}",
+    ]
+
+
+def child() -> Result[list[str], str]:
+    """Run this program again as a child, through `env`."""
+    found = current_exe().map_err((error) => str(error))?
+    output = match run(Path(ENV), [str(found.to_string_lossy().into_owned()), "child"]):
+        Ok(output) => output
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    if not output.success:
+        return Err("the child failed")
+    printed = output.stdout.decode().map_err((_) => "the child printed no text")?
+    return Ok([line for line in printed.split("\n") if line != ""])
+
+
+async def restricted_child() -> Result[list[str], str]:
+    """Start the child while the task is restricted to starting `env` alone."""
+    return child()
+
+
+def show(label: str, lines: list[str], own: str) -> None:
+    """Print a child's report under `label`, its policy as the same as the parent's or different."""
+    for line in lines:
+        if line.startswith("policy="):
+            same = match line == f"policy={own}":
+                true => "same"
+                false => "different"
+            println(f"{label} policy {same}")
+        else:
+            println(f"{label} {line}")
+
+
+async def main() -> Result[None, str]:
+    """
+    1. The variable the ceiling excludes is not in this process: the launcher kept it out.
+    2. The child runs under exactly this policy, ceiling included, and sees what both admit.
+    3. Under a restriction to starting `env` alone, the child's policy is narrowed below the ceiling.
+    """
+    arguments = args().map_err((error) => error.message())?
+    if len(arguments) > 1 and arguments[1] == "child":
+        for line in report():
+            println(line)
+        return Ok(None)
+    own = var(POLICY).map_err((_) => "the parent has no launcher policy")?
+    # 1. The launcher's environment holds only what the ceiling and the grant both admit.
+    println(f"parent {KEPT} {presence(KEPT)}")
+    println(f"parent {DROPPED} {presence(DROPPED)}")
+    # 2. The child decides by exactly this policy.
+    show("child", child()?, own)
+    # 3. The restriction narrows the child below the ceiling.
+    restricted = spawn(restricted_child(), caps=Restriction(host.process.spawn, executable=ENV))
+    match await restricted:
+        Ok(result) => show("restricted", result?, own)
+        Err(_) => return Err("the restricted task did not complete")
+    return Ok(None)

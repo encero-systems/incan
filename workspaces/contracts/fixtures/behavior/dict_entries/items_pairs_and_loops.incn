@@ -1,0 +1,27 @@
+# behavior: dict.items() gives every entry as a key and value pair; a loop over it reads each entry where it is stored, and a body that changes the value changes the dict
+# expect-stdout:
+#   2
+#   8
+#   12
+#   13
+
+model Box:
+    pub n: int
+
+
+def main() -> None:
+    table: dict[str, int] = {"ab": 1, "cde": 2}
+    pairs = table.items()
+    println(len(pairs))
+    mut total = 0
+    for key, value in table.items():
+        total += len(key) + value
+    println(total)
+    mut boxes: dict[str, Box] = {"a": Box(n=5), "bcd": Box(n=4)}
+    for key, held in boxes.items():
+        held.n += len(key)
+    mut sum = 0
+    for _, held in boxes.items():
+        sum += held.n
+    println(sum - 1)
+    println(sum)

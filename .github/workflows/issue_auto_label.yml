@@ -15,7 +15,7 @@ jobs:
   triage:
     # A pull request from a fork runs without the repository's secrets, so it cannot mint the app's token.
     if: github.event_name == 'issues' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Centralized mapping so we don't duplicate it across the PR and Issue scripts.
       # NOTE: This must stay in sync with the exact option strings in `.github/ISSUE_TEMPLATE/*.yml`

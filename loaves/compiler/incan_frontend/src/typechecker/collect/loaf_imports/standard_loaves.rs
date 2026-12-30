@@ -3,7 +3,7 @@
 use super::{
     ApiDeclaration, CanonicalSymbolId, DecoratorArgMetadata, DecoratorId, DecoratorValue, HashSet, ImportItem,
     ImportPath, LoafImport, MethodInfo, SafeMetadataValue, Span, SymbolKind, SymbolOrigin, SymbolTable, TraitInfo,
-    TypeChecker, TypeInfo, core_decorators, errors, stdlib,
+    TypeChecker, TypeInfo, core_decorators, stdlib,
 };
 use crate::api_metadata::{is_package_root_module, resolve_api_alias_target};
 
@@ -74,7 +74,7 @@ impl TypeChecker {
             .contract_metadata
             .identity_graph
             .declaration_source_path(&canonical)?;
-        let ApiDeclaration::Trait(declaration) = Self::api_declaration_for_target_path(manifest, source_path)? else {
+        let ApiDeclaration::Trait(declaration) = Self::api_declaration_at_source_path(manifest, source_path)? else {
             return None;
         };
         Some(declaration)
@@ -86,7 +86,15 @@ impl TypeChecker {
         module_path: &[String],
         name: &str,
     ) -> Option<Vec<String>> {
-        let declaration = self.loaf_trait_declaration(module_path, name)?;
+        Some(Self::api_trait_rust_derive_paths(
+            self.loaf_trait_declaration(module_path, name)?,
+        ))
+    }
+
+    /// The Rust derive paths a checked trait declaration declares (`@rust.derive(...)`), in declaration order.
+    pub(in crate::typechecker) fn api_trait_rust_derive_paths(
+        declaration: &crate::api_metadata::ApiTrait,
+    ) -> Vec<String> {
         let mut paths = Vec::new();
         for decorator in &declaration.decorators {
             if core_decorators::from_str(&decorator.path.join(".")) != Some(DecoratorId::RustDerive) {
@@ -105,7 +113,7 @@ impl TypeChecker {
                 }
             }
         }
-        Some(paths)
+        paths
     }
 
     /// The RFC 024 `__derives__` trait list a Loaf module publishes in its checked API metadata.
@@ -134,7 +142,7 @@ impl TypeChecker {
     ) -> (Vec<String>, String) {
         let written = (module_path.to_vec(), name.to_owned());
         let Some((library, mut module)) = self.loaf_module(module_path) else {
-            return written;
+            return self.derive_entry_declaration(module_path, name).unwrap_or(written);
         };
         let Some(api) = self
             .loaves
@@ -243,29 +251,15 @@ impl TypeChecker {
 
     /// Keep real imports idempotent while replacing a compatible builtin placeholder with checked Loaf metadata.
     /// A bare spelling is never sufficient: only the builtin registry's declaring module can supply its contract.
-    pub(super) fn loaf_import_needs_binding(
-        &mut self,
-        local_name: &str,
-        module: &[String],
-        item: &str,
-        span: Span,
-    ) -> bool {
-        let Some(existing_kind) = self.existing_local_symbol_kind(local_name) else {
-            return true;
-        };
-        if self.rebinds_same_declaration(local_name, module, item) {
-            return self
+    /// Different declarations continue to the shared symbol registrar, which refuses collisions once and retains
+    /// both canonical identities for the diagnostic.
+    pub(super) fn loaf_import_needs_binding(&self, local_name: &str, module: &[String], item: &str) -> bool {
+        !self.rebinds_same_declaration(local_name, module, item)
+            || self
                 .symbols
                 .lookup_local(local_name)
                 .and_then(|symbol| self.symbols.identity_of(symbol))
-                .is_some_and(|identity| matches!(identity.origin, SymbolOrigin::Builtin));
-        }
-        self.errors.push(errors::pub_library_import_name_collision(
-            local_name,
-            existing_kind,
-            span,
-        ));
-        false
+                .is_some_and(|identity| matches!(identity.origin, SymbolOrigin::Builtin))
     }
 
     /// The standard `Registry` declarations of the package that declares `std.registry`: its own checked modules.
@@ -322,7 +316,7 @@ impl TypeChecker {
 
     /// The module segments of the standard package module that declares the builtin trait `name`, or `None` for a name
     /// that is no builtin trait.
-    fn standard_trait_module(name: &str) -> Option<Vec<String>> {
+    pub(in crate::typechecker) fn standard_trait_module(name: &str) -> Option<Vec<String>> {
         // The derive-method table names a derivable trait's module; every other builtin trait (`TryFrom`, `Error`)
         // names its declaring module itself.
         stdlib::trait_method_module_segments(name).or_else(|| {

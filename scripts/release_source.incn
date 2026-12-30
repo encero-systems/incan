@@ -1,5 +1,6 @@
 """Prepare the release source closure from the selected seed generation."""
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from rust::std::time import Instant
 from std.fs import Path
@@ -17,6 +18,7 @@ from native_build import (
 )
 from oven_test_program import host_memory, shared_memory
 from release_archive_writer import require_archive_writer, verify_source_defaults
+from seed_scripts import prepare_seed_program
 from release_support import append_timing, digest, seed_toolchain_directory
 from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
@@ -35,7 +37,10 @@ from release_run import Candidate, ReleaseRun, release_step, require_release_ste
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST
 from release_programs import bundle_programs
 from release_receipts import phase
-from relink import bind_seed_version, seed_candidate_toolchain, seed_standard_context, withdraw_seed_providers
+from relink import seed_candidate_toolchain, withdraw_seed_providers
+from relink_driver_identity import bind_seed_version
+from relink_seed_standard import seed_standard_context
+from relink_tree_standard import require_tree_standard
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src/checker_records.incn",
@@ -76,9 +81,11 @@ pub def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistry
     verify_source_defaults(context, supply.pins, supply.evidence, supply.coordinates())?
     preserve_registry_lock(run.paths.toolchain)?
     retain_seed_digests(run, seed)?
-    if run.target == "x86_64-unknown-linux-gnu":
+    c_pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
+    c_hosts = json_result(c_pins.require("clang"))?
+    if c_hosts.get(run.target).is_some():
         clang_started = Instant.now()
-        clang = fetch_c_toolchain(run)?
+        clang = fetch_c_toolchain(run, c_pins)?
         append_timing(run.paths.output.joinpath("timings.tsv"), "c-toolchain", clang_started.elapsed().as_secs_f64())?
         set_manifest_string(run.paths.toolchain.joinpath("toolchain.json"), "c_compiler", clang.0)?
     rust_step = release_step(
@@ -113,7 +120,7 @@ pub model SourceTools:
 
 # The projects whose manifests the seed's installed Oven reads at the release commit. Each read covers the
 # project's whole dependency closure; the standard Loaves are added from the release commit's own members.
-const SEED_READ_PROJECTS: FrozenList[str] = [
+pub const SEED_READ_PROJECTS: FrozenList[str] = [
     "loaves/toolchain/incan-rustc-driver",
     "loaves/toolchain/incan-lsp",
     "workspaces/oven",
@@ -131,10 +138,11 @@ pub def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransitio
     composes its sources with the qualified tree's.
     """
     phase(run, "source-closure")?
-    conductor = run.seed_home.joinpath("bin/oven")
+    conductor = run.seed_home.joinpath(program_name("bin/oven"))
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
     require_archive_writer(run.paths.source, seed_toolchain)?
     require_seed_manifest_forms(run, conductor)?
+    require_tree_standard(run.paths.source, run.seed_home, seed_toolchain)?
     seed = seed_tool_context(run)?
     helper = build_support_tool(seed, run.seed_home)?
     return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=helper))
@@ -161,7 +169,9 @@ pub def require_seed_manifest_forms(run: ReleaseRun, conductor: Path) -> Result[
 
     The seed's Oven conducts every build of the release commit, so it reads each manifest the route reaches: those of
     the driver, the language server, Oven, the contract runner and the archive unpacker with their dependency
-    closures, and each standard Loaf. A refusal names the project and the manifest form, as Oven reports them.
+    closures, and each standard Loaf. The release commit's standard Loaves are the standard library it builds, so the
+    reads name them as such, as every later step does. A refusal names the project and the manifest form, as Oven
+    reports them.
     """
     members = command_text("git", ["-C", run.paths.source.0, "ls-files", "--", "loaves/stdlib/*/loaf.toml"])?
     mut projects = [project for project in SEED_READ_PROJECTS]
@@ -172,7 +182,8 @@ pub def require_seed_manifest_forms(run: ReleaseRun, conductor: Path) -> Result[
     for project in projects:
         name = "seed-manifest-read-" + project.replace("/", "-")
         arguments = ["inspect", "features", run.paths.source.joinpath(project).0]
-        read = release_step(run, name, conductor.0, arguments, run.paths.source, {"INCAN_HOME": run.seed_home.0})
+        environment = {"INCAN_HOME": run.seed_home.0, "INCAN_STDLIB": source_stdlib(run).0}
+        read = release_step(run, name, conductor.0, arguments, run.paths.source, environment)
         require_release_step(run, read).map_err(
             (error) => f"the seed's Oven cannot read the manifests of {project} at the release commit: {error}\n"
                 + "  = note: a manifest form ships one release before Oven uses it",
@@ -281,11 +292,16 @@ pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths
     return Err(f"--seed-bridge changes unsupported paths: {", ".join(sorted(paths))}")
 
 
-def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
+pub def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
     """Use the candidate home with the stage's proof while its selected driver still belongs to the stage."""
     mut context = native_context(run, builder, run.paths.home)
     context.seed_driver_home = run.seed_home.0
     return context
+
+
+pub def source_stdlib(run: ReleaseRun) -> Path:
+    """The release commit's standard Loaves: the standard library this release builds and every step of it selects."""
+    return run.paths.source.joinpath("loaves/stdlib")
 
 
 pub def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeContext:
@@ -295,19 +311,21 @@ pub def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeCont
         lane=run.paths.lane,
         home=home,
         builder=builder.0,
-        stdlib=run.paths.source.joinpath("loaves/stdlib").0,
+        stdlib=source_stdlib(run).0,
         evidence=run.paths.output,
         timings=run.paths.output.joinpath("timings.tsv"),
         jobs=run.options.jobs,
         memory=shared_memory(host_memory()),
         timeout_seconds=run.options.timeout_seconds,
         trace=Some(run.trace),
+        link_owner=run.options.link_owner,
+        link_owners=run.link_owners,
     )
 
 
 pub def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, str]:
     """Give each release child and its Rust workers the launcher selected for its home."""
-    stdlib = run.paths.source.joinpath("loaves/stdlib").0
+    stdlib = source_stdlib(run).0
     return {
         "INCAN_HOME": home.0,
         "INCAN_STDLIB": stdlib,
@@ -360,49 +378,58 @@ def retain_seed_digests(run: ReleaseRun, seed: Path) -> Result[None, str]:
     return write(run.paths.output.joinpath("seed.sha256"), text)
 
 
-def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
-    """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
-    pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
-    registry = manifest_string(pins, "registry")?
-    clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
-    repository = manifest_string(clang, "repository")?
-    digest_value = manifest_string(clang, "digest")?
-    download = run.paths.output.joinpath("c-toolchain-download")
+pub def unpack_pinned_archive(
+    run: ReleaseRun, name: str, reference: str, download: Path, unpacked: Path,
+) -> Result[None, str]:
+    """
+    Pull one digest-pinned artifact into `download` and unpack its sole gzip-compressed tar layer into `unpacked` in
+    Incan. The pull admits only content the reference's digest names.
+    """
     require_release_step(
         run,
         release_step(
-            run,
-            "c-toolchain-pull",
-            "oras",
-            ["pull", f"{registry}/{repository}@{digest_value}", "--output", download.0],
-            run.paths.source,
-            {},
+            run, f"{name}-pull", "oras", ["pull", reference, "--output", download.0], run.paths.source, {},
         ),
     )?
     archives = io_result(download.rglob("*.tar.gz"))?
     if len(archives) != 1:
-        return Err("pinned Clang artifact must contain one .tar.gz layer")
-    unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
+        return Err(f"pinned artifact {reference} must contain one .tar.gz layer")
     make_directory(unpacked)?
     program = bundle_programs().archive_unpack
-    arguments = program.build_arguments("run", run.paths.source.joinpath(program.project))
+    source, held = prepare_seed_program(
+        run.paths.source, run.seed_home, download.joinpath("seed-source"), program.source_path(),
+    )?
+    arguments = program.build_arguments("run", source.parent().parent())
     require_release_step(
         run,
         release_step(
             run,
-            "c-toolchain-unpack",
+            f"{name}-unpack",
             run.seed_oven.0,
             arguments + ["--", archives[0].0, unpacked.0],
             run.paths.source,
             seed_build_environment(run)?,
         ),
     )?
+    _ = held
+    return Ok(None)
+
+
+pub def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
+    """Place this target's pinned Clang in the toolchain, from its published artifact."""
+    registry = manifest_string(pins, "registry")?
+    clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
+    repository = manifest_string(clang, "repository")?
+    digest_value = manifest_string(clang, "digest")?
+    download = run.paths.output.joinpath("c-toolchain-download")
+    unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
+    unpack_pinned_archive(run, "c-toolchain", f"{registry}/{repository}@{digest_value}", download, unpacked)?
     roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
-    if len(roots) != 1 or not roots[0].joinpath("bin/clang").is_file():
+    if len(roots) != 1 or not roots[0].joinpath(program_name("bin/clang")).is_file():
         return Err("pinned Clang archive has an unexpected root")
     destination = run.paths.toolchain.joinpath("c-toolchain/clang")
     make_directory(destination.parent())?
     _ = io_result(roots[0].move(destination))?
     io_result(download.remove_tree())?
     io_result(unpacked.remove_tree())?
-    return Ok(destination.joinpath("bin/clang"))
+    return Ok(destination.joinpath(program_name("bin/clang")))

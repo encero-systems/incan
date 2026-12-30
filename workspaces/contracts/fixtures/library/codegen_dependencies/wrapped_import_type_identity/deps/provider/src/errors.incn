@@ -1,0 +1,3 @@
+"""Forward the standard error without changing which package declares it."""
+
+pub from std.primitives.io import IoError

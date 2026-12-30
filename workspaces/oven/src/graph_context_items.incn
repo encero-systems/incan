@@ -2,6 +2,7 @@
 
 from std.json import JsonValue
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from files import json_text
 from graph_queries import display, nested, text
 from observation import file_metadata
@@ -84,8 +85,8 @@ pub def anchor(record: JsonValue, root: str) -> str:
     """Retain source location separately from logical identity and use repository-relative display where possible."""
     span = source_span(record)
     mut file = text(span, "file")
-    if file.startswith(f"{root}/"):
-        file = file[len(root) + 1:]
+    if let Some(place) = place_below(file, root):
+        file = place
     if file == "":
         return "<unknown>:0"
     return f"{file}:{nested(span, 'start_line').to_json().unwrap_or('0')}"

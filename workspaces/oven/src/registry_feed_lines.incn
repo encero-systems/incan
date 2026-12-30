@@ -1,0 +1,81 @@
+"""Canonical signed transition and accumulator lines over the shared registry models."""
+
+from pub::incan_registry_contract.audit_feed import Envelope, Transition
+from std.encoding.hex import hexlify
+from std.hash import sha256
+
+
+pub class FeedTransition:
+    """Frame the signed migration statement without moving cryptography into the model Loaf."""
+
+    pub registry: str
+    pub value: Transition
+
+    pub def preimage(self) -> Result[bytes, str]:
+        """Return the transition's direct signed preimage, refusing ambiguous line values."""
+        return line_form("incan-registry-feed-transition-v1", [
+            ("registry", self.registry), ("key", self.value.key), ("previous-feed", self.value.previous_feed),
+            ("previous-head", self.value.previous_head), ("previous-length", str(self.value.previous_length)),
+            ("previous-timestamp", str(self.value.previous_timestamp)),
+        ]).map((text) => text.encode("utf-8"))
+
+
+pub class FeedEnvelope:
+    """Inspect one decoded envelope while validating its position and canonical accumulator lines."""
+
+    pub value: Envelope
+
+    pub def sequence(self) -> int:
+        """Return the position shared by every closed envelope alternative."""
+        match self.value:
+            Envelope.Delegate(value) => return value.sequence
+            Envelope.RevokeKey(value) => return value.sequence
+            Envelope.Statement(value) => return value.sequence
+            Envelope.Advisory(value) => return value.sequence
+            Envelope.Revoke(value) => return value.sequence
+
+    pub def accumulator_lines(self, previous: str) -> Result[str, str]:
+        """Commit every declared field in declaration order, without re-encoding a COMIC value."""
+        mut fields: list[tuple[str, str]] = [("previous", previous)]
+        match self.value:
+            Envelope.Delegate(value) =>
+                fields += [("envelope", "delegate"), ("sequence", str(value.sequence)), ("key", value.key),
+                    ("key-kind", value.key_kind.value()), ("signature", value.signature)]
+            Envelope.RevokeKey(value) =>
+                fields += [("envelope", "revoke-key"), ("sequence", str(value.sequence)), ("key", value.key),
+                    ("reason", value.reason), ("signature", value.signature)]
+            Envelope.Statement(value) =>
+                fields += [("envelope", "statement"), ("sequence", str(value.sequence)), ("key", value.key),
+                    ("kind", value.kind.value()), ("file", value.file), ("event-id", value.event_id),
+                    ("scope", value.subject.scope), ("name", value.subject.name), ("version", value.subject.version),
+                    ("signature", value.signature)]
+            Envelope.Advisory(value) =>
+                fields += [("envelope", "advisory"), ("sequence", str(value.sequence)), ("key", value.key),
+                    ("file", value.file), ("event-id", value.event_id), ("scope", value.subject.scope),
+                    ("name", value.subject.name), ("version", value.subject.version),
+                    ("action", value.action.value()), ("reason", value.reason), ("signature", value.signature)]
+                # An absent optional field adds no line, so a publication's lines are those it always had.
+                if let Some(withdrawn) = value.withdraws:
+                    fields.append(("withdraws", withdrawn))
+            Envelope.Revoke(value) =>
+                fields += [("envelope", "revoke"), ("sequence", str(value.sequence)), ("key", value.key),
+                    ("kind", value.kind.value()), ("target", value.target), ("reason", value.reason),
+                    ("signature", value.signature)]
+        return line_form("incan-registry-log-v2", fields)
+
+
+def line_form(domain: str, fields: list[tuple[str, str]]) -> Result[str, str]:
+    """Frame single-line values with one final LF; empty fields remain distinct from missing fields."""
+    mut lines: list[str] = [domain]
+    for name, value in fields:
+        if "\n" in value or "\r" in value:
+            return Err(f"the registry {name} must be a single line")
+        lines.append(name + "=" + value)
+    return Ok("\n".join(lines) + "\n")
+
+
+pub def transition_seed(registry: str, transition: Option[Transition]) -> Result[str, str]:
+    """Use the signed migration preimage when present, otherwise the native segmented feed's zero seed."""
+    match transition:
+        Some(value) => return Ok(hexlify(sha256.digest(FeedTransition(registry=registry, value=value).preimage()?)))
+        None => return Ok("".join(list.repeat("0", 64)))

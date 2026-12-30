@@ -1,17 +1,24 @@
 use caller_boundary_policy::caller::errors::{admit_process, evaluate, later};
-use caller_boundary_policy::caller::{CallerErrorKind, METADATA, RECEIPT_ID};
 use caller_boundary_policy::caller::incan::{
-    Mode, Packet, Request, Status, accept, admit_process, byte_count, carriers, evaluate, keep_delay,
-    later, number_packet, ratio, score, status, text_packet, view,
+    Mode, Packet, Request, Status, accept, admit_process, byte_count, carriers, evaluate, keep_delay, later,
+    number_packet, ratio, score, status, text_packet, view,
 };
+use caller_boundary_policy::caller::{CallerErrorKind, METADATA, RECEIPT_ID};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
+/// Exercise caller ownership, runtime errors and capability refusals against one typed receipt.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let absent = Request { value: 7, messages: vec![] };
+    let absent = Request {
+        value: 7,
+        messages: vec![],
+    };
     assert!(matches!(evaluate(absent), Err(evaluate::CallError::Domain(reason)) if reason == "message required"));
-    let accepted = Request { value: 7, messages: vec!["hello".to_owned()] };
+    let accepted = Request {
+        value: 7,
+        messages: vec!["hello".to_owned()],
+    };
     assert_eq!(evaluate(accepted)?, Some(7));
     let number: Packet<i64> = number_packet(11)?;
     let text: Packet<String> = text_packet("both instantiations".to_owned())?;
@@ -38,8 +45,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(failure.site.export, "ratio");
     assert_eq!(failure.site.path, "caller_boundary_policy::caller::incan::ratio");
     assert_eq!(failure.site.receipt, RECEIPT_ID);
-    assert!(METADATA.contains(RECEIPT_ID));
-    assert!(METADATA.contains("source_map"));
+    assert!(METADATA.starts_with(b"CRMB"));
+    assert!(
+        METADATA
+            .windows(RECEIPT_ID.len())
+            .any(|value| value == RECEIPT_ID.as_bytes())
+    );
+    assert!(METADATA.windows(b"ratio".len()).any(|value| value == b"ratio"));
     match admit_process("fixture".to_owned()) {
         Err(admit_process::CallError::Boundary(denied)) => {
             assert_eq!(denied.kind, CallerErrorKind::Capability);

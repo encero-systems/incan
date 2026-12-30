@@ -1,6 +1,6 @@
 """Place changed Incan project sources using the graphs of the programs that produce the bundle."""
 
-from rust::std::path import Path as RustPath
+from host_programs import program_name
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -17,6 +17,8 @@ from check_support import (
 )
 from release_programs import ReleaseProgram
 from release_support import seed_toolchain_directory
+from unit_text import read_described_unit
+from release_paths import is_absolute_path, relative_text
 
 const GRAPH_EVIDENCE: str = "program-graphs"
 # The fields of the compiler's --source-graph report. Unknown fields require a new reader.
@@ -31,15 +33,10 @@ pub model ProgramGraph:
 
     pub def with_modules(self, modules: list[str], root: str) -> ProgramGraph:
         """This graph, also reading the absolute `modules`, placed below the checkout `root` as report paths are."""
-        mut prefix = root.clone()
-        if not prefix.endswith("/"):
-            prefix += "/"
         mut read = self.read.clone()
         mut seen: set[str] = set(read)
         for module in modules:
-            path = match module.startswith(prefix):
-                true => module[len(prefix):]
-                false => module.clone()
+            path = relative_text(module, root)
             if path not in seen:
                 seen.add(path)
                 read.append(path)
@@ -68,22 +65,6 @@ pub def graph_refusals(placement: Placement) -> list[str]:
         if let Err(reason) = collection.graph:
             rules.append(f"all of {collection.program.project}/ counted for {collection.program.name}, because {reason}")
     return rules
-
-
-pub def program_graph_record(placement: Placement) -> JsonValue:
-    """Record each collected program by name and the changed project paths placed outside its graph."""
-    mut programs: Dict[str, JsonValue] = {}
-    for collection in placement.collections:
-        if let Ok(graph) = collection.graph:
-            program = collection.program
-            programs[program.name] = JsonValue.object(
-                {"entry": JsonValue.string(program.source_path()), "profile": JsonValue.string(program.profile), "read": JsonValue.int(
-                    len(graph.read),
-                ), "probed": JsonValue.int(len(graph.absent)), "outside_graph": JsonValue.array(
-                    [JsonValue.string(path) for path in placement.outside_graph if program.contains(path)],
-                )},
-            )
-    return JsonValue.object(programs)
 
 
 pub def collect_changed_graphs(
@@ -154,9 +135,12 @@ pub def collect_program_graph(
     entry = root.joinpath(program.source_path())
     directory = evidence.joinpath(program.name)
     make_directory(directory)?
-    description = directory.joinpath("unit.json")
     arguments = ["describe-unit", entry.0, "--unattended", "--profile", program.profile]
-    unit = toolchain_text(seed_home.joinpath("bin/oven"), arguments, seed_home, root)?
+    unit = toolchain_text(seed_home.joinpath(program_name("bin/oven")), arguments, seed_home, root)?
+    # A seed from before unit records prints its JSON description; the seed's own compiler reads either form.
+    mut description = directory.joinpath("unit.comic")
+    if seed_era_description(unit):
+        description = directory.joinpath("unit.json")
     write(description, unit)?
     library = linked_library(unit, project, entry, program.profile)?
 
@@ -213,6 +197,28 @@ pub def linked_library(text: str, project: Path, entry: Path, profile: str) -> R
     Require the described unit to account for the release's exact program and project, and return the source root of
     the shared library it links, if it links one.
     """
+    if seed_era_description(text):
+        return seed_era_linked_library(text, project, entry, profile)
+    unit = read_described_unit(text)?
+    if unit.kind != "program" or unit.profile != profile:
+        return Err(f"the unit did not describe a program in profile {profile}")
+    if unit.project_root != project.0 or unit.source != entry.0:
+        return Err(f"the unit did not describe {entry.0} in project {project.0}")
+    if unit.project_library is None:
+        return Ok(None)
+    return Ok(Some(Path(unit.source_root)))
+
+
+def seed_era_description(text: str) -> bool:
+    """Whether `text` is the JSON description a seed from before unit records prints."""
+    return text.strip().startswith("{")
+
+
+def seed_era_linked_library(text: str, project: Path, entry: Path, profile: str) -> Result[Option[Path], str]:
+    """
+    `linked_library` for the seed-era JSON description. It goes when the pin names a seed that prints the unit
+    record's text.
+    """
     unit = json_result(JsonValue.parse(text))?
     if required_text(unit, "kind")? != "program" or required_text(unit, "profile")? != profile:
         return Err(f"the unit did not describe a program in profile {profile}")
@@ -248,18 +254,12 @@ pub def read_program_graph(text: str, root: str, entry: str) -> Result[ProgramGr
 
 def relative_paths(items: list[JsonValue], root: str) -> Result[list[str], str]:
     """Place absolute report paths below the checkout and preserve absolute paths outside it."""
-    mut prefix = root.clone()
-    if not prefix.endswith("/"):
-        prefix += "/"
     mut paths: list[str] = []
     for item in items:
         path = json_result(item.expect_str())?
-        if not RustPath.new(path).is_absolute():
+        if not is_absolute_path(path):
             return Err(f"the source-graph report names a path that is not absolute: `{path}`")
-        if path.startswith(prefix):
-            paths.append(path[len(prefix):])
-        else:
-            paths.append(path)
+        paths.append(relative_text(path, root))
     return Ok(paths)
 
 

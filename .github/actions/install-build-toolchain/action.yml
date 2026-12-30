@@ -84,34 +84,43 @@ runs:
       env:
         TOOLCHAIN_REF: ${{ steps.pin.outputs.reference }}
       run: |
+        # A path handed to later steps and programs is in the host's own spelling: on Windows `$RUNNER_TEMP` is
+        # `D:\a\_temp`, and a `/` joined to it would give a mixed path that differs from a resolved one as text.
+        native() { if [ "$RUNNER_OS" = "Windows" ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
         oras pull "$TOOLCHAIN_REF" --output "$RUNNER_TEMP/build-toolchain-bundle"
-        printf 'bundle=%s\n' "$RUNNER_TEMP/build-toolchain-bundle" >> "$GITHUB_OUTPUT"
+        printf 'bundle=%s\n' "$(native "$RUNNER_TEMP/build-toolchain-bundle")" >> "$GITHUB_OUTPUT"
     - name: Install the build toolchain
       shell: bash
       env:
         RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.release }}
       run: |
-        mkdir -p "$RUNNER_TEMP/incan-build-toolchain/bin"
-        cp "$RUNNER_TEMP/build-toolchain-bundle/incan" "$RUNNER_TEMP/incan-build-toolchain/bin/incan"
-        cp "$RUNNER_TEMP/build-toolchain-bundle/incan-lsp" "$RUNNER_TEMP/incan-build-toolchain/bin/incan-lsp"
-        chmod +x "$RUNNER_TEMP/incan-build-toolchain/bin/incan" "$RUNNER_TEMP/incan-build-toolchain/bin/incan-lsp"
-        INCAN_HOME="$RUNNER_TEMP/incan-build-toolchain" \
-          "$RUNNER_TEMP/incan-build-toolchain/bin/incan" toolchain install \
-          "$RUNNER_TEMP/build-toolchain-bundle/toolchain.tar.zst"
+        # Programs carry the host's suffix: Windows finds `incan` on `PATH` only as `incan.exe`.
+        exe=""
+        if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
+        native() { if [ "$RUNNER_OS" = "Windows" ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
+        home="$(native "$RUNNER_TEMP/incan-build-toolchain")"
+        bin="$RUNNER_TEMP/incan-build-toolchain/bin"
+        mkdir -p "$bin"
+        cp "$RUNNER_TEMP/build-toolchain-bundle/incan$exe" "$bin/incan$exe"
+        cp "$RUNNER_TEMP/build-toolchain-bundle/incan-lsp$exe" "$bin/incan-lsp$exe"
+        chmod +x "$bin/incan$exe" "$bin/incan-lsp$exe"
+        INCAN_HOME="$home" \
+          "$bin/incan$exe" toolchain install \
+          "$(native "$RUNNER_TEMP/build-toolchain-bundle/toolchain.tar.zst")"
         if [ ! -d "$GITHUB_WORKSPACE/loaves/stdlib" ]; then
           echo "::error::the checkout has no loaves/stdlib; check the repository out before installing the build toolchain"
           exit 1
         fi
         {
           # The repository's programs are written against this checkout's standard library.
-          printf 'INCAN_STDLIB=%s\n' "$GITHUB_WORKSPACE/loaves/stdlib"
-          printf 'INCAN_HOME=%s\n' "$RUNNER_TEMP/incan-build-toolchain"
-          printf 'INCAN_LSP=%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin/incan-lsp"
-          printf 'INCAN_SYSROOT=%s\n' "$(rustup run "$RUSTUP_TOOLCHAIN" rustc --print sysroot)"
+          printf 'INCAN_STDLIB=%s\n' "$(native "$GITHUB_WORKSPACE/loaves/stdlib")"
+          printf 'INCAN_HOME=%s\n' "$home"
+          printf 'INCAN_LSP=%s\n' "$(native "$bin/incan-lsp$exe")"
+          printf 'INCAN_SYSROOT=%s\n' "$(native "$(rustup run "$RUSTUP_TOOLCHAIN" rustc --print sysroot)")"
           printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUSTUP_TOOLCHAIN"
           printf 'INCAN_NO_BANNER=1\n'
         } >> "$GITHUB_ENV"
-        printf '%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin" >> "$GITHUB_PATH"
+        printf '%s\n' "$(native "$bin")" >> "$GITHUB_PATH"
     - name: Verify the installed toolchain
       if: inputs.verify == 'true'
       shell: bash

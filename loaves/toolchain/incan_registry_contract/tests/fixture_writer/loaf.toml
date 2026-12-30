@@ -1,0 +1,9 @@
+[project]
+name = "registry_fixtures"
+version = "0.1.0"
+
+[dependencies]
+records = { path = "../.." }
+
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read:path=../fixtures"]

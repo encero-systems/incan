@@ -41,6 +41,7 @@ pub(crate) fn decimal_comparison_declaration(operator: BinOp, span: &SourceSpan)
         _ => return Err("decimal values support comparison here; decimal arithmetic is unsupported".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}"),
         parameters: vec![PlanType::Decimal, PlanType::Decimal],
         return_type: PlanType::Bool,

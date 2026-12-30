@@ -12,6 +12,31 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// Transfer each already checked list element or spread through the same owning-value boundary.
+    pub(super) fn consumed_list(
+        &mut self,
+        entries: &[crate::ast::ListEntry],
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let values = entries.iter().map(|entry| match entry {
+            crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,
+        });
+        self.consumed_values(values, incoming)
+    }
+
+    /// Evaluate an aggregate display using its already checked storage type, preserving its retained inputs.
+    pub(super) fn aggregate_storage(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
+            span: expression.span,
+            reason: "display has no checked storage type".into(),
+        })?;
+        self.stored_value(expression, ty, incoming)
+    }
+
     /// Use the constructor binding selected for the exact call, including foreign and module-qualified layouts.
     pub(super) fn selected_constructor_fields(
         &self,
@@ -58,7 +83,19 @@ impl Builder<'_> {
             _ => return Ok(None),
         };
         let value = self.evaluate_input_value(base, incoming, false)?;
-        self.finish_computed_projection(expression, index, value).map(Some)
+        let value = self.finish_computed_projection(expression, index, value)?;
+        if !value.loans.is_empty()
+            && self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_some_and(super::retained_results::holds_lazy_reader)
+        {
+            return self
+                .carry_result(value.loans, expression.span, value.incoming)
+                .map(Some);
+        }
+        Ok(Some(value))
     }
 
     /// Recognize a projection before evaluating it so callers can retain its loans without evaluating it twice.
@@ -84,10 +121,11 @@ impl Builder<'_> {
     /// Independent extracted values end the base's loans at the read. A projected value holding a loan carries it
     /// into its destination, as it would if the call result had been bound first.
     pub(super) fn projection_holds_dependency(&self, expression: &Spanned<Expr>) -> bool {
-        self.checker
-            .type_info
-            .expr_type(expression.span)
-            .is_some_and(|ty| self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty))
+        self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+            self.checker.type_holds_borrow(ty)
+                || self.checker.type_holds_native_loan(ty)
+                || super::retained_results::holds_lazy_reader(ty)
+        })
     }
 
     /// Identify an authenticated computed projection whose loan lasts past the projection itself.
@@ -261,8 +299,9 @@ impl Builder<'_> {
         )
     }
 
-    /// Evaluate a checker-selected payload variant as fresh storage. Each payload is fresh, Copy, or an exact
-    /// transferable place; a borrowed place cannot become owned merely by crossing the variant boundary.
+    /// Evaluate a checker-selected payload variant as fresh storage. Each payload is fresh, Copy, an exact
+    /// transferable place, or a place read through a borrow, which the payload receives as a copy (RFC 164). An
+    /// exclusive borrow itself never becomes owned by crossing the variant boundary.
     pub(super) fn variant_construction(
         &mut self,
         arguments: &[CallArg],
@@ -277,7 +316,13 @@ impl Builder<'_> {
                 });
             };
             if !self.fresh_or_copy_field(value) {
-                let Some(place) = self.optional_place(value)? else {
+                // A payload read through a borrow is stored as a copy (RFC 164); the exclusive borrow itself never is.
+                let place = self.optional_place(value)?;
+                let copied = place.as_ref().is_some_and(|place| {
+                    (place.through.is_some() || self.borrowed_inputs.contains(&place.place.root))
+                        && !self.stores_exclusive_borrow(value, place)
+                });
+                let Some(place) = place.filter(|_| !copied) else {
                     let destination = self
                         .checker
                         .type_info
@@ -500,7 +545,10 @@ impl Builder<'_> {
                 )
             );
             let fresh_or_copy_field = self.fresh_or_copy_field(value);
-            let classified = if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
+            let requires_store = !copy_scalar
+                && !fresh_or_copy_field
+                && (!self.allow_fresh_aggregate_elements || self.captured_owner(value)?);
+            let classified = if requires_store {
                 element_type
                     .map(|element| {
                         self.classify_value_use(value, super::value_uses::ValueUseContext::AggregateElement(element))
@@ -514,7 +562,7 @@ impl Builder<'_> {
                 incoming = self.apply_value_use(value, plan, incoming)?;
                 continue;
             }
-            if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
+            if requires_store {
                 let element = element_type.ok_or(Unavailable {
                     span: value.span,
                     reason: "list storage has no checked element type".into(),
@@ -561,11 +609,13 @@ impl Builder<'_> {
         let Some(types) = self.constructor_argument_types(expression.span) else {
             return Ok(None);
         };
-        if !arguments
-            .iter()
-            .zip(&types)
-            .any(|(argument, expected)| stored_callable_literal(argument, expected).is_some())
-        {
+        if !arguments.iter().zip(&types).any(|(argument, expected)| {
+            stored_callable_literal(argument, expected).is_some()
+                || match argument {
+                    CallArg::Positional(value) | CallArg::Named(_, value) => self.retains_lazy_value(value),
+                    _ => false,
+                }
+        }) {
             return Ok(None);
         }
         self.evaluate_model_construction(callee, arguments, expression.span, incoming)
@@ -591,7 +641,7 @@ impl Builder<'_> {
         Ok(result.incoming)
     }
 
-    /// Evaluate all constructor arguments once and retain the loans of its admitted callable literals.
+    /// Evaluate all constructor arguments once and retain the loans of callable literals and lazy readers.
     fn evaluate_model_construction(
         &mut self,
         callee: &Spanned<Expr>,
@@ -600,13 +650,6 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<RetainedResult, Unavailable> {
         let facts = &self.checker.type_info;
-        let projected = facts.constructor_field_binding(span).is_none();
-        if projected && !self.prospective {
-            self.require_source_profile(Unavailable {
-                span,
-                reason: "call has no selected explicit input access facts".into(),
-            })?;
-        }
         if let Some(owner) = facts.body_ir_native_constructor_identity(span) {
             let incoming = self.native_construction(owner, arguments, span, incoming)?;
             return Ok(RetainedResult {
@@ -614,23 +657,15 @@ impl Builder<'_> {
                 loans: Vec::new(),
             });
         }
-        let owner = if self.prospective || projected {
-            facts
-                .resolved_identity(span)
-                .or_else(|| facts.resolved_identity(callee.span))
-        } else {
-            facts.resolved_identity(callee.span)
-        };
-        if (!self.prospective && !projected && !matches!(callee.node, Expr::Ident(_)))
-            || owner.is_none_or(|owner| {
-                !matches!(
-                    owner.kind,
-                    SemanticSourceTargetKind::Model
-                        | SemanticSourceTargetKind::Class
-                        | SemanticSourceTargetKind::Newtype
-                ) || !matches!(owner.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
-            })
-        {
+        let owner = facts
+            .resolved_identity(span)
+            .or_else(|| facts.resolved_identity(callee.span));
+        if owner.is_none_or(|owner| {
+            !matches!(
+                owner.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class | SemanticSourceTargetKind::Newtype
+            ) || !matches!(owner.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+        }) {
             return Err(Unavailable {
                 span,
                 reason: "construction needs a checked source model or class declaration".into(),
@@ -656,6 +691,12 @@ impl Builder<'_> {
                 loans.extend(captured.loans);
                 continue;
             }
+            if self.retains_lazy_value(value) {
+                let result = self.evaluate_input_value(value, incoming, true)?;
+                incoming = result.incoming;
+                loans.extend(result.loans);
+                continue;
+            }
             let stores_view = expected.is_some_and(|ty| self.checker.type_holds_borrow(ty));
             if stores_view {
                 self.validate_view_field_source(value)?;
@@ -678,17 +719,26 @@ impl Builder<'_> {
                     incoming = self.expression(value, incoming, false)?;
                     continue;
                 }
-                let borrowed = self
-                    .optional_place(value)?
+                let place = self.optional_place(value)?;
+                let borrowed = place
+                    .as_ref()
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: if borrowed {
-                        super::BORROWED_VALUE_IN_OWNED_FIELD.into()
-                    } else {
-                        "non-Copy constructor field needs checked ownership transfer materialization".into()
-                    },
-                })?;
+                // A value read through a borrow is stored as a copy (RFC 164), as in a list or tuple: a shared borrow
+                // and a place read through an exclusive one alike. The exclusive borrow itself is never
+                // copied.
+                let exclusive = place
+                    .as_ref()
+                    .is_some_and(|path| self.stores_exclusive_borrow(value, path));
+                if !borrowed || exclusive {
+                    self.require_source_profile(Unavailable {
+                        span: value.span,
+                        reason: if borrowed {
+                            super::BORROWED_VALUE_IN_OWNED_FIELD.into()
+                        } else {
+                            "non-Copy constructor field needs checked ownership transfer materialization".into()
+                        },
+                    })?;
+                }
                 let expected = expected.ok_or(Unavailable {
                     span: value.span,
                     reason: "constructor store has no checked field type".into(),
@@ -929,11 +979,13 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(value.span)
                 .is_some_and(|ty| self.checker.type_holds_borrow(ty));
+            // An exclusive borrow itself is no view source: a plain payload never holds it (RFC 164).
             let borrowed_place = self.optional_place(value)?.is_some_and(|path| match &path.place.root {
                 super::Root::Binding(root) => {
-                    self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root)
+                    (self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root))
+                        && !self.stores_exclusive_borrow(value, &path)
                 }
-                super::Root::Temporary { .. } => false,
+                super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => false,
             });
             sources.push(typed_view || borrowed_place);
         }
@@ -963,7 +1015,7 @@ impl Builder<'_> {
                 })
                 .filter(|sources| !sources.is_empty())
                 .unwrap_or_else(|| vec![path.place]),
-            super::Root::Temporary { .. } => vec![path.place],
+            super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => vec![path.place],
         };
         for actual in sources {
             if actual != expected {
@@ -985,13 +1037,24 @@ impl Builder<'_> {
         match &place.root {
             super::Root::Binding(identity) => identity.declaration_name.as_str(),
             super::Root::Temporary { .. } => "temporary value",
+            super::Root::DeferredEnvironment { .. } => "generator environment",
         }
     }
 
-    /// Copy values need no transfer; literal, formatted, list-literal, named function, explicitly cloned and nested
-    /// constructed values own their fresh storage (a list literal's elements are checked separately).
-    /// A source place with a non-Copy type is never reclassified as fresh merely because its last use is here.
+    /// Copy values need no transfer; literal, formatted, list-literal, named function, explicitly cloned, independent
+    /// native results and nested constructed values own their fresh storage. Carrier payloads and list elements retain
+    /// their separate checked accesses; recognizing their new outer storage never makes a non-Copy payload a Copy
+    /// read. A source place with a non-Copy type is never reclassified as fresh merely because its last use is
+    /// here.
     pub(super) fn fresh_or_copy_field(&self, value: &Spanned<Expr>) -> bool {
+        // Native result dependency checking supplies the independence proof, rather than a constructor spelling.
+        // Evaluation below still authenticates every input transfer to that producer.
+        if self.checker.native_result_is_independent(value.span) {
+            return true;
+        }
+        if super::super::builtins::carrier_construction(&self.checker.type_info, value).is_some() {
+            return true;
+        }
         if self
             .checker
             .type_info

@@ -1,0 +1,14 @@
+[project]
+name = "ordinary_package_rust_closure"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+markdown = { loaf = "crates-io/markdown", version = "=1.0.0", features = ["serde"] }
+serde_json = { loaf = "crates-io/serde_json", version = "=1.0.151", features = ["raw_value", "unbounded_depth"] }
+caseless = { loaf = "crates-io/caseless", version = "=0.2.2" }
+brotli = { loaf = "crates-io/brotli", version = "9" }
+hmac = { loaf = "crates-io/hmac", version = "=0.13.0" }
+sha2 = { loaf = "crates-io/sha2", version = "=0.11.0" }

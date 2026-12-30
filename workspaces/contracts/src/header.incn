@@ -6,6 +6,8 @@ are `#` and at least two spaces, a bare `#` is an empty block line or a separato
 which directives a family admits is the family's rule (`families.incn`).
 """
 
+from rust::std::env::consts import OS
+
 # The directives the header accepts.
 const DIRECTIVES: FrozenList[str] = [
     "cli-commands",
@@ -98,6 +100,8 @@ pub model Header:
     pub block_items: dict[str, list[str]]
     # The declared exit code (`# expect-exit:`), when one is declared.
     pub exit_code: Option[int]
+    # Explicit host outcomes for a host-dependent process status.
+    pub exit_hosts: dict[str, int] = {}
     # Diagnostic codes the program must be refused with (`# expect-diagnostic:`).
     pub diagnostics: list[str]
     # Whether the program must check cleanly (`# expect-accepted:`).
@@ -125,6 +129,8 @@ pub model Header:
         if key in self.block_keys:
             return true
         if key == "expect-exit":
+            if len(self.exit_hosts) > 0:
+                return true
             match self.exit_code:
                 Some(_) => return true
                 None => return false
@@ -141,7 +147,9 @@ pub model Header:
         return false
 
     pub def expected_exit(self) -> int:
-        """The exit code a run must end with: the declared one, or 0."""
+        """The host's declared status, the common status, or 0."""
+        if let Some(code) = self.exit_hosts.get(OS):
+            return code
         match self.exit_code:
             Some(code) => return code
             None => return 0
@@ -266,9 +274,12 @@ def scalar_directive(header: Header, number: int, key: str, value: str) -> Resul
     if key == "expect-exit":
         if next.declares(key):
             return Err(f"line {number}: `expect-exit:` is declared twice")
-        if not is_exit_code(value):
-            return Err(f"line {number}: `expect-exit:` must be an exit code in 0..=255, got `{value}`")
-        next.exit_code = Some(int(value))
+        if "=" in value:
+            next.exit_hosts = host_exit_codes(value).map_err((error) => f"line {number}: {error}")?
+        elif is_exit_code(value):
+            next.exit_code = Some(int(value))
+        else:
+            return Err(f"line {number}: `expect-exit:` must be a 32-bit exit code or host status table, got `{value}`")
         return Ok(next)
     if key == "expect-diagnostic":
         if value == "" or " " in value or "\t" in value:
@@ -379,13 +390,37 @@ def leading_spaces(text: str) -> int:
 
 
 def is_exit_code(value: str) -> bool:
-    """Whether `value` is a decimal exit code in 0..=255."""
-    if value == "" or len(value) > 3:
+    """Whether `value` is a signed or unsigned decimal 32-bit status."""
+    if value == "" or len(value) > 11:
         return false
     for index in range(len(value)):
+        if index == 0 and value[index] == "-" and len(value) > 1:
+            continue
         if value[index] not in "0123456789":
             return false
-    return int(value) <= 255
+    code = int(value)
+    return code >= -2147483648 and code <= 4294967295
+
+
+def host_exit_codes(value: str) -> Result[dict[str, int], str]:
+    """
+    Read one explicit status for each supported host, without inferring the operating system's exit rules.
+    1. Parse each host=status pair and refuse unknown or repeated hosts and invalid status values.
+    2. Require all supported hosts so an omitted expectation cannot silently mean success.
+    """
+    # 1. A fixture states outcomes; it never implements host control flow.
+    mut codes: dict[str, int] = {}
+    for item in value.split_whitespace():
+        pair = item.split("=")
+        if len(pair) != 2 or pair[0] not in ["linux", "macos", "windows"] or not is_exit_code(pair[1]):
+            return Err(f"invalid host exit status `{item}`")
+        if pair[0] in codes:
+            return Err(f"host exit status `{pair[0]}` is declared twice")
+        codes[pair[0]] = int(pair[1])
+    # 2. Every supported host must have its own expectation.
+    if len(codes) != 3:
+        return Err("a host exit status table must name linux, macos and windows")
+    return Ok(codes)
 
 
 def late_directive(line: str) -> str:

@@ -7,6 +7,7 @@
 #   lacks retained `Send` evidence for this Rust callback
 #   Captured value 'queue'
 #   Captured value 'shared'
+#   Captured value 'text'
 #   Call to 'require_send' violates generic bound
 #   error[INCAN-T0141]: A static is shared by every thread.
 
@@ -55,3 +56,8 @@ def captures_shared_cell(shared: Arc[Cell[int]]) -> None:
 
 def main() -> None:
     pass
+
+
+def captures_borrowed_text(text: Borrowed[str]) -> None:
+    """A real borrowed capture cannot supply the thread's owned environment."""
+    spawn(() => len(text))

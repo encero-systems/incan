@@ -9,15 +9,20 @@ use std::sync::{Arc, Mutex};
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
+mod namespace_interface;
 mod namespace_planning;
 mod namespace_planning_error;
+mod namespace_rows;
 mod owner_records;
 
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
+pub use namespace_interface::GraphNamespaceInterface;
 pub use namespace_planning::{
     NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
 };
 pub use namespace_planning_error::NamespacePlanningError;
+pub(crate) use namespace_rows::resolve_namespace_rows;
+pub use namespace_rows::{ResolvedNamespaceRows, stored_warnings};
 pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
@@ -47,38 +52,13 @@ pub struct CompletedGraphBody {
     pub method_reads: Vec<Vec<String>>,
 }
 
-/// The module identity is needed to select a namespace. Its checked declaration tables are only needed
-/// when a source module imports it. The compiler adapter owns the authenticated encoding in between.
-pub trait GraphNamespaceInterface: std::fmt::Debug + Send + Sync {
-    /// True when the checked root belongs to this collected module, including synthetic module paths.
-    fn belongs_to(&self, name: &str, path: &[String]) -> bool;
-
-    /// Materialize and validate all declarations before another checker observes their lookup tables.
-    fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String>;
-
-    /// Project the checked member authorities only when retained generic requests need them.
-    fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String>;
-}
-
-impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
-    fn belongs_to(&self, name: &str, path: &[String]) -> bool {
-        self.module_name() == name && self.module_path() == path
-    }
-
-    fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String> {
-        self.installable().map_err(String::from)
-    }
-
-    fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String> {
-        Ok(self.lowering_member_owners())
-    }
-}
-
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
 
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
 pub struct GraphNamespaceHeader {
+    /// Checked invalid integer literal of this module's main, consumed only when that module is selected as an entry.
+    pub invalid_exit_status: Option<i64>,
     /// Project-relative logical source path used by the source-projection record.
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.
@@ -89,12 +69,29 @@ pub struct GraphNamespaceHeader {
     pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.
     pub interface: Arc<dyn GraphNamespaceInterface>,
-    /// Exact external declarations the ordinary checker selected for executable dependency resolution.
+    /// Exact external declarations the ordinary checker selected for executable dependency resolution, as stored: each
+    /// names a row of [`Self::package_paths`] in place of its span when the table is not empty. Read them through
+    /// [`Self::current_package_roots`].
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
+    /// The namespace's package path table; empty when its stored identities carry their spans.
+    pub package_paths: Arc<[incan_semantics_core::stable_identity::package_path::PackageDeclarationPath]>,
+    /// The namespace's table resolved against the libraries as they are now, and its roots read through it.
+    pub resolved_rows: std::sync::OnceLock<ResolvedNamespaceRows>,
     /// Checked executable addresses paired with the lowering witnesses authenticated by this namespace.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
     /// Independently authenticated input for replaying the source namespace's imported calls.
     pub planning: Option<Arc<dyn NamespacePlanningSource>>,
+}
+
+/// What a request names about the Loaf interfaces one offered namespace was checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamespaceLoafInterfaces {
+    /// The namespace was selected by a source graph, whose receipts witness what it read; or nothing was offered.
+    NotOffered,
+    /// The namespace was selected by a key alone; each Loaf it read and that Loaf's interface digest.
+    Named(Vec<internal_models_native::LoafInterfaceRead>),
+    /// The row is of another model or damaged: the namespace cannot be admitted.
+    Unreadable,
 }
 
 /// An unchanged namespace admitted by its header. Its interface is materialized when a consumer needs it.
@@ -109,6 +106,10 @@ pub struct ExecutableScopeWitness {
     pub revision: Option<Vec<u8>>,
     /// The checked bindings already represented by that value.
     pub bindings: incan_semantics_core::body_ir::SharedIdentities,
+    /// The package path table the bindings were read or written through, and what it named then; none when the
+    /// bindings were written from bytes kept from an earlier read. Bindings whose table resolves otherwise now, or is
+    /// not known, are read again.
+    pub tables: Option<crate::package_paths::AdoptedTables>,
 }
 
 /// A verified header with one movable, decoded Body IR contribution.
@@ -138,6 +139,11 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         Ok(())
     }
 
+    /// Give the source the request's one resolver of package paths, bound to the Loaves this compilation checks
+    /// against, before any namespace is read: a stored value that names package declarations by rows of its package
+    /// path table is read through the table resolved by it.
+    fn bind_resolver(&self, _resolver: &Arc<crate::package_paths::PackagePathResolver>) {}
+
     /// Read and authenticate one complete editable namespace page by its project-relative source projection.
     fn read_namespace(&self, source: &str) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault>;
 
@@ -145,6 +151,12 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
     /// surface, whose frame is opened only when a checker installs it. `None` when the request offers no header for
     /// `source`; the caller then reads the complete namespace.
     fn read_namespace_header(&self, _source: &str) -> Result<Option<GraphNamespaceAdmission>, RecordAdapterFault> {
+        Ok(None)
+    }
+
+    /// The encoded row naming the Loaf interfaces a namespace selected by a key alone was checked against, when the
+    /// request offers one for `source`. The caller decodes it, so an unreadable row reaches the checker as a miss.
+    fn read_namespace_loaf_interfaces(&self, _source: &str) -> Result<Option<Vec<u8>>, RecordAdapterFault> {
         Ok(None)
     }
 
@@ -160,6 +172,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         _value: String,
         _body_ir: internal_models_native::MappedView,
         _executable_scopes: Vec<ExecutableScopeWitness>,
+        _tables: Option<crate::package_paths::AdoptedTables>,
         _preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
     }
@@ -179,7 +192,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
 /// Immutable eager fixtures or a keyed page source shared by module checkers in one compilation session.
 #[derive(Debug, Clone, Default)]
 pub struct GraphBodyRecords {
-    signature_documentation: Arc<internal_models_native::library_fact_archive::SignatureDocumentation>,
+    signature_documentation: Arc<internal_models_native::signature_documentation_records::SignatureDocumentationPage>,
     eager: Arc<BTreeMap<String, GraphBodyRecord>>,
     current: Arc<BTreeMap<String, CompletedGraphBody>>,
     source: Option<Arc<dyn GraphBodyRecordSource>>,
@@ -187,6 +200,8 @@ pub struct GraphBodyRecords {
     call_reads: Arc<Mutex<BTreeMap<String, Arc<[SettledCallRead]>>>>,
     changed_callers: BTreeMap<String, BTreeSet<String>>,
     selected_calls: Arc<Mutex<BTreeMap<String, BTreeMap<String, Vec<SettledCallRead>>>>>,
+    /// The request's one resolver of package paths, made when the Loaves are bound and shared with the source.
+    resolver: Arc<std::sync::OnceLock<Arc<crate::package_paths::PackagePathResolver>>>,
 }
 
 /// One compiler activation shares its exact body-entry count across all of the unit's module checkers.
@@ -300,23 +315,6 @@ pub fn record_row_artifact_field(row: &[String]) -> Option<String> {
 }
 
 impl GraphBodyRecords {
-    /// Bind the documentation read sets of namespaces the graph offered to this compilation.
-    pub fn with_signature_documentation(
-        mut self,
-        reads: internal_models_native::library_fact_archive::SignatureDocumentation,
-    ) -> Self {
-        self.signature_documentation = Arc::new(reads);
-        self
-    }
-
-    /// Retain the read set only for a namespace this activation restored without checking its source.
-    pub fn restored_signature_documentation(
-        &self,
-        source: &str,
-    ) -> Option<&BTreeSet<internal_models_native::library_fact_archive::SignatureDocumentationRead>> {
-        self.signature_documentation.get(source)
-    }
-
     /// Whether the active graph transport accepts independently addressed namespace preparation.
     pub fn publishes_namespace_planning(&self) -> bool {
         self.source
@@ -478,9 +476,11 @@ impl GraphBodyRecords {
     /// Read one exact declaration's already codec-validated pair without scanning unrelated owner pages.
     pub(crate) fn get(&self, identity: &str) -> Result<Option<GraphBodyRecord>, RecordAdapterFault> {
         if self.demanded_owner() == Some(identity) {
+            tracing::debug!(target: "incan::invocation", owner = identity, reason = "demanded owner", "graph body selection absent");
             return Ok(None);
         }
         if !self.allows_ranked_summary(identity) {
+            tracing::debug!(target: "incan::invocation", owner = identity, reason = "owner is not an admitted ranked summary", "graph body selection absent");
             return Ok(None);
         }
         let current = self.current.get(identity).map(|body| &body.record);
@@ -491,6 +491,9 @@ impl GraphBodyRecords {
                 None => None,
             },
         };
+        if record.is_none() {
+            tracing::debug!(target: "incan::invocation", owner = identity, selected_source = self.source.is_some(), reason = "selected owner record absent", "graph body selection absent");
+        }
         if let Some(selected) = &mut record
             && let Some(frame) = &mut selected.body_ir
         {
@@ -553,6 +556,23 @@ impl GraphBodyRecords {
             || self.source.as_ref().is_some_and(|source| source.has_owner(identity))
     }
 
+    /// Make the request's one resolver of package paths against the Loaves this compilation checks against, once, bind
+    /// it as the resolver of reads that keep no tables of their own, and give it to the record source; see
+    /// [`GraphBodyRecordSource::bind_resolver`]. Every stored value of the request resolves its paths through it.
+    pub fn bind_loaves(
+        &self,
+        loaves: &Arc<crate::loaf_index::LoafIndex>,
+    ) -> Arc<crate::package_paths::PackagePathResolver> {
+        let resolver = self
+            .resolver
+            .get_or_init(|| crate::package_paths::PackagePathResolver::from_loaves(Arc::clone(loaves)));
+        resolver.bind();
+        if let Some(records) = &self.source {
+            records.bind_resolver(resolver);
+        }
+        Arc::clone(resolver)
+    }
+
     /// Read one complete namespace and remember only the settled ownership contracts it consumed.
     pub fn namespace(&self, source: &str) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
         if self.changed_callers.contains_key(source) {
@@ -590,6 +610,21 @@ impl GraphBodyRecords {
         Ok(admission)
     }
 
+    /// The Loaf interfaces the request names for a namespace it selected by a key alone (see
+    /// [`NamespaceLoafInterfaces`]).
+    pub fn namespace_loaf_interfaces(&self, source: &str) -> Result<NamespaceLoafInterfaces, RecordAdapterFault> {
+        let Some(records) = &self.source else {
+            return Ok(NamespaceLoafInterfaces::NotOffered);
+        };
+        Ok(match records.read_namespace_loaf_interfaces(source)? {
+            None => NamespaceLoafInterfaces::NotOffered,
+            Some(encoded) => match internal_models_native::decode_namespace_loaf_interfaces(&encoded, source) {
+                Ok(named) => NamespaceLoafInterfaces::Named(named),
+                Err(_) => NamespaceLoafInterfaces::Unreadable,
+            },
+        })
+    }
+
     /// Return only the call contracts of a namespace actually restored by this attempt.
     pub fn settled_call_reads(&self, source: &str) -> Result<Vec<SettledCallRead>, SettledCallError> {
         self.call_reads
@@ -603,16 +638,18 @@ impl GraphBodyRecords {
     }
 
     /// Register complete output so the next activation can authenticate the selected value and its scope suppliers.
+    /// `tables` are the package paths the value names, with the identities it was written for.
     pub fn publish_namespace(
         &self,
         header: Arc<GraphNamespaceHeader>,
         value: String,
         body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
+        tables: Option<crate::package_paths::AdoptedTables>,
         preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
         if let Some(reader) = &self.source {
-            reader.publish_namespace(header, value, body_ir, executable_scopes, preparation);
+            reader.publish_namespace(header, value, body_ir, executable_scopes, tables, preparation);
         }
     }
 
@@ -1046,13 +1083,21 @@ fn checked_graph_callable_outputs(
 
 impl crate::typechecker::TypeChecker {
     /// Attribute enumerations to the selected body view, after speculative method choices have been discarded.
+    /// A source receiver keeps its checked module or owning package origin; a frozen dependency cannot supply source
+    /// membership.
     fn checked_method_lookups(&self, owner: crate::ast::Span) -> Option<Vec<CheckedMethodLookup>> {
         let body = self.checked_body(owner)?;
         let mut result = BTreeSet::new();
         for (span, call) in &body.calls().resolved_method_calls {
             let lookup = call.lookup.as_ref()?;
-            let incan_semantics_core::SymbolOrigin::Module(module) = &lookup.receiver.origin else {
-                return None;
+            let module = match &lookup.receiver.origin {
+                incan_semantics_core::SymbolOrigin::Module(module) => module,
+                incan_semantics_core::SymbolOrigin::Package { library, module_path }
+                    if self.symbols.package_identity() == Some(library.as_str()) =>
+                {
+                    module_path
+                }
+                _ => return None,
             };
             let mut members = Vec::with_capacity(lookup.candidates.len());
             for candidate in &lookup.candidates {
@@ -1236,3 +1281,6 @@ fn missing_record_reason(checker: &crate::typechecker::TypeChecker, owner: crate
 
 #[cfg(test)]
 mod tests;
+
+#[path = "checker_records_signature_documentation.rs"]
+mod signature_documentation;

@@ -115,7 +115,7 @@ pub(super) fn emit_shape(
     let PlanType::Model(index, _) = &output else {
         return Err("invalid generated stored shape carrier".into());
     };
-    let callee = shape_accessor(module, &builder.program, receiver, *index)?;
+    let callee = shape_accessor(module, builder, receiver, *index)?;
     lower_callable_result(builder, callee, Vec::new(), destination, output, span)
 }
 
@@ -148,11 +148,11 @@ pub(crate) fn is_shape_slot(target: &CanonicalSymbolId) -> bool {
 /// Use the same immutable ShapeInfo table and symbol for the native declaration and its call sites.
 fn shape_accessor(
     module: &BodyIrModule,
-    program: &crate::program_context::ProgramContext,
+    builder: &Builder,
     receiver: &IncanType,
     index: i64,
 ) -> Result<CalleeKind, String> {
-    let data = selected_program_shape(module, program, receiver)?;
+    let data = selected_shape(module, builder, receiver)?;
     let key = hex::encode(Sha256::digest(format!("{receiver:?}").as_bytes()));
     let name = format!("{}{key}", stdlib::STORED_SHAPE_ACCESSOR_PREFIX);
     Ok(CalleeKind::ShapeMetadata(name, index, data))
@@ -316,9 +316,9 @@ pub(super) fn frozen_spelling(builder: &mut Builder, spelling: String, span: &So
     text
 }
 
-/// Keep one immutable shape per checked concrete type in this lowering request.
+/// Take the shape of a checked concrete type for the frame `builder` lowers.
 pub(super) fn selected_shape(module: &BodyIrModule, builder: &Builder, ty: &IncanType) -> Result<SharedShape, String> {
-    selected_program_shape(module, &builder.program, ty)
+    builder.program.take_shape(module, ty)
 }
 
 /// Read or compute one shape from the context shared by the declared recipe and its executable.

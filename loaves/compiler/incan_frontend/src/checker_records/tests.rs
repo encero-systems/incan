@@ -739,41 +739,45 @@ fn checked_owner_records_publish_only_direct_dependencies() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Adding a third specialization changes the exact receiver membership while preserving the two prior members.
+/// Adding a specialization changes exact receiver membership for scripts and package-owned callers, preserving prior
+/// members.
 #[test]
 fn checked_overload_reader_names_the_candidates_it_consulted() -> Result<(), Box<dyn std::error::Error>> {
     let first = "trait Describe[T]:\n    def describe(self, value: T) -> str\n\nmodel Describable with Describe[str], Describe[int]:\n    def describe(self, value: str) -> str:\n        return \"item\"\n    def describe(self, value: int) -> str:\n        return \"integer\"\n";
     let third = "    def describe(self, value: FrozenStr) -> str:\n        return \"frozen\"\n";
     let reader = "\ndef read_description(item: Describable, message: str) -> str:\n    return item.describe(message)\n";
-    let mut prior = Vec::new();
-    for (source, count) in [
-        (format!("{first}{reader}"), 2),
-        (
-            format!(
-                "{}{third}{reader}",
-                first.replace("Describe[int]:", "Describe[int], Describe[FrozenStr]:")
+    for package in [None, Some("method_consumer")] {
+        let mut prior = Vec::new();
+        for (source, count) in [
+            (format!("{first}{reader}"), 2),
+            (
+                format!(
+                    "{}{third}{reader}",
+                    first.replace("Describe[int]:", "Describe[int], Describe[FrozenStr]:")
+                ),
+                3,
             ),
-            3,
-        ),
-    ] {
-        let parsed = program(&source)?;
-        let mut checker = TypeChecker::new();
-        checker.set_current_module_path(Some(vec!["main".to_owned()]));
-        checker
-            .check_test_program(&parsed)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let span = parsed.declarations.last().ok_or("missing reader")?.span;
-        let reads = checker
-            .checked_method_lookups(span)
-            .ok_or("incomplete method-membership evidence")?;
-        assert_eq!(reads.len(), 1, "missing read for {count} declarations");
-        let read = reads.first().ok_or("missing overload set")?;
-        assert_eq!(read.receiver, "Describable");
-        assert_eq!(read.method, "describe");
-        assert_eq!(read.module, ["main"]);
-        assert_eq!(read.candidates.len(), count);
-        assert!(prior.iter().all(|member| read.candidates.contains(member)));
-        prior = read.candidates.clone();
+        ] {
+            let parsed = program(&source)?;
+            let mut checker = TypeChecker::new();
+            checker.set_current_module_path(Some(vec!["main".to_owned()]));
+            checker.set_current_package_identity(package.map(str::to_owned));
+            checker
+                .check_test_program(&parsed)
+                .map_err(|errors| format!("{errors:?}"))?;
+            let span = parsed.declarations.last().ok_or("missing reader")?.span;
+            let reads = checker
+                .checked_method_lookups(span)
+                .ok_or("incomplete method-membership evidence")?;
+            assert_eq!(reads.len(), 1, "missing read for {count} declarations");
+            let read = reads.first().ok_or("missing overload set")?;
+            assert_eq!(read.receiver, "Describable");
+            assert_eq!(read.method, "describe");
+            assert_eq!(read.module, ["main"]);
+            assert_eq!(read.candidates.len(), count);
+            assert!(prior.iter().all(|member| read.candidates.contains(member)));
+            prior = read.candidates.clone();
+        }
     }
     Ok(())
 }
@@ -1022,21 +1026,23 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
     assert_eq!(settled, owner.final_value);
     let before = "def supported_schema(version: int) -> bool:\n    return version >= 1 and version <= 9\n";
     let after = before.replace("version", "schema_version");
-    let checked = |source: &str| -> Result<super::CheckedOwnerRecordFields, Box<dyn std::error::Error>> {
-        let parsed = program(source)?;
-        let mut checker = TypeChecker::new();
-        checker.set_current_module_path(Some(module.clone()));
-        checker
-            .check_test_program(&parsed)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let outputs = checked_owner_record_outputs(&parsed, &checker, &module)?;
-        let [CheckedOwnerRecordOutput::Value(output)] = outputs.as_slice() else {
-            return Err("missing closed owner".into());
+    let checked =
+        |source: &str, package: Option<&str>| -> Result<super::CheckedOwnerRecordFields, Box<dyn std::error::Error>> {
+            let parsed = program(source)?;
+            let mut checker = TypeChecker::new();
+            checker.set_current_module_path(Some(module.clone()));
+            checker.set_current_package_identity(package.map(str::to_owned));
+            checker
+                .check_test_program(&parsed)
+                .map_err(|errors| format!("{errors:?}"))?;
+            let outputs = checked_owner_record_outputs(&parsed, &checker, &module)?;
+            let [CheckedOwnerRecordOutput::Value(output)] = outputs.as_slice() else {
+                return Err("missing closed owner".into());
+            };
+            Ok(output.clone())
         };
-        Ok(output.clone())
-    };
-    let previous = checked(before)?;
-    let changed = checked(&after)?;
+    let previous = checked(before, None)?;
+    let changed = checked(&after, None)?;
     assert_eq!(previous.identity, changed.identity);
     let fresh = super::produce_closed_declaration(&after, "supported_schema", previous.declaration.clone())?
         .ok_or("missing independently checked declaration")?;
@@ -1047,6 +1053,19 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
     );
     let nonlocal = after.replace("schema_version >= 1 and schema_version <= 9", "check(schema_version)");
     assert!(super::produce_closed_declaration(&nonlocal, "supported_schema", previous.declaration)?.is_none());
+    for package in ["provider", "another_provider"] {
+        let published_before = before.replace("def ", "pub def ");
+        let published_after = after.replace("def ", "pub def ");
+        let previous = checked(&published_before, Some(package))?;
+        let changed = checked(&published_after, Some(package))?;
+        let fresh = super::produce_closed_declaration(&published_after, "supported_schema", previous.declaration)?
+            .ok_or("missing independently checked package declaration")?;
+        assert_eq!(fresh, changed.declaration);
+        assert_eq!(
+            super::produce_local_record(&published_after, "supported_schema", fresh, vec![])?,
+            changed.local,
+        );
+    }
     Ok(())
 }
 

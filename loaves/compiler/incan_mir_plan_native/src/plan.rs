@@ -12,6 +12,30 @@ use crate::body_uses::{NativeBodyUse, NativeBodyUseIndex};
 use crate::record_types::CheckedType;
 use crate::types::{PlanType, SourceSpan, TupleElement};
 
+/// Reserved whole-layout lifetime for the runtime's compiler-proven, local erased generator ABI (#2426).
+/// This native lifetime never grants a source value permission to escape its retained reader.
+pub const STATIC_SIGNATURE_LIFETIME: &str = "'static";
+
+/// The name prefix of a generator expression's lifted step; its environment constructor adds `_new`.
+pub const GENERATOR_STEP_PREFIX: &str = "__incan_generator_step_";
+
+/// The runtime boundary that reads a lent list in place through the address of its elements (#2426).
+pub const LENT_LIST_PATH: &str = "incan_std_primitives::iter::lent_list";
+
+/// Canonical definitions of the retained-source borrowed-item boundaries. Lowering may call these only after its
+/// local-reader ownership proof refuses or copies an item that would outlive the cursor. Public reexports resolve
+/// to these same definitions; owned-item helpers intentionally require no unsafe admission.
+pub const RETAINED_SOURCE_LOAN_PATHS: &[&str] = &[
+    "incan_native_runtime::static_generators::static_list_items",
+    "incan_native_runtime::static_generators::static_dict_items",
+    "incan_native_runtime::static_generators::static_set_items",
+    "incan_native_runtime::static_generators::static_slice_items",
+    "incan_native_runtime::static_generators::static_values_items",
+    "incan_native_runtime::static_generators::static_enumerate_items",
+    "incan_native_runtime::static_generators::static_zip_items",
+    "incan_native_runtime::static_generators::static_sorted_items",
+];
+
 /// A literal an attribute macro receives as a Rust literal; a list keeps its elements in written order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttributeValue {
@@ -121,6 +145,7 @@ pub struct Function {
     pub attributes: Vec<NativeAttribute>,
     /// Reference preorder for each parameter and the result; equal nonempty names retain one source generic loan.
     /// Empty names keep ordinary elision, including the independent outer borrow of a mutable collection.
+    /// A sole [`STATIC_SIGNATURE_LIFETIME`] binds every native loan in that slot to the erased generator ABI.
     pub signature_lifetimes: Vec<Vec<String>>,
     /// Type-parameter provenance retains hidden native lifetime arguments independently of explicit references.
     pub generic_loans: Vec<GenericLoan>,
@@ -733,14 +758,38 @@ impl ModelDeclaration {
     }
 }
 
+/// Producer-declared roles of native type arguments whose callable storage carries a loan.
+/// Unlisted arguments are direct, call-scoped callbacks. Container slots name payloads of the
+/// operation's checked storage; a returned view names the input whose existing loan it retains.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExternalLoanContract {
+    /// Type-argument positions stored in a collection, never inferred from a native path or trait bound.
+    pub container_payloads: Vec<i64>,
+    /// Input supplying a returned view; absence requires an independently owned result.
+    pub result_source: Option<i64>,
+}
+
 /// The signature of a canonical dependency function used by this plan.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalFunction {
+    /// Checked payload roles and returned-view dependency, preserved through products and verification reuse.
+    pub loan_contract: ExternalLoanContract,
     pub path: String,
     pub type_arguments: Vec<PlanType>,
     pub parameters: Vec<PlanType>,
     pub return_type: PlanType,
     pub span: SourceSpan,
+}
+
+impl ExternalFunction {
+    /// Lend only the contract that this instantiation needs: producer roles are significant when a selected
+    /// callable carries an erased loan. Ordinary scalar and nominal instantiations share their unchanged ABI.
+    pub fn callable_loan_contract(&self) -> Option<&ExternalLoanContract> {
+        self.type_arguments
+            .iter()
+            .any(crate::callable_contains_loan)
+            .then_some(&self.loan_contract)
+    }
 }
 
 /// Compare a retained carrier's exact checked type without reconstructing identity from diagnostic text.

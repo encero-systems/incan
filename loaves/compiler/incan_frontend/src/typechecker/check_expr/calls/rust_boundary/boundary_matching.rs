@@ -202,6 +202,9 @@ impl TypeChecker {
         }
         let display = Self::rust_display_without_lifetimes(rust_param_ty);
         let normalized = Self::compact_rust_display(&display);
+        if let Some(selected) = self.text_path_boundary_match(arg_ty, &display) {
+            return selected;
+        }
         if let Some((is_mut, inner)) = Self::rust_display_borrow_kind(display.as_str())
             && Self::rust_display_is_trait_object(inner)
         {
@@ -250,6 +253,9 @@ impl TypeChecker {
                 && !matches!(arg_ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
             {
                 return RustArgBoundaryMatch::Exact;
+            }
+            if !is_mut && let Some(matched) = self.known_rust_referent_match(arg_ty, &target_inner_ty) {
+                return matched;
             }
             if !is_mut && self.types_compatible(arg_ty, &target_inner_ty) {
                 return RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Borrow { mutable: false });
@@ -300,6 +306,47 @@ impl TypeChecker {
         RustArgBoundaryMatch::NoMatch
     }
 
+    /// Refuse builtin values and distinct inspected native owners at a known native loan. A selected Deref chain
+    /// is retained before matching; unrelated concrete owners cannot use the opaque reference fallback. Text path
+    /// adaptations keep their earlier registry selection, and uninspected native paths keep their existing policy.
+    fn known_rust_referent_match(
+        &self,
+        arg_ty: &ResolvedType,
+        referent: &ResolvedType,
+    ) -> Option<RustArgBoundaryMatch> {
+        let ResolvedType::RustPath(path) = referent else {
+            return None;
+        };
+        self.lookup_rust_item_metadata_for_path(path)?;
+        if Self::incan_boundary_type_display(arg_ty).is_some() {
+            return Some(RustArgBoundaryMatch::NoMatch);
+        }
+        let (source, _, _, _) = self.rust_identity_for_type(arg_ty)?;
+        let metadata = self.lookup_rust_item_metadata_for_path(&source)?;
+        if !matches!(metadata.kind, super::RustItemKind::Type(_)) {
+            return None;
+        }
+        Some(if self.types_compatible(arg_ty, referent) {
+            RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Borrow { mutable: false })
+        } else {
+            RustArgBoundaryMatch::NoMatch
+        })
+    }
+
+    /// The known native referent a refused value must supply, for the diagnostic's constructor remedy.
+    fn refused_known_rust_referent(&self, arg_ty: &ResolvedType, param_display: &str) -> Option<String> {
+        let display = Self::rust_display_without_lifetimes(param_display);
+        let (false, inner) = Self::rust_display_borrow_kind(display.as_str())? else {
+            return None;
+        };
+        let referent = self.resolved_type_from_rust_display(inner);
+        matches!(
+            self.known_rust_referent_match(arg_ty, &referent),
+            Some(RustArgBoundaryMatch::NoMatch)
+        )
+        .then(|| Self::compact_rust_display(inner))
+    }
+
     /// Return whether complete Rust metadata proves that an argument type implements a trait-object boundary.
     ///
     /// Each bound of the object is its own obligation: implementing the principal trait never grants `Send` or `Sync`.
@@ -334,7 +381,7 @@ impl TypeChecker {
                     return self.native_thread_safety(arg_ty, marker) == Some(true);
                 }
                 let definition = self.rust_definition_for_path(&path);
-                Self::rust_type_metadata_implements_trait(&metadata, &path, definition.as_deref())
+                self.rust_type_proves_trait(arg_ty, &metadata, &path, definition.as_deref())
             })
     }
 
@@ -381,7 +428,8 @@ impl TypeChecker {
     ///
     /// This is the shared Rust-boundary argument plan for free functions, methods, and named-field Rust constructors.
     /// Callers provide the Rust display from metadata; this method resolves owner-relative displays, prewarms identity
-    /// metadata, and records the chosen coercion in the same artifact map lowering already consumes.
+    /// metadata, and records the chosen coercion in the same artifact map lowering already consumes. The owner resolves
+    /// metadata and does not imply a call, so non-call value mismatches retain the generic diagnostic.
     pub(in crate::typechecker) fn validate_rust_boundary_value(
         &mut self,
         owner_path: &str,
@@ -397,12 +445,19 @@ impl TypeChecker {
             arg_ty,
             record_exact_builtin_coercion,
             None,
+            None,
+            None,
         );
     }
 
     /// Preserve an instantiated checked parameter alongside its display when validating a generic argument. An exact
     /// structural match needs no conversion; all other arguments still require the ordinary native boundary plan.
-    /// The optional target never authorizes a new borrow, numeric widening, or nominal-name equivalence.
+    /// The optional target never authorizes a new borrow, numeric widening, or nominal-name equivalence. A refused
+    /// value for a shared reference to a Rust type the checker knows names `parameter`, when the signature names it.
+    /// Optional borrowed call context names the callee and parameter in a refusal without changing compatibility,
+    /// coercions, or the argument span. The metadata owner may be a receiver type rather than the callee; non-call
+    /// boundaries provide no callee and retain the generic diagnostic.
+    #[allow(clippy::too_many_arguments)] // Boundary metadata and optional diagnostic context remain independent facts.
     pub(super) fn validate_rust_boundary_value_with_target(
         &mut self,
         owner_path: &str,
@@ -411,6 +466,8 @@ impl TypeChecker {
         arg_ty: &ResolvedType,
         record_exact_builtin_coercion: bool,
         instantiated: Option<&ResolvedType>,
+        parameter: Option<&str>,
+        callee: Option<&str>,
     ) {
         self.record_rust_callable_parameter_displays(rust_type_display, owner_path, arg_expr, arg_ty);
         let param_display = self.rust_display_for_owner_path(rust_type_display, owner_path);
@@ -422,6 +479,21 @@ impl TypeChecker {
         }
         self.prewarm_rust_type_identity_metadata(arg_ty);
         self.prewarm_rust_boundary_type_identity_metadata(&target_ty);
+        // A shared native parameter lends the inspected Deref target, just as a source parameter does.
+        // Keep the selected calls before an opaque boundary match can lose the owner's adjustment.
+        if let ResolvedType::Ref(referent) = &target_ty {
+            let source = match arg_ty {
+                ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+                source => source,
+            };
+            if !self.rust_trait_carriers_match(source, referent)
+                && self
+                    .retain_argument_dereferences(arg_ty, &target_ty, arg_expr.span)
+                    .is_some()
+            {
+                return;
+            }
+        }
         if self.retain_native_list_conversion(arg_expr, arg_ty, &target_ty) {
             return;
         }
@@ -435,6 +507,20 @@ impl TypeChecker {
             }
             matched => matched,
         };
+        if !matches!(target_ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {
+            let mut root = arg_expr;
+            while let Expr::Field(base, _) = &root.node {
+                root = base;
+            }
+            if root.span != arg_expr.span
+                && self
+                    .type_info
+                    .resolved_identity(root.span)
+                    .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter)
+            {
+                self.note_native_borrow_body();
+            }
+        }
         match boundary {
             RustArgBoundaryMatch::Exact => {
                 if Self::rust_display_type_var_name(normalized.as_str()).is_some() {
@@ -465,6 +551,13 @@ impl TypeChecker {
                 if !self.validate_rust_borrow_mutability(kind, arg_expr) {
                     return;
                 }
+                if kind == RustArgCoercionKind::TextPath
+                    && let Some(target) = incan_lang::interop::rust_text_path_target(
+                        &Self::rust_display_without_lifetimes(&param_display),
+                    )
+                {
+                    self.retain_text_path_argument(arg_expr, target);
+                }
                 self.type_info.rust.arg_coercions.insert(
                     arg_expr.span,
                     RustArgCoercionInfo {
@@ -474,14 +567,58 @@ impl TypeChecker {
                     },
                 );
             }
-            RustArgBoundaryMatch::NoMatch => {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_rust_syntax(rust_type_display),
-                    &self.diagnostic_type(&arg_ty),
-                    arg_expr.span,
-                ));
-            }
+            RustArgBoundaryMatch::NoMatch => self.report_rust_boundary_type_mismatch(
+                rust_type_display,
+                &param_display,
+                arg_ty,
+                arg_expr.span,
+                parameter,
+                callee,
+            ),
         }
+    }
+
+    /// Report a refused native value with its argument span and existing Rust path or referent guidance.
+    ///
+    /// The caller has already refused compatibility. Borrowed callee context selects the catalog's call-specific
+    /// mismatch without changing type facts; a non-call value keeps the generic diagnostic. This helper constructs and
+    /// records the error without recording coercions or inspecting the argument again.
+    fn report_rust_boundary_type_mismatch(
+        &mut self,
+        rust_type_display: &str,
+        param_display: &str,
+        arg_ty: &ResolvedType,
+        span: Span,
+        parameter: Option<&str>,
+        callee: Option<&str>,
+    ) {
+        let wanted = self.diagnostic_rust_syntax(rust_type_display);
+        let path_target =
+            incan_lang::interop::rust_text_path_target(&Self::rust_display_without_lifetimes(param_display));
+        let given = if path_target.is_some() {
+            self.type_info.checked_signature_type_name(arg_ty)
+        } else {
+            self.diagnostic_type(arg_ty)
+        };
+        let mut error = match callee {
+            Some(callee) => errors::call_argument_type_mismatch(callee, parameter, &wanted, &given, span),
+            None => errors::type_mismatch(&wanted, &given, span),
+        };
+        if let Some(referent) = path_target
+            .map(|target| target.path.to_owned())
+            .or_else(|| self.refused_known_rust_referent(arg_ty, param_display))
+        {
+            error = error.with_note(match parameter {
+                Some(name) => format!("The Rust parameter `{name}` takes `{wanted}`, and `{given}` is not one"),
+                None => format!("This Rust parameter takes `{wanted}`, and `{given}` is not one"),
+            });
+            error = error.with_hint(if path_target.is_some() {
+                "Pass text or a text-backed path value; use `str(...)` to make text of another value".to_owned()
+            } else {
+                format!("Pass a `{referent}` value, made with one of its Rust constructors")
+            });
+        }
+        self.errors.push(error);
     }
 
     /// Retain an explicit owned-list mapping only when native From metadata proves each element conversion.

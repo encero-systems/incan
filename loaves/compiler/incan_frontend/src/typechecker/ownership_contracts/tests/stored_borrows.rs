@@ -351,8 +351,9 @@ fn awaited_values_keep_their_loans() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Every construction that takes a value stores a borrowed input by one rule: the new value receives a copy, the
-/// input stays the caller's, and a later use of the input is accepted.
+/// Every construction that takes a value stores a borrowed input by one rule (RFC 164): the new value receives a
+/// copy, the input stays the caller's, and a later use of the input is accepted. An exclusive borrow, an `Owned`
+/// parameter and a type without a copy never receive that implicit copy.
 fn constructions_copy_borrowed_values_alike() -> Result<(), Box<dyn std::error::Error>> {
     let forms = [
         ("[record]", "list[Record]"),
@@ -361,17 +362,48 @@ fn constructions_copy_borrowed_values_alike() -> Result<(), Box<dyn std::error::
         ("Ok(record)", "Result[Record, str]"),
         ("Err(record)", "Result[str, Record]"),
         ("{1: record}", "dict[int, Record]"),
+        ("Holder(record=record)", "Holder"),
+        ("Held.Of(record)", "Held"),
     ];
+    let source = |input: &str, made: &str, ty: &str| {
+        format!(
+            "class Record:\n    pub value: str\n\nmodel Holder:\n    pub record: Record\n\nenum Held:\n    Of(Record)\n\ndef keep({input}, proof: Owned[int] = 0) -> {ty}:\n    return {made}\n\ndef main() -> int:\n    mut record = Record(value=\"a\")\n    kept = keep(record)\n    return len(record.value)\n"
+        )
+    };
     for (made, ty) in forms {
-        let source = format!(
-            "class Record:\n    pub value: str\n\ndef keep(record: Borrowed[Record], proof: Owned[int] = 0) -> {ty}:\n    return {made}\n\ndef main() -> int:\n    record = Record(value=\"a\")\n    kept = keep(record)\n    return len(record.value)\n"
-        );
-        let mut checker = TypeChecker::default();
-        if let Err(errors) = checker.check_test_program(&parsed(&source)?) {
-            checker.errors = errors;
+        for (input, copied) in [
+            ("record: Borrowed[Record]", true),
+            ("mut record: BorrowedMut[Record]", false),
+        ] {
+            let mut checker = TypeChecker::default();
+            if let Err(errors) = checker.check_test_program(&parsed(&source(input, made, ty))?) {
+                checker.errors = errors;
+            }
+            assert_eq!(
+                checker.errors.is_empty(),
+                copied,
+                "{made}, {input}: {:?}",
+                checker.errors
+            );
+            // The refusal says what to write instead.
+            assert!(
+                copied
+                    || checker
+                        .errors
+                        .iter()
+                        .any(|error| format!("{error:?}").contains("`.clone()`")),
+                "{made}, {input}: {:?}",
+                checker.errors
+            );
         }
-        assert!(checker.errors.is_empty(), "{made}: {:?}", checker.errors);
     }
+    // A list of returned exclusive views stores the views themselves, never an independent copy.
+    let views = "class Entry:\n    pub key: str\n\ndef edit_key(mut entry: BorrowedMut[Entry]) -> Reference[str] from entry.key:\n    return entry.key\n\ndef keys(mut entry: BorrowedMut[Entry]) -> int:\n    mut keys = [edit_key(entry)]\n    return len(keys)\n";
+    let mut checker = TypeChecker::default();
+    if let Err(errors) = checker.check_test_program(&parsed(views)?) {
+        checker.errors = errors;
+    }
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     Ok(())
 }
 
@@ -484,6 +516,66 @@ fn an_import_cycle_keeps_the_loans_of_its_private_types() -> Result<(), Box<dyn 
             );
         }
     }
+    callback_cycles_classify_their_stored_fields()?;
+    Ok(())
+}
+
+/// A native container keeps private names by identity, while a Callable signature only names its inputs and result.
+/// Both module collection orders and a sealed component must retain the private layout and any real stored loan.
+fn callback_cycles_classify_their_stored_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let layouts = [
+        ("RefCell[Option[Frame]]", ""),
+        ("RefCell[list[Frame]]", ""),
+        ("list[Frame]", ""),
+        ("Option[Frame]", ""),
+        (
+            "RefCell[Option[Frame]]",
+            "    pub second: Callable[(Value) -> Option[Value]]\n",
+        ),
+    ];
+    for (layout, second) in layouts {
+        for (field, expected) in [("str", &[][..]), ("Borrowed[Reader]", &[Some("INCAN-T0124")][..])] {
+            let views = parsed(&format!(
+                "from rust::std::cell import RefCell\nfrom peer import PendingSource\n\nmodel Frame:\n    source: PendingSource\n\npub model Value:\n    prepared: {layout}\n"
+            ))?;
+            let peer = parsed(&format!(
+                "from views import Value\n\npub class Reader:\n    pub text: str\n\npub model PendingSource:\n    pub reader: {field}\n    pub callback: Callable[(Value) -> None]\n{second}"
+            ))?;
+            let caller =
+                parsed("from views import Value\n\ndef independent(value: Value) -> Value:\n    return value\n")?;
+            for modules in [
+                [("views", &views), ("peer", &peer)],
+                [("peer", &peer), ("views", &views)],
+            ] {
+                let configured = || {
+                    let mut checker = TypeChecker::default();
+                    for (module, _) in modules {
+                        checker.register_dependency_module_path_segments(module, vec![module.to_string()]);
+                    }
+                    checker
+                };
+                let component = modules
+                    .map(|(module, program)| (module, program, Arc::from(crate::module::exported_symbols(program))));
+                let interfaces = configured().build_dependency_interface_component(&component, &modules, true);
+                for sealed in [false, true] {
+                    let mut checker = configured();
+                    if sealed {
+                        checker.select_dependency_interfaces(interfaces.iter().map(Arc::clone).collect());
+                    }
+                    if let Err(errors) = checker.check_test_program_with_imports(&caller, &modules) {
+                        checker.errors = errors;
+                    }
+                    assert_eq!(
+                        error_codes(&checker),
+                        expected,
+                        "{layout}, {field}, second={second:?}, {} first, sealed={sealed}: {:?}",
+                        modules[0].0,
+                        checker.errors
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -590,6 +682,74 @@ def main() -> int:
             (Err(errors), true) if errors.iter().all(|error| error.stable_code() == Some("INCAN-T0126")) => {}
             (result, _) => return Err(format!("{uses}: {result:?}").into()),
         }
+    }
+    Ok(())
+}
+
+/// A call stores its other inputs' loans only into a writable input whose storage can keep one. An explicit
+/// `BorrowedMut[Cache]` is judged by its `Cache`: a view of a parameter's field passed beside it is accepted, as the
+/// same field passed in place is. A writable list of views still refuses a loan of a local.
+#[test]
+fn a_writable_borrow_receives_a_loan_only_where_its_referent_can_keep_one() -> Result<(), Box<dyn std::error::Error>> {
+    let declarations = r#"model Cutoff:
+    pub active: bool
+
+
+model Readers:
+    pub cutoff: Cutoff
+
+
+model Cache:
+    pub hits: int
+
+
+def select(mut cache: BorrowedMut[Cache], cutoff: Cutoff = Cutoff(active=false)) -> int:
+    cache.hits += 1
+    if cutoff.active:
+        return 1
+    return 0
+
+
+class Reader:
+    pub text: str
+
+
+class View:
+    pub reader: Borrowed[Reader]
+
+
+def view_of(reader: Borrowed[Reader]) -> View from reader:
+    return View(reader=reader)
+
+"#;
+    let bodies = [
+        (
+            "a field view beside a writable borrow",
+            "def run(mut reached: BorrowedMut[Readers], mut cache: BorrowedMut[Cache]) -> int:\n    let cutoff: Borrowed[Cutoff] = reached.cutoff\n    return select(cache, cutoff)\n",
+            None,
+        ),
+        (
+            "the field in place",
+            "def run(mut reached: BorrowedMut[Readers], mut cache: BorrowedMut[Cache]) -> int:\n    return select(cache, reached.cutoff)\n",
+            None,
+        ),
+        (
+            "a local's loan into a writable list of views",
+            "def run(mut views: list[View]) -> None:\n    reader = Reader(text=\"a\")\n    views.append(view_of(reader))\n",
+            Some("INCAN-T0126"),
+        ),
+    ];
+    for (name, body, refusal) in bodies {
+        let mut checker = TypeChecker::default();
+        if let Err(errors) = checker.check_test_program(&parsed(&format!("{declarations}\n\n{body}"))?) {
+            checker.errors = errors;
+        }
+        assert_eq!(
+            error_codes(&checker),
+            refusal.map(Some).into_iter().collect::<Vec<_>>(),
+            "{name}: {:?}",
+            checker.errors
+        );
     }
     Ok(())
 }

@@ -1,0 +1,447 @@
+n_05979048955700.RustIndexFacet = Record { kind: string, build_script: boolean? = None, edition: string, name: string }
+
+n_313933d0d82400.FactStatus = Enum { Attested, Harvested }
+
+n_45e38b34730000.CloveProvenance = Record { revision: i64, derived_from: n_f255a7d49f4b00.DerivedFrom }
+
+n_4e98cc6b0aa500.IndexDependency = Record {
+    target: string? = None
+    features: list<string>
+    name: string
+    default_features: boolean
+    req: string
+    loaf: string
+    optional: boolean
+}
+
+n_696fd465122a00.FactSummary = Record {
+    status: n_313933d0d82400.FactStatus
+    toolchain: string
+    profile: string
+    target: string
+    features: list<string>
+    owners: list<string>
+}
+
+n_cd68fa590ed300.AdoptedProvenance = Record {
+    revision: i64
+    version: string
+    registry: string
+    checksum: string
+    package: string
+}
+
+n_d45ab4f8834c00.ToolchainRequirements = Record { oven: string, compiler: string }
+
+n_eb1c251c603000.IndexVersion = Record {
+    manifest: string
+    facts: list<n_696fd465122a00.FactSummary>
+    advisories: i64
+    publisher: string
+    features: map<string, list<string>>
+    version: string
+    adopted: n_cd68fa590ed300.AdoptedProvenance? = None
+    yanked: boolean
+    cksum: string
+    facets: list<string>
+    name: string
+    assets: i64
+    clove: n_45e38b34730000.CloveProvenance? = None
+    requires: n_d45ab4f8834c00.ToolchainRequirements? = None
+    rust_facet: n_05979048955700.RustIndexFacet? = None
+    deps: list<n_4e98cc6b0aa500.IndexDependency>
+}
+
+n_f255a7d49f4b00.DerivedFrom = Record { subtree: string, revision: i64, version: string, cksum: string, loaf: string }
+
+n_eb1c251c603000.IndexVersion << [
+    (
+        "crates-io/hashbrown/0.14.5/loaf.toml",
+        [(
+            status=Harvested,
+            toolchain="rustc 1.98.0 (88d9e12ae 2026-08-18)",
+            profile="release",
+            target="aarch64-apple-darwin",
+            features=["raw"],
+            owners=[],
+        )],
+        0,
+        "encero-systems/incan.pub maintainers",
+        {"ahash": ["dep:ahash"], "alloc": ["dep:alloc"], "allocator-api2": ["dep:allocator-api2"], "compiler_builtins": ["dep:compiler_builtins"], "core": ["dep:core"], "default": ["ahash", "inline-more", "allocator-api2"], "equivalent": ["dep:equivalent"], "inline-more": [], "nightly": ["allocator-api2?/nightly"], "raw": [], "rayon": ["dep:rayon"], "rkyv": ["dep:rkyv"], "rustc-dep-of-std": ["nightly", "core", "compiler_builtins", "alloc", "rustc-internal-api"], "rustc-internal-api": [], "serde": ["dep:serde"]},
+        "0.14.5",
+        (
+            1,
+            "0.14.5",
+            "crates-io",
+            "sha256:e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1",
+            "hashbrown",
+        ),
+        false,
+        "sha256:19291c5c03564cb4dade32151f28b671887d78f43c4b313d329868292cf52ab5",
+        ["rust"],
+        "crates-io/hashbrown",
+        8,
+        rust_facet=("lib", edition="2021", name="hashbrown"),
+        deps=[
+            (features=[], name="ahash", default_features=false, req="^0.8.7", loaf="crates-io/ahash", optional=true),
+            (
+                features=[],
+                name="alloc",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-alloc",
+                optional=true,
+            ),
+            (
+                features=["alloc"],
+                name="allocator-api2",
+                default_features=false,
+                req="^0.2.9",
+                loaf="crates-io/allocator-api2",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="compiler_builtins",
+                default_features=true,
+                req="^0.1.2",
+                loaf="crates-io/compiler_builtins",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="core",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-core",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="equivalent",
+                default_features=false,
+                req="^1.0",
+                loaf="crates-io/equivalent",
+                optional=true,
+            ),
+            (features=[], name="rayon", default_features=true, req="^1.0", loaf="crates-io/rayon", optional=true),
+            (
+                features=["alloc"],
+                name="rkyv",
+                default_features=false,
+                req="^0.7.42",
+                loaf="crates-io/rkyv",
+                optional=true,
+            ),
+            (features=[], name="serde", default_features=false, req="^1.0.25", loaf="crates-io/serde", optional=true),
+        ],
+    ),
+    (
+        "crates-io/hashbrown/0.15.5/loaf.toml",
+        [(
+            status=Harvested,
+            toolchain="rustc 1.98.0 (88d9e12ae 2026-08-18)",
+            profile="release",
+            target="aarch64-apple-darwin",
+            features=["default-hasher", "inline-more"],
+            owners=[],
+        )],
+        0,
+        "encero-systems/incan.pub maintainers",
+        {"alloc": ["dep:alloc"], "allocator-api2": ["dep:allocator-api2"], "core": ["dep:core"], "default": ["default-hasher", "inline-more", "allocator-api2", "equivalent", "raw-entry"], "default-hasher": ["dep:foldhash"], "equivalent": ["dep:equivalent"], "inline-more": [], "nightly": [], "raw-entry": [], "rayon": ["dep:rayon"], "rustc-dep-of-std": ["nightly", "core", "alloc", "rustc-internal-api"], "rustc-internal-api": [], "serde": ["dep:serde"]},
+        "0.15.5",
+        (
+            1,
+            "0.15.5",
+            "crates-io",
+            "sha256:9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1",
+            "hashbrown",
+        ),
+        false,
+        "sha256:11653d2bc33da21de4913d95829e11f678110e9d6361ee35e41059be1134dc6e",
+        ["rust"],
+        "crates-io/hashbrown",
+        4,
+        rust_facet=("lib", edition="2021", name="hashbrown"),
+        deps=[
+            (
+                features=[],
+                name="alloc",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-alloc",
+                optional=true,
+            ),
+            (
+                features=["alloc"],
+                name="allocator-api2",
+                default_features=false,
+                req="^0.2.9",
+                loaf="crates-io/allocator-api2",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="core",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-core",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="equivalent",
+                default_features=false,
+                req="^1.0",
+                loaf="crates-io/equivalent",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="foldhash",
+                default_features=false,
+                req="^0.1.2",
+                loaf="crates-io/foldhash",
+                optional=true,
+            ),
+            (features=[], name="rayon", default_features=true, req="^1.2", loaf="crates-io/rayon", optional=true),
+            (features=[], name="serde", default_features=false, req="^1.0.25", loaf="crates-io/serde", optional=true),
+        ],
+    ),
+    (
+        "crates-io/hashbrown/0.16.1/loaf.toml",
+        [(
+            status=Harvested,
+            toolchain="rustc 1.98.0 (88d9e12ae 2026-08-18)",
+            profile="release",
+            target="aarch64-apple-darwin",
+            features=["allocator-api2", "default", "default-hasher", "equivalent", "inline-more", "raw-entry"],
+            owners=[],
+        )],
+        0,
+        "encero-systems/incan.pub maintainers",
+        {"alloc": ["dep:alloc"], "allocator-api2": ["dep:allocator-api2"], "core": ["dep:core"], "default": ["default-hasher", "inline-more", "allocator-api2", "equivalent", "raw-entry"], "default-hasher": ["dep:foldhash"], "equivalent": ["dep:equivalent"], "inline-more": [], "nightly": ["foldhash?/nightly"], "raw-entry": [], "rayon": ["dep:rayon"], "rustc-dep-of-std": ["nightly", "core", "alloc", "rustc-internal-api"], "rustc-internal-api": [], "serde": ["dep:serde_core", "dep:serde"]},
+        "0.16.1",
+        (
+            1,
+            "0.16.1",
+            "crates-io",
+            "sha256:841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100",
+            "hashbrown",
+        ),
+        false,
+        "sha256:651304985ce40aaa88cb3072ae458cdee4231d00d92806c83c840ccf2293c469",
+        ["rust"],
+        "crates-io/hashbrown",
+        8,
+        rust_facet=("lib", edition="2021", name="hashbrown"),
+        deps=[
+            (
+                features=[],
+                name="alloc",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-alloc",
+                optional=true,
+            ),
+            (
+                features=["alloc"],
+                name="allocator-api2",
+                default_features=false,
+                req="^0.2.9",
+                loaf="crates-io/allocator-api2",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="core",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-core",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="equivalent",
+                default_features=false,
+                req="^1.0",
+                loaf="crates-io/equivalent",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="foldhash",
+                default_features=false,
+                req="^0.2.0",
+                loaf="crates-io/foldhash",
+                optional=true,
+            ),
+            (features=[], name="rayon", default_features=true, req="^1.9.0", loaf="crates-io/rayon", optional=true),
+            ("cfg(any())", [], "serde", false, "^1.0.220", "crates-io/serde", true),
+            (
+                features=[],
+                name="serde_core",
+                default_features=false,
+                req="^1.0.221",
+                loaf="crates-io/serde_core",
+                optional=true,
+            ),
+        ],
+    ),
+    (
+        "crates-io/hashbrown/0.17.0/loaf.toml",
+        [
+            (Harvested, "rustc 1.98.0 (88d9e12ae 2026-08-18)", "debug", "aarch64-apple-darwin", [], []),
+            (Harvested, "rustc 1.98.0 (88d9e12ae 2026-08-18)", "release", "aarch64-apple-darwin", [], []),
+        ],
+        0,
+        "encero-systems/incan.pub maintainers",
+        {"alloc": ["dep:alloc"], "allocator-api2": ["dep:allocator-api2"], "core": ["dep:core"], "default": ["default-hasher", "inline-more", "allocator-api2", "equivalent", "raw-entry"], "default-hasher": ["dep:foldhash"], "equivalent": ["dep:equivalent"], "inline-more": [], "nightly": ["foldhash?/nightly"], "raw-entry": [], "rayon": ["dep:rayon"], "rustc-dep-of-std": ["nightly", "core", "alloc", "rustc-internal-api"], "rustc-internal-api": [], "serde": ["dep:serde_core", "dep:serde"]},
+        "0.17.0",
+        (
+            1,
+            "0.17.0",
+            "crates-io",
+            "sha256:4f467dd6dccf739c208452f8014c75c18bb8301b050ad1cfb27153803edb0f51",
+            "hashbrown",
+        ),
+        false,
+        "sha256:bb8b9f72763ad36fe97a4af4fe3752664bb91e1e956fa94d7c6f5dfbf8fafbca",
+        ["rust"],
+        "crates-io/hashbrown",
+        0,
+        rust_facet=("lib", edition="2024", name="hashbrown"),
+        deps=[
+            (
+                features=[],
+                name="alloc",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-alloc",
+                optional=true,
+            ),
+            (
+                features=["alloc"],
+                name="allocator-api2",
+                default_features=false,
+                req="^0.2.9",
+                loaf="crates-io/allocator-api2",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="core",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-core",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="equivalent",
+                default_features=false,
+                req="^1.0",
+                loaf="crates-io/equivalent",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="foldhash",
+                default_features=false,
+                req="^0.2.0",
+                loaf="crates-io/foldhash",
+                optional=true,
+            ),
+            (features=[], name="rayon", default_features=true, req="^1.9.0", loaf="crates-io/rayon", optional=true),
+            ("cfg(any())", [], "serde", false, "^1.0.220", "crates-io/serde", true),
+            (
+                features=[],
+                name="serde_core",
+                default_features=false,
+                req="^1.0.221",
+                loaf="crates-io/serde_core",
+                optional=true,
+            ),
+        ],
+    ),
+    (
+        "crates-io/hashbrown/0.17.1/loaf.toml",
+        [(
+            status=Harvested,
+            toolchain="rustc 1.98.0 (88d9e12ae 2026-08-18)",
+            profile="release",
+            target="aarch64-apple-darwin",
+            features=[],
+            owners=[],
+        )],
+        0,
+        "encero-systems/incan.pub maintainers",
+        {"alloc": ["dep:alloc"], "allocator-api2": ["dep:allocator-api2"], "core": ["dep:core"], "default": ["default-hasher", "inline-more", "allocator-api2", "equivalent", "raw-entry"], "default-hasher": ["dep:foldhash"], "equivalent": ["dep:equivalent"], "inline-more": [], "nightly": ["foldhash?/nightly"], "raw-entry": [], "rayon": ["dep:rayon"], "rustc-dep-of-std": ["nightly", "core", "alloc", "rustc-internal-api"], "rustc-internal-api": [], "serde": ["dep:serde_core", "dep:serde"]},
+        "0.17.1",
+        (
+            1,
+            "0.17.1",
+            "crates-io",
+            "sha256:ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a",
+            "hashbrown",
+        ),
+        false,
+        "sha256:9d89bc787c92a1506b4b124c1f24eead6cd9fde80e1b64c49c47cd8b53e72708",
+        ["rust"],
+        "crates-io/hashbrown",
+        38,
+        rust_facet=("lib", edition="2024", name="hashbrown"),
+        deps=[
+            (
+                features=[],
+                name="alloc",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-alloc",
+                optional=true,
+            ),
+            (
+                features=["alloc"],
+                name="allocator-api2",
+                default_features=false,
+                req="^0.2.9",
+                loaf="crates-io/allocator-api2",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="core",
+                default_features=true,
+                req="^1.0.0",
+                loaf="crates-io/rustc-std-workspace-core",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="equivalent",
+                default_features=false,
+                req="^1.0",
+                loaf="crates-io/equivalent",
+                optional=true,
+            ),
+            (
+                features=[],
+                name="foldhash",
+                default_features=false,
+                req="^0.2.0",
+                loaf="crates-io/foldhash",
+                optional=true,
+            ),
+            (features=[], name="rayon", default_features=true, req="^1.9.0", loaf="crates-io/rayon", optional=true),
+            ("cfg(any())", [], "serde", false, "^1.0.220", "crates-io/serde", true),
+            (
+                features=[],
+                name="serde_core",
+                default_features=false,
+                req="^1.0.221",
+                loaf="crates-io/serde_core",
+                optional=true,
+            ),
+        ],
+    ),
+]

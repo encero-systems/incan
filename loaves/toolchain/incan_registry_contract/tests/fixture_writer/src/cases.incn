@@ -1,0 +1,64 @@
+"""Synthetic cases exercise every published root and every payload variant without claiming registry history."""
+
+from pub::records.events import Event
+from pub::records.event_asset import AssetEvent, Builder
+from pub::records.event_fact import Argument, FactEnvironment, FactValue, RecordEnvironment, RecordValue
+from samples import (
+    sample_publish_event, sample_authored_publish_event, sample_adopt_event, sample_clove_adopt_event,
+    sample_fact_event, sample_attest_event, sample_asset_event, sample_yank_event, sample_unyank_event,
+    sample_advisory_event,
+    sample_trusted_publisher_event, sample_attested_run, sample_about, sample_file_origins,
+    sample_taxonomy, sample_vcs, sample_correction,
+)
+
+
+pub def event_cases() -> list[tuple[str, Event]]:
+    """Cover every event tag, both optional builder states and every anonymous payload position."""
+    mut fact = sample_fact_event()
+    fact.fact.environment = [
+        FactEnvironment(name="literal", value=FactValue.Literal("value")),
+        FactEnvironment(name="out", value=FactValue.Out("out")),
+    ]
+    fact.fact.link[0].environment = [
+        RecordEnvironment(name="input", value=RecordValue.Input("input")),
+        RecordEnvironment(name="literal", value=RecordValue.Literal("value")),
+    ]
+    arguments = [Argument.Literal("arg"), Argument.Input("input"), Argument.Output("output"), Argument.Owner("owner")]
+    fact.fact.link[0].objects[0].arguments = arguments
+    fact.fact.tool[0].arguments = arguments
+    mut values = [
+        ("publish", Event.Publish(sample_publish_event())),
+        ("publish", Event.AuthoredPublish(sample_authored_publish_event())),
+        ("adopt", Event.Adopt(sample_adopt_event())),
+        ("adopt", Event.CloveAdopt(sample_clove_adopt_event())),
+        ("fact", Event.Fact(fact)),
+        ("attest", Event.Attest(sample_attest_event())),
+        ("yank", Event.Yank(sample_yank_event())),
+        ("unyank", Event.Unyank(sample_unyank_event())),
+        ("advisory", Event.Advisory(sample_advisory_event())),
+        ("trusted-publisher", Event.TrustedPublisher(sample_trusted_publisher_event())),
+    ]
+    mut adoption = sample_adopt_event()
+    adoption.revision = 2
+    adoption.tool = Some("fixture-tool")
+    adoption.correction = Some(sample_correction())
+    adoption.about = Some(sample_about())
+    adoption.files = Some(sample_file_origins())
+    adoption.taxonomy = Some(sample_taxonomy())
+    adoption.vcs = Some(sample_vcs())
+    adoption.rust_facet.build_script = Some(true)
+    values.append(("adopt", Event.Adopt(adoption)))
+    for value in asset_events():
+        values.append(("asset", Event.Asset(value)))
+    return values
+
+
+pub def asset_events() -> list[AssetEvent]:
+    """Registry with and without a run, publisher and local builders retain distinct payloads."""
+    mut values: list[AssetEvent] = []
+    for builder in [Builder.Publisher(sample_attested_run()), Builder.Registry(None),
+                    Builder.Registry(Some(sample_attested_run())), Builder.Local]:
+        mut event = sample_asset_event()
+        event.asset.builder = builder
+        values.append(event)
+    return values

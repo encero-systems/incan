@@ -1,0 +1,110 @@
+"""Exercise the project views observed by ordinary builds and Rust codegraph queries."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from bakery_views import read_view
+from engine_protocol_fixtures import linked_home, owner_stop
+from freshness_fixtures import write
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.names import immutable_file_name
+from target_selection import build_host
+from pub::incan_platform.target_names import TargetNames
+
+
+pub def verify_reused_project_views(root: Path) -> Result[None, str]:
+    """
+    1. Build a project that imports its own Rust library and query its declaration.
+    2. Remove target and reuse the result through both build and run, checking each restored view and query.
+    3. Stop this fixture's residents even when a check fails.
+    """
+    # 1. This project's own Rust facet is the declaration provider inspection must still admit after reuse.
+    project = root.joinpath("project")
+    write(project.joinpath("loaf.toml"), """[project]
+name = "view_probe"
+version = "1.0.0"
+[project.scripts]
+main = "src/main.incn"
+[rust]
+name = "project_native_library"
+type = "lib"
+build-script = false
+""").map_err((error) => f"writing project manifest: {error}")?
+    write(project.joinpath("src/lib.rs"), "/// Return the fixture value.\npub fn value() -> i32 { 17 }\n").map_err(
+        (error) => f"writing Rust source: {error}",
+    )?
+    write(project.joinpath("src/main.incn"),
+        "from rust::project_native_library import value\n\ndef main() -> None:\n    println(value())\n",
+    ).map_err((error) => f"writing Incan source: {error}")?
+    names = TargetNames(triple=build_host())
+    installed = Path(get_or("INCAN_HOME", "")).joinpath("bin").joinpath(names.executable("incan"))
+    selected_binary = get_or("OVEN_ENGINE_BINARY", installed.0)
+    alias = root.joinpath(names.executable("incan"))
+    immutable_file_name(selected_binary, alias.0).map_err((error) => f"creating language alias: {error}")?
+    oven_alias = root.joinpath(names.executable("oven"))
+    immutable_file_name(selected_binary, oven_alias.0).map_err((error) => f"creating project alias: {error}")?
+    probe = ProjectProbe(
+        binary=alias.0,
+        project=project,
+        home=linked_home(root.joinpath("home")).map_err((error) => f"creating project home: {error}")?,
+        store=root.joinpath("bakery"),
+    )
+    # 2. Keep the Bakery and its selected result, losing only the project's disposable views.
+    checked = probe.verify()
+    # 3. Residents must release their home and Bakery before the fixture's scratch can be removed.
+    stopped = owner_stop(probe.binary, probe.home, probe.store)
+    checked?
+    return stopped
+
+
+class ProjectProbe:
+    """One project's commands share an isolated home, Bakery and source root."""
+
+    pub binary: str
+    pub project: Path
+    pub home: Path
+    pub store: Path
+
+    def command(self, arguments: list[str]) -> Result[str, str]:
+        """Use the language command surface and reject a degraded query as well as a failed command."""
+        result = Command.new(self.binary).current_dir(self.project.0).args(arguments).env(
+            "INCAN_HOME", self.home.0,
+        ).env("INCAN_BAKERY", self.store.0).output().map_err(
+            (error) => f"starting {self.binary} for {arguments}: {error}",
+        )?
+        errors = result.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        if not result.status.success() or "unchecked" in errors:
+            return Err(f"{arguments}: {errors}")
+        return result.stdout.decode("utf-8", "strict").map_err((error) => str(error))
+
+    pub def verify(self) -> Result[None, str]:
+        """The fresh build and both reuse entry points leave the same selected Rust library view."""
+        if self.command(["run", "src/main.incn"])? != "17\n":
+            return Err("the fresh program did not print its Rust value")
+        query = ["inspect", "codegraph", ".", "--query", "defs", "value"]
+        original = self.command(query)?
+        if "value" not in original:
+            return Err(f"the fresh query found no Rust declaration: {original}")
+        target = self.project.joinpath("target")
+        output = target.joinpath("incan/rust/debug")
+        mut views: list[tuple[Path, str]] = []
+        directories = io_result(output.iterdir()).map_err((error) => f"reading Rust output {output.0}: {error}")?
+        for directory in directories:
+            marker = read_view(directory).map_err((error) => f"reading initial marker {directory.0}: {error}")?
+            if let Some(selected) = marker:
+                views.append((directory, selected.identity))
+        if len(views) == 0:
+            return Err("the fresh build left no Rust library view")
+        for verb in ["build", "run"]:
+            io_result(target.remove_tree()).map_err((error) => f"removing target before {verb}: {error}")?
+            _ = self.command([verb, "src/main.incn"])?
+            for directory, identity in views:
+                marker = read_view(directory).map_err((error) => f"reading restored marker: {error}")?
+                match marker:
+                    Some(selected) =>
+                        if selected.identity != identity:
+                            return Err(f"{verb} changed the selected library at {directory.0}")
+                    None => return Err(f"{verb} left {directory.0} absent")
+            if self.command(query)? != original:
+                return Err(f"{verb} lost the project's Rust declaration")
+        return Ok(None)

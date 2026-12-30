@@ -115,13 +115,33 @@ pub(super) fn map_public_properties(
     properties: &HashMap<String, PropertyInfo>,
     checker: &TypeChecker,
 ) -> Vec<CheckedProperty> {
+    map_properties(
+        properties
+            .iter()
+            .filter(|(_, property)| property.visibility == Visibility::Public),
+        checker,
+    )
+}
+
+/// Trait requirements take their visibility from the trait, including properties written without `pub`.
+pub(super) fn map_trait_properties(
+    properties: &HashMap<String, PropertyInfo>,
+    checker: &TypeChecker,
+) -> Vec<CheckedProperty> {
+    map_properties(properties.iter(), checker)
+}
+
+/// Project each selected getter once, then retain deterministic member order for publication.
+fn map_properties<'a>(
+    properties: impl Iterator<Item = (&'a String, &'a PropertyInfo)>,
+    checker: &TypeChecker,
+) -> Vec<CheckedProperty> {
     let mut entries = properties
-        .iter()
-        .filter(|(_, property)| property.visibility == Visibility::Public)
         .map(|(name, property)| {
             let mut return_type = property.return_type.clone();
             checker.canonicalize_public_library_nominals(&mut return_type);
             CheckedProperty {
+                ownership: None,
                 name: name.clone(),
                 canonical: property.identity.clone(),
                 return_type,

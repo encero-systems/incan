@@ -48,7 +48,9 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         CalleeKind::CallClosure(_) | CalleeKind::CallBorrowingClosure(_) => fn_call(tcx),
         CalleeKind::CallExclusiveClosure(_) | CalleeKind::CallLendingClosure(_) => fn_mut_call(tcx),
         CalleeKind::CloneClosure(_) => crate::cloneable_closures::clone_method(tcx),
-        CalleeKind::CallClosureOnce(_) => fn_once_call(tcx),
+        CalleeKind::CallClosureOnce(_)
+        | CalleeKind::CallNativeClosureOnce(..)
+        | CalleeKind::CallBorrowingClosureOnce(_) => fn_once_call(tcx),
         CalleeKind::ClosureBody(..) | CalleeKind::ClosureBodyOnce(..) => Err(PlanError::UnknownCallee(
             "closure constructors keep rustc's own body".into(),
         )),
@@ -690,6 +692,28 @@ pub fn inferred_arguments(
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| invalid("external generic parameter is not a whole parameter or return type"))
+}
+
+/// Map retained type arguments to declaration binders using the same omitted-default policy as instantiation.
+/// Lifetimes consume no retained slot; inherited collection parameters and their default allocators remain aligned.
+pub(crate) fn explicit_type_parameters(tcx: TyCtxt<'_>, def: DefId, written: usize) -> Result<Vec<u32>, PlanError> {
+    if !arity_admits(tcx, def, written) {
+        return Err(PlanError::Invalid {
+            function: tcx.def_path_str(def),
+            reason: "generic argument count differs from metadata".into(),
+        });
+    }
+    let generics = tcx.generics_of(def);
+    let omits_defaults = written == required_types(tcx, def);
+    Ok((0..generics.count())
+        .filter_map(|index| {
+            let parameter = generics.param_at(index, tcx);
+            (matches!(parameter.kind, rustc_middle::ty::GenericParamDefKind::Type { .. })
+                && !(omits_defaults && has_default(tcx, def, index)))
+            .then_some(parameter.index)
+        })
+        .take(written)
+        .collect())
 }
 
 /// Instantiate explicit plan arguments after checking their count against the resolved metadata declaration.

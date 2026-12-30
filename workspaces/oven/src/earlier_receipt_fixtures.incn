@@ -1,0 +1,106 @@
+"""
+Bakery rows and one library layout as Oven stored them while a compiler receipt was `macro-compiler.json`, written by
+that Oven and kept as bytes: no current writer can produce them.
+"""
+
+from std.encoding.hex import unhexlify
+from std.fs import Path
+from bakery_records import record_key
+from bakery_views import VIEW_RECORD
+from files import make_directory, write
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import begin, commit, put
+from publication import publish_binary
+from store_path_conversion import payload_path, put_payload, snapshot
+
+# A Rust library with its receipt: identity, stored row, layout name and the layout's own record.
+pub const EARLIER_LIBRARY: str = "4444444444444444444444444444444444444444444444444444444444444444"
+pub const EARLIER_LAYOUT: str = "1964131485a9ec0a08a8111a349e6fe7660fb30119af3bffc2a25a41ec477130"
+# A program baked twice, its second receipt archived beside the first: identity and stored row.
+pub const EARLIER_PROGRAM: str = "5555555555555555555555555555555555555555555555555555555555555555"
+const LIBRARY_ROW: FrozenList[str] = [
+    "43524d42010100df0201010762616b756e690086ca23d3a8fedcb20c25ac3f131ab1d2fff71255c19f9f66c13582b7e146f6860100b10202",
+    "0000c70008010d011a011f0122010201005dc20401000c4d55560b6c69626465702e726c6962403931373234386564366632313838306434",
+    "3430373866643635396639376130373934396533343264636639326130353264393532663761343661323335623564120000000000000000",
+    "04010014555d5e136d6163726f2d636f6d70696c65722e6a736f6e4062343431633966366538333734353966333936383637666665313063",
+    "6165373366316164663531376434396139623139666165326261646461666233636561630e00000000000000004034343434343434343434",
+    "3434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434340472",
+    "7573740c6561726c69657220727573740474657374000100",
+]
+const LIBRARY_VIEW: FrozenList[str] = [
+    "43524d42010100b20401010762616b766965006a4cd0c9f3b5e241d259e3103b49d5e1477f3b151440025dd34327ef12600a620100840402",
+    "0000410082008300f90140343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434",
+    "3434343434343434343434343434343434343440313936343133313438356139656330613038613831313161333439653666653736363066",
+    "6233303131396166336266666332613235613431656334373731333000f40243524d42010100eb0201010762616b756e690086ca23d3a8fe",
+    "dcb20c25ac3f131ab1d2fff71255c19f9f66c13582b7e146f6860100bd02020000c70008010d011a012b012e010201005dc20401000c4d55",
+    "560b6c69626465702e726c696240393137323438656436663231383830643434303738666436353966393761303739343965333432646366",
+    "3932613035326439353266376134366132333562356412000000000000000004010014555d5e136d6163726f2d636f6d70696c65722e6a73",
+    "6f6e406234343163396636653833373435396633393638363766666531306361653733663161646635313764343961396231396661653262",
+    "61646461666233636561630e0000000000000000403434343434343434343434343434343434343434343434343434343434343434343434",
+    "343434343434343434343434343434343434343434343434343434343404727573740c6561726c6965722072757374106c69627261727920",
+    "62696e64696e6773000100",
+]
+const PROGRAM_ROW: FrozenList[str] = [
+    "43524d42010100ec0301010762616b7672630041a8e880ee6c161878af441227a3188c172672a628c52a528416eaed85efa0610100be0302",
+    "00004900b7010101004501010041403561306530333565616530636662313739356165343738323161333763613766363762653061646432",
+    "6532363465313163393537333435343237663330613731010200006801e60243524d42010100dd0201010762616b756e690086ca23d3a8fe",
+    "dcb20c25ac3f131ab1d2fff71255c19f9f66c13582b7e146f6860100af02020000bf000001080118011d01200102010055ba04010004454d",
+    "4e03617070403133313063613263383933326462643131383636386264393734343235353861336531663534366235653135633639363939",
+    "646662643630323466353438643807000000000000000104010014555d5e136d6163726f2d636f6d70696c65722e6a736f6e406639633834",
+    "3765653837316433346161323763366630303438383166343138646663333738383139356166346338366532376463383130393363386262",
+    "6535350900000000000000004035353535353535353535353535353535353535353535353535353535353535353535353535353535353535",
+    "3535353535353535353535353535353535353535350770726f6772616d0f6561726c6965722070726f6772616d0474657374000100",
+]
+pub const LIBRARY_CONTENT: str = "dependency archive"
+const PROGRAM_CONTENT: str = "program"
+const LIBRARY_RECEIPT: str = "{\"unit\":\"dep\"}"
+const PROGRAM_RECEIPTS: FrozenList[str] = ["{\"pid\":1}", "{\"pid\":2}"]
+
+
+pub def store_earlier_units(store: Path) -> Result[None, str]:
+    """Store both units with their payloads, unregistered."""
+    _ = store_earlier_library(store)?
+    _ = stored_payload(store, PROGRAM_CONTENT)?
+    for receipt in PROGRAM_RECEIPTS:
+        _ = stored_payload(store, receipt)?
+    return store_row(store, EARLIER_PROGRAM, PROGRAM_ROW)
+
+
+pub def store_earlier_library(store: Path) -> Result[Path, str]:
+    """Store the library and its receipt; return the library's payload."""
+    _ = stored_payload(store, LIBRARY_RECEIPT)?
+    payload = stored_payload(store, LIBRARY_CONTENT)?
+    store_row(store, EARLIER_LIBRARY, LIBRARY_ROW)?
+    return Ok(payload)
+
+
+pub def bind_earlier_layout(store: Path) -> Result[Path, str]:
+    """Bind the stored library under the layout name its record carries; return the layout."""
+    layout = store.joinpath("libraries").joinpath(EARLIER_LAYOUT)
+    make_directory(layout)?
+    for name, content in [("libdep.rlib", LIBRARY_CONTENT), ("macro-compiler.json", LIBRARY_RECEIPT)]:
+        io_result(layout.joinpath(name).symlink_to(stored_payload(store, content)?))?
+    publish_binary(layout.joinpath(VIEW_RECORD), row_bytes(LIBRARY_VIEW)?)?
+    return Ok(layout)
+
+
+def store_row(store: Path, identity: str, row: FrozenList[str]) -> Result[None, str]:
+    """Commit a unit's row byte for byte."""
+    make_directory(store)?
+    current = store_result(snapshot(store))?
+    _ = store_result(commit(put(begin(current), record_key(identity), row_bytes(row)?)))?
+    return Ok(None)
+
+
+def row_bytes(row: FrozenList[str]) -> Result[bytes, str]:
+    """The bytes of a row kept as lines of hexadecimal digits."""
+    return unhexlify("".join([line for line in row])).map_err((error) => f"earlier row: {error}")
+
+
+def stored_payload(store: Path, content: str) -> Result[Path, str]:
+    """Store one payload, abandon its preparation lease and return where the Bakery keeps it."""
+    source = store.parent().joinpath("payload-source")
+    make_directory(store)?
+    write(source, content)?
+    digest = store_result(put_payload(store, source))?.digest
+    return Ok(payload_path(store, digest))

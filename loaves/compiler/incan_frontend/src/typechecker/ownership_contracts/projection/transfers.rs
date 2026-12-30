@@ -24,6 +24,27 @@ impl CheckedInputBody<'_> {
         &self,
         method: &MethodDecl,
     ) -> Option<Result<BTreeSet<CanonicalSymbolId>, &'static str>> {
+        self.member_transfer_subjects(CallableSource::Method(method), SemanticSourceTargetKind::Method)
+    }
+
+    /// Receiver-only getters retain the method's transfer inventory without constructing or copying a method AST.
+    pub(crate) fn property_transfer_subjects(
+        &self,
+        property: &crate::ast::PropertyDecl,
+    ) -> Option<Result<BTreeSet<CanonicalSymbolId>, &'static str>> {
+        let receiver = crate::ast::Spanned::new("self".to_string(), self.canonical_owner().declaration_span);
+        self.member_transfer_subjects(
+            CallableSource::Property(property, &receiver),
+            SemanticSourceTargetKind::Property,
+        )
+    }
+
+    /// Select a member's path-local inventory only when a call needs authored input modes.
+    fn member_transfer_subjects(
+        &self,
+        callable: CallableSource<'_>,
+        kind: SemanticSourceTargetKind,
+    ) -> Option<Result<BTreeSet<CanonicalSymbolId>, &'static str>> {
         self.graph
             .invocations
             .keys()
@@ -36,7 +57,7 @@ impl CheckedInputBody<'_> {
                         .get(span)
                         .is_some_and(|call| call.kind == super::super::InputCallKind::Explicit)
             })
-            .then(|| self.whole_transfer_subjects_for(CallableSource::Method(method), SemanticSourceTargetKind::Method))
+            .then(|| self.whole_transfer_subjects_for(callable, kind))
     }
 
     /// The checked source owns both the transfer event and the paths on which it can change an owner's cleanup.

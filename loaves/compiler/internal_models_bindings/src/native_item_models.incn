@@ -1,0 +1,114 @@
+"""Closed native metadata alternatives for lookups without a declaration identity."""
+
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from native_lookup_records import model_description
+
+
+pub def native_item_descriptions(sources: list[Description]) -> Result[list[Description], str]:
+    """Declare metadata-only items using the existing native signature fields as their source of truth.
+
+    1. Require the exact signature models whose fields this model reuses.
+    2. Declare the closed alternatives and their independently identified fields.
+    3. Bind the path and visibility facts to the selected native alternative.
+    """
+    # 1. A schema argument is a declaration dependency, never a caller-selected stored tree.
+    paths = [
+        "compiler.library.rust-function-signature/1",
+        "compiler.library.rust-nominal-signature/1",
+        "compiler.library.rust-trait-signature/1",
+        "compiler.library.rust-macro-signature/1",
+        "compiler.library.rust-implementation-template/1",
+    ]
+    if len(sources) != len(paths):
+        return Err("native item model requires its complete signature closure")
+    for index in range(len(paths)):
+        if member(sources[index].metadata, "path")? != Metadata.Text(paths[index]):
+            return Err(f"native item model requires {paths[index]}")
+
+    # 2. The template is a typed record, not another encoded signature cell.
+    templates = "list<record@6c6962696d70>"
+    variants = [
+        variant(b"module", "Module", fields([(b"child_", "children", "list<tuple<string,u8>>")])),
+        variant(b"type__", "Type", selected(sources[1], [b"kind__"])? + fields([
+            (b"impls_", "implementations", templates),
+        ])),
+        variant(b"fn____", "Function", selected(sources[0], [
+            b"async_", b"bounds", b"params", b"recvrs", b"return", b"typarm", b"unsafe",
+        ])?),
+        variant(b"const_", "Constant", fields([(b"type__", "type_display", "string")])),
+        variant(b"trait_", "Trait", selected(sources[2], [b"trait_"])? + fields([
+            (b"impls_", "implementations", templates),
+        ])),
+        variant(b"macro_", "Macro", selected(sources[3], [b"derive", b"forms_"])?),
+        variant(b"unsupp", "Unsupported", fields([(b"reason", "description", "string")])),
+        variant(b"thread", "ThreadSafety", fields([
+            (b"params", "type_params", "list<string>"),
+            (b"deflts", "type_param_defaults", "list<option<string>>"),
+            (b"parts_", "parts", "option<list<string>>"),
+            (b"impls_", "implementations", "list<tuple<record@6c6962696d70,boolean,boolean>>"),
+        ])),
+    ]
+    kind = Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Enum")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(b"libnik\x00")),
+        MetadataEntry(key="path", value=Metadata.Text("compiler.library.native-item-kind/2")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="variants", value=Metadata.List(variants)),
+    ]))
+
+    # 3. Header fields are common facts; no arbitrary serialized field-name map is accepted.
+    root = model_description(b"libnit\x00", "compiler.library.native-item/2", [
+        (b"canpth", "canonical_path", "string"),
+        (b"defpth", "definition_path", "option<string>"),
+        (b"public", "public", "boolean"),
+        (b"kind__", "kind", "enum@6c69626e696b"),
+    ])
+    return Ok([root, kind, sources[4]])
+
+
+def member(value: Metadata, name: str) -> Result[Metadata, str]:
+    """Select declaration metadata once while preparing the immutable native item schema."""
+    if let Metadata.Map(entries) = value:
+        for entry in entries:
+            if entry.key == name:
+                return Ok(entry.value)
+    return Err(f"missing native signature declaration member {name}")
+
+
+def selected(source: Description, identities: list[bytes]) -> Result[list[Metadata], str]:
+    """Reuse exact field contracts, refusing a missing field instead of inventing a second layout."""
+    if let Metadata.List(candidates) = member(source.metadata, "fields")?:
+        mut found: list[Metadata] = []
+        for field in candidates:
+            if let Metadata.Binary(identity) = member(field, "id")?:
+                if identity in identities:
+                    found.append(field)
+        if len(found) == len(identities):
+            return Ok(found)
+    return Err("native item model is missing a required signature field")
+
+
+def fields(items: list[tuple[bytes, str, str]]) -> list[Metadata]:
+    """Describe new native item facts under the same required-field policy as signature facts."""
+    return [
+        Metadata.Map([
+            MetadataEntry(key="id", value=Metadata.Binary(identity)),
+            MetadataEntry(key="name", value=Metadata.Text(name)),
+            MetadataEntry(key="type", value=Metadata.Text(storage)),
+            MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+            MetadataEntry(key="absent", value=Metadata.Text("required")),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+        ])
+        for identity, name, storage in items
+    ]
+
+
+def variant(identity: bytes, name: str, items: list[Metadata]) -> Metadata:
+    """Declare one native item alternative with fixed selectors and no stored field-name strings."""
+    return Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(identity)),
+        MetadataEntry(key="name", value=Metadata.Text(name)),
+        MetadataEntry(key="fields", value=Metadata.List(items)),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])

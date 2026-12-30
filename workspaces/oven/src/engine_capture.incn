@@ -2,9 +2,9 @@
 Request capture (DD-0013): a request becomes a `BuildEpoch`, the exact editable inputs it depends on, each checked as
 cheaply as its kind allows.
 
-- **Frozen** inputs (the installed toolchain, the standard Loaves, admitted Loaves and content-named store objects) were
-  verified once at admission and cannot change after it. Capture derives their roots once from what the home admitted
-  and never stats, reads or hashes anything under them.
+- **Frozen** inputs include the installed standard Loaves and Platform, admitted Loaves and content-named objects.
+  They were verified once at admission and cannot change after it. Capture derives their roots from what the home
+  admitted and never stats, reads or hashes anything under them.
 - **Editable inputs in reach** are the request roots, the files their recorded lookups resolve to, the paths where a
   recorded lookup found nothing, `loaf.toml`, the lock, the vocabulary and other files `loaf.toml` declares. Every
   editable Rust facet in reach contributes its source membership. `build` and `bake` add the package's Incan source
@@ -33,8 +33,14 @@ from std.hash import sha256
 from std.json import JsonValue
 from authority_config import USER_CONFIG, organization_config
 from engine_capture_identity import capture_identity
-from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
-from manifest_intent import parse_document
+pub from engine_capture_home import AdmittedHome, SelectedHome, admitted_home, selected_home
+from captured_source_readings import CapturedSources
+from manifest_intent import ManifestDocument, ManifestGeneration, document_from_snapshot_with, manifest_generation
+from manifest_errors import IntakeError
+from intake import (
+    CapturedVersions, ManifestReader, known_manifest_generation, retain_manifest_generation,
+)
+from workspace_inheritance import WorkspaceMembers
 from loaf_local_graph import unique
 from loaf_sources import rust_source_tree
 from rust_macro_files import macro_input_path
@@ -42,23 +48,22 @@ from git_pins import GitPins
 from git_store import GitStore
 from git_sources import GitRequest, GitRevisionKind
 from lock_format import read_lock_text
+from closure_sources import locked_source
+from registry_source_store import held_registry_source
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
 from observation import (
-    INCAN_SOURCE_MEMBERSHIP, FileMetadata, ObservationClock, ReachRead, SourceReading,
+    INCAN_SOURCE_MEMBERSHIP, FileMetadata, ObservationClock, ReachRead, SourceReading, skipped_directory,
     children, file_metadata, matches_source_membership, source_reading,
 )
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_components import names_current_directory, path_below
 from jec import begin as begin_work, record as record_work
-from toolchain import Toolchain, installation, toolchain_file
-from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from error_text import intake_result
 from rust_freshness import refresh_environment
-from compiler_facts import rust_fact_files
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -71,23 +76,23 @@ const GIT_VERSION: int = 4
 const GIT_FIELDS: int = 5
 # How many times a file that changes while it is read is read before it is reported unstable.
 pub const READ_ATTEMPTS: int = 3
-# Where each part of a selection sits in its encoded tuple, in both epoch encodings.
+# Where each part of a selection sits in its encoded tuple, in the epoch encoding.
 pub const SELECTION_COMMAND_PART: int = 0
 pub const SELECTION_PROFILE_PART: int = 1
 pub const SELECTION_FEATURES_PART: int = 2
-# Where each part of a captured input sits in its encoded tuple, in both epoch encodings.
+# Where each part of a captured input sits in its encoded tuple, in the epoch encoding.
 pub const INPUT_PATH_PART: int = 0
 pub const INPUT_ROLE_PART: int = 1
 pub const INPUT_METADATA_PART: int = 2
 pub const INPUT_DIGEST_PART: int = 3
 pub const INPUT_SETTLED_PART: int = 4
-# Where each part of a membership listing sits in its encoded tuple, in both epoch encodings.
+# Where each part of a membership listing sits in its encoded tuple, in the epoch encoding.
 pub const LISTING_PATH_PART: int = 0
 pub const LISTING_METADATA_PART: int = 1
 pub const LISTING_SETTLED_PART: int = 2
 pub const LISTING_FILES_PART: int = 3
 pub const LISTING_DIRECTORIES_PART: int = 4
-# Where each file observation sits in an encoded metadata tuple, in both epoch encodings.
+# Where each file observation sits in an encoded metadata tuple, in the epoch encoding.
 pub const METADATA_DEVICE_PART: int = 0
 pub const METADATA_INODE_PART: int = 1
 pub const METADATA_SIZE_PART: int = 2
@@ -121,6 +126,10 @@ pub enum InputRole(str):
     Compiler = "compiler"
     Authority = "authority"
     MacroInput = "macro-input"
+
+    pub def supplies_module_text(self) -> bool:
+        """Whether an Incan path with this role supplies captured compiler module text."""
+        return self in [InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved]
 
 
 @derive(Eq)
@@ -258,6 +267,8 @@ pub model BuildEpoch:
     pub admitted: list[str] = []
     # None denotes a capture made before native preparation attested its dep-info.
     pub compiler_environment: Option[list[tuple[str, str]]] = None
+    # The graph retaining this epoch's exact source records; placement is not part of input identity.
+    pub source_view: str = ""
 
     pub def identity(self) -> Result[str, str]:
         """The digest of the roots, the selection and what each path in reach held; metadata never enters it."""
@@ -291,7 +302,7 @@ pub model BuildEpoch:
         if len(sources) == 0:
             return None
         sources.extend([
-            item.path for item in self.inputs if item.role == InputRole.Root and item.path.startswith(root + "/")
+            item.path for item in self.inputs if item.role == InputRole.Root and path_below(item.path, root)
         ])
         return Some(sources)
 
@@ -315,6 +326,7 @@ pub model CaptureCounters:
     pub out_of_reach: ClassCounters = ClassCounters()
     # Reads repeated because the file changed while it was read.
     pub retries: int = 0
+    pub source_lookups: int = 0
 
     pub def of(self, kind: InputClass) -> ClassCounters:
         """The row of one class of input."""
@@ -346,41 +358,6 @@ pub model CaptureRequest:
     pub after_projection: bool = false
 
 
-pub model AdmittedHome:
-    """What a home has admitted, from which capture derives the frozen roots once per capture."""
-
-    pub home: str
-    # The toolchain pin: the description that selects the installed toolchain and names what it admitted.
-    pub pin: str
-    # The standard Loaves' sources.
-    pub standard_library: str
-    # The immutable installation page and frozen roots already decoded from it.
-    pub admission: str
-    pub pinned: list[str]
-
-    pub def frozen_roots(self) -> list[str]:
-        """
-        The frozen roots the home itself holds: its content-named store and bakery, and the standard Loaves' artifacts
-        and sources. The toolchain pin names the rest.
-        """
-        store = Path(self.home)
-        installed = Path(self.pin).parent()
-        return [
-            store.joinpath("store").0,
-            store.joinpath("bakery").0,
-            installed.joinpath("loaves").0,
-            self.standard_library,
-        ]
-
-
-pub model SelectedHome:
-    """One request's admitted home, toolchain and standard packages selected from one installation page."""
-
-    pub admitted: AdmittedHome
-    pub toolchain: Toolchain
-    pub standard: list[StandardPackage]
-
-
 pub model CaptureResult:
     """A capture's outcome, its epoch (none when an input was unstable), and the work it did."""
 
@@ -389,42 +366,10 @@ pub model CaptureResult:
     # The inputs that kept changing while they were read.
     pub unstable: list[str]
     pub counters: CaptureCounters
-    # Changed Incan text belongs to this request only, outside the durable epoch.
+    # Admitted Incan text, newly read or restored, belongs to this request outside the durable epoch.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     pub frozen: list[str] = []
     pub rust_reach: bool = false
-
-
-pub def admitted_home() -> Result[AdmittedHome, str]:
-    """The admitted home this Oven runs with."""
-    return Ok(selected_home()?.admitted)
-
-
-pub def selected_home() -> Result[SelectedHome, str]:
-    """Select one admitted toolchain and the standard packages of the request's selected source root."""
-    pin = toolchain_file()?
-    page = installation(pin.parent())?
-    toolchain = page.toolchain.select()
-    admission = match admitted_identity(pin.parent())?:
-        Some(identity) => identity
-        None => return Err("toolchain installation has no admitted page")
-    standard = match configured_stdlib():
-        None => [StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests]
-        Some(_) => standard_packages()?
-
-    return Ok(
-        SelectedHome(
-            admitted=AdmittedHome(
-                home=home()?.0,
-                pin=pin.0,
-                standard_library=standard_library_dir()?.0,
-                admission=admission,
-                pinned=toolchain_roots(toolchain),
-            ),
-            toolchain=toolchain,
-            standard=standard,
-        ),
-    )
 
 
 pub def capture(
@@ -433,12 +378,14 @@ pub def capture(
     admitted: AdmittedHome,
     probe_only: bool = false,
     reach_reads: Dict[str, ReachRead] = {},
+    sources: CapturedSources = CapturedSources(),
 ) -> Result[CaptureResult, str]:
     """
     Capture `request`, or probe an existing epoch without reading candidate source bytes. `reach_reads` are the sources
     the request's reach collection read; each still showing the metadata it was read under is admitted unread.
+    With `sources`, a reused compiler module also requires its exact selected text; missing evidence is read anew.
     """
-    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only, reach_reads)
+    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only, reach_reads, sources)
 
 
 pub def capture_with(
@@ -448,11 +395,12 @@ pub def capture_with(
     reader: Callable[(Path) -> Result[bytes, str]],
     probe_only: bool = false,
     reach_reads: Dict[str, ReachRead] = {},
+    sources: CapturedSources = CapturedSources(),
 ) -> Result[CaptureResult, str]:
     """
     Capture `request` against the previous epoch, reading files with `reader` unless its reach collection read them.
 
-    1. Take the frozen roots: from the previous epoch while the toolchain pin is unchanged, else from the pin's bytes.
+    1. Take the frozen roots from the admitted installation; a selected external standard checkout remains editable.
     2. Capture the roots with their project configuration: the manifest lookup, the lock, the files it declares.
     3. A `build` or `bake` captures the package's membership. A whole unit captures the paths its recorded source
        graphs name. Project programs also capture their shared library's membership.
@@ -463,7 +411,7 @@ pub def capture_with(
         return Err(f"capture knows the roots of `run`, `build` and `bake`, not of `{request.selection.command}`")
     mut state = Capture(
         admitted=admitted, reader=reader, probe_only=probe_only, after_projection=request.after_projection,
-        reach_reads=reach_reads,
+        reach_reads=reach_reads, sources=sources,
     )
     state.remember(previous)
     # 1. Frozen roots come first, so that nothing under them is ever checked.
@@ -495,12 +443,17 @@ model Capture:
     reader: Callable[(Path) -> Result[bytes, str]]
     probe_only: bool
     after_projection: bool
+    # Version lookup and capture share the same authenticated manifest bytes and parsed generations.
+    manifests: ManifestReader = ManifestReader()
+    manifest_snapshots: Dict[str, ManifestGeneration] = {}
+    root_membership: Option[WorkspaceMembers] = None
     readings: Dict[str, SourceReading] = {}
+    sources: CapturedSources = CapturedSources()
     # The sources the request's reach collection read, admitted without a second read while their metadata holds.
     reach_reads: Dict[str, ReachRead] = {}
     clock: ObservationClock = ObservationClock()
-    # The frozen roots: the home's own, and those the pin names (sorted and distinct). A path is frozen when it or one
-    # of its ancestors is one of them.
+    # Frozen roots belong to the home or admitted dependencies. A path is frozen when it or an ancestor is one of them;
+    # exact toolchain entries are searched separately in the sorted pins.
     frozen: list[str] = []
     pinned: list[str] = []
     counters: CaptureCounters = CaptureCounters()
@@ -518,7 +471,7 @@ model Capture:
     recorded_witnesses: list[str] = []
     compiler_environment: Option[list[tuple[str, str]]] = None
     rust_reach: bool = false
-    # The Git pins of the capture's root lock, read once when a declared Git dependency is first walked.
+    # The root lock's Git and registry pins are adopted once, before walking any dependency kind.
     git: GitPins = GitPins()
     git_adopted: bool = false
     # The root project: the first manifest this capture finds, whose lock pins every Git revision it reaches.
@@ -614,7 +567,7 @@ model Capture:
         """Capture the whole-unit producer's authored inventory, including an entry outside its source root."""
         if let Some(root) = project:
             membership = self.incan_membership(root, project_library)?
-            if source.0.startswith(membership.root + "/"):
+            if path_below(source.0, membership.root):
                 return Ok([membership])
             return Ok([membership, SourceMembership(root=source.parent().0, extension=INCAN_SOURCE_MEMBERSHIP)])
         return Ok([SourceMembership(root=source.parent().0, extension=INCAN_SOURCE_MEMBERSHIP)])
@@ -642,7 +595,11 @@ model Capture:
             Admission.Missing => return Ok(false)
             Admission.Unstable => return Ok(true)
             Admission.Checked => return Ok(true)
-            Admission.Read(content) => self.declared[path] = declarations_of(path, content)
+            Admission.Read(_content) =>
+                declared, membership = declarations_of(self.manifest_snapshots[path], self.manifests, self.reader)
+                self.declared[path] = declared
+                if self.git_root == "":
+                    self.root_membership = membership
             # 2. Declarations are derived from the manifest's bytes, so an unchanged manifest keeps them.
             Admission.Reused => self.declared[path] = self.recorded_declarations_of(path)
         # The first manifest found is the root's: its lock and workspace answer every edge this capture walks.
@@ -662,6 +619,8 @@ model Capture:
 
     def walk_dependencies(mut self, manifest: str) -> Result[None, str]:
         """Capture each dependency a manifest declares where the build reads it; a pinned tree is one input."""
+        if not self.git_adopted:
+            self.adopt_root_lock()?
         for dependency in self.declared[manifest].dependencies:
             if let Some(directory) = self.dependency_directory(manifest, dependency)?:
                 if self.is_frozen(directory):
@@ -676,7 +635,7 @@ model Capture:
 
     def capture_pinned_dependency(mut self, directory: str) -> Result[bool, str]:
         """
-        Take a dependency read from a pinned Git tree or an admitted copy as the home's installed sources are taken: as
+        Take a dependency read from a pinned Git/registry tree or an admitted copy as installed sources are taken: as
         one input, the store record that names the tree's digest. Its manifest is read once per pin. Source placement
         distinguishes a Rust facet without opening its files. The store verifies the admitted contents, and body
         selection confirms the tree's projection by the same record (`SourceStaging.pinned`).
@@ -713,7 +672,9 @@ model Capture:
             if self.recorded[record].digest == self.found[record].digest:
                 return Ok(self.recorded_declarations[manifest])
         read = self.reader
-        return Ok(declarations_of(manifest, read(Path(manifest))?))
+        generation = manifest_generation(read(Path(manifest))?, manifest)
+        declared, _ = declarations_of(generation, self.manifests, self.reader)
+        return Ok(declared)
 
     def dependency_directory(mut self, manifest: str, entry: str) -> Result[Option[str], str]:
         """
@@ -734,19 +695,24 @@ model Capture:
 
     def adopt_root_lock(mut self) -> Result[None, str]:
         """
-        Pin the Git revisions and local admissions the capture's root lock records, and read the root's workspace
-        members in place, as a preparation does from the same root.
+        Pin the root lock's Git revisions, local admissions and held registry trees without fetching or opening
+        archives. Workspace members remain editable, as preparation decides from the same root.
         """
         self.git_adopted = true
         if self.git_root == "":
             return Ok(None)
-        intake_result(self.git.select_workspace(Path(self.git_root)))?
+        intake_result(self.git.select_workspace(Path(self.git_root), self.root_membership))?
         lock = Path(self.git_root).joinpath("oven.lock")
         if not lock.is_file():
             return Ok(None)
         text = io_result(lock.read_text("utf-8", "strict"))?
         match read_lock_text(text, lock.0):
-            Ok(found) => self.git.adopt(found, Path(self.git_root))
+            Ok(found) =>
+                self.git.adopt(found, Path(self.git_root))
+                for entry in found.loaves:
+                    if entry.origin == "registry":
+                        if let Some(tree) = held_registry_source(locked_source(entry)?)?:
+                            _ = self.capture_pinned_dependency(tree.0)?
             # A lock that does not decode pins nothing here; the root's lock reconciliation says why.
             Err(_) => pass
         return Ok(None)
@@ -777,7 +743,7 @@ model Capture:
         """
         Capture a source facet's membership under its root, listing each admitted directory only when it changed.
 
-        Hidden directories, `target` and `node_modules` are not entered, as the compiler collects a package.
+        Hidden and vendored directories and manifest-adjacent `target` outputs are not entered.
         """
         mut pending = [source.root]
         mut index = 0
@@ -804,7 +770,7 @@ model Capture:
         if directory in self.member_directories:
             return self.member_directories[directory]
         self.counters.in_reach.stats += 1
-        entered = not Path(directory).joinpath("loaf.toml").is_file()
+        entered = not skipped_directory(directory) and not Path(directory).joinpath("loaf.toml").is_file()
         self.member_directories[directory] = entered
         return entered
 
@@ -879,8 +845,7 @@ model Capture:
     def macro_policy_inputs(mut self) -> Result[None, str]:
         """Check external authority before a Rust-bearing request can replay a previous product."""
         _ = self.editable(Path(self.admitted.home).joinpath(USER_CONFIG).0, InputRole.Authority)?
-        if let Some(file) = organization_config():
-            _ = self.editable(file.0, InputRole.Authority)?
+        _ = self.editable(organization_config()?.0, InputRole.Authority)?
         return Ok(None)
 
     def editable(mut self, path: str, role: InputRole) -> Result[Admission, str]:
@@ -889,7 +854,7 @@ model Capture:
 
         1. A path this capture already checked is not checked again.
         2. One status query: no regular file there is an absent input.
-        3. A settled record with the same metadata keeps its digest, and the file is not read.
+        3. A settled record keeps its digest when metadata matches and its compiler text is available.
         4. Otherwise the reach collection's read of the same metadata is admitted, or the file is read until a read is
            stable, then hashed.
         """
@@ -901,6 +866,11 @@ model Capture:
         if path in self.missing:
             return Ok(Admission.Missing)
         self.counters.in_reach.inputs += 1
+        if self.after_projection and path in self.recorded and role.supplies_module_text():
+            if self.sources.holds(path, self.recorded[path].digest):
+                self.found[path] = self.recorded[path]
+                self.found[path].role = role
+                return Ok(Admission.Reused)
         self.counters.in_reach.stats += 1
         # 2. Nothing there, or a directory where a file was looked up, is recorded as absent.
         mut observed = FileMetadata(device=0, inode=0, size=0, mode=0, modified_ns=0, changed_ns=0)
@@ -916,14 +886,12 @@ model Capture:
         if path in self.recorded:
             recorded = self.recorded[path]
             if recorded.settled and recorded.metadata == observed:
-                self.found[path] = CapturedInput(
-                    path=path,
-                    role=role,
-                    metadata=observed,
-                    digest=recorded.digest,
-                    settled=true,
+                candidate = CapturedInput(
+                    path=path, role=role, metadata=observed, digest=recorded.digest, settled=true,
                 )
-                return Ok(Admission.Reused)
+                if self.reuse_source(path, role, candidate)?:
+                    self.found[path] = candidate
+                    return Ok(Admission.Reused)
         # 4. Changed or new metadata is a reason to read the bytes, unless the reach collection just read them.
         if self.probe_only:
             self.unstable.append(path)
@@ -931,6 +899,19 @@ model Capture:
         if self.admit_reach_read(path, role, observed):
             return Ok(Admission.Reused)
         return self.admit(path, role, observed)
+
+    def reuse_source(mut self, path: str, role: InputRole, recorded: CapturedInput) -> Result[bool, str]:
+        """Reuse a compiler input only with its exact text; a missing selected record takes ordinary admission."""
+        if self.probe_only or not is_incan_source_name(path) or not role.supplies_module_text():
+            return Ok(true)
+        if self.sources.selected is None:
+            return Ok(true)
+        restored = self.sources.read(path, recorded.digest, recorded.metadata.stamp())?
+        self.counters.source_lookups = self.sources.lookups
+        if let Some(reading) = restored:
+            self.readings[path] = reading
+            return Ok(true)
+        return Ok(false)
 
     def admit_reach_read(mut self, path: str, role: InputRole, observed: FileMetadata) -> bool:
         """
@@ -947,7 +928,7 @@ model Capture:
             Err(_) => return false
             Ok(source) =>
                 settled = self.clock.proves(Path(path), observed)
-                mut selected = source_reading(str(source), read.digest, retain_comments=true)
+                mut selected = source_reading(str(source), read.digest)
                 if settled:
                     selected.stamp = observed.stamp()
                 self.readings[path] = selected
@@ -955,6 +936,24 @@ model Capture:
                     path=path, role=role, metadata=observed, digest=read.digest, settled=settled,
                 )
                 return true
+
+    def input_content(
+        self, path: str, role: InputRole, observed: FileMetadata,
+    ) -> Result[tuple[bytes, bool], str]:
+        """Reuse a version root's authenticated bytes; ordinary inputs retain their original content-read path."""
+        if role == InputRole.Manifest:
+            if let Some(generation) = known_manifest_generation(self.manifests, path, observed):
+                return Ok((generation.evidence.raw_bytes, false))
+        read = self.reader
+        return Ok((read(Path(path))?, true))
+
+    def input_digest(mut self, path: str, role: InputRole, content: bytes, observed: FileMetadata) -> str:
+        """Hash each input once and share a manifest's parsed generation with declaration and version readers."""
+        if role != InputRole.Manifest:
+            return hexlify(sha256.digest(content))
+        generation = retain_manifest_generation(self.manifests, path, content, observed)
+        self.manifest_snapshots[path] = generation
+        return hexlify(generation.evidence.sha256_digest)
 
     def admit(mut self, path: str, role: InputRole, observed: FileMetadata) -> Result[Admission, str]:
         """
@@ -965,15 +964,15 @@ model Capture:
             physical = io_result(Path(path).resolve())?
             if physical.0 != path:
                 return Err(f"{path}: procedural macro input must be an owner-relative regular file without symlinks")
-        read = self.reader
         mut before = observed.clone()
         for attempt in range(READ_ATTEMPTS):
             proved = self.clock.proves(Path(path), before)
             if attempt > 0:
                 self.counters.retries += 1
             reading = begin_work()
-            content = read(Path(path))?
-            record_work(Operation.FileRead, path, reading, len(content))
+            content, read_content = self.input_content(path, role, before)?
+            if read_content:
+                record_work(Operation.FileRead, path, reading, len(content))
             self.counters.in_reach.reads += 1
             self.counters.in_reach.stats += 1
             match file_metadata(Path(path))?:
@@ -984,12 +983,14 @@ model Capture:
                     if stable_across_read(before, after):
                         self.counters.in_reach.hashes += 1
                         hashing = begin_work()
-                        digest = hexlify(sha256.digest(content))
-                        record_work(Operation.FileHash, path, hashing, len(content))
+                        digest = self.input_digest(path, role, content, after)
+                        if role != InputRole.Manifest:
+                            # The shared generation records its actual hash, including one performed during lookup.
+                            record_work(Operation.FileHash, path, hashing, len(content))
                         settled = proved and (before == after or self.clock.proves(Path(path), after))
                         if is_incan_source_name(path):
                             if let Ok(source) = content.decode("utf-8", "strict"):
-                                mut selected = source_reading(source, digest, retain_comments=true)
+                                mut selected = source_reading(source, digest)
                                 if settled:
                                     selected.stamp = after.stamp()
                                 self.readings[path] = selected
@@ -1028,7 +1029,9 @@ model Capture:
         # 1. Bytes that never held still for a read are not admitted.
         if len(self.unstable) > 0:
             return Ok(self.outcome(CaptureOutcome.Unstable, None))
-        epoch = self.epoch(request)
+        mut epoch = self.epoch(request)
+        if let Some(prior) = previous:
+            epoch.source_view = prior.source_view
         match previous:
             None => return Ok(self.outcome(CaptureOutcome.Changed, Some(epoch)))
             Some(prior) =>
@@ -1086,38 +1089,33 @@ def stable_across_read(before: FileMetadata, after: FileMetadata) -> bool:
         before.device == after.device
         and before.volume == after.volume
         and before.inode == after.inode
+        and before.inode_high == after.inode_high
         and before.mode == after.mode
     )
     return same_file and before.size == after.size and before.modified_ns == after.modified_ns
 
 
-def toolchain_roots(toolchain: Toolchain) -> list[str]:
-    """Each named file, the content-named directory of each native crate, and the registry the closure lives in."""
-    mut roots = [toolchain.driver, toolchain.sysroot] + rust_fact_files(toolchain.rust_abi) + toolchain.search
-    for native in toolchain.externs:
-        roots.append(Path(native.path).parent().0)
-    for named in [toolchain.registry_units, toolchain.registry_lock, toolchain.c_compiler]:
-        if named != "":
-            roots.append(Path(named).parent().0)
-    return unique([root for root in roots if root != ""])
-
-
-def declarations_of(manifest: str, content: bytes) -> Declarations:
+def declarations_of(
+    snapshot: ManifestGeneration, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> tuple[Declarations, Option[WorkspaceMembers]]:
     """
     What a manifest's admitted bytes lead capture to: the lock, the vocabulary entry, contract models, C headers,
     macro inputs, source roots and path dependencies. Planning reports invalid declarations. A Git dependency
     declares a pinned tree, extracted once per commit and checked against the lock's digest.
     """
+    manifest = snapshot.evidence.path
     root = Path(manifest).parent()
-    match parse_document(content, manifest):
-        Err(_) =>
-            return Declarations(
+    match captured_document(snapshot, reader, source):
+        Err(error) =>
+            dependencies = [InputPath(path=path, role=InputRole.Manifest) for path in error.inputs]
+            return (Declarations(
                 manifest=manifest,
-                files=[InputPath(path=root.joinpath("oven.lock").0, role=InputRole.Lock)],
-            )
+                files=[InputPath(path=root.joinpath("oven.lock").0, role=InputRole.Lock)] + dependencies,
+            ), None)
         Ok(document) =>
             intent = document.intent
             mut files = [InputPath(path=root.joinpath("oven.lock").0, role=InputRole.Lock)]
+            files.extend([InputPath(path=path, role=InputRole.Manifest) for path in document.version_inputs])
             if let Some(entry) = intent.vocab_entry:
                 files.append(InputPath(path=root.joinpath(entry).0, role=InputRole.Vocabulary))
             for named in intent.contract_models + intent.c_headers:
@@ -1142,14 +1140,24 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             mut scripts = sorted(unique([value for value in intent.scripts.values()]))
             if len(scripts) < 2:
                 scripts = []
-            return Declarations(
+            return (Declarations(
                 manifest=manifest,
                 files=files,
                 source_root=source_root,
                 rust_source_root=rust_source_root,
                 dependencies=dependencies,
                 scripts=scripts,
-            )
+            ), document.membership)
+
+
+def captured_document(
+    generation: ManifestGeneration, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[ManifestDocument, IntakeError]:
+    """Project authenticated bytes through capture's existing content provider and shared manifest memo."""
+    snapshot = generation.snapshot()?
+    return document_from_snapshot_with(
+        snapshot, CapturedVersions(reader=reader, source=source),
+    )
 
 
 pub def read_file(path: Path) -> Result[bytes, str]:

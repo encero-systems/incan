@@ -16,6 +16,9 @@ use crate::registry_metadata::{
 use crate::{lexer, parser, typechecker};
 use std::{fs, path::Path, sync::Arc};
 
+mod signature_transport;
+use signature_transport::check_typed_signature_transport;
+
 /// The manifest a library publishing `source` as version `version` would carry, with its checked API.
 fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -75,8 +78,13 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let path = root.path().join("prices.incnlib");
     let sidecar = path.with_extension("incnfacts");
     let open = || LoafIndex::deferred([("pricing".into(), "prices".into(), root.path().to_owned(), false)]);
-    let mut manifest = namespaced("pub model Price:\n    pub cents: int\n")?;
+    let mut manifest = namespaced("pub model Price:\n    \"\"\"The published price.\"\"\"\n    pub cents: int\n")?;
     manifest.write_checked_interface(&path)?;
+    assert_eq!(super::source_metadata_report(&path)?, manifest.source_metadata_json()?);
+    assert!(
+        !path.with_extension("metadata.json").exists(),
+        "source metadata is a report of typed records"
+    );
     let checking = open()?;
     assert!(
         checking.install_record("pricing")?.is_none(),
@@ -134,8 +142,8 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     legacy["path_lookup_digest"] = named_digest.into();
     let before = crate::library_manifest::fact_value::encode(&legacy)?;
     assert_eq!(
-        super::canonical_value(RecordFamily::InstallRecord, &before)?,
-        super::canonical_value(RecordFamily::InstallRecord, &value)?,
+        sha256_hex(&before),
+        super::canonical_digest(RecordFamily::InstallRecord, &value)?,
     );
     assert!(value.len() < before.len());
     println!("Loaf install record logical bytes {} -> {}", before.len(), value.len());
@@ -145,18 +153,14 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         }
         record
     });
-    let legacy_path = root.path().join("legacy.incnlib");
-    let (legacy_archive, _) = crate::library_manifest::fact_set::encode(legacy_records.collect())?;
-    fs::write(legacy_path.with_extension(FACT_SET_EXTENSION), legacy_archive)?;
-    let from_legacy = PublishedFactSet::open(&legacy_path)?
-        .read(&key)?
-        .ok_or("predecessor archive omitted its install record")?;
-    let unpacked: super::super::install_record::LoafInstallRecord = crate::library_manifest::fact_value::decode_named(
-        RecordFamily::InstallRecord.as_str(),
-        "prices",
-        &from_legacy,
-    )?;
-    assert_eq!(unpacked, checked);
+    let refusal = crate::library_manifest::fact_set::encode(legacy_records.collect())
+        .err()
+        .ok_or("the archive published a retired generic install record")?
+        .to_string();
+    assert!(refusal.contains("install record selected form") && refusal.contains("supported form"));
+    let retired: Result<super::super::install_record::LoafInstallRecord, _> =
+        crate::library_manifest::fact_value::decode_named(RecordFamily::InstallRecord.as_str(), "prices", &before);
+    assert!(retired.is_err(), "a selected retired install form was decoded");
     for record in &converted.records {
         assert_eq!(baked.read(&record.key())?.as_deref(), Some(record.value.as_slice()));
     }
@@ -311,6 +315,7 @@ fn check_schema_refusals(records: &[super::CompilerRecord]) -> Result<(), Box<dy
     Ok(())
 }
 
+/// Documentation changes record content without changing the declarations a consumer checks.
 #[test]
 fn a_documentation_only_change_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let before = digests(PRICE, "0.1.0", FIRST_FILE)?;
@@ -342,6 +347,7 @@ fn republishing_under_another_version_keeps_the_semantic_facts_digest() -> Resul
     Ok(())
 }
 
+/// A changed signature changes both the exact publication and its checking meaning.
 #[test]
 fn a_signature_change_changes_both_digests() -> Result<(), String> {
     let before = digests(PRICE, "0.1.0", FIRST_FILE)?;
@@ -354,6 +360,7 @@ fn a_signature_change_changes_both_digests() -> Result<(), String> {
     Ok(())
 }
 
+/// Publishing equal inputs produces identical record bytes and fact identities.
 #[test]
 fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
     let first = manifest(PRICE, "0.1.0")?
@@ -382,55 +389,6 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
     check_shared_archive_schema().map_err(|error| error.to_string())?;
     check_shared_archive_identities().map_err(|error| error.to_string())?;
     check_typed_signature_transport().map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-/// A packed directory requires its admitted atlas locator and retains the original logical declaration bytes.
-fn check_typed_signature_transport() -> Result<(), Box<dyn std::error::Error>> {
-    use internal_models_native::library_fact_archive::encode_shared;
-    use internal_models_native::shared_signature_extents::{SIGNATURE_EXTENTS_FILE, SignatureExtentWriter};
-
-    let root = tempfile::tempdir()?;
-    let loaves = root.path().join("loaves");
-    let profile = loaves.join("prices/release");
-    fs::create_dir_all(&profile)?;
-    let path = profile.join("prices.incnlib");
-    let library = manifest(PRICES, "0.1.0")?;
-    let marker = library.publication_header()?;
-    let publication = sha256_hex(&marker);
-    let set = library.compiler_records(&publication)?;
-    let mut atlas = SignatureExtentWriter::create(&loaves)?;
-    let (archive, directory, external) = encode_shared(
-        set.records
-            .iter()
-            .map(|record| (record.key(), record.family, record.value.clone()))
-            .collect(),
-        &mut atlas,
-    )?;
-    assert!(external, "fixture did not publish positioned signatures");
-    atlas.finish()?;
-    fs::write(&path, marker)?;
-    fs::write(path.with_extension(FACT_SET_EXTENSION), &archive)?;
-    let receipt_path = path.with_extension("incnfacts");
-    let mut receipt = FactSetReceipt {
-        manifest_digest: publication.clone(),
-        record_set_payload: sha256_hex(&archive),
-        record_directory: directory,
-        record_content: set.digests.record_content,
-        semantic_facts: set.digests.semantic_facts,
-        signature_atlas: String::new(),
-    };
-    fs::write(&receipt_path, receipt.encode()?)?;
-    assert!(
-        PublishedFactSet::open_for_read(&path, &publication)
-            .is_err_and(|error| error.to_string().contains("missing its admitted atlas locator"))
-    );
-    receipt.signature_atlas = SIGNATURE_EXTENTS_FILE.into();
-    fs::write(&receipt_path, receipt.encode()?)?;
-    let (mut verified, _) = PublishedFactSet::open_for_read(&path, &publication)?;
-    for record in set.records {
-        assert_eq!(verified.read(&record.key())?, Some(record.value));
-    }
     Ok(())
 }
 
@@ -503,10 +461,10 @@ fn check_typed_rust_constant_signatures() -> Result<(), Box<dyn std::error::Erro
             "kind": RustItemKind::Constant { type_display: type_display.to_owned() },
             "signature_digest": hex::encode(digest),
         });
-        let prior = library_fact_values::encode_embedded(&library_fact_values::project(&legacy)?)?;
+        let prior = library_fact_values::canonical_field_bytes(&library_fact_values::project(&legacy)?)?;
         let typed = library_native_constant::encode(path, type_display, &digest)?;
         assert_eq!(
-            library_fact_values::encode_embedded(&library_native_constant::read_metadata(typed.clone())?)?,
+            library_fact_values::canonical_field_bytes(&library_native_constant::read_metadata(typed.clone())?)?,
             prior
         );
         assert!(typed.len() < prior.len());
@@ -585,10 +543,10 @@ fn check_typed_rust_callable_signature() -> Result<(), Box<dyn std::error::Error
         "kind": RustItemKind::Function(signature.clone()),
         "signature_digest": hex::encode(digest),
     });
-    let prior = library_fact_values::encode_embedded(&library_fact_values::project(&legacy)?)?;
+    let prior = library_fact_values::canonical_field_bytes(&library_fact_values::project(&legacy)?)?;
     let typed = library_native_function::encode(Some(path), &signature, &digest)?;
     let fields = library_native_function::read_metadata(typed.clone())?;
-    assert_eq!(library_fact_values::encode_embedded(&fields)?, prior);
+    assert_eq!(library_fact_values::canonical_field_bytes(&fields)?, prior);
     assert!(typed.len() < prior.len());
     println!(
         "Rust callable signature logical bytes {} -> {}",
@@ -628,7 +586,7 @@ fn check_shared_implementation_signatures() -> Result<(), Box<dyn std::error::Er
         LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
         library_declaration_hash,
     };
-    use internal_models_native::library_fact_values::{encode_embedded, project};
+    use internal_models_native::library_fact_values::{canonical_field_bytes, project};
     use internal_models_native::library_trait_implementation;
 
     let template = RustImplTemplate {
@@ -664,10 +622,10 @@ fn check_shared_implementation_signatures() -> Result<(), Box<dyn std::error::Er
             value_path: "T".into(),
         }],
     };
-    let prior = encode_embedded(&project(&template)?)?;
+    let prior = canonical_field_bytes(&project(&template)?)?;
     let typed = library_trait_implementation::encode(&template)?;
     assert_eq!(
-        encode_embedded(&library_trait_implementation::read_metadata(typed.clone())?)?,
+        canonical_field_bytes(&library_trait_implementation::read_metadata(typed.clone())?)?,
         prior,
     );
     let row = |index, signature| {
@@ -835,8 +793,8 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
     };
     let prior = crate::library_manifest::fact_value::encode(&expected)?;
     assert_eq!(
-        super::canonical_value(RecordFamily::ContractMetadata, &prior)?,
-        super::canonical_value(RecordFamily::ContractMetadata, &typed.value)?,
+        sha256_hex(&prior),
+        super::canonical_digest(RecordFamily::ContractMetadata, &typed.value)?,
     );
     assert_eq!(
         crate::typechecker::contract_projection::registry(&typed.value)?,
@@ -862,11 +820,26 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
         };
         assert!(record.value.windows(schema.len()).any(|window| window == schema));
     }
-    values.push(super::CompilerRecord {
+    let mut invalid = values.clone();
+    invalid.push(super::CompilerRecord {
         family: RecordFamily::ContractMetadata,
         index: super::REACHABLE_DECLARATION_ORDINAL,
         name: "native-overlay".into(),
         value: crate::library_manifest::fact_value::encode(&["native", "binding"])?,
+    });
+    assert!(crate::library_manifest::fact_set::encode(invalid).is_err());
+    values.push(super::CompilerRecord {
+        family: RecordFamily::ContractMetadata,
+        index: super::REACHABLE_DECLARATION_ORDINAL,
+        name: internal_models_native::library_native_paths::NATIVE_PATH_INDEX.into(),
+        value: internal_models_native::library_native_paths::encode(
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+        )?,
     });
     let (mut archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
     let roster = surface_schema_roster()?;
@@ -899,6 +872,7 @@ const PRICES: &str = "pub def price() -> int:\n    \"\"\"The list price.\"\"\"\n
 // A longer docstring moves every later declaration's source span.
 const PRICES_LONGER_DOCUMENTATION: &str = "pub def price() -> int:\n    \"\"\"The list price before any discount.\"\"\"\n    return 1999\n\npub def discount() -> int:\n    return 10\n";
 
+/// Moving later declarations through a longer docstring preserves checking meaning.
 #[test]
 fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let with_default_docs = |source: &str, digest| {
@@ -934,6 +908,7 @@ fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
 const ALIASED_RESULT: &str = "pub type Cents = int\n\npub def price() -> Cents:\n    return 1999\n";
 const DIRECT_RESULT: &str = "pub type Cents = int\n\npub def price() -> int  :\n    return 1999\n";
 
+/// Equivalent checked return types preserve facts independently of authored spelling.
 #[test]
 fn a_return_type_spelling_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let aliased = digests(ALIASED_RESULT, "0.1.0", FIRST_FILE)?;
@@ -959,9 +934,9 @@ fn a_decorator_anchor_is_a_source_position() -> Result<(), Box<dyn std::error::E
         "decorators": [{"path": ["probe"], "anchor": {"start": 10, "end": 16, "expansion": null}}],
         "anchor": {"id": "probe::traced", "span": {"start": 0, "end": 40, "expansion": null}},
     });
-    let encoded = crate::library_manifest::fact_value::encode(&value)?;
-    let canonical = super::canonical_value(super::RecordFamily::DeclarationSource, &encoded)?;
-    let normalized: serde_json::Value = crate::library_manifest::fact_value::decode(&canonical)?;
+    let mut fields = internal_models_native::library_fact_values::project(&value)?;
+    assert!(super::super::signature_positions::strip(&mut fields));
+    let normalized: serde_json::Value = internal_models_native::library_fact_values::restore(fields)?;
     assert_eq!(
         normalized,
         serde_json::json!({
@@ -989,6 +964,7 @@ fn digests_with_bodies(version: u32, content_digest: &str) -> Result<FactDigests
         .digests)
 }
 
+/// Body positions and generic implementations remain separate from consumer checking facts.
 #[test]
 fn moved_governed_bodies_keep_the_semantic_facts_digest() -> Result<(), String> {
     // A longer docstring in Oven's `incan_platform` moved the spans its Body IR carries, so its `.incnbody` bytes, and
@@ -1203,9 +1179,68 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
     // Positions and documentation stay out of its digest, as for every other record.
     let after = records(PRICED_LONGER_DOCUMENTATION)?;
     assert_eq!(
-        super::canonical_value(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
-        super::canonical_value(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
+        super::canonical_digest(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
+        super::canonical_digest(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
         "a namespace's record is digested without documentation or positions"
+    );
+    Ok(())
+}
+
+const TWICE: &str = "pub def twice[T](_value: T, count: int) -> int:\n    return count * 2\n";
+// The same body under another parameter type: a signature edit.
+const TWICE_OF_TEXT: &str = "pub def twice[T](_value: T, count: str) -> int:\n    return 2\n";
+
+/// The digests of `source`'s records after its function records name `body` as the digest of the body consumers
+/// compile.
+fn digests_with_compiled_body(source: &str, body: u8) -> Result<FactDigests, String> {
+    let mut set = manifest(source, "0.1.0")?
+        .compiler_records(FIRST_FILE)
+        .map_err(|error| error.to_string())?;
+    for record in set
+        .records
+        .iter_mut()
+        .filter(|record| record.family == RecordFamily::Function)
+    {
+        let kind = internal_models_native::library_declaration_rows::LibraryDeclarationKind::Function;
+        let (identity, mut row) = internal_models_native::library_declaration_rows::decode_library_declaration_kind(
+            kind,
+            "twice",
+            &record.value,
+        )?;
+        row.body_digest = Some(vec![body; 32]);
+        let key = internal_models_native::library_declaration_rows::LibraryDeclarationKey { kind, identity };
+        record.value = internal_models_native::library_declaration_rows::encode_library_declaration(&key, row)?;
+    }
+    super::digests(&set.records).map_err(|error| error.to_string())
+}
+
+/// A generic function's body is an input to lowering the instances a consumer makes, not to the consumer's check: a
+/// new body keeps the semantic facts its consumers are checked against, and a signature edit changes them.
+#[test]
+fn a_compiled_body_digest_is_not_a_compile_fact() -> Result<(), String> {
+    let before = digests_with_compiled_body(TWICE, 1)?;
+    let after = digests_with_compiled_body(TWICE, 2)?;
+    assert_eq!(
+        before.semantic_facts, after.semantic_facts,
+        "the body digest is not a compile fact"
+    );
+    assert_ne!(
+        before.record_content, after.record_content,
+        "the record still binds the body it names"
+    );
+    assert_ne!(
+        before.codegen_facts, after.codegen_facts,
+        "consumer code changes without rechecking"
+    );
+    let moved = digests_with_compiled_body(&format!("# moved\n{TWICE}"), 1)?;
+    assert_eq!(
+        before.codegen_facts, moved.codegen_facts,
+        "positions are not code-generation inputs"
+    );
+    let retyped = digests_with_compiled_body(TWICE_OF_TEXT, 1)?;
+    assert_ne!(
+        before.semantic_facts, retyped.semantic_facts,
+        "a signature edit is a compile fact"
     );
     Ok(())
 }

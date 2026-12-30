@@ -1,0 +1,6 @@
+from second import twice
+
+
+pub def four() -> int:
+    """Read a value through the second program's entry module."""
+    return twice(2)

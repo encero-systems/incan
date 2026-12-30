@@ -12,8 +12,10 @@ const FIXTURE_MANIFEST: str = """[project]
 name = "runner_fixture"
 version = "0.1.0"
 
+# The test writes only into the marker folder: a write grant that holds the folders its executable loads from is
+# refused.
 [tool.incan.authority.environments.test]
-allow = ["host.env.read", "host.fs.read", "host.fs.write"]
+allow = ["host.env.read", "host.fs.read", "host.fs.write:path=marker"]
 """
 
 const FIXTURE_TEST: str = """from rust::std::env import current_exe
@@ -52,7 +54,8 @@ pub def test_a_runner_owned_test_executable_is_retired_with_its_last_test() -> R
     write(root.joinpath("src/test_owned.incn"), str(FIXTURE_TEST))?
     store = root.joinpath("executables")
     execution = root.joinpath("execution")
-    marker = root.joinpath("program")
+    marker = root.joinpath("marker").joinpath("program")
+    make_directory(marker.parent())?
     make_directory(execution)?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     result = Command.new(binary)

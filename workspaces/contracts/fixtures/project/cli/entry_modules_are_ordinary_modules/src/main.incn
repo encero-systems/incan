@@ -1,0 +1,27 @@
+# behavior: Entry modules are ordinary modules: modules and tests import their `pub` names, also from an entry module that defines no `main`, each program runs its own `main`, and tests call None, int and Result entry bodies without exiting
+# cli-commands:
+#   check src/main.incn
+#   run src/main.incn
+#   run src/second.incn
+#   test src/test_none_entry.incn --fail-on-empty
+#   test src/test_integer_entry.incn --fail-on-empty
+#   test src/test_result_entry.incn --fail-on-empty
+#   test src/test_async_entry.incn --fail-on-empty
+#   test src/test_entries.incn --fail-on-empty
+# expect-exit: 0
+
+from helper import doubled
+from reader import four
+from values import seven
+
+
+pub def shown() -> int:
+    """Name the value that the helper module doubles."""
+    return 3
+
+
+pub def main() -> None:
+    """Check the values read through the modules that import the entry modules."""
+    assert doubled() == 6
+    assert four() == 4
+    assert seven() == 7

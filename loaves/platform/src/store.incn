@@ -12,11 +12,16 @@ format bytes without naming host paths:
 - `STORE_ID`: the persistent physical bakery identity; moving its locator does not change the store.
 - `CURRENT`: the committed generation and the digest of its manifest; replaced by rename, never edited.
 - `RETAINED`: collection's generation boundary and exact historical view leases; expired descriptors cannot reopen.
+- `CHECKED`: the identity stamp each index pack had when the last collection checked its pages, for that boundary.
+  The next collection hashes a page `RETAINED`'s selections reach only when its file's stamp differs or is missing.
+- `MARKED`: the layout files the last collection kept, with their stamps, for that boundary, and the payloads its
+  owners' codec named under that codec's profile. A collection that finds them all unchanged and no other layout file
+  reads no index page and removes no layout; a payload collection under the same profile sweeps against those payloads.
 - `snapshots/<generation>.<digest>.manifest`: one generation's parent, transaction and the index root of each view, in
   bytes that do not grow with the generations: the segments a generation reaches are named by its views' indexes.
 - `segments/<sha256>.seg`: immutable segments of frames: full key and value, or full key alone for a tombstone.
-- `indexes/<sha256>.pack`: each commit's new copy-on-write B+tree pages from full keys to frame locations, one pack
-  per commit (`crate.store.index`); a store written before packs also holds `indexes/<sha256>.page` files.
+- `indexes/<sha256>.pack`: immutable copy-on-write B+tree pages from full keys to frame locations.
+  Main-record publication writes bounded packs (`crate.store.index`); older stores also hold `indexes/<sha256>.page`.
 - `payloads/<aa>/<sha256>`: content-named objects, exposed as files by the disk placement.
 - `publication-staging/<transaction>/`, `locks/publication`, and `claims/<key>`.
 - `root-readers/<backing>/<lease>` and `manifest-readers/<digest>/<lease>` group exact managed leases.
@@ -40,12 +45,13 @@ from rust::std::process import id
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from rust::std::vec import Vec
+from rust::std::collections import HashMap
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedView
 from loaf.trace.schema import Clock, Operation
-from loaf.ipc import session_id
+from loaf.entropy import fresh_identity
 from loaf.store.files import file_digest
 from loaf.store.index import Location
 from loaf.store.index import read_page as index_page, search as index_search
@@ -92,7 +98,7 @@ pub from loaf.store.frame_proofs import read_frame
 from loaf.store.retained_registry import RetainedRegistry
 pub from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.segment_reads import SegmentValue
-from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+from loaf.store.segment_reads import begin_segment_reads, end_segment_reads, segment_maps
 pub from loaf.store.segment_verification import segments, verify_segments
 from loaf.store.view_layers import (
     VisibleRange, first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
@@ -107,12 +113,21 @@ from loaf.store.replay_control import retire_replay
 from loaf.store.releases import check_selection
 from loaf.store.release_readers import exact_reader_path
 from loaf.store.publication_receipt import pinned_publication
+from loaf.store.own_publications import note_own_publication
+pub from loaf.store.own_publications import begin_own_publications, end_own_publications, moved_only_by_own
 pub from loaf.store.publication_receipt import Publication
+pub from loaf.store.payload_owner import PreparedPayload
+from loaf.store.publication_payloads import PublicationPayloads
 pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
+# The toolchain record generation selects its own directory, including baked units. Physical frame formats may
+# remain equal while semantic record families change; the directory boundary still prevents cross-line reuse.
+pub const FORMAT_GENERATION: int = 5
+# The generation of every store written before generations had folders: its store is the Bakery location itself.
+pub const UNSUFFIXED_GENERATION: int = 4
 const MANAGED_FORMAT: str = "incan.segment-store/5"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
 const PAGE_FILE_FORMAT: str = "incan.segment-store/3"
@@ -271,6 +286,9 @@ pub model Snapshot:
         return Ok(pinned.finish_selection())
 
 
+pub from loaf.store.writes import put, delete, stage_put, stage_delete
+
+
 pub model Transaction:
     """Unpublished writes shared by reconciliation and publication, with leases over any prepared payloads."""
 
@@ -280,6 +298,18 @@ pub model Transaction:
     pub fork: str
     pub id: str
     pub writes: list[Rc[Write]]
+    # Producer staging visits appended writes once. Reordering or removing writes ends the append-only staging phase.
+    pub pending_cursor: int = 0
+    pub pending_groups: int = 0
+    pub pending_lease: Option[PublicationPayloads] = None
+    # One compared root pins every already-installed extent reused during append-only preparation.
+    pub pending_snapshot: Option[Snapshot] = None
+    pub pending_peak_bytes: int = 0
+    pub pending_seen: int = 0
+    pub pending_estimated_bytes: int = 0
+    pub pending_estimated_records: int = 0
+    # Membership of immutable identities already staged; payloads remain solely in writes.
+    pub identities: set[str] = set()
     pub payloads: list[PreparedPayload] = []
     pub snapshot_pins: list[Snapshot] = []
     # Requested change feeds derive their before and after revisions from this commit's selected frames.
@@ -297,7 +327,7 @@ pub model ReadCounts:
     `records` frames found, `bytes` frame bytes checked in place, `pages` index pages read and `checked` the index pages
     mapped and hashed to check them against their digest; `copied` bytes copied out of mapped index pages by
     lookups; `decoded` bytes of found values copied into owned bytes by `owned`; `listed` keys returned by whole
-    and prefix listings. `index_bytes_checked` counts the bytes
+    and prefix listings; `segments` segment files mapped to read values. `index_bytes_checked` counts the bytes
     checked on first access to immutable index pages. `digest_only_payload_bytes` and `digest_only_reads` count
     complete values hashed in place to answer payload-free binding queries.
     """
@@ -312,6 +342,7 @@ pub model ReadCounts:
     pub index_bytes_checked: int = 0
     pub digest_only_payload_bytes: int = 0
     pub digest_only_reads: int = 0
+    pub segments: int = 0
 
 
 # Reads this process made, for measuring what a compile reads; nothing is cached by them.
@@ -330,7 +361,7 @@ pub def store_identity(root: Path) -> Result[str, StoreError]:
             if identity.exists():
                 return Err(error)
     location = identity.value
-    generated = hexlify(session_id().map_err((detail) => failure(StoreFailure.Io, location, detail))?)
+    generated = hexlify(fresh_identity().map_err((detail) => failure(StoreFailure.Io, location, detail))?)
     place_synced(identity, (generated + "\n").encode("utf-8"))?
     sync_directory(root)?
     return Ok(generated)
@@ -364,6 +395,7 @@ pub def read_counts() -> ReadCounts:
         index_bytes_checked=page_checked_bytes(),
         digest_only_payload_bytes=counted.get("digest_only_payload_bytes", 0),
         digest_only_reads=counted.get("digest_only_reads", 0),
+        segments=segment_maps(),
     )
 
 
@@ -520,6 +552,16 @@ pub def store_format(root: Path) -> str:
     if root.managed_layouts:
         return MANAGED_FORMAT
     return FORMAT
+
+
+pub def view_descriptor(generation: int) -> str:
+    """
+    The file in an Incan home that binds the home's view of `generation`'s store. Each generation has its own, so a
+    home never rebinds when it switches between toolchains of two generations.
+    """
+    if generation <= UNSUFFIXED_GENERATION:
+        return "bakery.view"
+    return f"bakery-g{generation}.view"
 
 
 pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
@@ -777,26 +819,6 @@ pub def begin_compared(view: Snapshot) -> Transaction:
     return transaction
 
 
-pub def put(transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> Transaction:
-    """`transaction` with a value written under `key`, valid only while `expect` holds at commit."""
-    mut next, _ = transaction, 0
-    stage_put(next, key, value, expect)
-    return next
-
-pub def delete(transaction: Transaction, key: str) -> Transaction:
-    """`transaction` with a tombstone written under `key`."""
-    mut next, _ = transaction, 0
-    stage_delete(next, key)
-    return next
-
-pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
-    """Give the transaction a shared handle to one newly staged value."""
-    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=expect)))
-
-pub def stage_delete(mut transaction: Transaction, key: str) -> None:
-    """Give the transaction a shared handle to one newly staged tombstone."""
-    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)))
-
 pub def fork(view: Snapshot, name: str) -> Result[Snapshot, StoreError]:
     """
     Fork `view` at its current root, sharing its pages and excluding later source writes.
@@ -835,6 +857,9 @@ pub class PublicationOrder:
     admission: SnapshotAdmission
     acquired: Option[Clock]
     shared: Option[Snapshot] = None
+    # What this publication's commit wrote: the changed records and their payload bytes, for its observation.
+    written_records: int = 0
+    written_bytes: int = 0
 
     @staticmethod
     pub def acquire(admission: SnapshotAdmission) -> Result[PublicationOrder, StoreError]:
@@ -872,11 +897,19 @@ pub class PublicationOrder:
     pub def commit(
         mut self, transactions: list[Transaction], view: str = "", require_unchanged: bool = False,
     ) -> Result[Publication, StoreError]:
-        """Commit and release the lock, pinning the execution view before the switch when named."""
+        """Publish shared input without consuming the caller's transactions; copy handles, never payload bytes."""
+        mut publishing = transactions.clone()
+        return self.commit_consuming(publishing, view, require_unchanged)
+
+    pub def commit_consuming(
+        mut self, mut transactions: list[Transaction], view: str = "", require_unchanged: bool = False,
+    ) -> Result[Publication, StoreError]:
+        """Drain the group before staging and keep its leases through selection; failure may consume input too."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
         begin_page_request()
         published = self.publish_ordered(transactions, view, require_unchanged)
+        drop(take(transactions))
         end_page_request()
         self.release()
         return published
@@ -884,7 +917,9 @@ pub class PublicationOrder:
     pub def release(mut self) -> None:
         """Release the writer lock if reconciliation finishes without committing."""
         drop(take(self.held))
-        record_work(Operation.StorePublication, self.root.value, take(self.acquired))
+        record_work(
+            Operation.StorePublication, self.root.value, take(self.acquired), self.written_bytes, self.written_records,
+        )
 
     def open(mut self, view: str) -> Result[Snapshot, StoreError]:
         """Open a view of the current selection while this publication owns the writer lock."""
@@ -893,12 +928,12 @@ pub class PublicationOrder:
         return self.admission.open(view)
 
     def publish_ordered(
-        mut self, transactions: list[Transaction], execution_view: str, require_unchanged: bool,
+        mut self, mut transactions: list[Transaction], execution_view: str, require_unchanged: bool,
     ) -> Result[Publication, StoreError]:
         """Validate and stage all writes under the writer lock before switching the manifest."""
         if len(transactions) == 0:
             return Err(failure(StoreFailure.Format, "transaction", "an empty group has no selected view"))
-        transaction_id = transactions[0].id
+        transaction_id = transactions[0].id.clone()
         root = self.root.clone()
         if transactions[0].root.placement != root.placement or transactions[0].root.value != root.value:
             return Err(failure(StoreFailure.Format, "transaction", "a group needs the publication's store"))
@@ -916,7 +951,11 @@ pub class PublicationOrder:
         mut compared: Dict[str, ViewComparison] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
         mut observations: Dict[str, RecordObservations] = {}
-        for transaction in transactions:
+        # Leases protect installed placement, independently of the write buffers needed only until installation.
+        mut payload_pins: list[PreparedPayload] = []
+        mut snapshot_pins: list[Snapshot] = []
+        for position in range(len(transactions)):
+            mut transaction: BorrowedMut[Transaction] = transactions[position]
             if (
                 transaction.root.placement != root.placement
                 or transaction.root.value != root.value
@@ -927,7 +966,9 @@ pub class PublicationOrder:
             if transaction.view not in writes:
                 writes[transaction.view] = []
                 observations[transaction.view] = RecordObservations()
-            writes[transaction.view].extend(transaction.writes)
+            writes[transaction.view].extend(take(transaction.writes))
+            payload_pins.extend(take(transaction.payloads))
+            snapshot_pins.extend(take(transaction.snapshot_pins))
             if transaction.compared is not None or transaction.logical_base is not None:
                 mut comparison = compared.get(transaction.view, ViewComparison())
                 comparison.include(transaction.compared, transaction.logical_base)
@@ -936,7 +977,9 @@ pub class PublicationOrder:
                 defaults[transaction.view] = policy
             if len(transaction.observations) > 0:
                 observations[transaction.view].add(transaction.observations)
+        drop(take(transactions))
         mut changed: Dict[str, tuple[Snapshot, PendingWrites]] = {}
+        mut replaced: Dict[str, str] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
                 true => latest
@@ -946,11 +989,16 @@ pub class PublicationOrder:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?
             let observed: Borrowed[RecordObservations] = observations[view]
-            remaining = pending_writes(current, writes[view], observed.keys)?
+            remaining = pending_writes(current, take(writes[view]), observed.keys)?
             if len(remaining.writes) > 0:
                 if base_moved:
                     return Err(revision_conflict(view))
+                self.written_records += len(remaining.writes)
+                for write in remaining.writes:
+                    self.written_bytes += write.as_ref().payload_length()
+                replaced[view] = current.index.clone()
                 changed[view] = (current, remaining)
+        drop(writes)
         if len(changed) == 0:
             mut retained = pinned_publication(latest, execution_view)?
             return Ok(retained.maintain_selection())
@@ -959,33 +1007,41 @@ pub class PublicationOrder:
         staged_result = stage_and_switch(
             root, latest, changed, observations, defaults, staged, transaction_id, execution_view,
         )
+        drop(payload_pins)
+        drop(snapshot_pins)
         remove_tree(staged)
         mut published = staged_result?
+        for entry in published.snapshot.views.as_ref():
+            if entry.view in replaced:
+                note_own_publication(entry.view, replaced[entry.view], entry.root)
         return Ok(published.maintain_selection())
 
 
 def stage_and_switch(
-    root: Path, latest: Snapshot, changed: Dict[str, tuple[Snapshot, PendingWrites]],
+    root: Path, latest: Snapshot, mut changed: Dict[str, tuple[Snapshot, PendingWrites]],
     observations: Dict[str, RecordObservations], defaults: dict[str, HistoryPolicy], staged: Path,
     transaction_id: str, execution_view: str,
 ) -> Result[Publication, StoreError]:
     """Install the staged group under the writer lock and switch its complete selection."""
     ensure_directory(staged)?
     publication_boundary("staging-created")
-    # 2. Stage every view before switching the manifest. Pack all new index pages into one file.
+    # 2. Stage every view in bounded packs before switching their roots together; history uses its own pack.
     writer = PageWriter()
     mut staged_roots: Dict[str, str] = {}
     for name in sorted([view for view in changed.keys()]):
         directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
-        change = changed[name]
-        current, remaining = change
+        change = match HashMap.remove(changed, name):
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Format, name, "publication lost a pending view"))
+        mut current, remaining = change
         let observed: Borrowed[RecordObservations] = observations[name]
-        staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
+        staged_roots[name] = stage_view(root, current, remaining, observed, directory)?
     mut histories = latest.histories.clone()
     if len(histories.as_ref()) > 0 or len(defaults) > 0:
         changed_views = [name for name in staged_roots.keys()]
         histories = Rc.new(with_commits(
             histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root, writer,
+            [entry.view for entry in latest.views.as_ref()],
         )?)
     installing = begin_work()
     pages = staged.joinpath("pages")
@@ -1158,11 +1214,6 @@ def lease_path(view: Snapshot) -> Path:
 # ---- Payloads ----
 
 
-pub model PreparedPayload:
-    """An immutable digest with a placement lease spanning preparation through commit or abandonment."""
-
-    pub digest: str
-    pub pin: Rc[ReaderLease]
 
 
 pub def quarantine_path(root: Path, object: str) -> Result[Path, StoreError]:
@@ -1230,4 +1281,7 @@ pub def check_retained(view: Snapshot) -> Result[None, StoreError]:
     token = lease_token(view)
     if retained.contains(token)?:
         return Ok(None)
-    return Err(failure(StoreFailure.Expired, token, "snapshot view was not retained by collection"))
+    return Err(failure(
+        StoreFailure.Expired, token,
+        f"snapshot view `{view.view}` of the store at {view.root.value} was not retained by collection",
+    ))

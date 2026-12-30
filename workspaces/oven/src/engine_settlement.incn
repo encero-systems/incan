@@ -1,36 +1,35 @@
 """Run records activations in a persistent process whose request scopes cannot mix with another activation."""
 
-from rust::std::io import stdin
-from rust::std::os::fd import AsFd, OwnedFd
-from rust::std::os::unix::net import UnixStream
 from rust::std::process import Command, Stdio
 from std.encoding.hex import hexlify
 from std.fs import Path
 from pub::incan_platform.children import spawn_unmasked
 from pub::incan_platform.heap import release_free_heap
-from pub::incan_platform.ipc import Connection
+from pub::incan_platform.ipc import Connection, LocalStream, child_stdio, inherited_connection
 from pub::incan_platform.probes import current_footprint
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
 from apple_sdk import reset_sdk_diagnostic
+from generated_members import forget_member_misses
 from bakery import forget_verified, verification_entries
 from core_process import Process, executable, set_environment
-from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
-from engine_channel import Channel, Envelope
+from engine_channel import Channel, EngineFrame
 from engine_endpoint import engine_environment, transport
 from engine_environment import decode_entries, receive_environment
 from engine_epochs import CapturedRequest, observe_submit, required_capture
 from engine_faults import FaultBoundary, fault_at
-from engine_messages import Event, Message, Submit
+from engine_messages import EngineEvent, Message, Submit
 from engine_replies import request_console, send, send_request_refusal
 from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import reasoning_traced, trace
+from native_jobs import close_request_jobs
 from native_macro_handoff import retire_native_macro_worker
 from request_environment import begin_environment, begin_request, end_environment
 from request_directory import serve_from, served
+from rust_library_items import forget_set_tables
 from store_path_conversion import store_path
 
 # Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
@@ -55,12 +54,12 @@ pub model SettlementProgram:
 
     pub def start(self, store: Path, producer: str, records: str) -> Result[tuple[Process, Channel], Refusal]:
         """Start a private child and retain its socket and process handles."""
-        here, peer = UnixStream.pair().map_err((error) => transport(str(error)))?
+        here, peer = LocalStream.pair().map_err((error) => transport(str(error)))?
         mut command = Command.new(self.binary)
         set_environment(command, engine_environment(store).map_err(transport)?)
         command
             .args(["--internal-engine-settlement", store.0, producer, records, self.generation])
-            .stdin(Stdio.from(OwnedFd.from(peer)))
+            .stdin(child_stdio(peer).map_err(transport)?)
             .stdout(Stdio.null())
         mut connected = Connection.from_stream(here).map_err(transport)?
         mut child = spawn_unmasked(command).map_err((error) => transport(f"cannot start engine settlement: {error}"))?
@@ -78,8 +77,7 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     binary = executable().map_err(transport)?
     if service_generation(binary).map_err(transport)? != arguments[GENERATION_ARGUMENT]:
         return Err(transport("the installed Oven changed before settlement started"))
-    socket = stdin().as_fd().try_clone_to_owned().map_err((error) => transport(str(error)))?
-    mut connected = Connection.from_stream(UnixStream.from(socket)).map_err(transport)?
+    mut connected = inherited_connection().map_err(transport)?
     connected.watch_peer("engine coordinator").map_err(transport)?
     channel = Channel(transport=connected)
     return Settlement.run(
@@ -88,14 +86,13 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
 
 
 pub class Settlement:
-    """Own one process's request scopes, live execution pins, and bounded deferred receipt metadata."""
+    """Own one process's request scopes and live execution pins."""
 
     store: Path
     producer: str
     records: str
     channel: Channel
     pins: list[ExecutionLease] = []
-    receipt_projections: ReceiptProjectionCache = ReceiptProjectionCache.empty()
     origin: str = ""
     origin_request: bytes = zero_id()
 
@@ -104,9 +101,7 @@ pub class Settlement:
         """Own the worker's store context until its coordinator closes the private stream."""
         fault_at(FaultBoundary.Waiting)
         mut settlement = Settlement(store=store, producer=producer, records=records, channel=channel)
-        result = settlement.serve()
-        retire_native_macro_worker()
-        return result
+        return settlement.serve()
 
     def serve(mut self) -> Result[None, Refusal]:
         """
@@ -124,7 +119,7 @@ pub class Settlement:
                     if let Err(refusal) = self.command(frame):
                         return stream_end(refusal)
 
-    def command(mut self, frame: Envelope) -> Result[None, Refusal]:
+    def command(mut self, frame: EngineFrame) -> Result[None, Refusal]:
         """Acknowledge one command and carry it out; only the stream itself fails with a transport refusal."""
         self.channel.acknowledge(frame)?
         request = frame.header.request
@@ -152,7 +147,13 @@ pub class Settlement:
         served()
         end_environment()
         reset_sdk_diagnostic()
-        # Request values and observations are gone. Return their free heap pages while keeping the worker and its pins.
+        # The request's native compiler served every handoff of this request and goes with it: what it still holds is
+        # freed heap its allocator keeps, which only its exit returns. The next request that hands off starts one.
+        retire_native_macro_worker()
+        close_request_jobs()
+        forget_set_tables()
+        forget_member_misses()
+        # Request values and observations are gone. Return their free heap pages while keeping the pins.
         release_request_heap()
         return settled
 
@@ -192,7 +193,6 @@ pub class Settlement:
                     admission,
                     pending,
                     self.channel,
-                    self.receipt_projections,
                 )
                 # 3. The trace, including the commit and scope teardown, precedes the terminal reply.
                 released = verification_entries()
@@ -225,12 +225,12 @@ pub class Settlement:
     def complete(mut self, request: bytes, ready: Ready) -> Result[None, Refusal]:
         """Deliver the bounded replies while the scoped reader lock protects the selected result for handoff."""
         if ready.console != "":
-            send(self.channel, request, Message.Event(Event(status="Console", trace_handle=ready.console)))?
+            send(self.channel, request, Message.Event(EngineEvent(status="Console", trace_handle=ready.console)))?
         if ready.incomplete_proof != "":
             send(
                 self.channel,
                 request,
-                Message.Event(Event(status="ProofIncomplete", trace_handle=ready.incomplete_proof[:2048])),
+                Message.Event(EngineEvent(status="ProofIncomplete", trace_handle=ready.incomplete_proof[:2048])),
             )?
         if let Some(pin) = ready.pin:
             self.pins.append(pin)
@@ -240,14 +240,14 @@ pub class Settlement:
         """Deliver this request's compiler diagnostics before the refusal that summarizes them."""
         console = request_console(self.store, request)
         if Path(f"{console}.out").is_file() or Path(f"{console}.err").is_file():
-            send(self.channel, request, Message.Event(Event(status="Console", trace_handle=console)))?
+            send(self.channel, request, Message.Event(EngineEvent(status="Console", trace_handle=console)))?
         return send_request_refusal(self.channel, self.store, request, transport(reason), "unit-record")
 
     def release(mut self, request: bytes, token: str) -> Result[None, Refusal]:
         """Acknowledge release only after dropping the store lock in its owning process."""
         fault_at(FaultBoundary.Releasing)
         self.pins = [pin for pin in self.pins if pin.token != token]
-        return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
+        return send(self.channel, request, Message.Event(EngineEvent(status="Released", trace_handle=token)))
 
 
 def release_request_heap() -> None:

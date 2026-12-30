@@ -96,12 +96,21 @@ fn occurrences_keep_the_editor_lookup_order() -> Result<(), String> {
 /// Check that a rich invocation and a function item read publish the parameters the checker accepted.
 #[test]
 fn rich_callable_editor_surfaces_preserve_the_checked_signature() -> Result<(), String> {
-    let source = r#"def render(text: str, /, *, limit: int = 2) -> str:
+    let source = r#"type Count = int
+
+def counted(target: Type[Count]) -> int:
+    return 7
+
+renamed = alias counted
+
+def render(text: str, /, *, limit: int = 2) -> str:
     return text
 
 def run() -> str:
     held = render
     first = render("hello", limit=3)
+    counted(int)
+    renamed(Count)
     return held(first)
 "#;
     let (document, result) = document_of(source)?;
@@ -115,6 +124,24 @@ def run() -> str:
     assert_eq!(call.label, format!("render{expected}"));
     assert_eq!(call.parameters, ["text: str", "limit: int = ..."]);
     assert!(document.callable_surfaces.iter().any(|site| site.label == expected));
+    let mut identities = Vec::new();
+    for name in ["counted", "renamed"] {
+        let expected = format!("{name}(target: Type[Count]) -> int");
+        let site = document
+            .callable_surfaces
+            .iter()
+            .find(|site| site.arguments.is_some() && site.label.starts_with(&format!("{name}(")))
+            .ok_or_else(|| format!("missing checked {name} invocation"))?;
+        assert_eq!(site.label, expected);
+        assert_eq!(site.parameters, ["target: Type[Count]"]);
+        let occurrence = document
+            .occurrences
+            .iter()
+            .find(|occurrence| occurrence.span == site.token && occurrence.priority == 0)
+            .ok_or("the alias hover has no canonical declaration")?;
+        identities.push(&occurrence.identity);
+    }
+    assert_eq!(identities[0], identities[1]);
     assert!(document.into_authored().callable_surfaces.is_empty());
     Ok(())
 }

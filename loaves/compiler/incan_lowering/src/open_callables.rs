@@ -968,10 +968,8 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
     let equality = "core::cmp::PartialEq";
     let predicates = match operation {
         "get_list" | "slice_list" | "slice_list_view" | "clone_list" | "extend_list" | "concat_list"
-        | "repeat_list" | "enumerate_list" | "zip_lists" | "clone_zip" | "poll_zip" | "clone_dict" => {
-            (true, &[clone_bound][..])
-        }
-        "clone_set" | "keys_dict" | "nth_dict" | "nth_set" => (false, &[clone_bound][..]),
+        | "repeat_list" | "zip_lists" | "clone_zip" | "poll_zip" | "clone_dict" => (true, &[clone_bound][..]),
+        "clone_set" | "keys_dict" => (false, &[clone_bound][..]),
         "equal_list" | "unequal_list" | "list_contains" | "list_count" | "list_index" => (false, &[equality][..]),
         "sorted_list" => (false, &[clone_bound, "core::cmp::Ord"][..]),
         _ => (false, &[][..]),
@@ -1001,7 +999,13 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
         | "dict_get_mut_with_key_text"
         | "dict_find"
         | "dict_find_or"
+        | "add_set"
+        | "pop_dict"
+        | "pop_dict_or"
+        | "setdefault_dict"
+        | "setdefault_dict_probed"
         | "values_dict"
+        | "items_dict"
         | "extend_list_set"
         | "extend_set"
         | "extend_dict" => {
@@ -1011,18 +1015,21 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
         }
         _ => {}
     }
+    if crate::enumeration::COPIED_ITEM_ENTRIES.contains(&operation) {
+        retain(key, clone_bound);
+    }
     if matches!(operation, "values_dict" | "extend_dict") {
         retain(key, "core::fmt::Display");
     }
     if matches!(
         operation,
-        "values_dict" | "extend_dict" | "extend_list_set" | "extend_set"
+        "values_dict" | "items_dict" | "extend_dict" | "extend_list_set" | "extend_set" | "setdefault_dict_probed"
     ) {
         retain(key, clone_bound);
     }
     if let Some(value) = value {
         match operation {
-            "dict_find" | "dict_find_or" | "dict_copy_with_key_text" | "values_dict" | "extend_dict" => {
+            "dict_find" | "dict_find_or" | "dict_copy_with_key_text" | "values_dict" | "items_dict" | "extend_dict" => {
                 retain(value, clone_bound);
             }
             "equal_dict" | "unequal_dict" => retain(value, equality),
@@ -1083,3 +1090,7 @@ fn retain_bound(parameters: &mut [OpenParameter], layouts: &OpenLayouts, ty: &Pl
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "open_callables/runtime_predicate_tests.rs"]
+mod runtime_predicate_tests;

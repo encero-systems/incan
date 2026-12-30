@@ -140,7 +140,9 @@ pub fn kind(kind: DefKind) -> &'static str {
     }
 }
 
-/// Project a real source span, including byte offsets relative to its own source file; expansions use call sites.
+/// Project a real source span, including byte offsets relative to its own source file; expansions use call sites. The
+/// file is spelled with `/` on every host: record IDs hold it, and the graph finds the source root in them by that
+/// spelling, so that no published ID keeps the producer's own path.
 pub fn span(tcx: TyCtxt<'_>, span: Span) -> Option<CodegraphSourceSpan> {
     let map = tcx.sess.source_map();
     let span = span.source_callsite();
@@ -153,7 +155,7 @@ pub fn span(tcx: TyCtxt<'_>, span: Span) -> Option<CodegraphSourceSpan> {
         return None;
     };
     Some(CodegraphSourceSpan {
-        file: file.local_path()?.to_string_lossy().into_owned(),
+        file: incan_loaf_names::portable(file.local_path()?),
         start: (span.lo() - start.file.start_pos).to_usize(),
         end: (span.hi() - start.file.start_pos).to_usize(),
         start_line: start.line,
@@ -377,5 +379,132 @@ fn imports(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
                 degraded: false,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodegraphFileRecord, CodegraphLanguage, CodegraphProvenance, CodegraphRecord, TyCtxt, span};
+    use std::collections::BTreeSet;
+
+    /// The crate's source files and the result of comparing its two graph-writing lifetimes.
+    #[derive(Default)]
+    struct Files {
+        files: BTreeSet<String>,
+        comparison: Option<Result<(), String>>,
+        root: std::path::PathBuf,
+    }
+
+    impl rustc_driver::Callbacks for Files {
+        /// Read source anchors, compare streamed and collected graphs, then stop before code generation.
+        fn after_analysis(
+            &mut self,
+            _compiler: &rustc_interface::interface::Compiler,
+            tcx: TyCtxt<'_>,
+        ) -> rustc_driver::Compilation {
+            for id in tcx.hir_crate_items(()).free_items() {
+                self.files
+                    .extend(span(tcx, tcx.def_span(id.owner_id.to_def_id())).map(|span| span.file));
+            }
+            self.comparison = Some(compare_streamed_graph(tcx, &self.root).map_err(|error| error.to_string()));
+            rustc_driver::Compilation::Stop
+        }
+    }
+
+    /// rustc joins a module's file to its crate's folder with the host's separator. The graph's file is spelled with
+    /// `/` all the same, still names the file, and its published ID does not keep the folder it was built in.
+    #[test]
+    fn a_rust_file_is_published_without_the_folder_it_was_built_in() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = incan_loaf_names::physical(directory.path())?;
+        std::fs::create_dir(root.join("inner"))?;
+        std::fs::write(
+            root.join("lib.rs"),
+            "pub mod inner;\npub use inner::deep::Deep;\npub struct Outer;\n\
+             pub fn make() -> Deep { helper(); helper(); Deep }\nfn helper() {}\n",
+        )?;
+        std::fs::write(root.join("inner/mod.rs"), "pub mod deep;\n")?;
+        std::fs::write(root.join("inner/deep.rs"), "pub struct Deep;\n")?;
+        let arguments = [
+            "incan-rustc-driver".to_owned(),
+            "--sysroot".to_owned(),
+            crate::identity::loaded_test_sysroot()?.display().to_string(),
+            "--edition=2024".to_owned(),
+            "--crate-type=rlib".to_owned(),
+            "--crate-name=files".to_owned(),
+            root.join("lib.rs").display().to_string(),
+        ];
+        let mut files = Files {
+            root: root.clone(),
+            ..Files::default()
+        };
+        rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&arguments, &mut files))
+            .map_err(|_| "rustc refused the crate")?;
+        files.comparison.take().ok_or("the graph comparison did not run")??;
+        let expected = ["inner/deep.rs", "inner/mod.rs", "lib.rs"]
+            .map(|name| format!("{}/{name}", incan_loaf_names::portable(&root)));
+        assert_eq!(files.files, BTreeSet::from(expected));
+        for file in files.files {
+            assert!(std::path::Path::new(&file).is_file(), "{file}");
+            let id = format!("file:{file}");
+            let record = CodegraphRecord::File(CodegraphFileRecord {
+                id: id.clone(),
+                language: CodegraphLanguage::Rust,
+                path: file,
+                size_bytes: 0,
+                provenance: CodegraphProvenance::Source,
+                degraded: false,
+            });
+            let ids = incan_codegraph::artifact::graph_identities(&[record], &root)?;
+            assert!(ids[&id].starts_with("graph:"), "{ids:?}");
+        }
+        Ok(())
+    }
+
+    /// Body records are absent from the batch given to the streaming writer; it produces them during the visit and
+    /// preserves the collected writer's bytes, including forward links, repeated calls and portable file identities.
+    fn compare_streamed_graph(tcx: TyCtxt<'_>, root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        use incan_codegraph::{CODEGRAPH_SCHEMA_VERSION, CodegraphHeaderRecord, CodegraphMode};
+        use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name};
+        let mut records = vec![CodegraphRecord::Header(CodegraphHeaderRecord {
+            schema_version: CODEGRAPH_SCHEMA_VERSION,
+            compiler_version: incan_lang::version::INCAN_VERSION.to_owned(),
+            mode: CodegraphMode::Strict,
+            root_path: root.display().to_string(),
+            languages: vec![CodegraphLanguage::Rust],
+            package: None,
+            semantic_contexts: Vec::new(),
+            degraded: false,
+        })];
+        with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
+            super::declarations(tcx, std::collections::HashMap::new(), &mut records);
+        })));
+        let declarations = records.len();
+        with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
+            crate::rust_graph_bodies::references(tcx, &mut |record| records.push(record));
+        })));
+        assert!(
+            records[declarations..]
+                .iter()
+                .any(|record| matches!(record, CodegraphRecord::Reference(_)))
+        );
+        assert!(
+            records[declarations..]
+                .iter()
+                .filter(|record| matches!(record, CodegraphRecord::Call(_)))
+                .count()
+                >= 2
+        );
+        let expected = incan_codegraph::artifact::encode_graph(&records, root)?;
+        records.truncate(declarations);
+        assert!(
+            records
+                .iter()
+                .all(|record| !matches!(record, CodegraphRecord::Reference(_) | CodegraphRecord::Call(_)))
+        );
+        let mut streamed = Vec::new();
+        crate::rust_codegraph::write_observed_graph(tcx, records, root, &mut streamed)?;
+        assert_eq!(streamed, expected);
+        Ok(())
     }
 }

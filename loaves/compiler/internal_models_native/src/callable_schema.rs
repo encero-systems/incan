@@ -168,6 +168,12 @@ fn shape_location() -> Description {
     )
 }
 
+/// Share the producer's stable declaration vocabulary with retained private entries without adding callable products
+/// to the namespace storage dictionary.
+pub(crate) fn stable_declaration_descriptions() -> [Description; 2] {
+    [shape_stable_declaration_id(), shape_location()]
+}
+
 /// Describe the checked callable product extension for readers that also admit the original export.
 pub(crate) fn callable_result_export_description() -> Description {
     shape_function_export(true)
@@ -183,7 +189,8 @@ pub fn callable_descriptions(rich: bool, result_dependencies: bool) -> (Vec<Desc
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, false);
+    let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, false, false);
+    crate::namespace_schema::omit_property_facts(&mut descriptions);
     let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,

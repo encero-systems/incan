@@ -1,5 +1,6 @@
 """Complete description metadata access with explicit copy budgets and exact D encoding."""
 
+from rust::std::primitive import str as NativeText
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.hash_stream import HashOutput, OutputMode, charge_characters
@@ -87,13 +88,13 @@ pub def encode(value: Metadata, mut budget: Budget) -> Result[bytes, CrumbError]
         None => return Err(CrumbError.invalid_input("metadata capture mode"))
 
 
-def charge_text(value: str, mut budget: Budget) -> Result[None, CrumbError]:
+def charge_text(value: Borrowed[str], mut budget: Budget) -> Result[None, CrumbError]:
     """Reserve a UTF-8 upper bound before retaining one metadata name or text value."""
     return charge_characters(len(value), 4, budget)
 
 
-pub def charge_copy(value: Metadata, mut budget: Budget) -> Result[None, CrumbError]:
-    """Bound the complete retained subtree before copying it; nested work shares the request limits."""
+pub def charge_copy(value: Borrowed[Metadata], mut budget: Budget) -> Result[None, CrumbError]:
+    """Inspect the borrowed subtree before its owner copies it; charging itself never copies metadata."""
     budget.charge_elements(1)?
     budget.enter()?
     result = charge_inner(value, budget)
@@ -101,7 +102,7 @@ pub def charge_copy(value: Metadata, mut budget: Budget) -> Result[None, CrumbEr
     return result
 
 
-def charge_inner(value: Metadata, mut budget: Budget) -> Result[None, CrumbError]:
+def charge_inner(value: Borrowed[Metadata], mut budget: Budget) -> Result[None, CrumbError]:
     """Visit retained metadata only; no property invokes or authorizes application behavior."""
     match value:
         Metadata.Null | Metadata.Boolean(_) => budget.charge_bytes(1)?
@@ -117,3 +118,71 @@ def charge_inner(value: Metadata, mut budget: Budget) -> Result[None, CrumbError
                 charge_text(entry.key, budget)?
                 charge_copy(entry.value, budget)?
     return Ok(None)
+
+
+pub def same_metadata(
+    left: Borrowed[Metadata], right: Borrowed[Metadata], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Compare exact metadata under the caller's byte, element and depth allowances without copying either tree."""
+    budget.charge_elements(1)?
+    budget.enter()?
+    result = same_metadata_node(left, right, budget)
+    budget.leave()?
+    return result
+
+
+def same_metadata_node(
+    left: Borrowed[Metadata], right: Borrowed[Metadata], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Compare one admitted kind and recurse only through matching collection layouts."""
+    match (left, right):
+        (Metadata.Null, Metadata.Null) => return Ok(true)
+        (Metadata.Boolean(a), Metadata.Boolean(b)) =>
+            budget.charge_bytes(2)?
+            return Ok(a == b)
+        (Metadata.Integer(a), Metadata.Integer(b)) =>
+            budget.charge_bytes(32)?
+            return Ok(a == b)
+        (Metadata.Text(a), Metadata.Text(b)) | (Metadata.Symbol(a), Metadata.Symbol(b)) =>
+            return same_text(a, b, budget)
+        (Metadata.Binary(a), Metadata.Binary(b)) =>
+            budget.charge_bytes(len(a))?
+            budget.charge_bytes(len(b))?
+            return Ok(a == b)
+        (Metadata.List(a), Metadata.List(b)) => return same_items(a, b, budget)
+        (Metadata.Map(a), Metadata.Map(b)) => return same_entries(a, b, budget)
+        _ => return Ok(false)
+
+
+def same_text(left: Borrowed[str], right: Borrowed[str], mut budget: Budget) -> Result[bool, CrumbError]:
+    """Reserve both UTF-8 comparison inputs before inspecting their contents."""
+    budget.charge_bytes(int(NativeText.len(left)))?
+    budget.charge_bytes(int(NativeText.len(right)))?
+    return Ok(left == right)
+
+
+def same_items(
+    left: Borrowed[list[Metadata]], right: Borrowed[list[Metadata]], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Visit matching list positions once, stopping at the first differing value or exhausted allowance."""
+    if len(left) != len(right):
+        return Ok(false)
+    for position in range(len(left)):
+        if not same_metadata(left[position], right[position], budget)?:
+            return Ok(false)
+    return Ok(true)
+
+
+def same_entries(
+    left: Borrowed[list[MetadataEntry]], right: Borrowed[list[MetadataEntry]], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Preserve exact metadata entry order while charging each key and value comparison before it runs."""
+    if len(left) != len(right):
+        return Ok(false)
+    for position in range(len(left)):
+        budget.charge_elements(1)?
+        if not same_text(left[position].key, right[position].key, budget)?:
+            return Ok(false)
+        if not same_metadata(left[position].value, right[position].value, budget)?:
+            return Ok(false)
+    return Ok(true)

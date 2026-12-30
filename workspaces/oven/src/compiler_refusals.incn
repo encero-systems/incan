@@ -45,6 +45,7 @@ from unit import UnitDescription
 from unit_freshness import Key, artifact_available, artifact_files, fingerprint, unit_key
 from unit_transport import captured_source_arguments
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_places import is_absolute_path
 from jec import begin, record, invocation_key
 
 pub const RECORD_SCHEMA: str = "incan.oven.outcome/3"
@@ -62,6 +63,8 @@ const OUTCOME: str = "outcome"
 # Stands for the producing project's root in a retained stream; a replay writes the requesting project's root there.
 const PROJECT_ROOT: str = "{incan.oven:project-root}"
 const ENTRY_SOURCE: str = "{incan.oven:entry-source}"
+# The project root as a JSON report escapes it, where that differs from the root (a Windows root's `\`).
+const PROJECT_ROOT_JSON: str = "{incan.oven:project-root-json}"
 const MAX_STATUS: int = 255
 
 
@@ -283,7 +286,8 @@ def mixed_warnings(
     companion = warning_companion(certificate)
     arguments = ["--unit", description.0, native_name, output.0, toolchain.sysroot, "--certify", certificate.0]
     # The driver reads the captured source directory before parsing native options.
-    mut options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, analysis_only=true)?
+    mixed = mixed_rust_arguments(unit, output, analysis_only=true)?
+    mut options = captured_source_arguments(toolchain) + mixed.arguments
     options.append("--no-codegraph")
     found = mixed_completion(unit, toolchain, arguments + options, description, output, analysis_only=true)?
     if not found.exited or found.code != 0 or not companion.is_file():
@@ -333,28 +337,58 @@ pub def check_or_replay(
     `products`.
 
     1. Replay the certified report of this identity. Replaying runs no checker and writes no observation sidecar.
-    2. Check through the resident worker, or one compiler process, with a fresh certification path.
+    2. Check through the resident worker, or one compiler process, with a fresh certification path. A unit with its own
+       Rust crate is checked as it is compiled, in the one session that supplies the crate's signatures.
     3. Retain a certified, normally completed report only while the unit's inputs are still those of the key.
     """
     label = f"unit {unit.package} check"
     identity = fingerprint([CHECK_DOMAIN, key.replayed(), format] + products)?
-    arguments = ["--check", description.0, toolchain.sysroot, "--format", format]
     # 1. A stored report of this identity is shown as the compiler printed it, in this project's paths.
+    if let Some(code) = replayed_check(unit, toolchain, format, store, key, products)?:
+        return Ok(code)
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
-    if cacheable:
-        if let Some(report) = load_outcome(store, identity, unit.project_root, unit.source)?:
-            trace(f"{label}: replayed")
-            return show(report, toolchain.console)
     # 2. The compiler certifies only a pass or a refusal by source diagnostics.
     trace(f"{label}: checked ({check_reason(store, outcome_name(unit, format))})")
-    certificate = fresh_certificate(store.joinpath("receipts"), identity)?
-    report = completed(toolchain, arguments + ["--certify", certificate.0] + options)?
+    report, verified = match unit.mixed_rust:
+        Some(_) => mixed_check(unit, toolchain, description, format, identity, options)?
+        None => plain_check(toolchain, description, format, store, identity, options)?
     # 3. A crash, a signal, an uncertified failure or an edit made meanwhile is checked again next time.
-    if cacheable and reported(report) and certified(certificate, CHECK_RECEIPT):
-        if still_keyed(unit, toolchain, key):
-            _ = retain_outcome(store, identity, "check", outcome_name(unit, format), report, unit)
-    withdraw(certificate)
+    if cacheable and verified and still_keyed(unit, toolchain, key):
+        _ = retain_outcome(store, identity, "check", outcome_name(unit, format), report, unit)
     return show(report, toolchain.console)
+
+
+def plain_check(
+    toolchain: Toolchain, description: Path, format: str, store: Path, identity: str, options: list[str],
+) -> Result[tuple[Completion, bool], str]:
+    """Check Incan sources alone, and say whether the compiler certified the report."""
+    certificate = fresh_certificate(store.joinpath("receipts"), identity)?
+    arguments = ["--check", description.0, toolchain.sysroot, "--format", format, "--certify", certificate.0]
+    report = completed(toolchain, arguments + options)?
+    verified = reported(report) and certified(certificate, CHECK_RECEIPT)
+    withdraw(certificate)
+    return Ok((report, verified))
+
+
+def mixed_check(
+    unit: UnitDescription, toolchain: Toolchain, description: Path, format: str, identity: str, options: list[str],
+) -> Result[tuple[Completion, bool], str]:
+    """
+    Check a unit together with its own Rust crate, and say whether the compiler certified the report.
+
+    The compiler reads the same Rust input under the same macro authority as the unit's compilation, writes only to a
+    private directory and stops after analysis. A passing check proves the Rust reach its unit was keyed by.
+    """
+    attempt = scratch_directory()?
+    output = attempt.path().joinpath("analysis")
+    certificate = fresh_certificate(attempt.path(), identity)?
+    arguments = ["--check", description.0, toolchain.sysroot, "--format", format, "--certify", certificate.0]
+    mixed = mixed_rust_arguments(unit, output, analysis_only=true)?
+    checking = arguments + options + mixed.arguments
+    report = mixed_completion(unit, toolchain, checking, description, output, analysis_only=true)?
+    if report.exited and report.code == 0:
+        verify_mixed_rust(unit, toolchain, output)?
+    return Ok((report, reported(report) and certified(certificate, CHECK_RECEIPT)))
 
 
 pub def completed(
@@ -367,6 +401,24 @@ pub def completed(
     match captured_resident(toolchain, arguments, test_worker)?:
         Some(found) => return Ok(found)
         None => return cold_completion(toolchain, arguments)
+
+
+pub def replayed_check(
+    unit: UnitDescription, toolchain: Toolchain, format: str, store: Path, key: Key, products: list[str] = [],
+) -> Result[Option[i32], str]:
+    """
+    Show the certified report of an unchanged check, as the compiler printed it in this project's paths, and return
+    its exit code; `None` when no report of this identity is stored. The identity is the one `check_or_replay`
+    retains under, so a caller can replay before it selects anything a check would read.
+    """
+    if key.refusal != "" or not ordinary_compilation() or not complete_artifacts(unit)?:
+        return Ok(None)
+    identity = fingerprint([CHECK_DOMAIN, key.replayed(), format] + products)?
+    match load_outcome(store, identity, unit.project_root, unit.source)?:
+        Some(report) =>
+            trace(f"unit {unit.package} check: replayed")
+            return Ok(Some(show(report, toolchain.console)?))
+        None => return Ok(None)
 
 
 def reported(report: Completion) -> bool:
@@ -403,7 +455,7 @@ pub def ordinary_compilation() -> bool:
 def complete_artifacts(unit: UnitDescription) -> Result[bool, str]:
     """A missing linked artifact is a preparation failure and must be retried even beside a source diagnostic."""
     for loaf in unit.loaves:
-        for artifact in artifact_files(Path(loaf.dir), loaf.name)?:
+        for artifact in artifact_files(Path(loaf.dir), loaf.name, loaf.native_crate)?:
             if not artifact_available(artifact):
                 return Ok(false)
     return Ok(true)
@@ -561,13 +613,20 @@ def relative_outcome(outcome: Completion, root: str, entry: str) -> Option[Compl
 
 
 def relocatable_root(root: str) -> bool:
-    """Whether every report spells `root` as it is: an absolute path a JSON report does not escape."""
-    if not root.startswith("/"):
+    """
+    Whether every report spells `root` in one of two known ways: an absolute path that a JSON report writes as it is,
+    or with only its `\` escaped, as a Windows root.
+    """
+    if not is_absolute_path(root):
         return false
-    match json_text(JsonValue.string(root)):
-        Ok(text) => return text == f"\"{root}\""
-        # One string always encodes; failing closed keeps a root that would not out of relocation.
-        Err(_) => return false
+    return escaped(root) == root.replace("\\", "\\\\")
+
+
+def escaped(text: str) -> str:
+    """`text` as a JSON string spells it between its quotes; one string always encodes, so failing gives no text."""
+    match json_text(JsonValue.string(text)):
+        Ok(quoted) => return quoted[1:len(quoted) - 1]
+        Err(_) => return ""
 
 
 def relative_stream(stream: bytes, root: str, entry: str) -> Option[bytes]:
@@ -579,18 +638,23 @@ def relative_stream(stream: bytes, root: str, entry: str) -> Option[bytes]:
     """
     match stream.decode("utf-8", "strict"):
         Ok(text) =>
-            if PROJECT_ROOT in text or ENTRY_SOURCE in text:
+            if PROJECT_ROOT in text or PROJECT_ROOT_JSON in text or ENTRY_SOURCE in text:
                 return None
-            if root not in text:
+            spelled = escaped(root)
+            if root not in text and spelled not in text:
                 return Some(stream)
-            relative = replace_entry_location(text, entry, ENTRY_SOURCE).replace(f"{root}/", f"{PROJECT_ROOT}/")
-            if root in relative:
+            # A location below the root keeps the separator that follows the root, so it replays byte for byte.
+            folder = Path(root).joinpath("").0
+            separator = folder[len(root):]
+            relative = replace_entry_location(text, entry, ENTRY_SOURCE).replace(folder, PROJECT_ROOT + separator)
+            relocated = relative.replace(escaped(folder), PROJECT_ROOT_JSON + escaped(separator))
+            if root in relocated or spelled in relocated:
                 return None
-            return Some(relative.encode("utf-8"))
+            return Some(relocated.encode("utf-8"))
         Err(_) =>
             match stream.decode("utf-8", "replace"):
                 Ok(lossy) =>
-                    if PROJECT_ROOT in lossy or ENTRY_SOURCE in lossy or root in lossy:
+                    if PROJECT_ROOT in lossy or PROJECT_ROOT_JSON in lossy or ENTRY_SOURCE in lossy or root in lossy:
                         return None
                     return Some(stream)
                 Err(_) => return None
@@ -621,8 +685,9 @@ def rendered_stream(stream: bytes, root: str, entry: str) -> bytes:
     """Restore portable locations without decoding diagnostic-free streams again into owned text."""
     match stream.decode("utf-8", "strict"):
         Ok(text) =>
-            if PROJECT_ROOT in text or ENTRY_SOURCE in text:
-                return replace_entry_location(text.replace(PROJECT_ROOT, root), ENTRY_SOURCE, entry).encode("utf-8")
+            if PROJECT_ROOT in text or PROJECT_ROOT_JSON in text or ENTRY_SOURCE in text:
+                located = text.replace(PROJECT_ROOT_JSON, escaped(root)).replace(PROJECT_ROOT, root)
+                return replace_entry_location(located, ENTRY_SOURCE, entry).encode("utf-8")
         Err(_) => pass
     return stream
 

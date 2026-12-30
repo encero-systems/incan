@@ -3,7 +3,7 @@ description = "The lowering from checked Body IR to native plans"
 license = "Apache-2.0"
 name = "incan_lowering"
 private = true
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 
 [rust]
 edition = "2024"
@@ -16,10 +16,12 @@ name = "lowering-replay"
 path = "src/bin/lowering_replay.rs"
 
 [dependencies]
+internal_models = { loaf = "incan/internal-models", path = "../internal_models" }
 hex = { loaf = "crates-io/hex", version = "0.4.3" }
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_mir_plan_native = { loaf = "incan_mir_plan_native", path = "../incan_mir_plan_native" }
 incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
+incan_std_primitives = { loaf = "std/primitives", path = "../../stdlib/primitives" }
 internal_models_bindings = { path = "../internal_models_bindings" }
 internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
@@ -30,8 +32,17 @@ sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
 
 # Lowering tests write plan and record fixtures under a temporary root.
+# The runner grants reads and writes in each contained test's private temporary directory.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+allow = [
+    "host.env.read:key=INCAN_ENGINE_TRACE",
+    "host.env.read:key=INCAN_NATIVE_TIMING",
+    "host.env.read:key=INCAN_NATIVE_TIMING_FILE",
+    "host.env.read:key=INCAN_TRACE_LOWERING",
+    "host.env.read:key=INCAN_TRACE_LOWERING_FOOTPRINT",
+    "host.env.read:key=INCAN_TRACE_PRODUCERS",
+    "host.env.read:key=OVEN_TRACE",
+]
 
 [envs.test.dependencies]
 incan_test_rows = { path = "../../kernel/incan_test_rows" }

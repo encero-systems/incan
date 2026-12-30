@@ -1,0 +1,97 @@
+"""
+Read the typed record of an installed registry, the one form this Oven reads.
+
+`toolchain.json` names the registry's JSON documents, which earlier Ovens read. The typed records lie beside them under
+their own names, so a toolchain description selects the record as soon as it is decoded and every observation, frozen
+page and reader after that names the same file. An installation without the record is refused by that file's name.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry, InstalledSelection
+from pub::incan_registry_contract.comic_schema import OTHER_REVISION
+from frozen_inputs import read as frozen_document
+from json_fields import required_items, required_text
+
+
+pub def registry_record_path(named: str) -> str:
+    """The typed closure record beside the closure a toolchain description names; empty when it names none."""
+    return record_path(named, INSTALLED_REGISTRY)
+
+
+pub def selection_record_path(named: str) -> str:
+    """The typed record of producer choices beside the selection a description names; empty when it names none."""
+    return record_path(named, INSTALLED_SELECTION)
+
+
+def record_path(named: str, record: str) -> str:
+    """The record in the named file's own directory."""
+    if named == "":
+        return ""
+    return Path(named).parent().joinpath(record).0
+
+
+pub def read_installed_registry(path: Path) -> Result[InstalledRegistry, str]:
+    """Decode and check one installed closure record, naming the file when it is missing, damaged or of another kind."""
+    return InstalledRegistry.read(record_bytes(path)?).map_err((reason) => record_refusal(path, reason))
+
+
+pub def read_installed_selection(path: Path) -> Result[InstalledSelection, str]:
+    """Decode one installed record of producer choices, naming the file when it is missing or damaged."""
+    return InstalledSelection.read(record_bytes(path)?).map_err((reason) => record_refusal(path, reason))
+
+
+def record_refusal(path: Path, reason: str) -> str:
+    """The refusal of one record; a record in another toolchain's form is replaced with its toolchain, not repaired."""
+    if reason == OTHER_REVISION:
+        return f"{path.0}: {reason}; another toolchain version wrote it: relink or reinstall the toolchain"
+    return f"{path.0}: {reason}"
+
+
+def record_bytes(path: Path) -> Result[bytes, str]:
+    """The record's bytes; an installation without it was made by an earlier Oven or is incomplete."""
+    if not path.is_file():
+        return Err(f"{path.0}: the installed registry record is missing; relink or reinstall the toolchain")
+    return io_result(path.read_bytes())
+
+
+pub def registry_links(path: Path) -> Result[JsonValue, str]:
+    """
+    What linking needs of an installed closure, from the selected installation's page or else from the record: each
+    extern's path and payload digest by entry, and each unit's artifact and recorded dependency entries.
+    """
+    if let Some(document) = frozen_document(path)?:
+        return Ok(document)
+    registry = read_installed_registry(path)?
+    mut externs: Dict[str, JsonValue] = {}
+    for row in registry.closure.externs:
+        mut fields = {"path": JsonValue.string(row.path)}
+        if row.payload_digest != "":
+            fields["payload_digest"] = JsonValue.string(row.payload_digest[7:])
+        externs[row.unit] = JsonValue.object(fields)
+    mut units: list[JsonValue] = []
+    for index in range(len(registry.facts)):
+        unit = registry.closure.units[index]
+        mut fields = {"entry": JsonValue.string(unit.entry), "artifact": JsonValue.string(unit.artifact)}
+        if registry.facts[index].recorded:
+            fields["dependencies"] = JsonValue.array([JsonValue.string(edge.entry) for edge in unit.dependencies])
+        units.append(JsonValue.object(fields))
+    return Ok(JsonValue.object({"externs": JsonValue.object(externs), "units": JsonValue.array(units)}))
+
+
+pub def selection_links(path: Path) -> Result[JsonValue, str]:
+    """An installation's producer choices, from the selected installation's page or else from the record."""
+    if let Some(document) = frozen_document(path)?:
+        return Ok(document)
+    return Ok(JsonValue.object({"units": JsonValue.array([JsonValue.object({
+        "domain": JsonValue.string(unit.domain), "entry": JsonValue.string(unit.entry),
+    }) for unit in read_installed_selection(path)?.units])}))
+
+
+pub def selected_entries(path: Path) -> Result[list[Tuple[str, str]], str]:
+    """The compilation domain and entry of each producer choice, in selection order."""
+    return Ok([
+        (required_text(unit, "domain")?, required_text(unit, "entry")?)
+        for unit in required_items(selection_links(path)?, "units")?
+    ])

@@ -1,0 +1,314 @@
+"""
+An authored registry version in the issued-source lock route (RFC 125): it is locked at revision 0, not adopted,
+only from an index line the registry signed that records its publisher, and an existing lock keeps it.
+"""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import AdoptedProvenance, CloveProvenance
+from test_authored_index_fixture import AuthoredRegistry, authored_record
+from authored_publication_fixtures import compiled_closure
+from closure_fixture import archived
+from closure_sources import (
+    LockedSource, admitted_index, locked_source, selected_row, stage_sources,
+)
+from files import make_directory, read, read_bytes, write
+from lock_format import LockLoaf, graph_identity, lock_path, read_lock, write_lock
+from project_lock import LockCommand
+from pub::incan_registry_contract.audit_feed import RevocationKind as WireRevocationKind
+from pub::incan_registry_contract.event_adopt import DerivedFrom
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from scratch import scratch_directory
+from target_source_lock import TargetSources, lock_target_sources
+from unix_source_mode import set_unix_source_mode
+
+const NAME: str = "incan/tiny"
+const VERSION: str = "1.0.0"
+const PUBLISHER: str = "https://github.com/acme/tiny/.github/workflows/publish.yml@refs/tags/v1.0.0"
+const OTHER_ARCHIVE: str = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+
+pub def test_an_authored_version_locks_at_revision_zero_builds_and_stays_pinned() -> Result[None, str]:
+    """
+    A consumer locks an authored version as a registry entry with revision 0 and no adoption. A second lock keeps it,
+    and `oven compile-closure`'s route compiles it from its archive. Once yanked, the existing lock still keeps it
+    and a new lock is refused.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = AuthoredRegistry.create(root.joinpath("index"))?
+    plan = tiny(root, registry)?
+    source = plan.candidates[0]
+    record = authored_record(NAME, VERSION, source.checksum, ["rust"], PUBLISHER)
+    registry.publish_line(record)?
+    consumer = root.joinpath("consumer")
+    consumer_project(consumer)?
+    assert lock_target_sources(LockCommand(path=consumer.0), plan)?.changed
+    entries = [entry for entry in read_lock(lock_path(consumer))?.loaves if entry.name == NAME]
+    assert len(entries) == 1, f"{len(entries)} entries"
+    entry = entries[0]
+    assert entry.origin == "registry" and entry.revision == 0 and not entry.adopted
+    assert locked_source(entry)? == source
+    assert not lock_target_sources(LockCommand(path=consumer.0, check=true), plan)?.changed
+    assert not lock_target_sources(LockCommand(path=consumer.0), plan)?.changed
+    compiled = compiled_closure(root, consumer, root.joinpath("sources"), plan.index)?
+    assert len(compiled.refused) == 0 and len(compiled.units) == 1, f"{len(compiled.units)} units"
+    assert compiled.units[0].loaf == NAME and compiled.units[0].revision == 0
+    assert compiled.units[0].checksum == source.checksum
+    # A yank leaves the archive and the existing lock alone, and stops new selections.
+    mut withdrawn = record.clone()
+    withdrawn.yanked = true
+    registry.publish_line(withdrawn)?
+    assert not lock_target_sources(LockCommand(path=consumer.0, check=true), plan)?.changed
+    fresh = root.joinpath("fresh")
+    consumer_project(fresh)?
+    return refused(lock_target_sources(LockCommand(path=fresh.0), plan).map((_) => None), "select a yanked source")
+
+
+pub def test_an_authored_version_needs_a_signed_line_that_names_its_publisher() -> Result[None, str]:
+    """
+    An index file without its statement, changed after it was signed, or under a statement for another path or kind is
+    refused, and so is a line without a canonical publisher, for another archive, or adopted from a crate or a Clove.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = AuthoredRegistry.create(root.joinpath("index"))?
+    plan = tiny(root, registry)?
+    source = plan.candidates[0]
+    consumer = root.joinpath("consumer")
+    consumer_project(consumer)?
+    record = authored_record(NAME, VERSION, source.checksum, ["rust"], PUBLISHER)
+    # 1. The statement is required and covers these exact bytes, at this path, as an index file.
+    page = registry.write_line(record)?
+    refused(locked(consumer, registry, plan), f"{page}: the registry index has no signed statement")?
+    registry.publish_line(record)?
+    mut changed = record.clone()
+    changed.advisories = 1
+    _ = registry.write_line(changed)?
+    refused(locked(consumer, registry, plan), "does not match its signed statement")?
+    _ = registry.write_line(record)?
+    copy_file(registry.root.joinpath(page), registry.root.joinpath("index/incan/other"))?
+    registry.sign("index/incan/other", FileKind.Index)?
+    copy_file(registry.root.joinpath("index/incan/other.statement"), registry.root.joinpath(f"{page}.statement"))?
+    refused(locked(consumer, registry, plan), "signature does not verify")?
+    registry.sign(page, FileKind.Manifest)?
+    refused(locked(consumer, registry, plan), "wrong registry or kind")?
+    # 2. The signed line names a canonical publisher and the one archive the source selects.
+    registry.publish_line(authored_record(NAME, VERSION, source.checksum, ["rust"], ""))?
+    refused(locked(consumer, registry, plan), "records no publisher identity")?
+    registry.publish_line(authored_record(NAME, VERSION, source.checksum, ["rust"], "acme/tiny"))?
+    refused(locked(consumer, registry, plan), "is not a workflow identity")?
+    assert not lock_path(consumer).exists(), "a refused selection wrote a lock"
+    registry.publish_line(record)?
+    mut other = source.clone()
+    other.checksum = OTHER_ARCHIVE
+    refused(stage(root, registry, other), "names another archive")?
+    # 3. A line adopted from a crate or a Clove cannot stand in for an authored one.
+    mut adopted = record.clone()
+    adopted.adopted = Some(AdoptedProvenance(
+        registry="crates.io", package="tiny", version=VERSION, checksum=source.checksum, revision=1,
+    ))
+    registry.publish_line(adopted)?
+    refused(stage(root, registry, source), "no authored line for this version")?
+    mut derived = record.clone()
+    derived.clove = Some(CloveProvenance(revision=1, derived_from=DerivedFrom(
+        loaf="crates-io/tiny", version=VERSION, revision=1, cksum=source.checksum, subtree="c",
+    )))
+    registry.publish_line(derived)?
+    return refused(stage(root, registry, source), "no authored line for this version")
+
+
+pub def test_an_authored_manifest_must_be_the_one_the_registry_signed() -> Result[None, str]:
+    """
+    The index line holds the manifest's place, not its digest. A manifest without its statement, edited after it was
+    signed, or signed at another place is refused by name, when a lock selects it and when a build stages it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = AuthoredRegistry.create(root.joinpath("index"))?
+    plan = tiny(root, registry)?
+    source = plan.candidates[0]
+    registry.publish_line(authored_record(NAME, VERSION, source.checksum, ["rust"], PUBLISHER))?
+    consumer = root.joinpath("consumer")
+    consumer_project(consumer)?
+    place = f"{NAME}/{VERSION}/loaf.toml"
+    issued = registry.root.joinpath(place)
+    statement = registry.root.joinpath(f"{place}.statement")
+    authentic = read_bytes(issued)?
+    # 1. Edited content under the registry's own feed, index file and statements.
+    write(issued, read(issued)? + '\n[rust.cfg]\nplanted = "1"\n')?
+    for result in [locked(consumer, registry, plan), stage(root, registry, source)]:
+        refused(result, f"{place}: the file does not match its signed statement")?
+    # 2. A statement for the same bytes at another version's place.
+    copied = registry.publish_manifest(NAME, "2.0.0", authentic)?
+    _ = registry.publish_manifest(NAME, VERSION, authentic)?
+    copy_file(Path(copied.0 + ".statement"), statement)?
+    for result in [locked(consumer, registry, plan), stage(root, registry, source)]:
+        refused(result, "signature does not verify")?
+    # 3. No statement at all.
+    io_result(statement.unlink())?
+    for result in [locked(consumer, registry, plan), stage(root, registry, source)]:
+        refused(result, f"{place}: the registry index has no signed statement")?
+    assert not lock_path(consumer).exists(), "a refused manifest was locked"
+    _ = registry.publish_manifest(NAME, VERSION, authentic)?
+    return locked(consumer, registry, plan)
+
+
+pub def test_revocations_and_the_signed_feed_hold_for_new_and_existing_authored_locks() -> Result[None, str]:
+    """
+    A revoked publisher or archive is refused for a new lock, a second lock and a build. A revocation that is not in
+    canonical form is refused as malformed. The feed must be there and verify; its age bounds a new selection only.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    mut registry = AuthoredRegistry.create(root.joinpath("index"))?
+    plan = tiny(root, registry)?
+    source = plan.candidates[0]
+    registry.publish_line(authored_record(NAME, VERSION, source.checksum, ["rust"], PUBLISHER))?
+    existing = root.joinpath("existing")
+    consumer_project(existing)?
+    locked(existing, registry, plan)?
+    original = read_bytes(lock_path(existing))?
+    fresh = root.joinpath("fresh")
+    consumer_project(fresh)?
+    # 1. Canonical revocations, then spellings that would match nothing.
+    for kind, target, expected in [
+        (WireRevocationKind.Publisher, PUBLISHER, "is revoked: fixture removal"),
+        (WireRevocationKind.Artifact, source.checksum, "is revoked: fixture removal"),
+        (WireRevocationKind.Artifact, source.checksum[7:], "is malformed"),
+        (WireRevocationKind.Publisher, PUBLISHER.split("@")[0], "is malformed"),
+    ]:
+        registry.revoke(kind, target)?
+        for result in [locked(fresh, registry, plan), locked(existing, registry, plan), stage(root, registry, source)]:
+            refused(result, expected)?
+    registry.revoke(WireRevocationKind.Artifact, OTHER_ARCHIVE)?
+    locked(existing, registry, plan)?
+    # 2. A checkpoint older than the reader's bound stops a new selection.
+    registry.checkpoint(8)?
+    refused(locked(fresh, registry, plan), "older than the configured freshness bound")?
+    locked(existing, registry, plan)?
+    stage(root, registry, source)?
+    # 3. A feed that does not verify, and none.
+    registry.checkpoint(0)?
+    segment = registry.root.joinpath("audit/v2/segments/000001.comic")
+    io_result(segment.write_bytes(read_bytes(segment)? + b"\n"))?
+    for result in [locked(fresh, registry, plan), locked(existing, registry, plan), stage(root, registry, source)]:
+        refused(result, "the registry segment bytes do not match")?
+    io_result(registry.root.joinpath("audit/v2/head.comic").unlink())?
+    for result in [locked(fresh, registry, plan), locked(existing, registry, plan), stage(root, registry, source)]:
+        refused(result, "audit/v2/head.comic")?
+    assert read_bytes(lock_path(existing))? == original, "a refused relock rewrote the lock"
+    assert not lock_path(fresh).exists(), "a refused selection wrote a lock"
+    return Ok(None)
+
+
+pub def test_selection_continues_from_the_verified_index_bytes() -> Result[None, str]:
+    """
+    The signed line is yanked, and the index file changes to an unsigned one that is not, right after it was verified.
+    Selection still sees the yank, because it never opens the file again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = AuthoredRegistry.create(root.joinpath("index"))?
+    plan = tiny(root, registry)?
+    source = plan.candidates[0]
+    record = authored_record(NAME, VERSION, source.checksum, ["rust"], PUBLISHER)
+    mut withdrawn = record.clone()
+    withdrawn.yanked = true
+    registry.publish_line(withdrawn)?
+    admitted = admitted_index(plan.index, [source], fresh=true)?
+    _ = registry.write_line(record)?
+    selected = selected_row(plan.index, admitted, source, fresh=true)
+    return refused(selected.map((_) => None), "select a yanked source")
+
+
+pub def test_a_lock_entry_states_adoption_as_its_revision_requires() -> Result[None, str]:
+    """
+    Revision 0 is an authored version and any other an adopted one. An entry that says otherwise is refused, also when
+    a second lock finds it: the pin is not dropped for a fresh selection.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = AuthoredRegistry.create(root.joinpath("index"))?
+    plan = tiny(root, registry)?
+    source = plan.candidates[0]
+    registry.publish_line(authored_record(NAME, VERSION, source.checksum, ["rust"], PUBLISHER))?
+    # 1. The entry alone.
+    mut entry = LockLoaf(
+        name=NAME, version=VERSION, origin="registry", registry=source.issuer, revision=0, checksum=source.checksum,
+        adopted=true,
+    )
+    refused(locked_source(entry).map((_) => None), "source replay requires")?
+    entry.revision = 1
+    refused(stage(root, registry, locked_source(entry)?), "expected one sparse index row at revision 1, found 0")?
+    entry.adopted = false
+    refused(locked_source(entry).map((_) => None), "without `adopted = true`")?
+    # 2. The same claim inside an existing lock.
+    consumer = root.joinpath("consumer")
+    consumer_project(consumer)?
+    locked(consumer, registry, plan)?
+    mut lock = read_lock(lock_path(consumer))?
+    for index in range(len(lock.loaves)):
+        if lock.loaves[index].name == NAME:
+            lock.loaves[index].adopted = true
+    lock.graph = graph_identity(lock)?
+    write_lock(lock_path(consumer), lock)?
+    claimed = read_bytes(lock_path(consumer))?
+    refused(locked(consumer, registry, plan), f"{NAME} {VERSION}: source replay requires")?
+    assert read_bytes(lock_path(consumer))? == claimed, "a refused pin was rewritten"
+    return Ok(None)
+
+
+def tiny(root: Path, registry: AuthoredRegistry) -> Result[TargetSources, str]:
+    """Issue a Rust library's archive and manifest, and return the plan whose one candidate selects it."""
+    loaf = root.joinpath("tiny")
+    make_directory(loaf.joinpath("src"))?
+    manifest = (
+        f'[project]\nname = "{NAME}"\nversion = "{VERSION}"\n\n[project.features]\ndefault = []\n\n'
+        + '[rust]\nname = "tiny"\ntype = "lib"\nedition = "2021"\n'
+    )
+    write(loaf.joinpath("loaf.toml"), manifest)?
+    write(loaf.joinpath("src/lib.rs"), "pub fn width() -> i64 {\n    21\n}\n")?
+    checksum = archived(loaf, root.joinpath("sources"))?
+    _ = registry.publish_manifest(NAME, VERSION, manifest.encode("utf-8"))?
+    source = LockedSource(loaf=NAME, version=VERSION, issuer=registry.issuer(), revision=0, checksum=checksum)
+    return Ok(TargetSources(index=registry.index()?, candidates=[source]))
+
+
+def consumer_project(root: Path) -> Result[None, str]:
+    """A program that depends on the authored version by its registry name."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), (
+        '[project]\nname = "consumer"\nversion = "0.1.0"\n\n'
+        + f'[dependencies]\ntiny = {{ loaf = "{NAME}", version = "{VERSION}" }}\n'
+    ))?
+    return write(root.joinpath("src/main.incn"), 'def main() -> None:\n    """Print one line."""\n    println("ok")\n')
+
+
+def locked(consumer: Path, registry: AuthoredRegistry, plan: TargetSources) -> Result[None, str]:
+    """Lock the consumer against the plan's candidates in the index as it is now, keeping only its admission."""
+    current = TargetSources(index=registry.index()?, candidates=plan.candidates)
+    _ = lock_target_sources(LockCommand(path=consumer.0), current)?
+    return Ok(None)
+
+
+def stage(root: Path, registry: AuthoredRegistry, source: LockedSource) -> Result[None, str]:
+    """Stage one source from the index as it is now, as a build of a lock does."""
+    folder = scratch_directory()?
+    _ = stage_sources(
+        {source.key(): source}, root.joinpath("sources"), registry.index()?, folder.path(), set_unix_source_mode,
+    )?
+    return Ok(None)
+
+
+def copy_file(source: Path, destination: Path) -> Result[None, str]:
+    """Give `destination` the bytes of `source`."""
+    return io_result(destination.write_bytes(read_bytes(source)?))
+
+
+def refused(result: Result[None, str], expected: str) -> Result[None, str]:
+    """Require a refusal whose words hold `expected`."""
+    match result:
+        Ok(_) => return Err(f"admitted, although `{expected}` was expected")
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)

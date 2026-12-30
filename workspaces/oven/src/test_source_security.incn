@@ -1,5 +1,6 @@
 """Native source-security intake contracts."""
 
+from files import write
 from rust::std::env import current_exe
 from rust::std::process import Command
 from std.environ import get_or
@@ -66,9 +67,16 @@ pub def test_native_source_security_accepts_visible_escapes_and_skips_outputs() 
             None,
         ),
     )?
+    write(root.joinpath("loaf.toml"), "[project]\nname = 'native'\nversion = '1'\n")?
     io_result(root.joinpath("target").mkdir(true, true))?
     io_result(root.joinpath("target").joinpath("generated.rs").write_bytes(b"\xe2\x80\xae"))?
     validate_native_project(root.0)?
+    nested = root.joinpath("src/target")
+    io_result(nested.mkdir(true, true))?
+    io_result(nested.joinpath("module.rs").write_bytes(b"\xe2\x80\xae"))?
+    match validate_native_project(root.0):
+        Ok(_) => return Err("a target module escaped native admission")
+        Err(reason) => assert "RIGHT-TO-LEFT OVERRIDE" in reason, reason
     return Ok(None)
 
 

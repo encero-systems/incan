@@ -1,0 +1,98 @@
+"""One exact declared dictionary and positioned bare rows for a private native receipt."""
+
+from record_cells import RecordCells
+from native_record_budget import pass_allowance
+from std.primitives.crumb import CrumbError
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.encoding_errors import BinaryError
+from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
+from std.primitives.views import MappedView
+
+const MAGIC: bytes = b"INCR\x01"
+
+
+pub class RecordReceiptRows:
+    """Current-model metadata only; selected receipt bytes and decoded rows remain owned by their request."""
+
+    cells: RecordCells
+
+    @staticmethod
+    pub def create[T with Walk]() -> Result[Self, str]:
+        """Admit the complete current root's declared closure once for every row reached by that root."""
+        return Ok(RecordReceiptRows(cells=RecordCells.create[T]()?))
+
+    @staticmethod
+    pub def create_shapes(shapes: Borrowed[list[ShapeInfo]]) -> Result[Self, str]:
+        """Admit several exact current row roots under one dictionary, without a synthetic union declaration."""
+        return Ok(RecordReceiptRows(cells=RecordCells.create_shapes(shapes)?))
+
+    pub def encode[T with Walk](self, value: Borrowed[T]) -> Result[bytes, str]:
+        """Encode a declared member's bare row with its independent logical-extent allowance."""
+        return self.cells.encode[T](value)
+
+    pub def write(self, rows: list[bytes]) -> Result[bytes, str]:
+        """
+        1. Count the already written extents without traversing their facts again.
+        2. Frame one schema and each row, without admitting freshly written output.
+        """
+        # 1. Every row length and its framing contribute to the output's own pass allowance.
+        schema = self.cells.header()
+        mut size = len(schema) + len(MAGIC)
+        for row in rows:
+            if len(row) > 1073741824 - size - 16:
+                return Err("native receipt exceeds its extent; split the selected native request")
+            size += len(row) + 16
+        mut budget = crumb_result(pass_allowance(size))?
+        # 2. The dictionary appears once; row payloads carry selectors and cells only.
+        mut output = EncodingBuffer.create()
+        crumb_result(output.append(MAGIC[:], budget))?
+        crumb_result(output.frame(schema, budget))?
+        crumb_result(output.count(len(rows), budget))?
+        for row in rows:
+            crumb_result(output.frame(row, budget))?
+        return crumb_result(output.finish(budget))
+
+    pub def admit(self, data: MappedView) -> Result[list[tuple[int, int]], str]:
+        """
+        1. Require one exact current dictionary and a bounded row directory.
+        2. Retain row ranges without examining any row's payload.
+        """
+        # 1. This one admission belongs to the receipt, never to an individual function.
+        mut budget = crumb_result(pass_allowance(data.len()))?
+        mut cursor = binary_result(EncodingCursor.create(data))?
+        magic = binary_result(cursor.take(len(MAGIC), budget))?
+        if magic.to_bytes() != MAGIC[:]:
+            return Err("native receipt has another row format; rebuild the native request")
+        header = binary_result(cursor.frame(budget))?
+        expected = self.cells.header()
+        if header.len() != len(expected):
+            return Err("native receipt has another dictionary extent; rebuild the native request")
+        crumb_result(budget.charge_bytes(header.len()))?
+        if header.to_bytes() != expected:
+            return Err("native receipt has another declared dictionary; rebuild the native request")
+        count = binary_result(cursor.bounded_count(budget))?
+        # 2. Only length prefixes are read. Selected-row reconstruction gets its own allowance later.
+        mut ranges: list[tuple[int, int]] = []
+        for _ in range(count):
+            row = binary_result(cursor.frame(budget))?
+            ranges.append((cursor.absolute() - row.len(), row.len()))
+        binary_result(cursor.finished())?
+        return Ok(ranges)
+
+    pub def read[T with Reconstruct](self, data: MappedView, offset: int, length: int) -> Result[T, str]:
+        """Reconstruct one admitted directory range, leaving every other row unopened."""
+        view = match data.slice(offset, length):
+            Some(found) => found
+            None => return Err("native receipt row is outside its extent; rebuild the native request")
+        return self.cells.decode_view[T](view)
+
+
+def crumb_result[T](value: Result[T, CrumbError]) -> Result[T, str]:
+    """Name this receipt's extent or writer refusal and its rebuild remedy."""
+    return value.map_err((error) => f"native receipt rows: {error.message()}; rebuild the native request")
+
+
+def binary_result[T](value: Result[T, BinaryError]) -> Result[T, str]:
+    """Preserve the framed directory's refusal before exposing any row range."""
+    return value.map_err((error) => f"native receipt directory: {error.message()}; rebuild the native request")

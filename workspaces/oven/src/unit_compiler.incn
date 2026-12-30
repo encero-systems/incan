@@ -1,6 +1,6 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
-from rust::incan_loaf_names import native_crate_name
+from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Stdio
 from rust::std::fs import remove_dir_all
 from rust::std::mem import take
@@ -40,7 +40,9 @@ from c_interop import archive_arguments
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from darwin_executable import normalize_release_executable
 from bakery import bakery
-from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay_status, replay_checked_warnings
+from compiler_refusals import (
+    PreparedWarnings, check_for_warnings, check_or_replay, compile_or_replay_status, replay_checked_warnings,
+)
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from rust::std::rc import Rc
 from compiler_worker import TestWorker, compile_resident, macro_handoff_status, served_resident
@@ -63,14 +65,22 @@ from unit_registration import registration_label
 from shared_link import shared_arguments
 from toolchain import Toolchain
 from native_references import anchor_arguments
-from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
+from unit_transport import captured_check_arguments, captured_source_arguments, descriptor_path, publish_unit_document
 from unit import UnitDescription, dependency_source_roots
 from unit_freshness import Key, artifact_identity, fingerprint, unit_key
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_frames import canonical_digest
+from compiler_query_files import read_query_bytes
+from pub::internal_models import decode_native_interface_cost
 from error_text import json_result
 from json_fields import required_int, required_text
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.target_names import TargetNames
+from link_policy import PLAN_OUTPUT_ARGUMENT
+from target_selection import compile_only
+from target_link import cross_link, planned_link
+from local_link_plan import write_local_link_plan
+from target_link_plan import write_link_plan
 
 
 pub model PlanRecordCounts:
@@ -131,7 +141,7 @@ pub def compile_prepared_unit(
 
 
 pub model NativeLibraryReuse:
-    """The compiler argument and its exact Bakery-selected input files."""
+    """The typed request file and its exact Bakery-selected input files."""
 
     pub argument: str
     pub files: list[str] = []
@@ -154,6 +164,8 @@ pub model UnitCompileOptions:
     pub caller_activation: Option[CallerActivation] = None
     pub native_library_reuse: Option[NativeLibraryReuse] = None
     pub test_worker: Option[Rc[TestWorker]] = None
+    # The store the unit is baked into, which keeps a development link's objects; none means this process's bakery.
+    pub shared_store: Option[Path] = None
 
 
 pub def compile_prepared_unit_completion(
@@ -176,7 +188,7 @@ pub def compile_prepared_unit_completion(
     compiled = crate_name(unit)
     trace_boundary("unit_write_begin")
     path, selected_rust = write_selected_unit(
-        unit, compiled, None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, compiled, None, described_by(key), Some(toolchain), compiler=Some(toolchain),
         test_worker=options.test_worker,
     )?
     trace_boundary("unit_written")
@@ -186,6 +198,8 @@ pub def compile_prepared_unit_completion(
     mut native = prepared_native_arguments(
         unit, toolchain, output, key, path, compiled, executable, plan_selection_digest, options,
     )?
+    mixed = mixed_rust_arguments(unit, output)?
+    native.extend(mixed.arguments)
     capture = provider_count_scratch(
         options.provider_counts, unit.kind == "library", output, unit.mixed_rust is not None,
     )
@@ -195,7 +209,7 @@ pub def compile_prepared_unit_completion(
     mut previous_native_inputs: list[str] = []
     let retained_inputs: Borrowed[Option[NativeLibraryReuse]] = options.native_library_reuse
     if let Some(reuse) = retained_inputs:
-        native += ["--native-library-reuse", reuse.argument]
+        native += ["--native-library-reuse-request", reuse.argument]
         previous_native_inputs = reuse.files
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
     # 3. Refusal replay preserves the owner's request-local console routing.
@@ -207,7 +221,19 @@ pub def compile_prepared_unit_completion(
     if outcome.code != 0:
         return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
     verify_mixed_rust(unit, toolchain, output)?
-    if executable:
+    # A recorded final link leaves its plan at the output, for the target host to link (RFC 163).
+    if executable and compile_only() and not unit.vocabulary:
+        if let Some(support) = planned_link()?:
+            names = TargetNames(triple=support.target)
+            sysroot = Path(toolchain.sysroot)
+            runtime = [sysroot.joinpath(names.runtime_folder()), sysroot.joinpath(f"lib/rustlib/{support.target}/lib")]
+            write_link_plan(output, support, runtime)?
+        else:
+            link = match cross_link()?:
+                Some(selected) => selected
+                None => return Err("a compile-only build has no link recorder")
+            write_local_link_plan(output, link.linker, link.platform, link.stable_linker)?
+    elif executable:
         normalize_release_executable(output, unit.profile)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":
         if let Some(checked_output) = options.library_checked_output:
@@ -256,12 +282,22 @@ def prepared_native_arguments(
         dependency_source_roots(unit),
         toolchain.sysroot,
         source_prefix,
+        host_tool=unit.vocabulary,
     )? + anchor_arguments(toolchain.closure_anchors)? + shared_arguments(
         unit,
         toolchain,
         options.development,
+        options.shared_store.clone(),
     )? + archive_arguments(unit.c_archives)
-    native.extend(mixed_rust_arguments(unit, output)?)
+    if executable and compile_only() and not unit.vocabulary:
+        native += ["--rustc-arg", f"-Clink-arg={PLAN_OUTPUT_ARGUMENT}{output.0}"]
+    # Generated adapters retain their project-relative debug filenames when their physical output owner changes.
+    if unit.vocabulary:
+        if let Some(directory) = unit.build_output:
+            native.extend([
+                "--rustc-arg", "--remap-path-prefix",
+                "--rustc-arg", f"{directory}={source_prefix}/target/incan",
+            ])
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
     if unit.open_native_callables:
@@ -288,7 +324,7 @@ def prepared_native_arguments(
         discard_file(checker_record_report_path(output_path))
         native += ["--graph-body-output", output_path.0]
         if options.report_directory is None:
-            report = plan_record_report_path(unit, key, toolchain.typed_unit_descriptions())
+            report = plan_record_report_path(unit, key)
             if report.exists():
                 remove_dir_all(report.0).map_err((error) => f"cannot replace plan record report {report.0}: {error}")?
             report.mkdir(true, true).map_err((error) => f"plan record report: cannot {error.message()}")?
@@ -406,7 +442,7 @@ pub def executable_warnings(
     if replay_checked_warnings(store, identity, unit.project_root, unit.source, toolchain.console)?:
         return Ok(None)
     path = write_unit(
-        unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain),
     )?
     return check_for_warnings(unit, toolchain, path, store, key, defer_publication)
 
@@ -425,7 +461,7 @@ pub def check_executable_records(
     if page_count <= 0 or page_count > len(records):
         return Err(f"invalidated owners have no bounded checker page selection: {page_count} pages for {len(records)} records")
     path = write_unit(
-        unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
+        unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain),
     )?
     name = graph_body_output_path(unit, key).name()
     output = directory.parent().joinpath(name)
@@ -437,6 +473,54 @@ pub def check_executable_records(
     if not output.is_dir() or not checker_record_report_path(output).is_file():
         return Err("the selected executable check did not publish its checked graph products")
     return Ok((output, warnings))
+
+
+pub model CheckedRecords:
+    """
+    A records check's exit code, the checked output it published when it checked rather than replayed, and the bodies
+    the compiler reported it checked, restored and decoded.
+    """
+
+    pub code: i32
+    pub output: Option[Path] = None
+    pub bodies: CheckedBodyCounts = CheckedBodyCounts()
+
+
+pub def check_records(
+    unit: UnitDescription, toolchain: Toolchain, key: Key, records: Borrowed[list[SelectedBodyPage]],
+    directory: Path, page_count: int, format: str, report_options: list[str], products: list[str],
+) -> Result[CheckedRecords, str]:
+    """
+    Check a unit as its build checks it, stopped before code generation: with the build's selected checker pages, and
+    publishing its checking where the build's compile publishes it. `report_options` and `products` add to the report,
+    as the editor document does.
+
+    1. Publish the unit's description and the request's selected checker pages.
+    2. Check, or replay the certified report of the same key: a replayed report checked nothing, so it has no output.
+    """
+    # 1. Checker pages lead the selection; the native plan pages after them belong to builds.
+    path = write_unit(unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain))?
+    _ = write_selected_record_pages(directory, unit, records, None, limit=Some(page_count))?
+    output = graph_body_output_path(unit, key)
+    discard_graph_body_output(output)?
+    discard_file(checker_record_report_path(output))
+    # 2. The compiler reads the body counts first, then the report options, the captured sources and the records.
+    mut counts = Path(f"{path.0}.checked-bodies")
+    mut flag = "--checked-bodies"
+    if toolchain.checked_body_counts_crumb:
+        counts = Path(f"{path.0}.checked-bodies.crumb")
+        flag = "--checked-body-counts"
+    discard_file(counts)
+    mut options = [flag, counts.0] + report_options + captured_check_arguments(toolchain)
+    options.extend(anchor_arguments(toolchain.closure_anchors)?)
+    options.extend([
+        "--graph-body-records", directory.0, "--graph-body-output", output.0,
+    ])
+    code = check_or_replay(unit, toolchain, path, format, bakery()?, key, options, products)?
+    bodies = checked_body_counts(counts)?
+    if output.is_dir() and checker_record_report_path(output).is_file():
+        return Ok(CheckedRecords(code=code, output=Some(output), bodies=bodies))
+    return Ok(CheckedRecords(code=code, bodies=bodies))
 
 
 pub def write_selected_records(
@@ -535,8 +619,8 @@ pub def checked_body_counts(report: Path) -> Result[CheckedBodyCounts, str]:
 
 pub def graph_body_output_path(unit: UnitDescription, key: Key) -> Path:
     """Name the typed executable sidecar using this unit's descriptor key."""
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
-    description = descriptor_path(directory, described_by(key), true)
+    directory = unit.build_directory().joinpath("units")
+    description = descriptor_path(directory, described_by(key))
     return Path(
         description.0 + PROJECT_SOURCE_MODULES_MARKER + executable_graph_output_marker()
         + ".published" + scope_output_suffix(),
@@ -634,12 +718,13 @@ pub def plan_record_counts(
     if interface.is_file():
         _ = decode_native_interface(read_bytes(interface)?)?
         counts.native_interface_evaluations = 1
-        cost = report.joinpath("native-interface.cost.json")
-        if cost.is_file():
-            observed = json_result(parse(read(cost)?))?
-            counts.native_interface_bytes = required_int(observed, "bytes")?
-            counts.native_interface_write_ns = required_int(observed, "write_ns")?
-            counts.native_interface_parts_written = required_int(observed, "parts")?
+        cost = report.joinpath("native-interface.cost.crumb")
+        if not cost.is_file():
+            return Err("compiler omitted native interface cost evidence")
+        observed = decode_native_interface_cost(read_query_bytes(cost)?)?
+        counts.native_interface_bytes = observed.bytes
+        counts.native_interface_write_ns = observed.write_ns
+        counts.native_interface_parts_written = observed.parts
     if not retain:
         return Ok((counts, None))
     retained_refusals = match read_refusals:
@@ -655,18 +740,16 @@ pub def take_completed_plan_events(
     return completed.take_for_report(report)
 
 
-pub def plan_record_report_path(unit: UnitDescription, key: Key, typed: bool) -> Path:
+pub def plan_record_report_path(unit: UnitDescription, key: Key) -> Path:
     """Name the request-local lowering output consumed by proof counters and atomic Bakery publication."""
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
-    description = descriptor_path(directory, described_by(key), typed)
+    directory = unit.build_directory().joinpath("units")
+    description = descriptor_path(directory, described_by(key))
     return Path(f"{description.0}.graph-plan-report")
 
 
 pub def crate_name(unit: UnitDescription) -> str:
-    """Name the compiled crate from its package, or its source stem for a projectless unit."""
-    if unit.package != "":
-        return native_crate_name(unit.package)
-    return native_crate_name(Path(unit.source).stem())
+    """Name the compiled crate as the unit description records it."""
+    return unit.native_crate()
 
 
 pub def write_unit(
@@ -675,16 +758,16 @@ pub def write_unit(
     owner: Option[Path] = None,
     described: str = "",
     rust_reader: Option[Toolchain] = None,
-    typed: bool = false,
+    compiler: Option[Toolchain] = None,
 ) -> Result[Path, str]:
-    """Publish the complete description at its physical path."""
-    path, _ = write_selected_unit(unit, compiled, owner, described, rust_reader, typed)?
+    """Publish the complete description at its physical path, for `compiler` when one is selected."""
+    path, _ = write_selected_unit(unit, compiled, owner, described, rust_reader, compiler)?
     return Ok(path)
 
 
 def write_selected_unit(
     unit: UnitDescription, compiled: str, owner: Option[Path], described: str,
-    rust_reader: Option[Toolchain], typed: bool, test_worker: Option[Rc[TestWorker]] = None,
+    rust_reader: Option[Toolchain], compiler: Option[Toolchain], test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[tuple[Path, str], str]:
     """
     Publish a description, retaining its generation only while the exact description witness remains valid.
@@ -694,25 +777,26 @@ def write_selected_unit(
     3. Reuse only a complete unchanged generation of that description.
     4. Otherwise publish the complete unit and its new witness atomically.
     """
-    # 1. An explicit owner controls only where the description is stored.
-    mut root = Path(unit.project_root)
+    # 1. An explicit owner keeps all mutable preparation state outside the selected source tree.
+    mut directory = unit.build_directory().joinpath("units")
     if let Some(selected) = owner:
-        root = selected
-    directory = root.joinpath("target").joinpath("incan").joinpath("units")
+        directory = selected.joinpath("target").joinpath("incan").joinpath("units")
     directory.mkdir(true, true).map_err((error) => f"{directory.0}: {error.message()}")?
     mut name = compiled.clone()
     if described != "":
         name = described
-    path = descriptor_path(directory, name, typed)
+    path = descriptor_path(directory, name)
     witness = Path(f"{path.0}.oven-description")
     # 2. The seed finds its index beside the description. Newer compilers read the selected set the unit names.
     mut ready = unit.clone()
+    if owner is not None:
+        ready.build_output = Some(directory.parent().0)
     mut generation = described.clone()
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):
             ready = bind_request_rust_records(ready, toolchain, test_worker=test_worker)?
         else:
-            facts = directory.joinpath(f"{name}.rust-facts")
+            facts = directory.joinpath(component(name) + ".rust-facts")
             facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?
             refresh_rust_facts(bakery()?, facts, ready.project_root, registration_label(ready)?)?
     if described != "" and ready.graph_rust_cache != "":
@@ -722,7 +806,7 @@ def write_selected_unit(
     if generation != "" and description_current(path, witness, generation):
         return Ok((path, selected_rust))
     # 4. Missing, changed and unwitnessed descriptions are published again.
-    publish_unit_document(path, ready, typed)?
+    publish_unit_document(path, ready, compiler)?
     if generation != "":
         publish(witness, description_witness(generation, artifact_identity(path)?))?
     return Ok((path, selected_rust))

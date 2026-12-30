@@ -15,6 +15,7 @@ from rust::std::env import args
 from rust::std::process import exit
 from std.fs import Path
 from check_support import read, repository_root, source_lines, write_stderr
+from release_paths import relative_text
 
 # Where the root sits in the command line `--root ROOT`, after the program.
 const ROOT_ARGUMENT: int = 2
@@ -79,7 +80,7 @@ def package_findings(root: Path, source: Path) -> Result[list[str], str]:
     propagate_functions(functions, statements)
     mut findings: list[str] = []
     for module in modules:
-        relative = files[module].0[len(root.0) + 1:]
+        relative = relative_text(files[module].0, root.0)
         for statement in statements[module]:
             if statement.root != "std" or statement.module not in functions:
                 continue

@@ -103,19 +103,18 @@ pub(crate) struct ClosureEvaluator {
 }
 
 impl ClosureEvaluator {
-    /// Select the evaluator's ABI from the exact capture carriers and the checked supplied-flag layout.
+    /// Select the evaluator's ABI from the exact capture carriers and the checked presence-input layout.
     pub(crate) fn checked(
         name: &str,
         captures: &[PlanType],
         signature: &[PlanType],
-        flags: &[bool],
+        input_count: usize,
         span: &SourceSpan,
     ) -> Result<Self, String> {
-        let supplied = flags.iter().filter(|flag| **flag).count();
         let Some((result, inputs)) = signature.split_last() else {
             return Err("invalid Body IR closure parameter count".into());
         };
-        if flags.len() + supplied != inputs.len() {
+        if input_count != inputs.len() {
             return Err("invalid Body IR closure parameter count".into());
         }
         let parameters = captures

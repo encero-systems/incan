@@ -2,11 +2,11 @@
 
 ## Standard packages
 
-Standard packages are compiled Loaves. Source imports use `std.*`. `INCAN_STDLIB` names a directory of standard-package source projects, each with `loaf.toml`. A package's artifacts for a profile reside under `<home>/toolchains/0.6.0-dev.16/loaves/<package>/<profile>/`, where `<home>` is the selected Incan home.
+Standard packages are compiled Loaves. Source imports use `std.*`. `INCAN_STDLIB` names a directory of standard-package source projects, each with `loaf.toml`. A package's artifacts for a profile reside in a generated location in the selected toolchain installation. Its internal layout may change. `oven describe-unit PATH` reports the selected standard Loaf directories.
 
 A unit can use the standard packages available in that installation. The unit's own package is excluded from its standard dependencies. Missing compiled artifacts fail compilation.
 
-`INCAN-I0101` and `INCAN-I0102` are retired SDK component diagnostics. Their explanations remain available through `incan explain CODE`.
+`incan explain CODE` provides explanations for `INCAN-I0101` and `INCAN-I0102`; neither code is emitted for SDK component selection.
 
 ## Package features
 

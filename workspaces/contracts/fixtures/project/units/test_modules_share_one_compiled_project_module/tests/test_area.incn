@@ -1,7 +1,12 @@
 """The area of a square from the project's shapes module."""
 
+from lib import answer
+import lib
 from shapes import Square, area
 
 
 def test_area_of_a_square() -> None:
+    """Share the library root and ordinary modules with the program."""
     assert area(Square(side=2)) == 4
+    assert answer() == 42
+    assert lib.answer() == answer()

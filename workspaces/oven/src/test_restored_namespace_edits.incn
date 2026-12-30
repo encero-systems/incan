@@ -1,0 +1,184 @@
+"""A program built again after an edit reads its reused modules' namespaces as their own check left them."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from compiler_graph_records import reusable_family_records
+from files import make_directory, parse_json, write
+from json_fields import required_int
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result, store_result
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.namespace_references import (
+    namespace_header_key, namespace_interface_key, namespace_key, namespace_layout_key,
+)
+from scratch import scratch_directory
+from store_path_conversion import snapshot as store_snapshot
+
+const PROJECT: str = """[project]
+name = "restored_edits"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+const MAIN: str = """from helper import greeting
+
+
+def main() -> None:
+    println(greeting())
+"""
+# `Grid` inherits `get` from a class of another module. The edit changes only `helper`, so `uses` is reused.
+const PARTS: str = """pub class Cells:
+    pub size: int
+
+    pub def get(self, index: int) -> int:
+        return index + 3
+"""
+const USES: str = """from parts import Cells
+
+
+pub class Grid extends Cells:
+    pub rows: int
+"""
+const GRID_HELPER: str = """from uses import Grid
+
+
+pub def greeting() -> str:
+    grid = Grid(size=1, rows=2)
+    return f"GREETING {grid.get(1)}"
+"""
+model EditedProgram:
+    """A project and its private Bakery, whose output and compilation reports each request captures."""
+
+    root: Path
+    binary: str
+
+    def bakery(self) -> Path:
+        """The project's own store, whose engine this test starts and stops."""
+        return self.root.joinpath("bakery")
+
+    def place(self, files: list[tuple[str, str]]) -> Result[None, str]:
+        """Write each of `files` under the project root."""
+        for name, text in files:
+            path = self.root.joinpath(name)
+            make_directory(path.parent())?
+            write(path, text)?
+        return Ok(None)
+
+    def run(self, expected: str) -> Result[tuple[str, JsonValue], str]:
+        """Capture the normal build report and program output, returning refusals so the caller stops both engines."""
+        mut command = Command.new(self.binary)
+        command.args([
+            "run", self.root.joinpath("src/main.incn").0, "--profile", "debug", "--engine-report",
+        ]).current_dir(
+            self.root.0,
+        ).env("INCAN_BAKERY", self.bakery().0)
+        result = command.output().map_err((error) => str(error))?
+        output = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+        if not result.status.success():
+            return Err(output + str(from_utf8(result.stderr).map_err((error) => str(error))?))
+        lines = output.split("\n")
+        if len(lines) < 2:
+            return Err("the run emitted no build report")
+        report = parse_json(lines[0])?
+        printed = "\n".join(lines[1:])
+        if printed != expected + "\n":
+            return Err(f"expected {expected}, printed {printed}")
+        return Ok((printed, report))
+
+    def compare_edits(
+        self, files: list[tuple[str, str]], first: str, edit: list[tuple[str, str]], second: str, fresh: EditedProgram,
+    ) -> Result[None, str]:
+        """
+        1. Build the original program, edit its helper and build again.
+        2. Require an unchanged third build to execute no compilation producers and keep the edited output.
+        3. Require a separate project and Bakery at the edited sources to produce the same output and subclass records.
+        """
+        # 1. The subclass's module stays untouched while its caller's helper body changes.
+        self.place(files)?
+        _ = self.run(first)?
+        original_records = self.subclass_records()?
+        self.place(edit)?
+        edited, _edited_report = self.run(second)?
+        edited_records = self.subclass_records()?
+        assert edited_records == original_records, "the helper edit changed the untouched subclass's records"
+        # 2. Oven's report distinguishes actual reuse from a successful recompilation.
+        reused, report = self.run(second)?
+        for counter in [
+            "unit_evaluations", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations", "native_bakes",
+        ]:
+            count = required_int(report, counter)?
+            if count != 0:
+                return Err(f"unchanged build: {counter} = {count}; expected 0")
+        if reused != edited:
+            return Err(f"unchanged output {reused} differs from edited output {edited}")
+        assert self.subclass_records()? == edited_records, "unchanged reuse changed the subclass's records"
+        # 3. The fresh project has never built either version of these sources.
+        fresh.place(files)?
+        fresh.place(edit)?
+        independent, _fresh_report = fresh.run(second)?
+        if independent != edited:
+            return Err(f"fresh output {independent} differs from edited output {edited}")
+        assert fresh.subclass_records()? == edited_records, "fresh checking published different subclass records"
+        return Ok(None)
+
+    def subclass_records(self) -> Result[list[tuple[str, str]], str]:
+        """The exact published values of the subclass's checked namespace, header, interface and planning companion."""
+        selected = store_result(store_snapshot(self.bakery()))?
+        mut values: list[tuple[str, str]] = []
+        for key in [
+            namespace_key("restored_edits", "src/uses.incn"),
+            namespace_header_key("restored_edits", "src/uses.incn"),
+            namespace_interface_key("restored_edits", "src/uses.incn"),
+            namespace_layout_key("restored_edits", "src/uses.incn"),
+        ]:
+            records = reusable_family_records(selected, key.family, CHECKER_PROFILE, defer_payload=true)?
+            found = [record.value_digest for record in records if record.key == key]
+            assert len(found) == 1, f"expected one subclass {key.family} record, found {len(found)}"
+            values.append((key.family, found[0]))
+        return Ok(values)
+
+    def stop(self) -> Result[None, str]:
+        """End the engine this test started."""
+        if self.bakery().joinpath("CURRENT").is_file():
+            return stop_example_engine(self.binary, self.bakery())
+        return Ok(None)
+
+
+def build_edit_build(
+    files: list[tuple[str, str]],
+    first: str,
+    edit: list[tuple[str, str]],
+    second: str,
+) -> Result[None, str]:
+    """Own independent reused and fresh projects, stopping both engines before releasing their scratch on any result."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    program = EditedProgram(
+        root=root.joinpath("reused"),
+        binary=binary,
+    )
+    fresh = EditedProgram(root=root.joinpath("fresh"), binary=binary)
+    outcome = program.compare_edits(files, first, edit, second, fresh)
+    stopped = program.stop()
+    fresh_stopped = fresh.stop()
+    outcome?
+    stopped?
+    return fresh_stopped
+
+
+pub def test_a_reused_subclass_keeps_the_methods_it_inherits_after_a_body_edit_elsewhere() -> Result[None, str]:
+    """A reused subclass retains its inherited method after an edit and unchanged reuse, agreeing with a fresh build."""
+    files = [
+        ("loaf.toml", PROJECT),
+        ("src/main.incn", MAIN),
+        ("src/parts.incn", PARTS),
+        ("src/uses.incn", USES),
+        ("src/helper.incn", GRID_HELPER.replace("GREETING", "hello")),
+    ]
+    edit = [("src/helper.incn", GRID_HELPER.replace("GREETING", "hi"))]
+    return build_edit_build(files, "hello 4", edit, "hi 4")

@@ -1,0 +1,36 @@
+# behavior: A __hash__ beside a Hash derive, written or native, is refused, since a set or dict hashes through the derive and never calls it
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0001]
+#   model 'Key' defines __hash__ and derives Hash: a set or dict hashes through the Hash derive and never calls __hash__
+#   Remove the __hash__ method; the Hash derive hashes every field of 'Key'
+#   model 'NativeKey' defines __hash__ and derives Hash through @rust.derive: a set or dict hashes through the Hash derive and never calls __hash__
+
+static CALLS: int = 0
+
+
+@derive(Eq, Hash)
+model Key:
+    id: int
+    label: str
+
+    def __hash__(self) -> int:
+        CALLS += 1
+        return self.id
+
+
+@rust.derive(PartialEq, Eq, Hash)
+model NativeKey:
+    id: int
+
+    def __hash__(self) -> int:
+        return self.id
+
+
+def main() -> None:
+    mut seen: dict[Key, int] = {}
+    seen[Key(id=1, label="a")] = 1
+    seen[Key(id=1, label="b")] = 2
+    println(f"entries={len(seen)} hash_calls={CALLS}")

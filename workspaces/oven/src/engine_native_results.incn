@@ -2,23 +2,28 @@
 
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, get
-from pub::incan_platform.error_text import store_result
-from bakery import fact_file, find_executable_payload, find_launch_executable_payload
+from pub::incan_platform.error_text import io_result, store_result
+from bakery_views import read_view
+from bakery import fact_file, find, find_executable_payload, find_launch_executable_payload
 from bakery_records import Fact
 from compiler_refusals import replay_checked_warnings
 from compiler_worker import show_compiler_warnings
 from engine_program_records import NativeUnit, decode_program
 from incan_units import executable_project_root, place_executable
 from macro_policy import macro_cache_policy
+from rust_build import rust_output
 from rust_macro_inputs import declared_macro_inputs
 from shared_link import carriers_present, library_witness
+from unit import UnitDescription
+from view_directory import restore_directory_view
+from verification_execution_layout import verification_library_view
 
 
 pub def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit], str]:
     """Open the exact descriptor visible at the supplied snapshot."""
     match store_result(get(selected, key))?:
         None => return Ok(None)
-        Some(data) => return Ok(Some(decode_program(key, data)?))
+        Some(data) => return decode_program(key, data)
 
 
 pub def restore_program(
@@ -28,11 +33,16 @@ pub def restore_program(
     """
     Validate the exact selected launch payload and its required companions, restoring only missing or changed views.
     A request that already prepared its dependencies has already delivered that part of its diagnostics.
-    False tells the caller to resolve a missing carrier, a superseded executable, or a missing warning result.
+    Each library view the build bound and the project lost is viewed again from the Bakery, as the executable is, so
+    `target` is left as the build left it. False tells the caller to resolve a missing carrier, a superseded
+    executable, a missing warning result, a bound library unit the Bakery no longer holds, or a bound view that now
+    selects another unit. Only current descriptors reach restoration; an obsolete stored layout is absent at lookup.
     """
     project = Path(executable_project_root(Path(unit.binary)))
     policies, _relaxed = macro_cache_policy(project)?
     if len(policies) > 0 or len(declared_macro_inputs(project)?) > 0:
+        return Ok(false)
+    if not restore_bound_views(store, unit.views)?:
         return Ok(false)
     match find_launch_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)?:
         None => return Ok(false)
@@ -58,6 +68,75 @@ pub def restore_program(
 pub def unit_record(store: Path, unit: NativeUnit) -> Result[Option[Fact], str]:
     """Look up the immutable fact for this exact descriptor and its admitted loader generations."""
     return find_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)
+
+
+pub def program_views(unit: Borrowed[UnitDescription]) -> Result[list[str], str]:
+    """
+    Record the exact selected library units and their project views, independently of decorative directory names.
+
+    1. Read each linked library or dependency view once and keep its selected unit identity.
+    2. Join the project's Rust views to those identities, without inferring identity from a generated filename.
+
+    This roster is captured only when publishing a program. Reuse reads its exact bindings and never lists target.
+    The work is linear in selected libraries plus the project's Rust slots; each directory selector is read once.
+    """
+    # 1. Immutable Bakery layouts select units too, but only mutable project views need restoring under target.
+    mut directories = [Path(native.path).parent().0 for native in unit.externs]
+    directories += [loaf.dir for loaf in unit.loaves if loaf.is_dependency()]
+    mut seen: set[str] = set()
+    mut selected: set[str] = set()
+    mut views: list[str] = []
+    for directory in directories:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        if let Some(view) = read_view(Path(directory))?:
+            selected.add(view.identity)
+            if view.recorded_layout() is None:
+                views.append(f"{directory}\t{view.identity}")
+    # 2. A generated prefix is decorative; the selector certifies which selected unit each slot contains.
+    output = rust_output(Path(unit.project_root), unit.profile)
+    if output.is_dir():
+        for directory in output.iterdir().map_err((error) => f"cannot {error.message()}")?:
+            if directory.0 in seen:
+                continue
+            seen.add(directory.0)
+            if let Some(view) = read_view(directory)?:
+                if view.identity in selected and view.recorded_layout() is None:
+                    views.append(f"{directory.0}\t{view.identity}")
+    return Ok(views)
+
+
+def restore_bound_views(store: Path, views: list[str]) -> Result[bool, str]:
+    """
+    Validate each bound library's exact members and companions, restoring absent or stale views; nothing compiles.
+    False when the Bakery no longer holds a lost unit, or a view in place selects another unit than the build bound.
+    """
+    mut by_unit: Dict[str, list[tuple[Path, bool]]] = {}
+    mut needs_bindings = false
+    for entry in views:
+        binding = entry.split("\t")
+        if len(binding) != 2:
+            return Err("malformed bound library view")
+        if binding[1] not in by_unit:
+            by_unit[binding[1]] = []
+        directory = Path(binding[0])
+        private = verification_library_view(directory)?
+        needs_bindings = needs_bindings or private
+        by_unit[binding[1]].append((directory, private))
+    # Resolve the shared store once only when private filename bindings need an absolute source.
+    physical = match needs_bindings:
+        true => io_result(store.resolve())?
+        false => store
+    # Several physical views can select one unit; read and verify its immutable fact only once.
+    for identity in by_unit.keys():
+        fact = match find(physical, identity)?:
+            None => return Ok(false)
+            Some(found) => found
+        for directory, private in by_unit[identity]:
+            if not restore_directory_view(physical, fact, directory, private)?:
+                return Ok(false)
+    return Ok(true)
 
 
 def loader_witness(store: Path, fact: Fact, unit: NativeUnit) -> Option[Path]:

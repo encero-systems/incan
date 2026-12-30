@@ -1,0 +1,295 @@
+"""Settled native frame receipts; independently staged product and module bodies stay unopened."""
+
+from native_receipt_types import NativeReceiptType
+from native_handoff_models import NativeCalleeKind
+from vocabulary_response_identities import StoredVocabularyIdentity
+from rust::std::mem import take
+from record_receipt_rows import RecordReceiptRows
+from std.primitives.views import MappedFile, MappedView
+
+
+pub model NativeProductExtent:
+    """The authenticated byte range in the request's staged product file and its static-cell input digest."""
+
+    pub offset: u64
+    pub size: u64
+    pub digest: bytes
+    pub cells: Option[bytes]
+
+
+pub enum SettledNativeProduct:
+    """One exact staged range or selected page member, without its executable payload."""
+
+    Lowered(NativeProductExtent)
+    Retained(NativeProductExtent, u64, Option[bytes])
+    Placed(NativeProductExtent)
+    Positioned(u64, u64)
+
+
+pub model SettledNativeFrame:
+    """A native declaration's checked reuse input and the product rustc may claim for it."""
+
+    pub input: Option[str]
+    pub product: SettledNativeProduct
+
+
+pub model NativeRuntimeRequirement:
+    """A runtime prerequisite's checked canonical identity and authored diagnostic position."""
+
+    pub canonical: Option[StoredVocabularyIdentity]
+    pub path: str
+    pub file: str
+    pub line: int
+    pub column: int
+
+
+pub model NativeRuntimeRedirect:
+    """An exact runtime signature and its already selected native implementation."""
+
+    pub type_arguments: list[NativeReceiptType]
+    pub replacement: NativeCalleeKind
+    pub original: str
+    pub path: str
+
+
+pub model NativeRuntimeRedirects:
+    """The settled redirect tables and checked prefixes; restoration performs no runtime inference."""
+
+    pub entries: list[tuple[str, list[u64]]]
+    pub bindings: list[NativeRuntimeRedirect]
+    pub native: list[tuple[str, bool]]
+    pub deferred: list[tuple[str, bool]]
+    pub missing: list[NativeRuntimeRequirement]
+    pub externals_checked: u64
+    pub futures_checked: u64
+
+
+pub model NativeModuleLease:
+    """An admitted page's module, current source file and exact staged content digest."""
+
+    pub owner: str
+    pub file: str
+    pub digest: bytes
+
+
+pub model NativeSelectionScope:
+    """The graph root, view and producer that independently selected native module pages."""
+
+    pub store_root: str
+    pub placement: str
+    pub manifest: str
+    pub generation: int
+    pub view: str
+    pub index: str
+    pub origin: str
+    pub profile: str
+
+
+pub model NativeSelectedModule:
+    """One selected output and its canonical namespace order, content and placement certificate."""
+
+    pub module: str
+    pub output: str
+    pub digest: str
+    pub count: int
+    pub positioned: bool
+    pub rank: int
+    pub certificate: str
+
+
+pub model NativeModuleSelection:
+    """The accepted descriptor digest and its exact module selection facts."""
+
+    pub digest: bytes
+    pub scope: NativeSelectionScope
+    pub modules: list[NativeSelectedModule]
+
+
+pub model NativeAdmittedPlacement:
+    """A retained function's current placement key and ordered Body IR node coordinates."""
+
+    pub key: str
+    pub positions: list[tuple[int, int]]
+
+
+pub model NativeAdmittedFunction:
+    """An admitted function's identity, complete nominal references and optional current placement."""
+
+    pub function: str
+    pub identity: str
+    pub references: list[tuple[str, int, str]]
+    pub placement: Option[NativeAdmittedPlacement]
+
+
+pub model NativeAdmittedProduct:
+    """The exact product identity and helper inventory established by the admitting compiler."""
+
+    pub key: str
+    pub digest: str
+    pub helpers: list[str]
+
+
+pub model NativeWholeAdmission:
+    """A compact whole-page admission bound to the independent selection digest."""
+
+    pub module: str
+    pub output: str
+    pub digest: str
+    pub count: int
+    pub selection: str
+
+
+pub model NativeSettledModule:
+    """An admitted module and its products in identical function order; compact proof is optional."""
+
+    pub owner: str
+    pub module: str
+    pub complete: bool
+    pub functions: list[NativeAdmittedFunction]
+    pub inspected: bool
+    pub products: list[NativeAdmittedProduct]
+    pub compact: Option[NativeWholeAdmission]
+
+
+pub model NativePlanAdmissions:
+    """Owned module authority or its compact owner/count directory; reopened payload rows stay deferred."""
+
+    pub selection: Option[NativeModuleSelection]
+    pub modules: list[NativeSettledModule]
+    pub directory: list[tuple[str, int]]
+
+
+pub model NativeBodiesReceipt:
+    """Every settled frame fact transferred to rustc, with independently staged payloads referenced by range."""
+
+    pub frames: list[SettledNativeFrame]
+    pub library_input: Option[bytes]
+    pub redirects: NativeRuntimeRedirects
+    pub source_enums: int
+    pub modules: list[NativeModuleLease]
+    pub generation: Option[str]
+    pub admissions: NativePlanAdmissions
+
+
+
+pub model NativeBodiesDirectory:
+    """Compact request metadata and independent frame/module extents, with every payload still unopened."""
+
+    pub metadata: NativeBodiesReceipt
+    pub ranges: list[tuple[int, int]]
+    pub admission_ranges: list[tuple[int, int]]
+
+
+pub class NativeBodiesRowCodec:
+    """One thread's declared receipt dictionary; no request mapping or frame is retained here."""
+
+    rows: RecordReceiptRows
+
+    @staticmethod
+    pub def create() -> Result[Self, str]:
+        """Prepare the closure that admits the unit metadata and each independently selected settled frame."""
+        return Ok(NativeBodiesRowCodec(rows=RecordReceiptRows.create[NativeBodiesReceipt]()?))
+
+    pub def encode(self, mut value: Owned[NativeBodiesReceipt]) -> Result[bytes, str]:
+        """
+        1. Keep only the frame and module admission directories in unit metadata.
+        2. Write each frame and each module admission as an independently selected row.
+        """
+        # 1. The unit row carries request authority, never the frame list a second time.
+        selected = take(value.frames)
+        admitted = take(value.admissions.modules)
+        value.admissions.directory = []
+        for module in admitted:
+            value.admissions.directory.append((module.owner, len(module.functions)))
+        mut encoded = [self.rows.encode(value)?]
+        # 2. Each row has its own logical-size-derived write allowance.
+        for row in selected:
+            encoded.append(self.rows.encode(row)?)
+        for row in admitted:
+            encoded.append(self.rows.encode(row)?)
+        return self.rows.write(encoded)
+
+    pub def open(self, data: MappedView) -> Result[NativeBodiesDirectory, str]:
+        """Admit the compact unit row, leaving frame and module admission payloads unopened until selected."""
+        ranges = self.rows.admit(data)?
+        if len(ranges) == 0:
+            return Err("native bodies receipt has no unit metadata row; rebuild the native request")
+        offset, size = ranges[0]
+        metadata = self.rows.read[NativeBodiesReceipt](data, offset, size)?
+        if len(metadata.frames) != 0 or len(metadata.admissions.modules) != 0:
+            return Err("native bodies unit row embeds deferred payloads; rebuild the native request")
+        count = len(metadata.admissions.directory)
+        if count > len(ranges) - 1:
+            return Err("native bodies admission directory exceeds its rows; rebuild the native request")
+        mut previous = ""
+        for owner, functions in metadata.admissions.directory:
+            if owner == "" or owner <= previous or functions < 0:
+                return Err("native bodies admission directory is invalid; rebuild the native request")
+            previous = owner
+        boundary = len(ranges) - count
+        return Ok(NativeBodiesDirectory(
+            metadata=metadata, ranges=ranges[1:boundary], admission_ranges=ranges[boundary:],
+        ))
+
+    pub def frame(self, data: MappedView, offset: int, size: int) -> Result[SettledNativeFrame, str]:
+        """Read exactly one admitted frame extent under an independent size-derived allowance."""
+        return self.rows.read[SettledNativeFrame](data, offset, size)
+
+    pub def module(self, data: MappedView, offset: int, size: int) -> Result[NativeSettledModule, str]:
+        """Read one module admission, including all of that selected module's function placements."""
+        return self.rows.read[NativeSettledModule](data, offset, size)
+
+
+pub def encode_native_bodies_receipt(value: Owned[NativeBodiesReceipt]) -> Result[bytes, str]:
+    """Write one private row receipt; native callers keep a prepared codec across their requests."""
+    codec = NativeBodiesRowCodec.create()?
+    return codec.encode(value)
+
+
+pub def decode_native_bodies_receipt(data: bytes) -> Result[NativeBodiesReceipt, str]:
+    """Materialize all rows for explicit round-trip tools; native workers use open and select frames by position."""
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(value) => value
+        None => return Err("native bodies receipt has no complete view; rebuild the native request")
+    codec = NativeBodiesRowCodec.create()?
+    mut directory = codec.open(view)?
+    for offset, size in directory.ranges:
+        directory.metadata.frames.append(codec.frame(view, offset, size)?)
+    for offset, size in directory.admission_ranges:
+        directory.metadata.admissions.modules.append(codec.module(view, offset, size)?)
+    directory.metadata.admissions.directory = []
+    return Ok(directory.metadata)
+
+
+pub def prepare_native_bodies_codec() -> Result[NativeBodiesRowCodec, str]:
+    """Prepare one native receipt dictionary for repeated native-boundary row operations."""
+    return NativeBodiesRowCodec.create()
+
+
+pub def encode_native_bodies_rows(
+    codec: Borrowed[NativeBodiesRowCodec], value: Owned[NativeBodiesReceipt],
+) -> Result[bytes, str]:
+    """Transfer one receipt into the prepared row writer without rebuilding its dictionary."""
+    return codec.encode(value)
+
+
+pub def open_native_bodies_rows(
+    codec: Borrowed[NativeBodiesRowCodec], view: Borrowed[MappedView],
+) -> Result[NativeBodiesDirectory, str]:
+    """Admit one receipt and return metadata plus unopened frame and module ranges."""
+    return codec.open(view)
+
+
+pub def read_native_bodies_frame(
+    codec: Borrowed[NativeBodiesRowCodec], view: Borrowed[MappedView], offset: int, size: int,
+) -> Result[SettledNativeFrame, str]:
+    """Read only the selected admitted frame using the caller's existing dictionary and view."""
+    return codec.frame(view, offset, size)
+
+
+pub def read_native_bodies_module(
+    codec: Borrowed[NativeBodiesRowCodec], view: Borrowed[MappedView], offset: int, size: int,
+) -> Result[NativeSettledModule, str]:
+    """Read only the selected admitted module authority without opening another module."""
+    return codec.module(view, offset, size)

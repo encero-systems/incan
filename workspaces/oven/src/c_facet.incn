@@ -6,6 +6,7 @@ configurations, validated as manifest data. Nothing here reads the filesystem or
 from std.toml import TomlValue
 from manifest_errors import IntakeError, IntakeErrorKind
 from cfg_predicate import identifier, parse_selector
+from pub::incan_platform.path_components import portable_path_problem, portable_pattern_problem
 
 # The keys of `[c]`, `[[c.compile]]` and `[c.configurations.<name>]`.
 const FACET_KEYS: FrozenList[str] = ["library", "public-headers", "include", "std", "compile", "configurations"]
@@ -172,15 +173,24 @@ pub def known_keys(
 
 pub def loaf_path_refusal(path: str) -> Option[str]:
     """Why a facet path is not a Loaf-relative path, or none when it is one."""
+    return loaf_refusal(path, portable_path_problem(path))
+
+
+pub def loaf_pattern_refusal(pattern: str) -> Option[str]:
+    """Why a facet source is not a Loaf-relative path or file name pattern, or none when it is one."""
+    return loaf_refusal(pattern, portable_pattern_problem(pattern))
+
+
+def loaf_refusal(path: str, problem: Option[str]) -> Option[str]:
+    """Why a facet path or pattern does not stay inside the Loaf, given what the portable rules say of it."""
     if path == "":
         return Some("empty path")
-    if path.startswith("/") or path.startswith("~") or (len(path) > 1 and path[1] == ":"):
+    if path.startswith("/") or path.startswith("\\") or path.startswith("~") or (len(path) > 1 and path[1] == ":"):
         return Some(f"`{path}` is an absolute path; a C facet names only paths inside the Loaf")
     if "$" in path or "%" in path:
         return Some(f"`{path}` names an environment variable; a C facet names only paths inside the Loaf")
-    for part in path.split("/"):
-        if part == "..":
-            return Some(f"`{path}` leaves the Loaf root; a C facet names only paths inside the Loaf")
+    if let Some(found) = problem:
+        return Some(f"`{path}` {found}; a C facet names only portable paths inside the Loaf")
     return None
 
 
@@ -195,9 +205,11 @@ def loaf_paths(value: TomlValue, manifest: str, field: list[str]) -> Result[list
 
 def source_paths(value: TomlValue, manifest: str, field: list[str]) -> Result[list[str], IntakeError]:
     """Loaf-relative sources or globs, each of a compilable file kind; a glob matches names in one directory."""
-    sources = loaf_paths(value, manifest, field)?
+    sources = as_texts(value, manifest, field)?
     for index in range(len(sources)):
         source = sources[index]
+        if let Some(reason) = loaf_pattern_refusal(source):
+            return Err(refused(manifest, field + [str(index)], IntakeErrorKind.Invalid, reason))
         directory = "/".join(source.split("/")[:-1])
         if "*" in directory or "?" in directory or "[" in directory:
             return Err(

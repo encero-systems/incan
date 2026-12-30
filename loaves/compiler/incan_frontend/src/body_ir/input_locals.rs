@@ -277,6 +277,13 @@ impl BodyBuilder<'_, '_> {
             if self.identity_bindings.contains_key(identity) || self.input_aliases.contains_key(identity) {
                 return Err("returned view local already has an owner or another source place".into());
             }
+            // A view reached through the reference its call returned, as `setdefault`'s entry is, keeps that reference
+            // for as long as the local lives.
+            if matches!(read.place.projection.first(), Some(bir::PlaceElem::Deref))
+                && let Some(reference) = read.place.local_id()
+            {
+                self.retained_statement_temporaries.insert(reference);
+            }
             let writable = access == IncanInputAccess::Exclusive && assignment.binding == ast::BindingKind::Mutable;
             self.input_aliases.insert(
                 identity.clone(),

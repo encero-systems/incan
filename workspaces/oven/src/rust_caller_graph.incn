@@ -4,7 +4,8 @@ from std.fs import Path
 from std.json import JsonValue
 from driver_command import driver_command
 from error_text import intake_result, json_result
-from files import parse_json
+from pub::internal_models.caller_protocol import CallerReferences
+from caller_readings import recalled_references, retain_references
 from intake import ManifestReader, library_source, read_project
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result
@@ -177,23 +178,28 @@ def source_references(
     mut receipt = file_reading(
         path, f"rust-caller-references/2:{toolchain.driver_observation}", ReadingKind.RustProbe,
     )?
-    if let Some(value) = receipt.recalled():
-        if let Some(encoded) = value.as_str():
-            return parse_json(encoded)
+    if let Some(references) = recalled_references(receipt):
+        return Ok(reference_document(references))
     receipt.before_read()
-    mut output = "{}"
+    mut references: Dict[str, Dict[str, str]] = {}
     if admission.caller_probe(project, path)?:
-        output = caller_driver(toolchain, ["--rust-caller-references", path.0])?
-    document = parse_json(output)?
-    _ = json_result(document.expect_object())?
-    receipt.retain(JsonValue.string(output))
-    return Ok(document)
+        references = CallerReferences.decode(
+            caller_driver_bytes(toolchain, ["--rust-caller-references", path.0])?,
+        )?.references
+    retain_references(receipt, references)
+    return Ok(reference_document(references))
 
 
-pub def caller_driver(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
-    """Run the selected compiler's source or library declaration projection."""
+def reference_document(references: Dict[str, Dict[str, str]]) -> JsonValue:
+    """Expose typed item locations to the existing in-memory caller planner without JSON serialization."""
+    return JsonValue.object({alias: JsonValue.object({item: JsonValue.string(references[alias][item])
+        for item in references[alias].keys()}) for alias in references.keys()})
+
+
+pub def caller_driver_bytes(toolchain: Toolchain, arguments: list[str]) -> Result[bytes, str]:
+    """Return the matched driver's private typed reply without text conversion."""
     mut command = driver_command(toolchain, rust_request=true)?
     child = command.args(arguments).output().map_err((error) => str(error))?
     if not child.status.success():
         return Err(decoded(child.stderr))
-    return Ok(decoded(child.stdout))
+    return Ok(child.stdout)

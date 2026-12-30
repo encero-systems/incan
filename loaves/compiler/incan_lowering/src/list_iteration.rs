@@ -36,7 +36,7 @@ use crate::lists::{
 };
 use crate::models::field_step_type;
 use crate::operand_borrows::borrow_str_operand;
-use crate::owned_lists::{is_owned_list_iterator, owned_list_next};
+use crate::owned_iteration::{is_owned_iterator, owned_iterator_next};
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{slice_element, slice_element_place, slice_length, slice_view};
@@ -312,6 +312,7 @@ pub(crate) fn frozen_list_snapshot_declaration(ty: PlanType, span: &SourceSpan) 
         _ => "incan_native_runtime::frozen_list_items",
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: elements.clone(),
         parameters: vec![ty],
@@ -357,7 +358,7 @@ fn initialize_cursor(builder: &mut Builder, iterator: &Place, span: &SourceSpan)
 }
 
 /// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive: the native
-/// iterator of a hashed collection the loop leaves unchanged, or a position.
+/// iterator of a set or a dictionary, or a list position.
 pub(crate) fn initialize_list_iterator(
     builder: &mut Builder,
     iterator: &Place,
@@ -368,6 +369,13 @@ pub(crate) fn initialize_list_iterator(
         && (read.fact == OwnershipFact::Borrow || read.fact == OwnershipFact::MutBorrow)
         && !start_walk(builder, iterator, span)?
     {
+        if builder.iteration_locals.contains(&iterator.local)
+            && crate::collections::is_collection(&place_type(&builder.locals, iterator))
+        {
+            return Err(
+                "unsupported Body IR loop over a set or a dictionary that its checked body does not walk".into(),
+            );
+        }
         initialize_cursor(builder, iterator, span);
     }
     Ok(())
@@ -386,12 +394,12 @@ pub fn list_next(
     }
     if let SourceOperand::Place(read) = iterator {
         let candidate = scalar_place(builder, &read.place, span)?;
-        if is_owned_list_iterator(&place_type(&builder.locals, &candidate)) {
+        if is_owned_iterator(&place_type(&builder.locals, &candidate)) {
             if read.fact != OwnershipFact::MutBorrow {
                 return Err("unsupported Body IR consuming iterator poll ownership".into());
             }
             let target = list_root_place(builder, destination, span)?;
-            return owned_list_next(builder, &candidate, &target, span);
+            return owned_iterator_next(builder, &candidate, &target, span);
         }
     }
     let receiver = operand_list_place(builder, iterator, span)?;
@@ -432,7 +440,7 @@ pub fn list_next(
     let Some(cursor) = cursor else {
         return Err("unsupported Body IR list iterator without retained materialization".into());
     };
-    if matches!(builder.locals[table_position(cursor)].ty, PlanType::HashedIterator(_)) {
+    if crate::stored_collection_abi::StoredHashWalk::is_state(&builder.locals[table_position(cursor)].ty) {
         let target = list_root_place(builder, destination, span)?;
         return walk_next(builder, &receiver, cursor, target, span);
     }
@@ -657,6 +665,7 @@ pub(crate) fn frozen_cursor_item_declaration(
         _ => return Err("unsupported Body IR frozen loop kind".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: elements.to_vec(),
         parameters: vec![

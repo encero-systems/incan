@@ -1,0 +1,161 @@
+"""Count library module checks after body and public interface edits through the ordinary program command."""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from home import dependency_artifact_dir
+from std.json import parse
+from std.testing import fixture as test_fixture
+from json_fields import required_text
+from lowering_record_fixtures import stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+
+
+model ModuleChecks:
+    """One observation snapshot, keeping tracked targets separate from other library and project checks."""
+
+    targets: list[int]
+    other_library: int = 0
+    project: int = 0
+
+
+pub def test_library_edits_check_only_changed_modules_and_interface_readers() -> Result[None, str]:
+    """Prime three library modules, change one body, then change its public callable signature.
+
+    1. Run the program and establish the library's stored namespaces.
+    2. Require exactly one library module check after a body edit and execute its changed result.
+    3. Require the changed module and its interface reader, with no check of the independent module.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("observations"))?
+    # Two declared scripts select the shared project library for this program.
+    write(
+        root.joinpath("loaf.toml"),
+        "[project]\nname = \"namespace_edits\"\nversion = \"1.0.0\"\n"
+        + "\n[project.scripts]\nmain = \"src/main.incn\"\nsecond = \"src/second.incn\"\n",
+    )?
+    write(
+        root.joinpath("src/main.incn"),
+        "from reader import answer\nfrom independent import independent\n\n"
+        + "def main() -> None:\n    println(answer() + independent() - 7)\n",
+    )?
+    write(root.joinpath("src/second.incn"), "def main() -> None:\n    pass\n")?
+    write(root.joinpath("src/reader.incn"), "from leaf import value\n\npub def answer() -> int:\n    return value()\n")?
+    write(
+        root.joinpath("src/independent.incn"),
+        "pub model Control:\n    pub value: int = 7\n\n"
+        + "pub def independent() -> int:\n    return Control().value\n",
+    )?
+    write(root.joinpath("src/leaf.incn"), "pub def value() -> int:\n    return 1\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = exercise_library_edits(binary, root)
+    if root.joinpath("store/CURRENT").is_file():
+        match stop_example_engine(binary, root.joinpath("store")):
+            Err(cleanup) =>
+                match result:
+                    Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
+                    Ok(_) => return Err(cleanup)
+            Ok(_) => pass
+    return result
+
+
+def exercise_library_edits(binary: str, root: Path) -> Result[None, str]:
+    """Compare only new compiler observations after each edit, while checking the program's actual output."""
+    # 1. Prime the normal library publication and its source namespaces.
+    run_library_program(binary, root, "1\n")?
+    witness = dependency_artifact_dir(root.0, "namespace_edits_project_library", "debug").joinpath("fact.crumb")
+    if not witness.is_file():
+        return Err("the count fixture did not compile its shared project library")
+    before = library_checks(root)?
+    prime = before.targets
+    if prime != [1, 1, 1]:
+        return Err(f"prime checked leaf, reader, independent {prime}, expected [1, 1, 1]")
+
+    # 2. A body edit changes the result while preserving every imported interface.
+    write(root.joinpath("src/leaf.incn"), "pub def value() -> int:\n    return 2 + 0\n")?
+    run_library_program(binary, root, "2\n")?
+    after_body = library_checks(root)?
+    body = [after_body.targets[index] - before.targets[index] for index in range(3)]
+    other_body = after_body.other_library - before.other_library
+    total_body = after_body.project - before.project
+    if body != [1, 0, 0] or other_body != 0 or total_body != 1:
+        return Err(
+            f"body edit checked leaf, reader, independent {body}, other library {other_body}, total {total_body}; "
+            + "expected [1, 0, 0], other library 0, total 1",
+        )
+
+    # 3. A public optional parameter changes the interface its reader consumes.
+    write(root.joinpath("src/leaf.incn"), "pub def value(extra: int = 0) -> int:\n    return 2 + extra\n")?
+    run_library_program(binary, root, "2\n")?
+    after_interface = library_checks(root)?
+    interface = [after_interface.targets[index] - after_body.targets[index] for index in range(3)]
+    other_interface = after_interface.other_library - after_body.other_library
+    if interface != [1, 1, 0] or other_interface != 0:
+        return Err(
+            f"interface edit checked leaf, reader, independent {interface}, other library {other_interface}; "
+            + "expected [1, 1, 0], other library 0",
+        )
+    return Ok(None)
+
+
+def library_checks(root: Path) -> Result[ModuleChecks, str]:
+    """Count the three targets, other library modules and all project checks in one read of each trace file."""
+    suffixes = [f"/{root.name()}/src/{name}" for name in ["leaf.incn", "reader.incn", "independent.incn"]]
+    member = f"/{root.name()}/"
+    mut counts = ModuleChecks(targets=[0, 0, 0])
+    for entry in root.joinpath("observations").iterdir().map_err((error) => error.message())?:
+        if not entry.is_file():
+            continue
+        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        for line in text.split("\n"):
+            if line == "":
+                continue
+            document = match parse(line):
+                Ok(value) => value
+                Err(_) => continue
+            if required_text(document, "kind")? != "begin":
+                continue
+            if required_text(document, "function")? != "incan_driver::typecheck_module":
+                continue
+            fields = match document.get("fields"):
+                Some(value) => value
+                None => return Err("a module check has no traced source fields")
+            source = required_text(fields, "module")?
+            if member not in source:
+                continue
+            counts.project += 1
+            mut tracked = false
+            for index in range(3):
+                if source.endswith(suffixes[index]):
+                    counts.targets[index] += 1
+                    tracked = true
+            if not tracked and not source.endswith("/src/main.incn"):
+                counts.other_library += 1
+    return Ok(counts)
+
+
+def run_library_program(binary: str, root: Path, expected: str) -> Result[None, str]:
+    """Run the authored entry through the shared library and require its exact edited output."""
+    outcome = Command
+        .new(binary)
+        .arg("run").arg(root.joinpath("src/main.incn").0)
+        .current_dir(root.0)
+        .env("INCAN_BAKERY", root.joinpath("store").0)
+        .env("INCAN_ENGINE_TRACE", root.joinpath("observations").0)
+        .output().map_err((error) => str(error))?
+    if not outcome.status.success() or outcome.stdout != expected.encode("utf-8"):
+        error = RustString.from_utf8(outcome.stderr).map_err((decode_error) => str(decode_error))?
+        return Err(f"library program: status={outcome.status.code()} stderr={error}")
+    return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the case's residents before deleting its source and store scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

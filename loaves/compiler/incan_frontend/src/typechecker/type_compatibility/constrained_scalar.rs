@@ -96,7 +96,7 @@ impl TypeChecker {
         if identity.kind != SemanticSourceTargetKind::Const {
             return None;
         }
-        match self.dependency_registry_consts.get(identity)?.as_ref().ok()? {
+        match self.dependency_registry_consts.get(identity)?.as_ref().ok()?.as_ref() {
             SemanticRegistryValue::Int(number) => Some(KnownScalar::Int(*number)),
             SemanticRegistryValue::Float(number) => number.parse().ok().map(KnownScalar::Float),
             _ => None,

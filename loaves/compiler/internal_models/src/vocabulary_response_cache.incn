@@ -1,0 +1,140 @@
+"""The private response cache stores concrete syntax and canonical helper facts as declared Crumb models."""
+
+from std.primitives.crumb import CrumbError
+from record_cells import RecordCells
+from std.primitives.views import MappedFile
+from std.primitives.vocab.transport import decode_vocab
+from vocabulary_response_syntax import StoredDesugarResponse, validate_output
+from vocabulary_response_identities import StoredVocabularyHelper
+
+const FORMAT: int = 1
+pub const VOCABULARY_RESPONSE_LIMIT: int = 67108864
+
+
+pub model StoredVocabularyResponse:
+    """One request's concrete syntax and typed helper facts, versioned independently of the public protocol."""
+
+    pub format: int
+    pub request_identity: str
+    pub response: StoredDesugarResponse
+    pub helpers: list[StoredVocabularyHelper]
+
+
+pub model DecodedVocabularyResponse:
+    """An admitted typed reply whose unchanged public fields serialize directly through the native protocol adapter."""
+
+    pub response: StoredDesugarResponse
+    pub helpers: list[StoredVocabularyHelper]
+
+
+pub class VocabularyResponseCodec:
+    """One thread's exact current response dictionary and bounded shared model plans; no reply bytes are retained."""
+
+    cells: RecordCells
+
+    @staticmethod
+    pub def create() -> Result[Self, str]:
+        """Admit the current response declaration once before this thread reads or writes selected cache entries."""
+        return Ok(VocabularyResponseCodec(cells=RecordCells.create[StoredVocabularyResponse]()?))
+
+    pub def encode(
+        self, request_identity: str, response_json: str, helpers: list[StoredVocabularyHelper],
+    ) -> Result[bytes, str]:
+        """
+        Bind a normalized public response to one complete private request identity.
+
+        1. Decode the concrete public syntax and refuse every opaque helper or input-only payload.
+        2. Store the syntax and typed helper identities through their declared Crumb models.
+        """
+        # 1. JSON is only the existing public protocol's in-memory adapter.
+        response = decode_vocab[StoredDesugarResponse](response_json)?
+        validate_helpers(helpers)?
+        validate_output(response)?
+        # 2. The writer accepts one fixed model and cannot retain the protocol string or an arbitrary value tree.
+        stored = StoredVocabularyResponse(
+            format=FORMAT, request_identity=request_identity, response=response, helpers=helpers,
+        )
+        encoded = self.cells.encode_envelope[StoredVocabularyResponse](stored)?
+        if len(encoded) > VOCABULARY_RESPONSE_LIMIT:
+            return Err("vocabulary response cache exceeds its byte bound; recompute the response")
+        return Ok(encoded)
+
+
+    pub def decode(
+        self, request_identity: str, data: bytes,
+    ) -> Result[DecodedVocabularyResponse, str]:
+        """
+        Read only the current fixed cache model for the selected request.
+
+        1. Admit one bounded concrete Crumb value and require the complete request binding.
+        2. Return the typed reply to the ordinary response validator without another syntax walk.
+        """
+        # 1. Earlier JSON files and other model descriptions have no reader here.
+        if len(data) > VOCABULARY_RESPONSE_LIMIT:
+            return Err("vocabulary response cache exceeds its byte bound; recompute the response")
+        owner = MappedFile.owned(data)?
+        view = match owner.view(0, owner.len()):
+            Some(value) => value
+            None => return Err("vocabulary response cache has no complete view; recompute the response")
+        stored = cache_result(self.cells.decode_envelope_view[StoredVocabularyResponse](view))?
+        if stored.format != FORMAT or stored.request_identity != request_identity:
+            return Err("vocabulary response cache has a different format or request; recompute the response")
+        # 2. The native adapter serializes these same fields directly to the existing public reply.
+        return Ok(DecodedVocabularyResponse(
+            response=stored.response, helpers=stored.helpers,
+        ))
+
+
+pub def prepare_vocabulary_response_codec() -> Result[VocabularyResponseCodec, str]:
+    """Prepare one vocabulary dictionary for a native caller to retain and lend across cache operations."""
+    return VocabularyResponseCodec.create()
+
+
+pub def encode_prepared_vocabulary_response_cache(
+    codec: Borrowed[VocabularyResponseCodec], request_identity: str, response_json: str,
+    helpers: list[StoredVocabularyHelper],
+) -> Result[bytes, str]:
+    """Expose the retained Incan codec's writer through the free-function Rust facade without copying its owner."""
+    return codec.encode(request_identity, response_json, helpers)
+
+
+pub def decode_prepared_vocabulary_response_cache(
+    codec: Borrowed[VocabularyResponseCodec], request_identity: str, data: bytes,
+) -> Result[DecodedVocabularyResponse, str]:
+    """Expose one retained codec read through the free-function Rust facade without preparing another dictionary."""
+    return codec.decode(request_identity, data)
+
+
+pub def encode_vocabulary_response_cache(
+    request_identity: str, response_json: str, helpers: list[StoredVocabularyHelper],
+) -> Result[bytes, str]:
+    """Encode a current response for standalone consumers; native callers retain their prepared codec."""
+    codec = prepare_vocabulary_response_codec()?
+    return encode_prepared_vocabulary_response_cache(codec, request_identity, response_json, helpers)
+
+
+pub def decode_vocabulary_response_cache(
+    request_identity: str, data: bytes,
+) -> Result[DecodedVocabularyResponse, str]:
+    """Decode one current entry for standalone consumers; native callers retain their prepared codec."""
+    codec = prepare_vocabulary_response_codec()?
+    return decode_prepared_vocabulary_response_cache(codec, request_identity, data)
+
+
+def cache_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Explain a stored-record refusal and the cache's recomputation remedy at its private boundary."""
+    return result.map_err((error) => f"vocabulary response cache: {error.message()}; recompute the response")
+
+
+def validate_helpers(helpers: Borrowed[list[StoredVocabularyHelper]]) -> Result[None, str]:
+    """Require ordered helper identities, valid source spans and fixed-width expansion digests."""
+    for index in range(len(helpers)):
+        helper = helpers[index]
+        if index > 0 and helpers[index - 1].ordinal >= helper.ordinal:
+            return Err("vocabulary response cache repeats or reorders a helper; recompute the response")
+        if helper.identity.span_start > helper.identity.span_end:
+            return Err("vocabulary response cache has a reversed helper span; recompute the response")
+        if let Some(expansion) = helper.identity.expansion:
+            if len(expansion) != 32:
+                return Err("vocabulary response cache has an invalid expansion digest; recompute the response")
+    return Ok(None)

@@ -1,0 +1,1068 @@
+"""Typed private carrier and macro handoff facts shared by the driver and Oven.
+
+Each current record owns one bounded Crumb row. Old member names are absent at their owning selection;
+these codecs admit only the current referenced descriptions and never decode predecessor JSON.
+"""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value, ValueField
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import integer, number, items, text, tuple_items
+from native_handoff_codec import encode_record, decode_record, decode_field
+
+# Crumb orders fields by their stable identity; these names bind that order to the decoded facts.
+const CARRIER_INSTALLED_STORE_FIELD: int = 0
+const CARRIER_INSTALLED_HOME_FIELD: int = 1
+const CARRIER_INSTALLED_EXTERNS_FIELD: int = 2
+const CARRIER_INSTALLED_TOOLS_FIELD: int = 3
+const CARRIER_RECIPE_KEY_FIELD: int = 0
+const CARRIER_RECIPE_INPUTS_FIELD: int = 1
+const CARRIER_RECIPE_LINKER_FIELD: int = 2
+const CARRIER_REQUEST_ROOTS_FIELD: int = 0
+const CARRIER_REQUEST_EXTERNS_FIELD: int = 1
+const CARRIER_REQUEST_DIRECTORIES_FIELD: int = 2
+const CARRIER_REQUEST_INSTALLED_FIELD: int = 3
+const CARRIER_REQUEST_STORE_FIELD: int = 4
+const CARRIER_REQUEST_SYSROOT_FIELD: int = 5
+const CARRIER_PRODUCER_ROOT_FIELD: int = 0
+const CARRIER_PRODUCER_RECIPE_FIELD: int = 1
+const CARRIER_PRODUCER_EXTERNS_FIELD: int = 2
+const CARRIER_PRODUCER_DIRECTORIES_FIELD: int = 3
+const CARRIER_PRODUCER_SHARED_FIELD: int = 4
+const CARRIER_PRODUCER_SYSROOT_FIELD: int = 5
+const CARRIER_PRODUCER_STORE_FIELD: int = 6
+const CARRIER_PRODUCER_HOME_FIELD: int = 7
+const CARRIER_PRODUCER_READS_FIELD: int = 8
+const CARRIER_PRODUCER_TOOLS_FIELD: int = 9
+const CARRIER_SELECTION_CARRIERS_FIELD: int = 0
+const CARRIER_SELECTION_MISSING_FIELD: int = 1
+const CARRIER_PRODUCED_INPUTS_FIELD: int = 0
+const CARRIER_INDEX_PATH_FIELD: int = 0
+const CARRIER_INDEX_STAMP_FIELD: int = 1
+const CARRIER_INDEX_INPUTS_FIELD: int = 2
+const NATIVE_MACRO_REACH_CARRIER_REQUEST_FIELD: int = 0
+const NATIVE_MACRO_REACH_CARRIER_SELECTION_FIELD: int = 1
+const NATIVE_MACRO_REACH_PACKET_DIGEST_FIELD: int = 2
+const NATIVE_MACRO_REACH_CHECKED_STAGE_FIELD: int = 3
+const NATIVE_MACRO_REACH_ARTIFACTS_FIELD: int = 4
+const NATIVE_MACRO_REACH_MACROS_FIELD: int = 5
+const NATIVE_MACRO_REACH_OUTPUT_FIELD: int = 6
+const NATIVE_MACRO_REACH_UNIT_FIELD: int = 7
+const NATIVE_MACRO_REACH_PROJECT_ROOT_FIELD: int = 8
+const NATIVE_MACRO_REACH_SOURCE_PATHS_FIELD: int = 9
+const NATIVE_MACRO_REACH_CAPTURED_SOURCES_FIELD: int = 10
+const NATIVE_MACRO_REACH_PLAN_RECORD_REPORT_FIELD: int = 11
+const NATIVE_MACRO_REACH_PLAN_RECORD_PRODUCTS_FIELD: int = 12
+const NATIVE_MACRO_REACH_BODY_COUNT_REPORT_FIELD: int = 13
+const NATIVE_MACRO_REACH_SHARED_STORE_FIELD: int = 14
+const NATIVE_MACRO_REACH_CARRIER_STORE_FIELD: int = 15
+const NATIVE_MACRO_REACH_LINK_TOOLS_FIELD: int = 16
+const NATIVE_MACRO_REACH_RUSTC_ARGS_FIELD: int = 17
+const NATIVE_MACRO_REACH_LINKED_ARCHIVES_FIELD: int = 18
+const NATIVE_MACRO_REACH_LIBRARY_FIELD: int = 19
+const NATIVE_MACRO_REACH_PUBLICATION_STAGE_FIELD: int = 20
+const NATIVE_CHECKED_STAGE_PACKET_DIGEST_FIELD: int = 0
+const NATIVE_CHECKED_STAGE_CHECKED_STAGE_FIELD: int = 1
+const ADMITTED_CARRIERS_BINDINGS_FIELD: int = 0
+const MACRO_CONTAINMENT_PID_FIELD: int = 0
+const MACRO_CONTAINMENT_MECHANISM_FIELD: int = 1
+const MACRO_CONTAINMENT_CHANNELS_FIELD: int = 2
+const MACRO_CONTAINMENT_READ_FIELD: int = 3
+const MACRO_CONTAINMENT_DIRECTORIES_FIELD: int = 4
+const MACRO_CONTAINMENT_WRITE_FIELD: int = 5
+const MACRO_CONTAINMENT_EXECUTE_FIELD: int = 6
+const MACRO_SDK_NAME_FIELD: int = 0
+const MACRO_SDK_DIGEST_FIELD: int = 1
+const MACRO_COMPILER_RECEIPT_UNIT_FIELD: int = 0
+const MACRO_COMPILER_RECEIPT_COMPILER_FIELD: int = 1
+const MACRO_COMPILER_RECEIPT_INVOCATION_FIELD: int = 2
+const MACRO_COMPILER_RECEIPT_DIAGNOSTICS_FIELD: int = 3
+const MACRO_COMPILER_RECEIPT_MODE_FIELD: int = 4
+const MACRO_COMPILER_RECEIPT_MACROS_FIELD: int = 5
+const MACRO_COMPILER_RECEIPT_POLICY_FIELD: int = 6
+const MACRO_COMPILER_RECEIPT_TERMINAL_FIELD: int = 7
+const MACRO_COMPILER_RECEIPT_CONTAINMENT_FIELD: int = 8
+const MACRO_COMPILER_RECEIPT_SDK_FIELD: int = 9
+
+pub model CarrierInstalled:
+    """The installation locations, declared provider roots and exact link programs selected by Oven."""
+
+    pub store: Option[str]
+    pub home: Option[str]
+    pub externs: list[str]
+    pub tools: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"ci0001\x00", carrier_installed_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", optional_text_cell(self.store)),
+            required_value(b"000001", optional_text_cell(self.home)),
+            required_value(b"000002", text_cells(self.externs)),
+            required_value(b"000003", text_cells(self.tools)),
+        ])
+
+
+def carrier_installed_description() -> Description:
+    """Declare the sole current shape of carrier installed."""
+    return model_description(b"ci0001\x00", "incan.native-handoff/2/CarrierInstalled", [
+        ModelField(identity=b"000000", name="store", storage="option<string>"),
+        ModelField(identity=b"000001", name="home", storage="option<string>"),
+        ModelField(identity=b"000002", name="externs", storage="list<string>"),
+        ModelField(identity=b"000003", name="tools", storage="list<string>"),
+    ])
+
+
+def carrier_installed_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_installed_description(),
+    ]
+
+
+pub def decode_carrier_installed(encoded: bytes) -> Result[CarrierInstalled, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_installed(decode_record(encoded, b"ci0001\x00", carrier_installed_descriptions())?)
+
+
+def read_carrier_installed(value: Value) -> Result[CarrierInstalled, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 4)?
+    return Ok(CarrierInstalled(
+        store=optional_text(fields[CARRIER_INSTALLED_STORE_FIELD].value)?,
+        home=optional_text(fields[CARRIER_INSTALLED_HOME_FIELD].value)?,
+        externs=text_list(fields[CARRIER_INSTALLED_EXTERNS_FIELD].value)?,
+        tools=text_list(fields[CARRIER_INSTALLED_TOOLS_FIELD].value)?,
+    ))
+
+
+pub model CarrierRecipe:
+    """The content key and observed input generations independently selected before carrier compilation."""
+
+    pub key: str
+    pub inputs: list[tuple[str, str]]
+    pub linker: Option[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"cr0001\x00", carrier_recipe_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.key)),
+            required_value(b"000001", pair_cells(self.inputs)),
+            required_value(b"000002", optional_text_cell(self.linker)),
+        ])
+
+
+def carrier_recipe_description() -> Description:
+    """Declare the sole current shape of carrier recipe."""
+    return model_description(b"cr0001\x00", "incan.native-handoff/2/CarrierRecipe", [
+        ModelField(identity=b"000000", name="key", storage="string"),
+        ModelField(identity=b"000001", name="inputs", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"000002", name="linker", storage="option<string>"),
+    ])
+
+
+def carrier_recipe_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_recipe_description(),
+    ]
+
+
+pub def decode_carrier_recipe(encoded: bytes) -> Result[CarrierRecipe, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_recipe(decode_record(encoded, b"cr0001\x00", carrier_recipe_descriptions())?)
+
+
+def read_carrier_recipe(value: Value) -> Result[CarrierRecipe, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 3)?
+    return Ok(CarrierRecipe(
+        key=text(fields[CARRIER_RECIPE_KEY_FIELD].value)?,
+        inputs=pair_list(fields[CARRIER_RECIPE_INPUTS_FIELD].value)?,
+        linker=optional_text(fields[CARRIER_RECIPE_LINKER_FIELD].value)?,
+    ))
+
+
+pub model CarrierRequest:
+    """The executable native roots and installed-provider lookup inputs, before any provider grant."""
+
+    pub roots: list[str]
+    pub externs: list[tuple[str, str]]
+    pub directories: list[str]
+    pub installed: CarrierInstalled
+    pub store: str
+    pub sysroot: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"cq0002\x00", carrier_request_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", text_cells(self.roots)),
+            required_value(b"000001", pair_cells(self.externs)),
+            required_value(b"000002", text_cells(self.directories)),
+            required_value(b"000003", self.installed.value()),
+            required_value(b"000004", Value.Text(self.store)),
+            required_value(b"000005", Value.Text(self.sysroot)),
+        ])
+
+
+def carrier_request_description() -> Description:
+    """Declare the sole current shape of carrier request."""
+    return model_description(b"cq0002\x00", "incan.native-handoff/2/CarrierRequest", [
+        ModelField(identity=b"000000", name="roots", storage="list<string>"),
+        ModelField(identity=b"000001", name="externs", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"000002", name="directories", storage="list<string>"),
+        ModelField(identity=b"000003", name="installed", storage="record@636930303031"),
+        ModelField(identity=b"000004", name="store", storage="string"),
+        ModelField(identity=b"000005", name="sysroot", storage="string"),
+    ])
+
+
+def carrier_request_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_request_description(),
+        carrier_installed_description(),
+    ]
+
+
+pub def decode_carrier_request(encoded: bytes) -> Result[CarrierRequest, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_request(decode_record(encoded, b"cq0002\x00", carrier_request_descriptions())?)
+
+
+def read_carrier_request(value: Value) -> Result[CarrierRequest, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 6)?
+    return Ok(CarrierRequest(
+        roots=text_list(fields[CARRIER_REQUEST_ROOTS_FIELD].value)?,
+        externs=pair_list(fields[CARRIER_REQUEST_EXTERNS_FIELD].value)?,
+        directories=text_list(fields[CARRIER_REQUEST_DIRECTORIES_FIELD].value)?,
+        installed=read_carrier_installed(fields[CARRIER_REQUEST_INSTALLED_FIELD].value)?,
+        store=text(fields[CARRIER_REQUEST_STORE_FIELD].value)?,
+        sysroot=text(fields[CARRIER_REQUEST_SYSROOT_FIELD].value)?,
+    ))
+
+
+def optional_carrier_request_cell(value: Option[CarrierRequest]) -> Value:
+    """Preserve the distinction between an absent model and a complete selection."""
+    match value:
+        Some(selected) => return Value.Some([selected.value()])
+        None => return Value.NoneValue
+
+
+def optional_carrier_request(value: Value) -> Result[Option[CarrierRequest], str]:
+    """Read an optional typed model without manufacturing an empty grant."""
+    if let Value.NoneValue = value:
+        return Ok(None)
+    if let Value.Some(selected) = value:
+        if len(selected) == 1:
+            found = selected[0]
+            return Ok(Some(read_carrier_request(found)?))
+    return Err("expected optional carrier request")
+
+
+pub model CarrierProducer:
+    """One selected source-free provider compile, its exact native inputs, predecessors and permitted tools."""
+
+    pub root: str
+    pub recipe: CarrierRecipe
+    pub externs: list[tuple[str, str]]
+    pub directories: list[str]
+    pub shared: list[tuple[str, str]]
+    pub sysroot: str
+    pub store: str
+    pub home: Option[str]
+    pub reads: list[str]
+    pub tools: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"cp0002\x00", carrier_producer_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.root)),
+            required_value(b"000001", self.recipe.value()),
+            required_value(b"000002", pair_cells(self.externs)),
+            required_value(b"000003", text_cells(self.directories)),
+            required_value(b"000004", pair_cells(self.shared)),
+            required_value(b"000005", Value.Text(self.sysroot)),
+            required_value(b"000006", Value.Text(self.store)),
+            required_value(b"000007", optional_text_cell(self.home)),
+            required_value(b"000008", text_cells(self.reads)),
+            required_value(b"000009", text_cells(self.tools)),
+        ])
+
+
+def carrier_producer_description() -> Description:
+    """Declare the sole current shape of carrier producer."""
+    return model_description(b"cp0002\x00", "incan.native-handoff/2/CarrierProducer", [
+        ModelField(identity=b"000000", name="root", storage="string"),
+        ModelField(identity=b"000001", name="recipe", storage="record@637230303031"),
+        ModelField(identity=b"000002", name="externs", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"000003", name="directories", storage="list<string>"),
+        ModelField(identity=b"000004", name="shared", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"000005", name="sysroot", storage="string"),
+        ModelField(identity=b"000006", name="store", storage="string"),
+        ModelField(identity=b"000007", name="home", storage="option<string>"),
+        ModelField(identity=b"000008", name="reads", storage="list<string>"),
+        ModelField(identity=b"000009", name="tools", storage="list<string>"),
+    ])
+
+
+def carrier_producer_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_producer_description(),
+        carrier_recipe_description(),
+    ]
+
+
+pub def decode_carrier_producer(encoded: bytes) -> Result[CarrierProducer, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_producer(decode_record(encoded, b"cp0002\x00", carrier_producer_descriptions())?)
+
+
+def read_carrier_producer(value: Value) -> Result[CarrierProducer, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 10)?
+    return Ok(CarrierProducer(
+        root=text(fields[CARRIER_PRODUCER_ROOT_FIELD].value)?,
+        recipe=read_carrier_recipe(fields[CARRIER_PRODUCER_RECIPE_FIELD].value)?,
+        externs=pair_list(fields[CARRIER_PRODUCER_EXTERNS_FIELD].value)?,
+        directories=text_list(fields[CARRIER_PRODUCER_DIRECTORIES_FIELD].value)?,
+        shared=pair_list(fields[CARRIER_PRODUCER_SHARED_FIELD].value)?,
+        sysroot=text(fields[CARRIER_PRODUCER_SYSROOT_FIELD].value)?,
+        store=text(fields[CARRIER_PRODUCER_STORE_FIELD].value)?,
+        home=optional_text(fields[CARRIER_PRODUCER_HOME_FIELD].value)?,
+        reads=text_list(fields[CARRIER_PRODUCER_READS_FIELD].value)?,
+        tools=text_list(fields[CARRIER_PRODUCER_TOOLS_FIELD].value)?,
+    ))
+
+
+def optional_carrier_producer_cell(value: Option[CarrierProducer]) -> Value:
+    """Preserve the distinction between an absent model and a complete selection."""
+    match value:
+        Some(selected) => return Value.Some([selected.value()])
+        None => return Value.NoneValue
+
+
+def optional_carrier_producer(value: Value) -> Result[Option[CarrierProducer], str]:
+    """Read an optional typed model without manufacturing an empty grant."""
+    if let Value.NoneValue = value:
+        return Ok(None)
+    if let Value.Some(selected) = value:
+        if len(selected) == 1:
+            found = selected[0]
+            return Ok(Some(read_carrier_producer(found)?))
+    return Err("expected optional carrier producer")
+
+
+pub model CarrierSelection:
+    """Completed ordered carrier bindings and at most one missing provider with completed predecessors."""
+
+    pub carriers: list[tuple[str, str]]
+    pub missing: Option[CarrierProducer]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"cs0002\x00", carrier_selection_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", pair_cells(self.carriers)),
+            required_value(b"000001", optional_carrier_producer_cell(self.missing)),
+        ])
+
+
+def carrier_selection_description() -> Description:
+    """Declare the sole current shape of carrier selection."""
+    return model_description(b"cs0002\x00", "incan.native-handoff/2/CarrierSelection", [
+        ModelField(identity=b"000000", name="carriers", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"000001", name="missing", storage="option<record@637030303032>"),
+    ])
+
+
+def carrier_selection_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_selection_description(),
+        carrier_producer_description(),
+        carrier_recipe_description(),
+    ]
+
+
+pub def encode_carrier_selection(value: Borrowed[CarrierSelection]) -> Result[bytes, str]:
+    """Expose the same model codec through the free-function ABI used by native compiler callers."""
+    return value.encode()
+
+
+pub def decode_carrier_selection(encoded: bytes) -> Result[CarrierSelection, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_selection(decode_record(encoded, b"cs0002\x00", carrier_selection_descriptions())?)
+
+
+def read_carrier_selection(value: Value) -> Result[CarrierSelection, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 2)?
+    return Ok(CarrierSelection(
+        carriers=pair_list(fields[CARRIER_SELECTION_CARRIERS_FIELD].value)?,
+        missing=optional_carrier_producer(fields[CARRIER_SELECTION_MISSING_FIELD].value)?,
+    ))
+
+
+def optional_carrier_selection_cell(value: Option[CarrierSelection]) -> Value:
+    """Preserve the distinction between an absent model and a complete selection."""
+    match value:
+        Some(selected) => return Value.Some([selected.value()])
+        None => return Value.NoneValue
+
+
+def optional_carrier_selection(value: Value) -> Result[Option[CarrierSelection], str]:
+    """Read an optional typed model without manufacturing an empty grant."""
+    if let Value.NoneValue = value:
+        return Ok(None)
+    if let Value.Some(selected) = value:
+        if len(selected) == 1:
+            found = selected[0]
+            return Ok(Some(read_carrier_selection(found)?))
+    return Err("expected optional carrier selection")
+
+
+pub model CarrierProduced:
+    """The child compiler's observations, requiring independent parent-side recipe and input admission."""
+
+    pub inputs: list[tuple[str, str]]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"cd0002\x00", carrier_produced_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", pair_cells(self.inputs)),
+        ])
+
+
+def carrier_produced_description() -> Description:
+    """Declare the sole current shape of carrier produced."""
+    return model_description(b"cd0002\x00", "incan.native-handoff/2/CarrierProduced", [
+        ModelField(identity=b"000000", name="inputs", storage="list<tuple<string,string>>"),
+    ])
+
+
+def carrier_produced_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_produced_description(),
+    ]
+
+
+pub def encode_carrier_produced(value: Borrowed[CarrierProduced]) -> Result[bytes, str]:
+    """Expose the same model codec through the free-function ABI used by native compiler callers."""
+    return value.encode()
+
+
+pub def decode_carrier_produced(encoded: bytes) -> Result[CarrierProduced, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_produced(decode_record(encoded, b"cd0002\x00", carrier_produced_descriptions())?)
+
+
+def read_carrier_produced(value: Value) -> Result[CarrierProduced, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 1)?
+    return Ok(CarrierProduced(
+        inputs=pair_list(fields[CARRIER_PRODUCED_INPUTS_FIELD].value)?,
+    ))
+
+
+pub model CarrierIndex:
+    """One completed carrier and the input generations that authorize reuse after a home moves."""
+
+    pub path: str
+    pub stamp: str
+    pub inputs: list[tuple[str, str]]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"cx0002\x00", carrier_index_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.path)),
+            required_value(b"000001", Value.Text(self.stamp)),
+            required_value(b"000002", pair_cells(self.inputs)),
+        ])
+
+
+def carrier_index_description() -> Description:
+    """Declare the sole current shape of carrier index."""
+    return model_description(b"cx0002\x00", "incan.native-handoff/2/CarrierIndex", [
+        ModelField(identity=b"000000", name="path", storage="string"),
+        ModelField(identity=b"000001", name="stamp", storage="string"),
+        ModelField(identity=b"000002", name="inputs", storage="list<tuple<string,string>>"),
+    ])
+
+
+def carrier_index_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        carrier_index_description(),
+    ]
+
+
+pub def encode_carrier_index(value: Borrowed[CarrierIndex]) -> Result[bytes, str]:
+    """Expose the same model codec through the free-function ABI used by native compiler callers."""
+    return value.encode()
+
+
+pub def decode_carrier_index(encoded: bytes) -> Result[CarrierIndex, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_carrier_index(decode_record(encoded, b"cx0002\x00", carrier_index_descriptions())?)
+
+
+def read_carrier_index(value: Value) -> Result[CarrierIndex, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 3)?
+    return Ok(CarrierIndex(
+        path=text(fields[CARRIER_INDEX_PATH_FIELD].value)?,
+        stamp=text(fields[CARRIER_INDEX_STAMP_FIELD].value)?,
+        inputs=pair_list(fields[CARRIER_INDEX_INPUTS_FIELD].value)?,
+    ))
+
+
+pub model NativeMacroReach:
+    """Exact native reach and optional carrier work bound to the original positioned packet digest."""
+
+    pub carrier_request: Option[CarrierRequest]
+    pub carrier_selection: Option[CarrierSelection]
+    pub packet_digest: str
+    pub checked_stage: Option[str]
+    pub artifacts: list[str]
+    pub macros: list[str]
+    pub output: str
+    pub unit: str
+    pub project_root: str
+    pub source_paths: list[str]
+    pub captured_sources: Option[str]
+    pub plan_record_report: Option[str]
+    pub plan_record_products: Option[str]
+    pub body_count_report: Option[str]
+    pub shared_store: Option[str]
+    pub carrier_store: Option[str]
+    pub link_tools: list[str]
+    pub rustc_args: list[str]
+    pub linked_archives: list[str]
+    pub library: bool
+    pub publication_stage: Option[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"mr0002\x00", native_macro_reach_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", optional_carrier_request_cell(self.carrier_request)),
+            required_value(b"000001", optional_carrier_selection_cell(self.carrier_selection)),
+            required_value(b"000002", Value.Text(self.packet_digest)),
+            required_value(b"000003", optional_text_cell(self.checked_stage)),
+            required_value(b"000004", text_cells(self.artifacts)),
+            required_value(b"000005", text_cells(self.macros)),
+            required_value(b"000006", Value.Text(self.output)),
+            required_value(b"000007", Value.Text(self.unit)),
+            required_value(b"000008", Value.Text(self.project_root)),
+            required_value(b"000009", text_cells(self.source_paths)),
+            required_value(b"000010", optional_text_cell(self.captured_sources)),
+            required_value(b"000011", optional_text_cell(self.plan_record_report)),
+            required_value(b"000012", optional_text_cell(self.plan_record_products)),
+            required_value(b"000013", optional_text_cell(self.body_count_report)),
+            required_value(b"000014", optional_text_cell(self.shared_store)),
+            required_value(b"000015", optional_text_cell(self.carrier_store)),
+            required_value(b"000016", text_cells(self.link_tools)),
+            required_value(b"000017", text_cells(self.rustc_args)),
+            required_value(b"000018", text_cells(self.linked_archives)),
+            required_value(b"000019", Value.Boolean(self.library)),
+            required_value(b"000020", optional_text_cell(self.publication_stage)),
+        ])
+
+
+def native_macro_reach_description() -> Description:
+    """Declare the sole current shape of native macro reach."""
+    return model_description(b"mr0002\x00", "incan.native-handoff/2/NativeMacroReach", [
+        ModelField(identity=b"000000", name="carrier_request", storage="option<record@637130303032>"),
+        ModelField(identity=b"000001", name="carrier_selection", storage="option<record@637330303032>"),
+        ModelField(identity=b"000002", name="packet_digest", storage="string"),
+        ModelField(identity=b"000003", name="checked_stage", storage="option<string>"),
+        ModelField(identity=b"000004", name="artifacts", storage="list<string>"),
+        ModelField(identity=b"000005", name="macros", storage="list<string>"),
+        ModelField(identity=b"000006", name="output", storage="string"),
+        ModelField(identity=b"000007", name="unit", storage="string"),
+        ModelField(identity=b"000008", name="project_root", storage="string"),
+        ModelField(identity=b"000009", name="source_paths", storage="list<string>"),
+        ModelField(identity=b"000010", name="captured_sources", storage="option<string>"),
+        ModelField(identity=b"000011", name="plan_record_report", storage="option<string>"),
+        ModelField(identity=b"000012", name="plan_record_products", storage="option<string>"),
+        ModelField(identity=b"000013", name="body_count_report", storage="option<string>"),
+        ModelField(identity=b"000014", name="shared_store", storage="option<string>"),
+        ModelField(identity=b"000015", name="carrier_store", storage="option<string>"),
+        ModelField(identity=b"000016", name="link_tools", storage="list<string>"),
+        ModelField(identity=b"000017", name="rustc_args", storage="list<string>"),
+        ModelField(identity=b"000018", name="linked_archives", storage="list<string>"),
+        ModelField(identity=b"000019", name="library", storage="boolean"),
+        ModelField(identity=b"000020", name="publication_stage", storage="option<string>"),
+    ])
+
+
+def native_macro_reach_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        native_macro_reach_description(),
+        carrier_request_description(),
+        carrier_installed_description(),
+        carrier_selection_description(),
+        carrier_producer_description(),
+        carrier_recipe_description(),
+    ]
+
+
+pub def encode_native_macro_reach(value: Borrowed[NativeMacroReach]) -> Result[bytes, str]:
+    """Expose the same model codec through the free-function ABI used by native compiler callers."""
+    return value.encode()
+
+
+pub def decode_native_macro_reach(encoded: bytes) -> Result[NativeMacroReach, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_native_macro_reach(decode_record(encoded, b"mr0002\x00", native_macro_reach_descriptions())?)
+
+
+def read_native_macro_reach(value: Value) -> Result[NativeMacroReach, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 21)?
+    return Ok(NativeMacroReach(
+        carrier_request=optional_carrier_request(fields[NATIVE_MACRO_REACH_CARRIER_REQUEST_FIELD].value)?,
+        carrier_selection=optional_carrier_selection(fields[NATIVE_MACRO_REACH_CARRIER_SELECTION_FIELD].value)?,
+        packet_digest=text(fields[NATIVE_MACRO_REACH_PACKET_DIGEST_FIELD].value)?,
+        checked_stage=optional_text(fields[NATIVE_MACRO_REACH_CHECKED_STAGE_FIELD].value)?,
+        artifacts=text_list(fields[NATIVE_MACRO_REACH_ARTIFACTS_FIELD].value)?,
+        macros=text_list(fields[NATIVE_MACRO_REACH_MACROS_FIELD].value)?,
+        output=text(fields[NATIVE_MACRO_REACH_OUTPUT_FIELD].value)?,
+        unit=text(fields[NATIVE_MACRO_REACH_UNIT_FIELD].value)?,
+        project_root=text(fields[NATIVE_MACRO_REACH_PROJECT_ROOT_FIELD].value)?,
+        source_paths=text_list(fields[NATIVE_MACRO_REACH_SOURCE_PATHS_FIELD].value)?,
+        captured_sources=optional_text(fields[NATIVE_MACRO_REACH_CAPTURED_SOURCES_FIELD].value)?,
+        plan_record_report=optional_text(fields[NATIVE_MACRO_REACH_PLAN_RECORD_REPORT_FIELD].value)?,
+        plan_record_products=optional_text(fields[NATIVE_MACRO_REACH_PLAN_RECORD_PRODUCTS_FIELD].value)?,
+        body_count_report=optional_text(fields[NATIVE_MACRO_REACH_BODY_COUNT_REPORT_FIELD].value)?,
+        shared_store=optional_text(fields[NATIVE_MACRO_REACH_SHARED_STORE_FIELD].value)?,
+        carrier_store=optional_text(fields[NATIVE_MACRO_REACH_CARRIER_STORE_FIELD].value)?,
+        link_tools=text_list(fields[NATIVE_MACRO_REACH_LINK_TOOLS_FIELD].value)?,
+        rustc_args=text_list(fields[NATIVE_MACRO_REACH_RUSTC_ARGS_FIELD].value)?,
+        linked_archives=text_list(fields[NATIVE_MACRO_REACH_LINKED_ARCHIVES_FIELD].value)?,
+        library=boolean(fields[NATIVE_MACRO_REACH_LIBRARY_FIELD].value)?,
+        publication_stage=optional_text(fields[NATIVE_MACRO_REACH_PUBLICATION_STAGE_FIELD].value)?,
+    ))
+
+
+pub model NativeCheckedStage:
+    """The request-owned checked stage bound to its detached packet without reopening that packet."""
+
+    pub packet_digest: str
+    pub checked_stage: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"mc0002\x00", native_checked_stage_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.packet_digest)),
+            required_value(b"000001", Value.Text(self.checked_stage)),
+        ])
+
+
+def native_checked_stage_description() -> Description:
+    """Declare the sole current shape of native checked stage."""
+    return model_description(b"mc0002\x00", "incan.native-handoff/2/NativeCheckedStage", [
+        ModelField(identity=b"000000", name="packet_digest", storage="string"),
+        ModelField(identity=b"000001", name="checked_stage", storage="string"),
+    ])
+
+
+def native_checked_stage_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        native_checked_stage_description(),
+    ]
+
+
+pub def encode_native_checked_stage(value: Borrowed[NativeCheckedStage]) -> Result[bytes, str]:
+    """Expose the same model codec through the free-function ABI used by native compiler callers."""
+    return value.encode()
+
+
+pub def decode_native_checked_stage(encoded: bytes) -> Result[NativeCheckedStage, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_native_checked_stage(decode_record(encoded, b"mc0002\x00", native_checked_stage_descriptions())?)
+
+
+def read_native_checked_stage(value: Value) -> Result[NativeCheckedStage, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 2)?
+    return Ok(NativeCheckedStage(
+        packet_digest=text(fields[NATIVE_CHECKED_STAGE_PACKET_DIGEST_FIELD].value)?,
+        checked_stage=text(fields[NATIVE_CHECKED_STAGE_CHECKED_STAGE_FIELD].value)?,
+    ))
+
+
+pub model AdmittedCarriers:
+    """Ordered exact carrier bindings admitted by the parent for the contained native compiler."""
+
+    pub bindings: list[tuple[str, str]]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"ca0002\x00", admitted_carriers_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", pair_cells(self.bindings)),
+        ])
+
+
+def admitted_carriers_description() -> Description:
+    """Declare the sole current shape of admitted carriers."""
+    return model_description(b"ca0002\x00", "incan.native-handoff/2/AdmittedCarriers", [
+        ModelField(identity=b"000000", name="bindings", storage="list<tuple<string,string>>"),
+    ])
+
+
+def admitted_carriers_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        admitted_carriers_description(),
+    ]
+
+
+pub def decode_admitted_carriers(encoded: bytes) -> Result[AdmittedCarriers, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_admitted_carriers(decode_record(encoded, b"ca0002\x00", admitted_carriers_descriptions())?)
+
+
+def read_admitted_carriers(value: Value) -> Result[AdmittedCarriers, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 1)?
+    return Ok(AdmittedCarriers(
+        bindings=pair_list(fields[ADMITTED_CARRIERS_BINDINGS_FIELD].value)?,
+    ))
+
+
+pub model MacroContainment:
+    """The completed process identity, mechanism and exact logical filesystem and execution grant."""
+
+    pub pid: int
+    pub mechanism: str
+    pub channels: list[str]
+    pub read: list[str]
+    pub directories: list[str]
+    pub write: list[str]
+    pub execute: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"mg0002\x00", macro_containment_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", integer(self.pid)),
+            required_value(b"000001", Value.Text(self.mechanism)),
+            required_value(b"000002", text_cells(self.channels)),
+            required_value(b"000003", text_cells(self.read)),
+            required_value(b"000004", text_cells(self.directories)),
+            required_value(b"000005", text_cells(self.write)),
+            required_value(b"000006", text_cells(self.execute)),
+        ])
+
+
+def macro_containment_description() -> Description:
+    """Declare the sole current shape of macro containment."""
+    return model_description(b"mg0002\x00", "incan.native-handoff/2/MacroContainment", [
+        ModelField(identity=b"000000", name="pid", storage="i64"),
+        ModelField(identity=b"000001", name="mechanism", storage="string"),
+        ModelField(identity=b"000002", name="channels", storage="list<string>"),
+        ModelField(identity=b"000003", name="read", storage="list<string>"),
+        ModelField(identity=b"000004", name="directories", storage="list<string>"),
+        ModelField(identity=b"000005", name="write", storage="list<string>"),
+        ModelField(identity=b"000006", name="execute", storage="list<string>"),
+    ])
+
+
+def macro_containment_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        macro_containment_description(),
+    ]
+
+
+pub def decode_macro_containment(encoded: bytes) -> Result[MacroContainment, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_macro_containment(decode_record(encoded, b"mg0002\x00", macro_containment_descriptions())?)
+
+
+def read_macro_containment(value: Value) -> Result[MacroContainment, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 7)?
+    return Ok(MacroContainment(
+        pid=number(fields[MACRO_CONTAINMENT_PID_FIELD].value)?,
+        mechanism=text(fields[MACRO_CONTAINMENT_MECHANISM_FIELD].value)?,
+        channels=text_list(fields[MACRO_CONTAINMENT_CHANNELS_FIELD].value)?,
+        read=text_list(fields[MACRO_CONTAINMENT_READ_FIELD].value)?,
+        directories=text_list(fields[MACRO_CONTAINMENT_DIRECTORIES_FIELD].value)?,
+        write=text_list(fields[MACRO_CONTAINMENT_WRITE_FIELD].value)?,
+        execute=text_list(fields[MACRO_CONTAINMENT_EXECUTE_FIELD].value)?,
+    ))
+
+
+def optional_macro_containment_cell(value: Option[MacroContainment]) -> Value:
+    """Preserve the distinction between an absent model and a complete selection."""
+    match value:
+        Some(selected) => return Value.Some([selected.value()])
+        None => return Value.NoneValue
+
+
+def optional_macro_containment(value: Value) -> Result[Option[MacroContainment], str]:
+    """Read an optional typed model without manufacturing an empty grant."""
+    if let Value.NoneValue = value:
+        return Ok(None)
+    if let Value.Some(selected) = value:
+        if len(selected) == 1:
+            found = selected[0]
+            return Ok(Some(read_macro_containment(found)?))
+    return Err("expected optional macro containment")
+
+
+pub model MacroSdk:
+    """The independently typed SDK companion member and the digest binding its exact bytes."""
+
+    pub name: str
+    pub digest: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"ms0002\x00", macro_sdk_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.name)),
+            required_value(b"000001", Value.Text(self.digest)),
+        ])
+
+
+def macro_sdk_description() -> Description:
+    """Declare the sole current shape of macro sdk."""
+    return model_description(b"ms0002\x00", "incan.native-handoff/2/MacroSdk", [
+        ModelField(identity=b"000000", name="name", storage="string"),
+        ModelField(identity=b"000001", name="digest", storage="string"),
+    ])
+
+
+def macro_sdk_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        macro_sdk_description(),
+    ]
+
+
+pub def decode_macro_sdk(encoded: bytes) -> Result[MacroSdk, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_macro_sdk(decode_record(encoded, b"ms0002\x00", macro_sdk_descriptions())?)
+
+
+def read_macro_sdk(value: Value) -> Result[MacroSdk, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 2)?
+    return Ok(MacroSdk(
+        name=text(fields[MACRO_SDK_NAME_FIELD].value)?,
+        digest=text(fields[MACRO_SDK_DIGEST_FIELD].value)?,
+    ))
+
+
+def optional_macro_sdk_cell(value: Option[MacroSdk]) -> Value:
+    """Preserve the distinction between an absent model and a complete selection."""
+    match value:
+        Some(selected) => return Value.Some([selected.value()])
+        None => return Value.NoneValue
+
+
+def optional_macro_sdk(value: Value) -> Result[Option[MacroSdk], str]:
+    """Read an optional typed model without manufacturing an empty grant."""
+    if let Value.NoneValue = value:
+        return Ok(None)
+    if let Value.Some(selected) = value:
+        if len(selected) == 1:
+            found = selected[0]
+            return Ok(Some(read_macro_sdk(found)?))
+    return Err("expected optional macro sdk")
+
+
+pub model MacroCompilerReceipt:
+    """The selected authority, invocation, diagnostics and successful process evidence retained with its product."""
+
+    pub unit: str
+    pub compiler: str
+    pub invocation: str
+    pub diagnostics: str
+    pub mode: str
+    pub macros: list[str]
+    pub policy: list[str]
+    pub terminal: str
+    pub containment: Option[MacroContainment]
+    pub sdk: Option[MacroSdk]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode this current record and its complete nested schema closure once."""
+        return encode_record(b"me0002\x00", macro_compiler_receipt_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest the declared facts directly under their stable field identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.unit)),
+            required_value(b"000001", Value.Text(self.compiler)),
+            required_value(b"000002", Value.Text(self.invocation)),
+            required_value(b"000003", Value.Text(self.diagnostics)),
+            required_value(b"000004", Value.Text(self.mode)),
+            required_value(b"000005", text_cells(self.macros)),
+            required_value(b"000006", text_cells(self.policy)),
+            required_value(b"000007", Value.Text(self.terminal)),
+            required_value(b"000008", optional_macro_containment_cell(self.containment)),
+            required_value(b"000009", optional_macro_sdk_cell(self.sdk)),
+        ])
+
+
+def macro_compiler_receipt_description() -> Description:
+    """Declare the sole current shape of macro compiler receipt."""
+    return model_description(b"me0002\x00", "incan.native-handoff/2/MacroCompilerReceipt", [
+        ModelField(identity=b"000000", name="unit", storage="string"),
+        ModelField(identity=b"000001", name="compiler", storage="string"),
+        ModelField(identity=b"000002", name="invocation", storage="string"),
+        ModelField(identity=b"000003", name="diagnostics", storage="string"),
+        ModelField(identity=b"000004", name="mode", storage="string"),
+        ModelField(identity=b"000005", name="macros", storage="list<string>"),
+        ModelField(identity=b"000006", name="policy", storage="list<string>"),
+        ModelField(identity=b"000007", name="terminal", storage="string"),
+        ModelField(identity=b"000008", name="containment", storage="option<record@6d6730303032>"),
+        ModelField(identity=b"000009", name="sdk", storage="option<record@6d7330303032>"),
+    ])
+
+
+def macro_compiler_receipt_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [
+        macro_compiler_receipt_description(),
+        macro_containment_description(),
+        macro_sdk_description(),
+    ]
+
+
+pub def decode_macro_compiler_receipt(encoded: bytes) -> Result[MacroCompilerReceipt, str]:
+    """Refuse malformed current envelopes before exposing any typed facts."""
+    return read_macro_compiler_receipt(decode_record(encoded, b"me0002\x00", macro_compiler_receipt_descriptions())?)
+
+
+pub def decode_macro_sdk_evidence(encoded: bytes) -> Result[Option[MacroSdk], str]:
+    """Admit the complete current receipt but decode only the SDK reference needed by warm reuse."""
+    value = decode_field(encoded, b"me0002\x00", macro_compiler_receipt_descriptions(), b"000009")?
+    return optional_macro_sdk(value)
+
+
+def read_macro_compiler_receipt(value: Value) -> Result[MacroCompilerReceipt, str]:
+    """Reconstruct the admitted model after checking its complete field roster."""
+    fields = record_fields(value, 10)?
+    return Ok(MacroCompilerReceipt(
+        unit=text(fields[MACRO_COMPILER_RECEIPT_UNIT_FIELD].value)?,
+        compiler=text(fields[MACRO_COMPILER_RECEIPT_COMPILER_FIELD].value)?,
+        invocation=text(fields[MACRO_COMPILER_RECEIPT_INVOCATION_FIELD].value)?,
+        diagnostics=text(fields[MACRO_COMPILER_RECEIPT_DIAGNOSTICS_FIELD].value)?,
+        mode=text(fields[MACRO_COMPILER_RECEIPT_MODE_FIELD].value)?,
+        macros=text_list(fields[MACRO_COMPILER_RECEIPT_MACROS_FIELD].value)?,
+        policy=text_list(fields[MACRO_COMPILER_RECEIPT_POLICY_FIELD].value)?,
+        terminal=text(fields[MACRO_COMPILER_RECEIPT_TERMINAL_FIELD].value)?,
+        containment=optional_macro_containment(fields[MACRO_COMPILER_RECEIPT_CONTAINMENT_FIELD].value)?,
+        sdk=optional_macro_sdk(fields[MACRO_COMPILER_RECEIPT_SDK_FIELD].value)?,
+    ))
+
+
+pub def record_fields(value: Value, count: int) -> Result[list[ValueField], str]:
+    """Require the declared cardinality; Crumb already matched each field by identity."""
+    if let Value.Record(fields) = value:
+        if len(fields) == count:
+            return Ok(fields)
+    return Err("invalid native handoff field roster")
+
+
+def text_cells(values: list[str]) -> Value:
+    """Keep the order and cardinality of selected paths or arguments."""
+    return Value.List([Value.Text(value) for value in values])
+
+
+def text_list(value: Value) -> Result[list[str], str]:
+    """Read exactly the admitted list of text facts."""
+    return Ok([text(item)? for item in items(value)?])
+
+
+def pair_cells(values: list[tuple[str, str]]) -> Value:
+    """Keep each binding or observation as two independent typed facts."""
+    return Value.List([Value.Tuple([Value.Text(name), Value.Text(path)]) for name, path in values])
+
+
+def pair_list(value: Value) -> Result[list[tuple[str, str]], str]:
+    """Read ordered two-fact bindings without coercion."""
+    mut result: list[tuple[str, str]] = []
+    for item in items(value)?:
+        pair = tuple_items(item, 2)?
+        result.append((text(pair[0])?, text(pair[1])?))
+    return Ok(result)
+
+
+pub def optional_text_cell(value: Option[str]) -> Value:
+    """An absent path has no text value, including no empty-path grant."""
+    match value:
+        Some(selected) => return Value.Some([Value.Text(selected)])
+        None => return Value.NoneValue
+
+
+pub def optional_text(value: Value) -> Result[Option[str], str]:
+    """Retain an absent path distinctly from a present path."""
+    if let Value.NoneValue = value:
+        return Ok(None)
+    if let Value.Some(selected) = value:
+        if len(selected) == 1:
+            found = selected[0]
+            return Ok(Some(text(found)?))
+    return Err("expected optional native path")
+
+
+pub def boolean(value: Value) -> Result[bool, str]:
+    """Read the selected compilation kind without coercion."""
+    if let Value.Boolean(selected) = value:
+        return Ok(selected)
+    return Err("expected native handoff flag")

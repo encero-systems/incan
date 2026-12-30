@@ -154,10 +154,10 @@ def charge_member(path: str, mut budget: Budget) -> Result[None, AdmissionError]
     """Bound table indexing before allocating identity keys or plan entries."""
     budget
         .charge_elements(1)
-        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     budget
         .charge_bytes(12)
-        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     return Ok(None)
 
 
@@ -214,9 +214,13 @@ def check_nested(
     node: TypeNode, ordered: bool, path: str, admitted_nominals: bool, mut budget: Budget,
 ) -> Result[None, AdmissionError]:
     """Validate every nested table even when a requested projection will drop it."""
-    budget.enter().map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+    budget
+        .enter()
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     result = check_nested_inner(node, ordered, path, admitted_nominals, budget)
-    budget.leave().map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+    budget
+        .leave()
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     return result
 
 
@@ -226,7 +230,7 @@ def check_nested_inner(
     """Bounded traversal preserves written identity order instead of sorting corruption away."""
     budget
         .charge_elements(1)
-        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     match node:
         TypeNode.Nominal(_, _, _, arguments) =>
             if not admitted_nominals:
@@ -278,10 +282,14 @@ def compatible(
     """Every conversion step shares depth and work limits, with balanced cleanup on refusal."""
     budget
         .charge_elements(1)
-        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
-    budget.enter().map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
+    budget
+        .enter()
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     result = compatible_inner(source, target, path, active, admitted_nominals, budget)
-    budget.leave().map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path, cause=Some(error)))?
+    budget
+        .leave()
+        .map_err((error) => AdmissionError(kind=AdmissionFailure.ResourceLimit, path=path.clone(), cause=Some(error)))?
     return result
 
 

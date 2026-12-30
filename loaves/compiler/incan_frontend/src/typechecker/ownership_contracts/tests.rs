@@ -7,15 +7,21 @@ use super::{
 
 mod alias_hand_over;
 mod body_projection;
+mod builtin_boundaries;
 mod call_overlaps;
 mod call_result_dependencies;
 mod callback_dependencies;
 mod contracts_and_modes;
+mod entry_view_reads;
 mod explicit_borrowed_twins;
 mod explicit_calls;
 mod index_hooks;
 mod invocations_and_accesses;
+mod later_clause_lists;
+mod lazy_exits;
 mod lazy_reader_control_flow;
+mod live_holder_copies;
+mod native_call_owners;
 pub(in crate::typechecker) mod one_type;
 mod owned_field_transfer;
 mod parameter_views;
@@ -26,6 +32,8 @@ mod source_flow;
 mod source_flow_materialization;
 mod stored_borrows;
 mod trait_inputs;
+mod view_arguments;
+mod writable_alias_stores;
 
 /// Project actual checked source so CFG tests cannot bypass canonical root/type lookup with hand-built facts.
 fn source_graph(source: &str) -> Result<Result<flow::Graph, super::source::Unavailable>, Box<dyn std::error::Error>> {

@@ -122,6 +122,15 @@ impl TypeChecker {
         self.remap_symbol_kind_with_import_aliases(kind, &CheckedNamespaceAliases { scope, foreign });
     }
 
+    /// Rewrite one checked namespace type, such as a type alias's target, as its declarations are rewritten.
+    pub(in crate::typechecker) fn remap_checked_namespace_type(
+        ty: &mut ResolvedType,
+        scope: &incan_semantics_core::body_ir::IdentityScope,
+        foreign: &HashMap<String, String>,
+    ) {
+        Self::remap_resolved_type_with_import_aliases(ty, &CheckedNamespaceAliases { scope, foreign });
+    }
+
     /// Rewrite imported semantic type references through type aliases from the source library manifest.
     pub(in crate::typechecker) fn remap_symbol_kind_with_import_aliases(
         &self,
@@ -204,8 +213,8 @@ impl TypeChecker {
                 TypeInfo::TypeAlias | TypeInfo::Builtin => {}
             },
             SymbolKind::Trait(info) => {
-                for (_, type_args) in &mut info.supertraits {
-                    for type_arg in type_args {
+                for supertrait in &mut info.supertraits {
+                    for type_arg in &mut supertrait.type_args {
                         Self::remap_resolved_type_with_import_aliases(type_arg, imported_type_aliases);
                     }
                 }

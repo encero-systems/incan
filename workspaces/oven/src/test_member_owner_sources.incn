@@ -124,7 +124,37 @@ pub def test_members_select_their_exact_declaring_source() -> Result[None, str]:
     edited = project_source("member_source_app", path, source.replace("self.side *", "self.side +"))?
     for projected, changed in [(unrelated, false), (edited, true)]:
         owner = compiled_owner_source(projected, "shapes", "perimeter", identity)?
-        assert (signature_record(owner).digest() != signature_record(original).digest()) == changed
+        assert (owner.digest() != original.digest()) == changed
+        # A property's body is not part of its model's signature: the property's readers reach it through its owner.
+        assert signature_record(owner).digest() == signature_record(original).digest()
+    return assert_method_documentation_slices()
+
+
+def assert_method_documentation_slices() -> Result[None, str]:
+    """Only a selected method's prose changes its witness; a sibling method and the model retain theirs."""
+    source = (
+        'pub model Description:\n    """A documented model."""\n    pub value: int\n'
+        + '    pub def describe(self) -> int:\n        """Selected text."""\n        return self.value\n'
+        + '    pub def neighbor(self) -> int:\n        """Neighbor text."""\n        return self.value\n'
+        + '    pub def plain(self) -> int:\n        return self.value\n'
+    )
+    mut witnesses: list[Dict[str, str]] = []
+    for text in [
+        source, source.replace("Neighbor text.", "Edited neighbor."), source.replace("Selected text.", "Edited selected."),
+    ]:
+        projection = project_source("method_docs", "src/provider.incn", text)?
+        witnesses.append({row.key.facet: row.text for row in projection.reflected_documentation()})
+    selected = "method:model:Description:describe"
+    neighbor = "method:model:Description:neighbor"
+    plain = "method:model:Description:plain"
+    assert selected in witnesses[0] and neighbor in witnesses[0] and plain in witnesses[0]
+    assert witnesses[0][selected] == witnesses[1][selected]
+    assert witnesses[0][selected] != witnesses[2][selected]
+    assert witnesses[0][neighbor] != witnesses[1][neighbor]
+    assert witnesses[0][neighbor] == witnesses[2][neighbor]
+    assert witnesses[0][plain] == witnesses[1][plain] and witnesses[0][plain] == witnesses[2][plain]
+    assert witnesses[0]["model:Description"] == witnesses[1]["model:Description"]
+    assert witnesses[0]["model:Description"] == witnesses[2]["model:Description"]
     return Ok(None)
 
 

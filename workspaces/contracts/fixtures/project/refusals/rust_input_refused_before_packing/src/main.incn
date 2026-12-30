@@ -1,0 +1,10 @@
+# behavior: a Rust Loaf whose literal include names no file is refused before it is packed for publication (#3731)
+# cli-commands:
+#   oven publish . --dry-run
+# expect-exit: 1
+# expect-stderr-contains:
+#   <project>: src/lib.rs:3: Rust input `absent.txt` names no file; add the file inside the Loaf at that path
+
+def main() -> None:
+    """Give the project an entry; the publication stops before anything is built."""
+    println("unpacked")

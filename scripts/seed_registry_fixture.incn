@@ -1,0 +1,221 @@
+"""Seven unchanged rows copied from the intermediate seed ef988f491c's installed registry.
+
+Host/debug, target/debug and target/release cover presence and absence of target, revision, unit, payload_digest,
+resolved_modes and dependencies. Library files in tests are inert stand-ins; their recorded digests stay unchanged.
+"""
+
+from std.json import JsonValue
+from check_support import json_result
+
+
+pub def real_seed_document() -> Result[JsonValue, str]:
+    """The seed rows and the exact extern attestations they originally selected."""
+    return json_result(JsonValue.parse(SEED))
+
+
+pub def real_seed_pins() -> Result[JsonValue, str]:
+    """The upstream and issued pins of these seven rows, copied from the seed's own source policy."""
+    return json_result(JsonValue.parse(PINS))
+
+const SEED: str = """{
+  "schema": "incan.oven.closure/1",
+  "units": [
+    {
+      "artifact": "entries/sha256-c59e5b2fba3495fddd6cb61d9d3193aaa8d73a83f82d0fce5e62da27fc2abf20/artifacts/libitoa.rlib",
+      "checksum": "sha256:8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682",
+      "crate_hash": "e61c40f96864d020a161746856d42a94",
+      "dependencies": [],
+      "domain": "host",
+      "entry": "sha256:c59e5b2fba3495fddd6cb61d9d3193aaa8d73a83f82d0fce5e62da27fc2abf20",
+      "features": [],
+      "kind": "",
+      "loaf": "crates-io/itoa",
+      "name": "itoa",
+      "profile": "debug",
+      "refusal": "",
+      "registry": "",
+      "unit": "sha256:db5f2b90abf10e27a8f7b00e6c9becb1f1f7bc73efbb0c998053f4ad05056a88",
+      "version": "1.0.18"
+    },
+    {
+      "artifact": "entries/sha256-8ebec295f2c2cda20fa1261763864bc8aca8cff0f2beb67e98cedb176d39e713/artifacts/libarrayvec.rlib",
+      "checksum": "sha256:d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56",
+      "crate_hash": "c8849150626f765faf41db770d21f84c",
+      "dependencies": [],
+      "domain": "target",
+      "entry": "sha256:8ebec295f2c2cda20fa1261763864bc8aca8cff0f2beb67e98cedb176d39e713",
+      "features": [
+        "default",
+        "std"
+      ],
+      "kind": "",
+      "loaf": "crates-io/arrayvec",
+      "name": "arrayvec",
+      "profile": "debug",
+      "refusal": "",
+      "registry": "",
+      "unit": "sha256:1ec55da05fac9f6002d1f6769195b20c2a363866c6d6ca782de7908c60e715c0",
+      "version": "0.7.8"
+    },
+    {
+      "artifact": "entries/sha256-c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7/artifacts/libtypenum-c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7.rlib",
+      "checksum": "sha256:b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20",
+      "crate_hash": "d2f6646d4073c2d13f1b37b10c485574",
+      "dependencies": [],
+      "domain": "target",
+      "entry": "sha256:c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7",
+      "features": [],
+      "kind": "lib",
+      "loaf": "crates-io/typenum",
+      "name": "typenum-c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7",
+      "profile": "debug",
+      "refusal": "",
+      "registry": "",
+      "target": "aarch64-apple-darwin",
+      "version": "1.20.1"
+    },
+    {
+      "artifact": "entries/sha256-724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d/artifacts/libtypenum-724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d.rlib",
+      "checksum": "sha256:b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20",
+      "crate_hash": "f8612d6cdbf4b90a562808d9985284ca",
+      "dependencies": [],
+      "domain": "target",
+      "entry": "sha256:724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d",
+      "features": [],
+      "kind": "lib",
+      "loaf": "crates-io/typenum",
+      "name": "typenum-724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d",
+      "profile": "release",
+      "refusal": "",
+      "registry": "",
+      "target": "aarch64-apple-darwin",
+      "version": "1.20.1"
+    },
+    {
+      "artifact": "entries/sha256-ff2ad3073a17d8a762043553f9c42d7ceeadd1a6365310abc06dc28fa671a3ef/artifacts/libshlex-f1142c00ed43673a.rlib",
+      "checksum": "sha256:40971d95319b33e7192a86aa653c0b481305c6a354be19019cf11fb2ad42e6e1",
+      "crate_hash": "6a4581234680d9dc8f74699fdeb1953c",
+      "dependencies": [],
+      "domain": "target",
+      "entry": "sha256:ff2ad3073a17d8a762043553f9c42d7ceeadd1a6365310abc06dc28fa671a3ef",
+      "features": [
+        "default",
+        "std"
+      ],
+      "kind": "lib",
+      "loaf": "crates-io/shlex",
+      "name": "shlex-f1142c00ed43673a",
+      "payload_digest": "sha256:d227e9db8e87ad05ffee800b0daadf62ed1b4d0773538d728a39995f24e3f813",
+      "profile": "release",
+      "refusal": "",
+      "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+      "revision": "1",
+      "target": "aarch64-apple-darwin",
+      "unit": "sha256:ff2ad3073a17d8a762043553f9c42d7ceeadd1a6365310abc06dc28fa671a3ef",
+      "version": "1.3.0"
+    },
+    {
+      "artifact": "entries/sha256-89bdf6e07ad9ffeff47f6cc9bc9db9851c35d6b19fc7bf1b8556eec9326ad90f/artifacts/libshlex-099c9bdccc8b6c9b.rlib",
+      "checksum": "sha256:40971d95319b33e7192a86aa653c0b481305c6a354be19019cf11fb2ad42e6e1",
+      "crate_hash": "6c4f7c3ebe32af583a32c1c8fc2b817e",
+      "dependencies": [],
+      "domain": "target",
+      "entry": "sha256:89bdf6e07ad9ffeff47f6cc9bc9db9851c35d6b19fc7bf1b8556eec9326ad90f",
+      "features": [
+        "default",
+        "std"
+      ],
+      "kind": "lib",
+      "loaf": "crates-io/shlex",
+      "name": "shlex-099c9bdccc8b6c9b",
+      "payload_digest": "sha256:36e03423d703a6ef55c2e00d9f393fce1460a6970b20fbc7e3782aea0566b4e2",
+      "profile": "debug",
+      "refusal": "",
+      "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+      "revision": "1",
+      "target": "aarch64-apple-darwin",
+      "unit": "sha256:89bdf6e07ad9ffeff47f6cc9bc9db9851c35d6b19fc7bf1b8556eec9326ad90f",
+      "version": "1.3.0"
+    },
+    {
+      "artifact": "entries/sha256-23bca0de31a80e576e0a6157645e2d702edd478488b00a24df5774491869071c/artifacts/librustix.rlib",
+      "checksum": "sha256:891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d",
+      "crate_hash": "58addaef87bd8bafe0dcbba4c18b292a",
+      "domain": "target",
+      "entry": "sha256:23bca0de31a80e576e0a6157645e2d702edd478488b00a24df5774491869071c",
+      "features": [
+        "alloc",
+        "fs",
+        "std"
+      ],
+      "kind": "",
+      "loaf": "crates-io/rustix",
+      "name": "rustix",
+      "profile": "debug",
+      "refusal": "registry producer crates-io/rustix names absent native dependency libc hash 25a45b6cbd2ec6e0ceab08aee62473a1",
+      "registry": "",
+      "resolved_modes": [],
+      "unit": "sha256:83546b7f612fc0b736ae0f4c1f372cf80e909b072e0f335eba0726101f4deca6",
+      "version": "1.1.5"
+    }
+  ],
+  "externs": {
+    "sha256:c59e5b2fba3495fddd6cb61d9d3193aaa8d73a83f82d0fce5e62da27fc2abf20": {
+      "path": "entries/sha256-c59e5b2fba3495fddd6cb61d9d3193aaa8d73a83f82d0fce5e62da27fc2abf20/artifacts/libitoa.rlib",
+      "payload_digest": "882d6f571f07089bc8e6e1fd36198e9e9f396a7b7cb910c5529adb2d33dea283"
+    },
+    "sha256:8ebec295f2c2cda20fa1261763864bc8aca8cff0f2beb67e98cedb176d39e713": {
+      "path": "entries/sha256-8ebec295f2c2cda20fa1261763864bc8aca8cff0f2beb67e98cedb176d39e713/artifacts/libarrayvec.rlib",
+      "payload_digest": "43e4b6785e82caae697972d62efa02807ae5016f64ac7d6d2a6773eba4670446"
+    },
+    "sha256:c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7": {
+      "path": "entries/sha256-c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7/artifacts/libtypenum-c26520ea4adee4bd555219971efc637c08e1d80b2e6b8c945c8428af2c0cf1b7.rlib",
+      "payload_digest": "78098714639283bbbd13c4cec110efffafd9e3af7944dd81a6eae88a2bc87c5b"
+    },
+    "sha256:724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d": {
+      "path": "entries/sha256-724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d/artifacts/libtypenum-724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d.rlib",
+      "payload_digest": "bedb73d3a62d1ffcaae42b4bc854e960fca40e0c2cb168864ca4bc59aab4980f"
+    },
+    "sha256:ff2ad3073a17d8a762043553f9c42d7ceeadd1a6365310abc06dc28fa671a3ef": {
+      "path": "entries/sha256-ff2ad3073a17d8a762043553f9c42d7ceeadd1a6365310abc06dc28fa671a3ef/artifacts/libshlex-f1142c00ed43673a.rlib",
+      "payload_digest": "d227e9db8e87ad05ffee800b0daadf62ed1b4d0773538d728a39995f24e3f813"
+    },
+    "sha256:89bdf6e07ad9ffeff47f6cc9bc9db9851c35d6b19fc7bf1b8556eec9326ad90f": {
+      "path": "entries/sha256-89bdf6e07ad9ffeff47f6cc9bc9db9851c35d6b19fc7bf1b8556eec9326ad90f/artifacts/libshlex-099c9bdccc8b6c9b.rlib",
+      "payload_digest": "36e03423d703a6ef55c2e00d9f393fce1460a6970b20fbc7e3782aea0566b4e2"
+    },
+    "sha256:23bca0de31a80e576e0a6157645e2d702edd478488b00a24df5774491869071c": {
+      "path": "entries/sha256-23bca0de31a80e576e0a6157645e2d702edd478488b00a24df5774491869071c/artifacts/librustix.rlib",
+      "payload_digest": "cbfb7f25925c70d20d4f181a51d5c9e71205b9693e2ff4ca2361a225fe2283f9"
+    }
+  }
+}"""
+
+const PINS: str = """{
+  "checksums": {
+    "crates-io/itoa": {
+      "1.0.18": "sha256:8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+    },
+    "crates-io/arrayvec": {
+      "0.7.8": "sha256:d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+    },
+    "crates-io/typenum": {
+      "1.20.1": "sha256:b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+    },
+    "crates-io/shlex": {
+      "1.3.0": "sha256:0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+    },
+    "crates-io/rustix": {
+      "1.1.5": "sha256:891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+    }
+  },
+  "source_archives": {
+    "crates-io/shlex": {
+      "1.3.0": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:40971d95319b33e7192a86aa653c0b481305c6a354be19019cf11fb2ad42e6e1"
+      }
+    }
+  }
+}"""

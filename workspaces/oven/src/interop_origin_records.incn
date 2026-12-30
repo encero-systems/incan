@@ -1,0 +1,54 @@
+"""The private origin of a completed mixed program, separate from the public graph projection."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text
+
+const ORIGIN: bytes = b"iprog2\x00"
+# Crumb returns fields in identity order; domain projection names each selected fact.
+const FEATURES_FIELD: int = 0
+const PLAN_FIELD: int = 1
+const SOURCE_FIELD: int = 2
+const TARGET_FIELD: int = 3
+pub const PROGRAM_ORIGIN: str = "interop-program.crumb"
+
+
+pub model InteropOrigin:
+    """The source entry, bake plan, target and active features of one successful mixed program."""
+
+    pub source: str
+    pub plan: str
+    pub target: str
+    pub features: list[str]
+
+    pub def encoded(self) -> Result[bytes, str]:
+        """Write declared origin facts without encoding a graph report into storage."""
+        return encode_graph_row(ORIGIN, origin_description(), [
+            required_value(b"featur", Value.List([Value.Text(feature) for feature in self.features])),
+            required_value(b"plan__", Value.Text(self.plan)),
+            required_value(b"source", Value.Text(self.source)),
+            required_value(b"target", Value.Text(self.target)),
+        ])
+
+    pub def decode(data: bytes) -> Result[Option[Self], str]:
+        """An earlier origin supplies no entry; restore all current facts before projecting a product."""
+        if data[:4] != b"CRMB":
+            return Ok(None)
+        fields = decode_graph_row(data, ORIGIN, origin_description(), 4)?
+        return Ok(Some(InteropOrigin(
+            source=text(fields[SOURCE_FIELD].value)?,
+            plan=text(fields[PLAN_FIELD].value)?,
+            target=text(fields[TARGET_FIELD].value)?,
+            features=[text(value)? for value in items(fields[FEATURES_FIELD].value)?],
+        )))
+
+
+def origin_description() -> Description:
+    """The four facts that the Oven-owned origin binds, matched by fixed field identity."""
+    return model_description(ORIGIN, "incan.oven.interop-program/2", [
+        ModelField(identity=b"featur", name="features", storage="list<string>"),
+        ModelField(identity=b"plan__", name="plan", storage="string"),
+        ModelField(identity=b"source", name="source", storage="string"),
+        ModelField(identity=b"target", name="target", storage="string"),
+    ])

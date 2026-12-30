@@ -1,0 +1,3 @@
+"""Publish another spelling of the authored callable without a wrapper or local metadata."""
+
+pub from declarations import Count, Positive, class_name, counted, positive, recount as public_count

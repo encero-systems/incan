@@ -1,27 +1,35 @@
 """Development executables keep link objects in the bakery and link installed carriers from the home."""
 
 from bakery_registration import Registration
+from rust::incan_semantics_core::generated_names import component
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
+from native_link_fixtures import loader_script, verify_link_admission, verify_link_record_codecs
+from pub::internal_models.native_link_records import NativeLoaderLibrary
 from std.hash import file_digest, sha256
-from bakery import find, find_executable_payload
+from bakery import bind_library_fact, claim, find, find_executable_payload, seal, staging
 from compiler_facts import admit_fact
-from compiler_graph_records import ReceiptProjectionCache
 from bakery_records import record_key
+from bakery_views import ViewSelection, read_view, write_view
 from bakery_roots import collect, project_roots, register_root
+from engine_native_results import program_views
 from engine_program_records import STANDALONE_PROGRAM_PREFIX, decode_program
 from files import make_directory, read, write
 from home_paths import bakery, home
 from engine_epochs import prepare_admitted_submit
 from engine_messages import Submit
+from engine_protocol_fixtures import installed_library_environment
 from engine_programs import (
     NativeUnit, PreparedProgram, obtain, prepare_selection, program_handle, read_program, restore_program,
+    standalone_selector,
 )
 from incan_units import Made, obtain_executable
+from request_environment import begin_environment, end_environment
 from pub::incan_platform.store import (
     SnapshotAdmission, Transaction, begin, commit, commit_group, delete, get, keys_with_prefix,
 )
@@ -31,15 +39,20 @@ from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain
 from toolchain_types import NativeCrate
 from unit import UnitDescription
+from unit_publication import record_path, record_payload
+from observation import file_metadata
 from unit_transport import CompilerSourceCapture
 from unit_freshness import Key, fingerprint, unit_key
+from view_directory import view_directory
 from pub::incan_platform.error_text import io_result, store_result
+from test_project_view_fixtures import verify_reused_project_views
 
 
 pub def test_development_executables_link_installed_carriers_from_the_home() -> Result[None, str]:
     """
     A development executable keeps its link objects in the bakery and links carriers of the installed crates from the
-    home, whose files their indexes name relative to it.
+    home, whose files their indexes name relative to it. One baked into a store of its own keeps them in that store,
+    where its debug view and its collection read them.
     """
     unit = UnitDescription(
         source="src/main.incn",
@@ -81,9 +94,16 @@ pub def test_development_executables_link_installed_carriers_from_the_home() -> 
         "--installed-extern",
         "incan_std_web",
     ]
+    verify_link_record_codecs()?
     selected = shared_arguments(unit, toolchain, true)?
     assert selected[:len(expected)] == expected, str(selected)
     assert shared_arguments(unit, toolchain, false)? == []
+    scratch = scratch_directory()?
+    verify_link_admission(scratch.path())?
+    own = io_result(scratch.path().joinpath("store").absolute())?
+    named = shared_arguments(unit, toolchain, true, Some(own))?
+    assert named[:2] == ["--shared-native", own.joinpath("native-shared").0], str(named)
+    assert named[2:len(expected)] == expected[2:], str(named)
     return Ok(None)
 
 
@@ -95,20 +115,13 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
     """
     driver = scratch.joinpath("toolchain").joinpath("driver")
     attempts = scratch.joinpath("attempts")
-    different = scratch.joinpath("different-witness")
     directory = carrier.parent()
-    legacy = "{\"schema\":\"incan.native-shared/1\",\"libraries\":[{\"path\":\""
-    mut witness = legacy + carrier.0 + "\",\"identity\":\"stub\"}]}"
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\n[ \"$1\" = --resident ] && exit 1\n"
     script += f"printf x >> '{attempts.0}'\n"
     if len(programs) == 0:
         script += f"printf 'compiled program ' > \"$4\"\ncat '{attempts.0}' >> \"$4\"\n"
     else:
         assert len(programs) == 2
-        canonical = "{\"schema\":\"incan.native-shared/2\",\"libraries\":[{\"path\":\""
-        digest = hexlify(sha256.digest(b"carrier"))
-        witness = canonical + carrier.0 + "\",\"name\":\"@rpath/" + carrier.name()
-        witness += "\",\"sha256\":\"" + digest + "\"}]}"
         script += f"if [ \"$(cat '{attempts.0}')\" = x ]; then\n"
         script += f"  cp '{programs[0].0}' \"$4\" || exit 1\nelse\n  cp '{programs[1].0}' \"$4\" || exit 1\nfi\n"
         # The ordinary producer associates its successful, silent checker result with the linked descriptor.
@@ -117,9 +130,9 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
         script += "  previous=\"$argument\"\ndone\n"
     script += "chmod +x \"$4\"\n"
     script += f"mkdir -p '{directory.0}'\nprintf carrier > '{carrier.0}'\n"
-    script += f"if [ -f '{different.0}' ]; then\n"
-    script += "  printf '%s\\n' '" + witness + "' > \"$4.native-shared.json\"\n"
-    script += "else\n  printf '%s' '" + witness + "' > \"$4.native-shared.json\"\nfi\nexit 0\n"
+    script += loader_script(scratch, [NativeLoaderLibrary(
+        name="@rpath/" + carrier.name(), path=carrier.0, sha256=hexlify(sha256.digest(b"carrier")),
+    )])? + "exit 0\n"
     make_directory(driver.parent())?
     write(driver, script)?
     mut chmod = Command.new("/bin/chmod")
@@ -230,6 +243,86 @@ pub def test_a_reused_development_executable_is_linked_again_when_a_carrier_it_l
     return Ok(None)
 
 
+pub def test_a_reused_program_views_again_the_library_its_build_bound_when_target_is_gone() -> Result[None, str]:
+    """
+    A program's build leaves the views of the libraries it links in the project's `target`, where inspection reads
+    the project's own Rust library, so reusing the program puts each lost view back from the Bakery, compiling nothing.
+
+    1. The descriptor names the view of the library the program links from the Bakery, with the unit it selects, and
+       keeps it stored.
+    2. With `target` gone, the restore views the program and its library again; no compiler starts.
+    3. A view that selects another unit, or a unit the Bakery no longer holds, is not restored over: the program is
+       prepared again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("home").joinpath("bakery")
+    carrier = root.joinpath("native-shared").joinpath("libincan_debug_shared_0123456789abcdef.dylib")
+    toolchain = carrier_toolchain(root, carrier)?
+    unit = program_unit(root.joinpath("app"))?
+    target = root.joinpath("app").joinpath("target")
+    output = target.joinpath("incan").joinpath("debug").joinpath("bin").joinpath("app")
+    key = Key(digest="sha256:" + fingerprint(["a program linking a local Rust library"])?, parts=["compiler c"])
+    made = obtain_executable(unit, toolchain, output, key, true, Some(store))?
+    assert read(root.joinpath("attempts"))? == "x"
+    # 1. The library's view, as the build left it, is named with the unit it selects.
+    identity = "sha256:" + fingerprint(["the bound library"])?
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    archive = staged.joinpath("libapplication_native.rlib")
+    write(archive, "library")?
+    record_payload(archive, identity).map_err((error) => f"recording fixture archive: {error}")?
+    fact = seal(store, identity, staged, "rust", "application_native", [], "test")?
+    drop(held)
+    library = target.joinpath("incan/rust/debug").joinpath(component("application_native-generated-slot"))
+    assert view_directory(store, fact, library).map_err((error) => f"publishing initial view: {error}")?
+    # A build links the library from the Bakery's binding of the unit its view selects, not from the view.
+    bound = bind_library_fact(store, fact).map_err((error) => f"binding fixture library: {error}")?
+    mut linked = unit.clone()
+    linked.externs = [NativeCrate(name="application_native", path=bound.joinpath("libapplication_native.rlib").0)]
+    mut program = linked_unit(store, made).map_err((error) => f"reading fixture program: {error}")?
+    program.views = program_views(linked)?
+    assert program.views == [f"{library.0}\t{identity}"]
+    stored = match decode_program("project-descriptor", program.encoded("project-descriptor")?)?:
+        Some(found) => found
+        None => return Err("the current descriptor was absent")
+    assert stored == program
+    assert restore_program(store, stored).map_err((error) => f"validating initial view: {error}")?
+    # The selector survives either missing member; reuse must remake the complete publication, not trust the marker.
+    member = library.joinpath("libapplication_native.rlib")
+    for missing in [record_path(member), member]:
+        original_member = file_metadata(member)?
+        io_result(missing.unlink()).map_err((error) => f"removing {missing.0}: {error}")?
+        restored_pair = restore_program(store, stored).map_err(
+            (error) => f"restoring missing {missing.0}: {error}",
+        )?
+        assert restored_pair, "an incomplete library view was not restored"
+        assert member.is_file() and record_path(member).is_file(), "reuse left an incomplete publication"
+        if missing.0 != member.0:
+            assert file_metadata(member)? == original_member, "repairing a companion recopied its intact payload"
+    # 2. Deleting `target` takes both views with it; the restore puts both back and starts no compiler.
+    io_result(target.remove_tree()).map_err((error) => f"removing target: {error}")?
+    restored_target = restore_program(store, stored).map_err((error) => f"restoring removed target: {error}")?
+    assert restored_target, "a reused program left the library view its build bound out of target"
+    assert read(library.joinpath("libapplication_native.rlib"))? == "library"
+    restored = match read_view(library)?:
+        Some(view) => view.identity
+        None => ""
+    assert restored == identity, "the restored library view selects another unit"
+    assert output.is_file()
+    assert read(root.joinpath("attempts"))? == "x", "restoring a reused program started a compiler"
+    # 3. Another unit's view stays as it is, and a unit missing from the Bakery cannot be viewed again.
+    write_view(library, ViewSelection(identity="sha256:" + fingerprint(["another library"])?))?
+    assert not restore_program(store, stored)?, "a program was restored over a view of another library unit"
+    io_result(library.remove_tree()).map_err((error) => f"removing alternate view: {error}")?
+    mut unbaked = stored.clone()
+    unbaked.views = [f"{library.0}\tsha256:" + fingerprint(["a library the Bakery never held"])?]
+    assert not restore_program(store, unbaked)?, "a program was restored without a library unit to view"
+    return verify_reused_project_views(root.joinpath("ordinary-project")).map_err(
+        (error) => f"ordinary project reproduction: {error}",
+    )
+
+
 pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_index() -> Result[None, str]:
     """
     Relinking updates the standalone index and retains both actual executables under their original payload digests.
@@ -252,9 +345,10 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
     toolchain = carrier_toolchain(root, carrier, [launcher, test_runner])?
     unit = program_unit(root.joinpath("app"), standalone=true)?
     # 1. One link, sealed and indexed together under the production selector.
-    first = captured_link(store, unit, toolchain)?
+    first, first_selector = captured_link(store, unit, toolchain)?
+    first_key = standalone_key(first_selector)?
     output = Path(first.binary)
-    assert first.payload == launcher_payload.digest and indexed_payload(store)? == first.payload
+    assert first.payload == launcher_payload.digest and indexed_payload(store, first_key)? == first.payload
     match find(store, first.identity)?:
         None => return Err("the single payload's bare unit record was missing")
         Some(fact) =>
@@ -267,12 +361,20 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
     require_executable(output, launcher_payload)?
     assert read(root.joinpath("attempts"))? == "x"
 
+    # Establish the output layout without another bake, then compare the same source selection across relinking.
+    warmed, warmed_selector = captured_link(store, unit, toolchain, expected_bakes=0)?
+    warmed_key = standalone_key(warmed_selector)?
+    assert warmed == first and indexed_payload(store, warmed_key)? == first.payload
+    assert read(root.joinpath("attempts"))? == "x", "the warm selection started another link"
+
     # 2. A removed carrier: linked again, to different bytes.
     io_result(carrier.unlink())?
     assert not restore_program(store, first)?
-    second = captured_link(store, unit, toolchain)?
+    second, second_selector = captured_link(store, unit, toolchain)?
+    second_key = standalone_key(second_selector)?
+    assert second_key == warmed_key, "the relink changed an unchanged source selection"
     assert second.identity == first.identity and second.payload == test_payload.digest
-    assert indexed_payload(store)? == second.payload, "the index still names the earlier payload"
+    assert indexed_payload(store, second_key)? == second.payload, "the index still names the earlier payload"
     assert read(root.joinpath("attempts"))? == "xx" and carrier.is_file()
 
     if old_reader != "":
@@ -300,13 +402,15 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
     # An ordinary retry must still link when the selected variant loses its carrier again.
     io_result(carrier.unlink())?
     assert not restore_program(store, second)?
-    assert indexed_payload(store)? == second.payload
-    retried = captured_link(store, unit, toolchain).map_err(
+    assert indexed_payload(store, second_key)? == second.payload
+    retried, retried_selector = captured_link(store, unit, toolchain).map_err(
         (reason) => f"second carrier loss prevented the selected payload from relinking: {reason}",
     )?
+    retried_key = standalone_key(retried_selector)?
+    assert retried_key == second_key, "the retry changed an unchanged source selection"
     assert retried.identity == second.identity and retried.payload == second.payload
     assert read(root.joinpath("attempts"))? == "xxx" and carrier.is_file()
-    assert indexed_payload(store)? == retried.payload
+    assert indexed_payload(store, retried_key)? == retried.payload
     assert restore_program(store, retried)? and lookup_ambiguity(store, first, retried) == "ambiguous"
     require_executable(output, test_payload)?
 
@@ -324,7 +428,7 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
             assert reason.startswith(f"ambiguous unit {retried.identity}:"), reason
             assert first.payload in reason and retried.payload in reason, reason
     assert read(root.joinpath("attempts"))? == "xxx", "a foreign retry started another link"
-    # Even a byte difference with the same JSON value is a different companion under the retained executable.
+    # A changed typed loader companion cannot replace the members of a retained executable.
     write(root.joinpath("different-witness"), "\n")?
     io_result(carrier.unlink())?
     match captured_link(store, unit, toolchain):
@@ -344,10 +448,10 @@ def verify_project_view_retry(
     carrier = project.joinpath("native-shared").joinpath("libincan_debug_shared_0123456789abcdef.dylib")
     toolchain = carrier_toolchain(project, carrier, [launcher, test_runner])?
     unit = program_unit(project.joinpath("app"))?
-    first = captured_link(store, unit, toolchain, select_view=true)?
+    first, _first_selector = captured_link(store, unit, toolchain, select_view=true)?
     assert first.payload == launcher_payload.digest
     io_result(carrier.unlink())?
-    second = captured_link(store, unit, toolchain, select_view=true)?
+    second, _second_selector = captured_link(store, unit, toolchain, select_view=true)?
     assert second.identity == first.identity and second.payload == test_payload.digest
     selected = store_result(snapshot(store))?
     indexes = store_result(keys_with_prefix(selected, "incan.engine.standalone-program\t"))?
@@ -355,7 +459,7 @@ def verify_project_view_retry(
     assert lookup_ambiguity(store, first, second) == "ambiguous"
     io_result(carrier.unlink())?
     assert not restore_program(store, second)?
-    retried = captured_link(store, unit, toolchain, select_view=true, prior=Some(second)).map_err(
+    retried, _retried_selector = captured_link(store, unit, toolchain, select_view=true, prior=Some(second)).map_err(
         (reason) => f"request-view retry lost its selected payload: {reason}",
     )?
     assert retried.identity == second.identity and retried.payload == second.payload
@@ -372,12 +476,14 @@ pub def test_collection_keeps_the_engine_selection_after_its_registration_is_rep
     store = root.joinpath("bakery")
     toolchain = selection_toolchain(root)?
     unit = program_unit(root.joinpath("app"))?
-    selected = captured_link(store, unit, toolchain, select_view=true)?
+    selected, _selected_selector = captured_link(store, unit, toolchain, select_view=true)?
     retire_program_registration(store, unit.project_root, selected.identity)?
     assert len(store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?) == 0
     collected = collect(store, 0)?
     assert collected.removed == 0 and find(store, selected.identity)? is not None
-    restored = captured_link(store, unit, toolchain, select_view=true, prior=Some(selected), expected_bakes=0)?
+    restored, _restored_selector = captured_link(
+        store, unit, toolchain, select_view=true, prior=Some(selected), expected_bakes=0,
+    )?
     assert restored == selected and read(root.joinpath("attempts"))? == "x"
     assert restore_program(store, restored)?
     assert executable_stdout(Path(restored.binary), ["--version"])?.startswith("incan ")
@@ -391,14 +497,17 @@ pub def test_a_missing_selected_unit_is_rebuilt_and_its_descriptor_is_replaced()
     store = root.joinpath("bakery")
     toolchain = selection_toolchain(root)?
     unit = program_unit(root.joinpath("app"))?
-    original = captured_link(store, unit, toolchain, select_view=true)?
+    original, _original_selector = captured_link(store, unit, toolchain, select_view=true)?
     current = store_result(snapshot(store))?
     _ = store_result(commit(delete(begin(current), record_key(original.identity))))?
     assert not restore_program(store, original)?
-    rebuilt = captured_link(store, unit, toolchain, select_view=true, prior=Some(original))?
+    rebuilt, _rebuilt_selector = captured_link(store, unit, toolchain, select_view=true, prior=Some(original))?
     assert rebuilt.identity == original.identity and rebuilt.payload != original.payload
     assert restore_program(store, rebuilt)?
-    assert captured_link(store, unit, toolchain, select_view=true, prior=Some(rebuilt), expected_bakes=0)? == rebuilt
+    reused, _reused_selector = captured_link(
+        store, unit, toolchain, select_view=true, prior=Some(rebuilt), expected_bakes=0,
+    )?
+    assert reused == rebuilt
     assert read(root.joinpath("attempts"))? == "xx"
     return Ok(None)
 
@@ -530,8 +639,22 @@ def lookup_ambiguity(store: Path, first: NativeUnit, second: NativeUnit) -> str:
 def captured_link(
     store: Path, unit: UnitDescription, toolchain: Toolchain, select_view: bool = false,
     prior: Option[NativeUnit] = None, expected_bakes: int = 1,
-) -> Result[NativeUnit, str]:
-    """Run a captured request and publish its native outcome alongside its admitted inputs."""
+) -> Result[tuple[NativeUnit, Option[str]], str]:
+    """
+    Run a captured request on the installed standard library, as a client without `INCAN_STDLIB` sends it, and publish
+    its native outcome alongside its admitted inputs. Return the unit and the exact selector of this capture.
+    """
+    begin_environment(Some(installed_library_environment()))
+    linked = request_link(store, unit, toolchain, select_view, prior, expected_bakes)
+    end_environment()
+    return linked
+
+
+def request_link(
+    store: Path, unit: UnitDescription, toolchain: Toolchain, select_view: bool, prior: Option[NativeUnit],
+    expected_bakes: int,
+) -> Result[tuple[NativeUnit, Option[str]], str]:
+    """Publish the native outcome alongside its admitted inputs and return the capture's exact selector."""
     view = match select_view:
         true => "rfc124-request-view"
         false => "rfc124-standalone"
@@ -548,6 +671,7 @@ def captured_link(
             observation_policy="",
         ),
     )?
+    selector = standalone_selector(captured.epoch, producer)?
     handle = program_handle(captured.identity, producer, view)?
     if let Some(expected) = prior:
         assert read_program(store, handle)? == Some(expected), "the request lost its finalized view"
@@ -557,17 +681,16 @@ def captured_link(
         sources=CompilerSourceCapture.stage(toolchain, None)?,
         whole="fixture compiler",
     )
-    mut receipts = ReceiptProjectionCache.empty()
     produced = obtain(
         store,
         admission,
         captured.revision,
         handle,
         "",
-        receipts,
         captured.epoch,
         producer,
         Some(captured.selected),
+        record_writer="fixture-records-generation",
         prepared=Some(preparation),
     )?
     assert produced.code == 0 and produced.native_bakes == expected_bakes, "unexpected native bake count"
@@ -594,20 +717,31 @@ def captured_link(
                     retained.append(linked.warnings)
                 let committed: Borrowed[Registration] = registration.as_ref()
                 committed.commit(retained)?
-            return Ok(linked)
+            return Ok((linked, selector))
 
 
-def indexed_payload(store: Path) -> Result[str, str]:
-    """Read the single exact selector the normal request published for this fixture."""
+def standalone_key(selector: Option[str]) -> Result[str, str]:
+    """Transfer an issued standalone selector to its fixture owner, refusing a missing capture receipt."""
+    match selector:
+        Some(key) => return Ok(key)
+        None => return Err("the standalone capture selected no index")
+
+
+def indexed_payload(store: Path, requested: str) -> Result[str, str]:
+    """Read this capture's exact selector while retaining other input selections in the bounded cache."""
+    assert requested.startswith(STANDALONE_PROGRAM_PREFIX)
     selected = store_result(snapshot(store))?
-    indexes = store_result(keys_with_prefix(selected, "incan.engine.standalone-program\t"))?
+    indexes = store_result(keys_with_prefix(selected, requested))?
     assert len(indexes) == 1, "the standalone request did not publish exactly one index"
     selector = indexes[0]
+    assert selector == requested, "the index belongs to another captured selection"
     match store_result(get(selected, selector))?:
         None => return Err("the standalone index disappeared")
         Some(data) =>
             assert data[:4] == b"CRMB", "the standalone index must carry a typed descriptor"
-            unit = decode_program(selector, data)?
+            unit = match decode_program(selector, data)?:
+                Some(found) => found
+                None => return Err("the current standalone descriptor was absent")
             assert Path(unit.binary).name() == unit.binary
             return Ok(unit.payload)
 

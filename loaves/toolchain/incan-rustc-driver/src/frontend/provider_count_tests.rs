@@ -77,6 +77,14 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
         let output = root.join(format!("lib{name}.rlib"));
         let counts = root.join("checked-body-counts.crumb");
         let authored = authored_source_request(root, &["lib.incn"])?;
+        let caller_reply = root.join("caller-selection.crumb");
+        let caller_request = root.join("caller-activation.crumb");
+        let request = internal_models::CallerActivationRequest {
+            names: vec!["value".into()],
+            receipt: caller_reply.to_string_lossy().into_owned(),
+        };
+        let encoded_request = internal_models::encode_caller_activation_request(&request)?;
+        fs::write(&caller_request, &encoded_request)?;
         let arguments = [
             unit.to_string_lossy().into_owned(),
             name.to_owned(),
@@ -85,10 +93,17 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
             "--no-codegraph".to_owned(),
             "--checked-body-counts".to_owned(),
             counts.to_string_lossy().into_owned(),
-            "--native-library-reuse".to_owned(),
+            "--native-library-reuse-request".to_owned(),
             authored,
+            "--rust-caller-activation".to_owned(),
+            caller_request.to_string_lossy().into_owned(),
         ];
         compile_unit(&arguments, false, None)?;
+        let selection = internal_models::decode_caller_activation_result(&fs::read(caller_reply)?)?;
+        assert!(!selection.opened && selection.inventory.is_empty());
+        fs::write(&caller_request, &encoded_request[..encoded_request.len() - 1])?;
+        assert!(crate::rust_caller_demand::Activation::read(&caller_request).is_err());
+        verify_native_caller_selection(root, &sysroot)?;
         assert!(output.is_file(), "the ordinary provider did not finish");
         let encoded = fs::read(counts)?;
         assert_eq!(
@@ -99,6 +114,26 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
             internal_models::decode_provider_body_tally(&encoded, &arguments[0], &"another activation".into()).is_err()
         );
     }
+    Ok(())
+}
+
+/// The same shared selection codec is used by both library and installed-standard caller projection.
+fn verify_native_caller_selection(root: &Path, sysroot: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = root.join("caller-native.crumb");
+    let selected = internal_models::CallerNativeSelection {
+        sysroot: sysroot.into(),
+        target: "host".into(),
+        externs: vec![("callee".into(), "callee.rlib".into())],
+        search: vec!["native".into()],
+        manifests: vec!["callee.incnlib".into()],
+    };
+    fs::write(&path, internal_models::encode_caller_native_selection(&selected)?)?;
+    let restored = crate::rust_caller::NativeInputs::read(&path)?;
+    assert_eq!(restored.sysroot, Path::new(sysroot));
+    assert_eq!(
+        restored.externs,
+        vec![(String::from("callee"), std::path::PathBuf::from("callee.rlib"))]
+    );
     Ok(())
 }
 
@@ -130,12 +165,21 @@ pub(super) fn authored_source_request(root: &Path, sources: &[&str]) -> Result<S
     )?;
     let path = root.join("authored-source-inputs");
     fs::write(&path, &receipt)?;
-    Ok(serde_json::json!({
-        "scope": "provider-count-fixture",
-        "authored": { "path": path, "digest": hex::encode(Sha256::digest(&receipt)) },
-        "authored_only": true,
-    })
-    .to_string())
+    let request = internal_models::NativeLibraryReuseRequest {
+        scope: "provider-count-fixture".into(),
+        receipt: None,
+        authored: Some(internal_models::AuthoredInputReference {
+            path: path.to_string_lossy().into_owned(),
+            digest: hex::encode(Sha256::digest(&receipt)),
+        }),
+        authored_only: true,
+    };
+    let selected = root.join("native-reuse-request.crumb");
+    fs::write(
+        &selected,
+        internal_models::encode_native_library_reuse_request(&request)?,
+    )?;
+    Ok(selected.to_string_lossy().into_owned())
 }
 
 /// Describe the smallest ordinary library with the physical root spelling Oven uses for authored source identity.
@@ -143,26 +187,20 @@ pub(super) fn describe_provider(root: &Path, name: &str, source: &str) -> std::i
     let root = fs::canonicalize(root)?;
     let entry = root.join("lib.incn");
     fs::write(&entry, source)?;
-    let unit = root.join("provider.unit.json");
-    let document = serde_json::json!({
-        "schema": "incan.unit/1",
-        "kind": "library",
-        "source": entry,
-        "project_root": root,
-        "source_root": root,
-        "package": name,
-        "version": "0.1.0",
-        "profile": "debug",
-        "declared_features": [],
-        "active_features": [],
-        "loaves": [],
-        "rust_crates": [],
-        "contract_models": [],
-        "c_headers": [],
-        "externs": [],
-        "search": [],
-        "rust_abi": [],
-    });
-    fs::write(&unit, document.to_string())?;
+    let unit = root.join("provider.unit.crumb");
+    let document = internal_models_native::UnitRecord {
+        kind: "library".into(),
+        source: entry.to_string_lossy().into_owned(),
+        project_root: root.to_string_lossy().into_owned(),
+        source_root: root.to_string_lossy().into_owned(),
+        package: name.into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        ..Default::default()
+    };
+    fs::write(
+        &unit,
+        internal_models_native::encode_unit_document(&document).map_err(std::io::Error::other)?,
+    )?;
     Ok(unit)
 }

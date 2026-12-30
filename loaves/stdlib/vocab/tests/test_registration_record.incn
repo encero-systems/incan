@@ -1,0 +1,61 @@
+"""Check the stored registration record that std.vocab declares, writes and reads."""
+
+from std.vocab import ClauseSurface, DeclarationSurface, DslSurface, VOCAB_SYNTAX_VERSION, VocabRegistration
+from std.vocab._registration import (
+    PreparedVocabularyRegistration, PreparedVocabularyWorker,
+    decode_prepared_registration, decode_registration_result, encode_prepared_registration, encode_registration_result,
+    registration_result, registration_semantic_bytes,
+)
+
+const PRODUCER: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const WORKER: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const FIRST_PAYLOAD: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+const NEXT_PAYLOAD: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+
+def query_registration() -> VocabRegistration:
+    """One surface with a clause and a requested worker."""
+    declaration = DeclarationSurface.new("query").with_clause(ClauseSurface.expr_list("SELECT"))
+    return VocabRegistration().with_surface(DslSurface.always_on().with_declaration(declaration)).with_desugarer()
+
+
+def prepared(relative_path: str, digest: str) -> PreparedVocabularyRegistration:
+    """The query registration bound to a producer and a worker at `relative_path` with payload `digest`."""
+    return PreparedVocabularyRegistration(
+        crate_path="syntax.incn", package_name="app", unit_identity=PRODUCER,
+        metadata=registration_result(query_registration()),
+        worker=Some(PreparedVocabularyWorker(
+            unit_identity=WORKER, abi_version=VOCAB_SYNTAX_VERSION, relative_path=relative_path, sha256=digest,
+        )),
+    )
+
+
+def test_a_registration_answer_reads_back_whole() -> Result[None, str]:
+    """A registration keeps its surfaces, derived keywords and worker ABI."""
+    data = encode_registration_result(registration_result(query_registration()))?
+    restored = decode_registration_result(data)?
+    assert len(restored.keyword_registrations) == 1
+    assert restored.dsl_surfaces[0].declarations[0].clauses[0].keyword == "SELECT"
+    assert restored.desugarer_abi == Some(VOCAB_SYNTAX_VERSION)
+    assert encode_registration_result(restored)? == data
+    return Ok(None)
+
+
+def test_a_damaged_or_different_record_is_refused() -> Result[None, str]:
+    """Neither record reads as the other, and neither a cut record nor JSON text reads at all."""
+    answer = encode_registration_result(registration_result(query_registration()))?
+    record = encode_prepared_registration(prepared("vocab-worker", FIRST_PAYLOAD))?
+    assert decode_registration_result(record).is_err()
+    assert decode_prepared_registration(answer).is_err()
+    assert decode_prepared_registration(record[:-1]).is_err()
+    assert decode_prepared_registration(b"{}").is_err()
+    return Ok(None)
+
+
+def test_a_workers_payload_and_place_are_outside_the_meaning() -> Result[None, str]:
+    """Moving or rebuilding the worker keeps the semantic bytes; the stored record itself differs."""
+    first = prepared("vocab-worker", FIRST_PAYLOAD)
+    moved = prepared("moved", NEXT_PAYLOAD)
+    assert encode_prepared_registration(first)? != encode_prepared_registration(moved)?
+    assert registration_semantic_bytes(first)? == registration_semantic_bytes(moved)?
+    return Ok(None)

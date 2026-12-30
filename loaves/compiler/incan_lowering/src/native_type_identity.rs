@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use incan_lang::lang::types::collections::from_str as collection_type;
 use incan_semantics_core::body_ir::{
-    EnumDeclaration, NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration, nominal_carrier_key,
+    BodyIrModule, EnumDeclaration, NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration, nominal_carrier_key,
 };
 use incan_semantics_core::{
     CanonicalSymbolId, IncanCallableParam, IncanType, SymbolOrigin, function_type, generic, native_array_type,
@@ -69,6 +69,8 @@ pub struct ConstructorTables {
     pub package_versions: BTreeMap<String, String>,
     pub validated_constructors: BTreeSet<CanonicalSymbolId>,
     pub count: usize,
+    /// Immutable argument authority for this unit generation, shared by every later frame discovery pass.
+    pub(crate) argument_sources: Option<Arc<BTreeMap<String, CanonicalSymbolId>>>,
 }
 
 impl Deref for ConstructorIndex {
@@ -243,13 +245,124 @@ pub fn native_owner(declaration: &NominalDeclaration) -> bool {
     matches!(declaration.canonical.origin, SymbolOrigin::RustCrate(_))
 }
 
-/// The checked identity of each source carrier a closed argument list names, from the declaration that owns it.
+/// Checked source carrier authority retained by one unit generation and shared by its discovery passes.
 ///
-/// A closed native layout over a source model, as `Rc[RefCell[Packet]]` lowers to, keeps these beside its own
-/// identities, so its layout witness names each argument by declaration, as a source layout names its fields' types;
-/// without them the witness refuses the argument as an unbound carrier and no product can name the layout.
+/// Nominal and enum layouts require their checked self-binding. Fieldless and value enum rows carry their owner
+/// directly; expanded aliases lend only checked target bindings, never the alias owner. Trait tokens already carry
+/// their canonical identity and need no carrier binding. The constructor tables own the inventory; discovery
+/// worklists share it until they finish. It copies each small canonical identity once, without retaining executable
+/// payloads or flattening checked scopes.
+pub fn argument_identity_index(module: &BodyIrModule) -> Result<BTreeMap<String, CanonicalSymbolId>, String> {
+    let mut identities = BTreeMap::new();
+
+    // ---- Layout owners with independent checked scopes ----
+    for (owner, scope) in module
+        .nominal_declarations
+        .iter()
+        .map(|row| (&row.canonical, &row.named_type_identities))
+        .chain(
+            module
+                .enum_declarations
+                .iter()
+                .map(|row| (&row.canonical, &row.named_type_identities)),
+        )
+    {
+        if let Some(key) = nominal_carrier_key(owner)
+            && let Some(checked) = scope.get(&key)
+        {
+            if checked != owner {
+                return Err("closed nominal argument has conflicting checked identity".into());
+            }
+            retain_argument_identity(&mut identities, key, checked)?;
+        }
+    }
+
+    // ---- Scalar enum inventories retain canonical owners directly ----
+    for owner in module
+        .fieldless_enum_declarations
+        .iter()
+        .map(|row| &row.canonical)
+        .chain(module.value_enum_declarations.iter().map(|row| &row.canonical))
+    {
+        if let Some(key) = nominal_carrier_key(owner) {
+            retain_argument_identity(&mut identities, key, owner)?;
+        }
+    }
+
+    // ---- Expanded aliases retain target authority without introducing another owner ----
+    for alias in &module.type_alias_declarations {
+        let mut names = Vec::new();
+        carrier_names(&alias.ty, &mut names);
+        for name in names {
+            if let Some(owner) = alias.named_type_identities.get(&name) {
+                retain_argument_identity(&mut identities, name, owner)?;
+            }
+        }
+    }
+    Ok(identities)
+}
+
+/// Retain a unit generation's argument authority before its source context drops unrelated declaration tables.
+/// Continued inputs extend the same inventory through the common conflict check; readers share its immutable map.
+pub(crate) fn extend_argument_sources(
+    constructors: &mut ConstructorIndex,
+    module: &BodyIrModule,
+) -> Result<(), String> {
+    let added = argument_identity_index(module)?;
+    if let Some(known) = &constructors.argument_sources {
+        let mut missing = false;
+        for (name, owner) in &added {
+            match known.get(name) {
+                Some(previous) if previous != owner => {
+                    return Err("closed nominal argument has conflicting checked identity".into());
+                }
+                Some(_) => {}
+                None => missing = true,
+            }
+        }
+        if !missing {
+            return Ok(());
+        }
+    }
+    if let Some(known) = &mut constructors.argument_sources {
+        let known = Arc::make_mut(known);
+        for (name, owner) in added {
+            known.entry(name).or_insert(owner);
+        }
+    } else {
+        constructors.argument_sources = Some(Arc::new(added));
+    }
+    Ok(())
+}
+
+/// Share indexed unit authority; isolated declaration-worklist tests can construct the same inventory directly.
+pub(crate) fn argument_sources(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+) -> Result<Arc<BTreeMap<String, CanonicalSymbolId>>, String> {
+    match &constructors.argument_sources {
+        Some(inventory) => Ok(Arc::clone(inventory)),
+        None => Ok(Arc::new(argument_identity_index(module)?)),
+    }
+}
+
+/// Refuse conflicting authority from any declaration table before publishing a carrier binding.
+fn retain_argument_identity(
+    identities: &mut BTreeMap<String, CanonicalSymbolId>,
+    name: String,
+    owner: &CanonicalSymbolId,
+) -> Result<(), String> {
+    if nominal_carrier_key(owner).as_ref() != Some(&name) || identities.get(&name).is_some_and(|known| known != owner) {
+        return Err("closed nominal argument has conflicting checked identity".into());
+    }
+    identities.entry(name).or_insert_with(|| owner.clone());
+    Ok(())
+}
+
+/// Select only the authenticated carriers named by one complete closed application, including nested arguments.
+/// Missing evidence stays absent so the strict layout witness refuses it; generated carrier text grants nothing.
 pub fn argument_identities(
-    declarations: &[NominalDeclaration],
+    inventory: &BTreeMap<String, CanonicalSymbolId>,
     arguments: &[IncanType],
 ) -> BTreeMap<String, CanonicalSymbolId> {
     let mut names = Vec::new();
@@ -258,14 +371,8 @@ pub fn argument_identities(
     }
     let mut identities = BTreeMap::new();
     for name in names {
-        if identities.contains_key(&name) {
-            continue;
-        }
-        let owner = declarations
-            .iter()
-            .find(|declaration| declaration.named_type_identities.get(&name) == Some(&declaration.canonical));
-        if let Some(owner) = owner {
-            identities.insert(name, owner.canonical.clone());
+        if let Some(owner) = inventory.get(&name) {
+            identities.entry(name).or_insert_with(|| owner.clone());
         }
     }
     identities

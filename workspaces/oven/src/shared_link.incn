@@ -1,15 +1,16 @@
 """Select local debug linkage and bind its loader generations at link time."""
 
-from rust::std::env::consts import OS
-from target_selection import cross_target
+from pub::incan_platform.host_conventions import default_link_program
+from target_selection import build_host, cross_target, toolchain_linker
 from rust::std::fs import metadata
-from rust::std::os::unix::fs import PermissionsExt
+from program_files import unix_metadata_mode
 from request_environment import get_or
 from std.fs import Path
-from std.json import parse
+from files import read_bytes
+from pub::internal_models.native_link_records import LOADER_WITNESS_SUFFIX, decode_native_loader_witness
 from bakery import fact_file
 from bakery_records import Fact
-from home_paths import bakery, home
+from home_paths import bakery, home, resolved_location
 from toolchain_types import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, fingerprint
@@ -19,7 +20,8 @@ from unit_freshness import Key, fingerprint
 # Version 4 names the linking home: the link writes the home's runtime and carrier directories into the executable's
 # search paths, and the carriers' names derive from that runtime's path, so two homes that share a bakery link two
 # outputs and each is its own unit. Every library below the executable stays shared.
-const LINKAGE_SCHEMA: str = "incan.native-shared-linkage/4"
+# Version 5 links against carriers that keep no debug map, so a carrier's bytes follow from its recipe alone.
+const LINKAGE_SCHEMA: str = "incan.native-shared-linkage/5"
 
 
 pub def development_link(unit: UnitDescription, requested: bool) -> bool:
@@ -47,9 +49,13 @@ pub def linkage_key(key: Key, shared: bool) -> Result[Key, str]:
 
 pub def linked_in(key: Key, linking: Path) -> Result[Key, str]:
     """The shared linkage identity of `key` for a link that writes the home `linking` into the executable."""
+    mut base = ""
+    if key.body_base != "":
+        base = "sha256:" + fingerprint([LINKAGE_SCHEMA, key.body_base, linking.0])?
     return Ok(
         Key(
             digest="sha256:" + fingerprint([LINKAGE_SCHEMA, key.digest, linking.0])?,
+            body_base=base,
             parts=key.parts + [f"linkage {LINKAGE_SCHEMA}", f"installed-home {fingerprint([linking.0])?}"],
             codegen=key.codegen,
             provenance=key.provenance,
@@ -59,12 +65,15 @@ pub def linked_in(key: Key, linking: Path) -> Result[Key, str]:
     )
 
 
-pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested: bool) -> Result[list[str], str]:
+pub def shared_arguments(
+    unit: UnitDescription, toolchain: Toolchain, requested: bool, store: Option[Path] = None,
+) -> Result[list[str], str]:
     """
     Select the bakery's immutable shared native store only for a requested development executable, and the home's
     installed carriers beside it.
 
-    1. The bakery's store keeps the executable's content-addressed link objects.
+    1. The store the executable is baked into keeps its content-addressed link objects, where its debug view and its
+       collection read them: `store`, or this process's bakery.
     2. Carriers derive only from the crates the toolchain manifest installs. They live in the home's cache, and their
        indexes name the home's files relative to it, so every bakery of the home, and the home after a move, reads the
        carriers its installation check prepared.
@@ -73,9 +82,10 @@ pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested:
     if not development_link(unit, requested):
         return Ok([])
     # 1. Link objects.
-    directory = bakery()?.joinpath("native-shared").absolute().map_err(
-        (error) => f"cannot {error.message()}",
-    )?
+    baked = match store:
+        Some(chosen) => chosen
+        None => bakery()?
+    directory = shared_store(baked)?
     # 2. Installed carriers.
     installed = installed_home()?
     mut arguments = ["--shared-native", directory.0]
@@ -83,9 +93,12 @@ pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested:
     arguments += ["--installed-home", installed.0]
     for name in sorted([native.name for native in toolchain.externs]):
         arguments += ["--installed-extern", name]
-    # 3. Darwin links through the driver's own linker and the SDK's `ld`; elsewhere rustc runs `cc`.
-    if OS != "macos":
-        if let Some(linker) = search_path_program("cc"):
+    # 3. A host whose names give the toolchain's own linker (Windows: its `rust-lld.exe`) links through that file.
+    # Darwin links through the driver's own linker and the SDK's `ld`; elsewhere rustc runs `cc`.
+    if let Some(linker) = toolchain_linker(toolchain.sysroot, build_host())?:
+        arguments += ["--link-tool", linker]
+    elif let Some(program) = default_link_program():
+        if let Some(linker) = search_path_program(program):
             arguments += ["--link-tool", linker]
     return Ok(arguments)
 
@@ -96,30 +109,30 @@ def installed_home() -> Result[Path, str]:
 
 
 def search_path_program(program: str) -> Option[str]:
-    """The program a search-path invocation runs: the first `PATH` entry that is an executable file."""
+    """The program a Unix search-path invocation runs: the first `PATH` entry that is an executable file."""
     for directory in get_or("PATH", "").split(":"):
         if directory == "":
             continue
         candidate = Path(directory).joinpath(program)
         match metadata(candidate.0):
             Ok(info) =>
-                mode = int(info.permissions().mode())
-                if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
-                    return Some(candidate.0)
+                if let Some(mode) = unix_metadata_mode(info):
+                    if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
+                        return Some(candidate.0)
             Err(_) => pass
     return None
 
 
 pub def library_witness(binary: Path) -> Path:
     """The native compiler's file-backed loader members beside a completed development executable."""
-    return Path(f"{binary.0}.native-shared.json")
+    return Path(binary.0 + LOADER_WITNESS_SUFFIX)
 
 
 pub def carriers_present(store: Path, fact: Fact, binary: Path) -> Result[bool, str]:
     """
     Whether every library the development executable `binary` of `fact` loads is still in place. The executable loads
     them by path when it starts, so a carrier removed from the shared native store since the link means linking it
-    again. Both witness formats record their launch paths in `libraries[].path`. An executable with no witness
+    again. The current witness records each launch path. An executable with no witness
     was linked without this development linkage policy.
     """
     match fact_file(store, fact, library_witness(Path(binary.name())).0):
@@ -133,16 +146,15 @@ pub def carriers_present(store: Path, fact: Fact, binary: Path) -> Result[bool, 
 
 pub def carrier_paths(witness: Path) -> Result[list[str], str]:
     """Read exact loader files from the native compiler's selected witness."""
-    text = witness.read_text("utf-8", "strict").map_err((error) => f"{witness.0}: {error.message()}")?
-    document = parse(text).map_err((error) => f"{witness.0}: {error.message()}")?
-    schema = document.require("schema").and_then((value) => value.expect_str()).map_err(
-        (error) => f"{witness.0}: {error.message()}",
-    )?
-    if schema not in ["incan.native-shared/1", "incan.native-shared/2"]:
-        return Err(f"{witness.0}: unsupported native shared-library witness {schema}")
-    listed = document.require("libraries").map_err((error) => f"{witness.0}: {error.message()}")?
-    mut paths: list[str] = []
-    for library in listed.expect_array().map_err((error) => f"{witness.0}: {error.message()}")?:
-        loaded = library.require("path").map_err((error) => f"{witness.0}: {error.message()}")?
-        paths.append(loaded.expect_str().map_err((error) => f"{witness.0}: {error.message()}")?)
-    return Ok(paths)
+    record = decode_native_loader_witness(read_bytes(witness)?)?
+    return Ok([library.path for library in record.libraries])
+
+
+pub def shared_store(bakery: Path) -> Result[Path, str]:
+    """
+    The bakery's shared native store as the driver is told it and as its link objects are mirrored: the bakery's
+    resolved path, so a home or bakery named with `..` or through a link has one spelling, which the mirror accepts.
+    A planned bakery may not exist yet; naming it resolves its existing ancestors without creating the rest.
+    """
+    resolved = resolved_location(bakery)?
+    return Ok(resolved.joinpath("native-shared"))

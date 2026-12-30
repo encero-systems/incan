@@ -15,21 +15,25 @@ from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
 from bakery import bakery, claim
-from files import read_json
-from json_fields import array_value, field, required_flag, required_items, required_text, string_value, strings
+from json_fields import field, required_flag, required_text, strings
 from intake import ManifestReader, selected_lock
+from installed_registry_errors import binding_refusal
+from installed_registry_record import read_installed_registry, selected_entries
 from home import standard_artifact_dir, standard_library_dir
 from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, recorded_bindings
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput, native_bindings
-from native_references import closure_reference, native_anchors
-from observation import Observation, ObservationClock, observe, trace
+from native_references import NativeAnchors, closure_reference, native_anchors
+from observation import Observation, ObservationClock, now_seconds, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from registry_units import RegistryUnit, RegistrySelection, RegistryDemand, RegistryUnits
 from registry_binding import RegistryBindings
+from registry_profile_bakes import realize_profiles
+from provider_body_work import ProviderBodyWork
 from registry_runtime_demand import restrict_demands
+from registry_revocation_selection import without_revoked
 from registry_metadata import complete_legacy, completion_selection
 from registry_pages import (
     CompletionObservations, admit_catalog, question, recall_catalog_with_admission, retain_catalog,
@@ -41,14 +45,13 @@ from unit_freshness import compiler_fingerprint
 from unit_freshness import record
 from unit_publication import import_payload
 from registry_units import sole_library as registry_artifact
+from rust_test_edges import production_facet
 from frozen_inputs import REGISTRY_COMPLETION
-from error_text import json_result
 from target_link import foreign_host_units
-from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, RegistryOffer, read_offer
+from target_selection import build_host, selected_target
+from pub::incan_registry_contract import ClosureResult, ClosureUnit, InstalledUnit, unit_revision
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
-
-# The schema of the registry closure a toolchain ships.
-const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
 
 
 pub def read_registry_units(
@@ -94,8 +97,25 @@ def read_closure_units(
     mut admission: BorrowedMut[ClientStoreAdmission],
     host_products: bool = false,
 ) -> Result[RegistryUnits, str]:
+    """Registry units from an installed closure record, judged and bound to the project's lock."""
+    return project_registry(closure_catalog(path, admission, host_products)?, project, reader, use_project_lock)
+
+
+pub def installed_catalog(path: Path) -> Result[RegistryUnits, str]:
     """
-    Registry units from a closure result (`incan.oven.closure/1`): every compiled unit and its store directory.
+    What an installed closure ships, before any revocation, age bound or target is applied to it. It answers which
+    Loaves and registries an installation names, also in a home that must first read a registry's feed again; a
+    selection takes its units from `read_registry_units`.
+    """
+    mut admission = ClientStoreAdmission()
+    return closure_catalog(path, admission, false)
+
+
+def closure_catalog(
+    path: Path, mut admission: BorrowedMut[ClientStoreAdmission], host_products: bool,
+) -> Result[RegistryUnits, str]:
+    """
+    Every compiled unit of an installed closure record and its store directory.
 
     1. Read the typed page selected for this closure and compiler generation.
     2. Reconcile its exact directory and artifact observations.
@@ -124,18 +144,15 @@ def read_closure_units(
             if frozen:
                 admit_catalog(catalog)?
             record_work(Operation.RegistryCompletion, path.0, completion_clock)
-            registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
-            return project_registry(registry, project, reader, use_project_lock)
+            return catalog_registry(catalog.units, catalog.offers, path, host_products)
     # 3. Only one caller completes a missing generation; waiters recheck after taking its claim.
     held = claim(bakery()?, f"registry/catalog/{key}")?
     if let Some(catalog) = recall_catalog_with_admission(key, admission)?:
         if frozen or catalog_current(catalog):
             if frozen:
                 admit_catalog(catalog)?
-            registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
-            return project_registry(registry, project, reader, use_project_lock)
-    registry = read_registry_catalog(path, key, observed, host_products)?
-    return project_registry(registry, project, reader, use_project_lock)
+            return catalog_registry(catalog.units, catalog.offers, path, host_products)
+    return read_registry_catalog(path, key, observed, host_products)
 
 
 def read_registry_catalog(path: Path, key: str, observed: Observation, host_products: bool) -> Result[RegistryUnits, str]:
@@ -143,22 +160,21 @@ def read_registry_catalog(path: Path, key: str, observed: Observation, host_prod
     mut filesystem = ObservationClock()
     mut products = CompletionObservations(proven=observed.retained(filesystem) != "")
     clock = begin()
-    document = read_json(path)?
-    schema = required_text(document, "schema")?
-    if schema != CLOSURE_SCHEMA:
-        return Err(f"{path.0}: expected {CLOSURE_SCHEMA}, found {schema}")
+    installed = read_installed_registry(path)?
     mut offers: list[RegistryOffer] = []
     if not host_products:
-        rows = required_items(document, DECLARED_SUPPLY).map_err((error) => f"{path.0}: {error}")?
-        offers = [read_offer(row)? for row in rows]
+        offers = match installed.offers:
+            Some(declared) => declared
+            None => return Err(f"{path.0}: the installed registry declares no supply")
     # 2. The store keeps all its entries side by side, so one extern's artifact path locates them all.
-    entries = entries_directory(document, path)?
+    mut entries = ""
+    if len(installed.closure.units) != 0:
+        entries = entries_directory(installed.closure, path)?
     # 3. Each unit knows its own artifact directory, and every such directory is searched for dependencies.
     mut units: list[RegistryUnit] = []
     closure_directory = path.parent()
-    for item in required_items(document, "units")?:
-        unit = registry_unit(item, entries, closure_directory)?
-        units.append(unit)
+    for index in range(len(installed.facts)):
+        units.append(registry_unit(installed.closure.units[index], installed.facts[index], entries, closure_directory))
     record_work(Operation.RegistryIndex, path.0, clock)
     completion_clock = begin()
     products.observe_units(units, filesystem)
@@ -205,12 +221,19 @@ def selected_project_lock(path: Path, reader: ManifestReader) -> Result[Option[O
 
 
 pub def project_registry(
-    registry: RegistryUnits,
+    available: RegistryUnits,
     project: str,
     reader: ManifestReader,
     use_project_lock: bool = true,
 ) -> Result[RegistryUnits, str]:
-    """Apply the root project's validated oven.lock as the exact producer constraint for registry selection."""
+    """
+    Apply the root project's validated oven.lock as the exact producer constraint for registry selection. Every
+    selection from a closure passes here, so this is where a target-domain unit compiled for another target than the
+    selected one leaves the registry (`RegistryUnits.for_target`), and where a unit a signed revocation names is refused
+    (`without_revoked`): no selection, lock or release reuse can bind either.
+    """
+    targeted = available.for_target(selected_target(), build_host())
+    registry = without_revoked(targeted, available, now_seconds())?
     if not use_project_lock or project == "" or not Path(project).joinpath("loaf.toml").is_file():
         return Ok(registry)
     path = lock_path(Path(project))
@@ -249,114 +272,68 @@ def recorded_registry_bindings(units: list[RegistryUnit], source: Path) -> Resul
 
 
 def registry_record(units: list[RegistryUnit], path: Path) -> Result[list[Tuple[str, str]], str]:
-    """Validate a closure's exact entries and logical compilation domains before they can decide any root."""
-    document = read_json(path)?
-    if required_text(document, "schema")? != CLOSURE_SCHEMA:
-        return Err(f"{path.0}: expected {CLOSURE_SCHEMA}")
-    available = [unit.entry for unit in units]
-    mut bindings: list[Tuple[str, str]] = []
-    for item in required_items(document, "units")?:
-        entry = required_text(item, "entry")?
-        domain = required_text(item, "domain")?
+    """Validate a closure's exact entries before they can decide any root; the record admits only known domains."""
+    available = set([unit.entry for unit in units])
+    bindings = selected_entries(path)?
+    for _domain, entry in bindings:
         if entry not in available:
             return Err(f"recorded registry closure names absent entry {entry}")
-        if domain != "target" and domain != "host":
-            return Err(f"recorded registry closure names invalid domain {domain}")
-        bindings.append((domain, entry))
     return Ok(bindings)
 
 
-def entries_directory(document: JsonValue, path: Path) -> Result[str, str]:
+def entries_directory(closure: ClosureResult, path: Path) -> Result[str, str]:
     """The directory of the store's entries, three levels above the artifact of the first extern of a closure."""
-    externs = json_result(document.require("externs"))?
-    for name in externs.keys():
-        extern = json_result(externs.require(name))?
-        artifact = required_text(extern, "path")?
-        # An extern's path is absolute, or relative to the closure document (a packed toolchain's registry).
-        return Ok(Path(located(path.parent(), artifact)).parent().parent().parent().0)
-    return Err(f"{path.0} names no compiled unit")
+    if len(closure.externs) == 0:
+        return Err(f"{path.0} names no compiled unit")
+    # An extern's path is absolute, or relative to the closure's record (a packed toolchain's registry).
+    return Ok(Path(located(path.parent(), closure.externs[0].path)).parent().parent().parent().0)
 
 
-def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Result[RegistryUnit, str]:
+def registry_unit(unit: ClosureUnit, fact: InstalledUnit, entries: str, closure_directory: Path) -> RegistryUnit:
     """One compiled unit of a closure, with the artifact directory its store entry holds."""
-    entry = required_text(item, "entry")?
-    directory = Path(entries).joinpath(entry.replace(":", "-")).joinpath("artifacts").0
-    return Ok(
-        RegistryUnit(
-            loaf=required_text(item, "loaf")?,
-            version=required_text(item, "version")?,
-            registry=registry_text(item, "registry")?,
-            domain=required_text(item, "domain")?,
-            directory=directory,
-            features=registry_features(item)?,
-            entry=entry,
-            dependencies=registry_dependencies(item)?,
-            profile=registry_text(item, "profile")?,
-            recorded=item.get("dependencies") is not None,
-            name=registry_text(item, "name")?,
-            kind=registry_text(item, "kind")?,
-            crate_hash=registry_text(item, "crate_hash")?,
-            artifact=registry_artifact_path(item, closure_directory)?,
-            refusal=registry_text(item, "refusal")?,
-            source_archive=registry_source_path(item, closure_directory)?,
-            source_digest=registry_text(item, "checksum")?,
-            source_revision=registry_text(item, "revision")?,
-            resolved_modes=registry_modes(item)?,
-        ),
+    mut artifact = ""
+    if unit.artifact != "":
+        artifact = located(closure_directory, unit.artifact)
+    mut source = ""
+    if fact.source != "":
+        source = located(closure_directory, fact.source)
+    refusal = match unit.refusal:
+        Some(reason) => reason
+        None => ""
+    return RegistryUnit(
+        loaf=unit.loaf,
+        version=unit.version,
+        registry=unit.registry,
+        domain=unit.domain,
+        directory=Path(entries).joinpath(unit.entry.replace(":", "-")).joinpath("artifacts").0,
+        features=unit.features,
+        entry=unit.entry,
+        dependencies=[edge.entry for edge in unit.dependencies],
+        profile=unit.profile,
+        recorded=fact.recorded,
+        name=unit.name,
+        kind=unit.kind,
+        crate_hash=unit.crate_hash,
+        artifact=artifact,
+        refusal=refusal,
+        source_archive=source,
+        source_digest=unit.checksum,
+        source_revision=unit_revision(unit),
+        publisher=fact.publisher,
+        adopted_archives=fact.adopted_archives,
+        resolved_modes=fact.modes,
+        target=unit.target,
     )
-
-
-def registry_modes(item: JsonValue) -> Result[Option[list[str]], str]:
-    """Read the modes authenticated by the release for this exact linked graph."""
-    if let Some(value) = item.get(RESOLVED_MODES):
-        modes = [string_value(entry)? for entry in array_value(value)?]
-        if modes != sorted(list(set(modes))) or len([mode for mode in modes if mode not in ["lowest", "newest"]]) > 0:
-            return Err("invalid compiled registry resolution modes")
-        return Ok(Some(modes))
-    return Ok(None)
-
-
-def registry_artifact_path(item: JsonValue, closure_directory: Path) -> Result[str, str]:
-    """Locate optional baked native metadata relative to its closure, preserving legacy null artifacts."""
-    match item.get("artifact"):
-        None => return Ok("")
-        Some(value) =>
-            if value.is_null():
-                return Ok("")
-            return Ok(located(closure_directory, string_value(value)?))
-
-
-def registry_source_path(item: JsonValue, closure_directory: Path) -> Result[str, str]:
-    """Locate an admitted source archive relative to its closure; legacy rows carry no source evidence."""
-    source = registry_text(item, "source")?
-    if source == "":
-        return Ok("")
-    return Ok(located(closure_directory, source))
-
-
-def registry_text(item: JsonValue, key: str) -> Result[str, str]:
-    """Allow a missing legacy field, while refusing a present field of the wrong type."""
-    match item.get(key):
-        None => return Ok("")
-        Some(value) => return string_value(value)
-
-
-def registry_dependencies(item: JsonValue) -> Result[list[str], str]:
-    """Read exact producer dependency entries; absent legacy metadata is completed separately."""
-    match item.get("dependencies"):
-        None => return Ok([])
-        Some(value) =>
-            records = array_value(value)?
-            return Ok([required_text(record, "entry")? for record in records])
 
 
 pub def selected_registry(
     registry: RegistryUnits,
     facets: list[LocalFacet],
     profile: str,
+    work: Option[ProviderBodyWork] = None, unattended: bool = false, project: str = "",
 ) -> Result[RegistryUnits, str]:
-    """Select every local facet's registry roots together before any producer compiles or any alias is bound."""
-    selected = resolve_registry(registry, facets, profile)?
+    """Select registry roots together and realize their source work before binding any artifact alias."""
+    selected = realize_profiles(resolve_registry(registry, facets, profile)?, profile, work, unattended, project)?
     for unit in selected.units:
         if unit.entry != "":
             import_payload(Path(registry_artifact(unit)?), unit.entry)?
@@ -368,20 +345,44 @@ pub def selected_source_registry(
     facets: list[LocalFacet],
     profile: str,
     readings: NativeClosureInput,
+    producers: Dict[str, Path],
+    reader: ManifestReader,
+    work: Option[ProviderBodyWork] = None, unattended: bool = false, project: str = "",
 ) -> Result[RegistryUnits, str]:
-    """Resolve and import source registry inputs after binding the selected standard generation."""
+    """Resolve and import source registry inputs after binding the installed generation."""
+    return selected_registry(
+        installed_source_registry(registry, facets, readings, producers, reader)?, facets, profile,
+        work, unattended, project,
+    )
+
+
+pub def installed_source_registry(
+    registry: RegistryUnits,
+    facets: list[LocalFacet],
+    readings: NativeClosureInput,
+    producers: Dict[str, Path],
+    reader: ManifestReader,
+) -> Result[RegistryUnits, str]:
+    """
+    `registry` with the installed generation's registry edges bound. A facet the native support generation built
+    (`producers`, by facet key) and a standard Loaf's facet take the entries their installed build recorded, so a
+    consumer never selects their crates again; the project's own selection decides the rest, a test activation's
+    test-only edges among it.
+    """
     mut source_registry = registry.clone()
-    bind_installed_standard_registry(source_registry, facets, readings)?
-    return selected_registry(source_registry, facets, profile)
+    bind_support_registry_facets(source_registry, facets, producers, readings, reader)?
+    bind_installed_standard_registry(source_registry, facets, readings, reader)?
+    return Ok(source_registry)
 
 
 pub def bind_installed_standard_registry(
     mut registry: BorrowedMut[RegistryUnits],
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
+    reader: ManifestReader,
 ) -> Result[None, str]:
     """Keep every reached standard producer's installed registry bindings, regardless of the consumer root."""
-    return bind_standard_registry_facets(registry, physical_standard_library()?, facets, readings)
+    return bind_standard_registry_facets(registry, physical_standard_library()?, facets, readings, reader)
 
 
 pub def bind_standard_registry_facets(
@@ -389,6 +390,7 @@ pub def bind_standard_registry_facets(
     stdlib: Path,
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
+    reader: ManifestReader,
 ) -> Result[None, str]:
     """
     Keep the installed producer's exact registry edges when rebuilding a standard source Loaf. Facets name their
@@ -414,29 +416,113 @@ pub def bind_standard_registry_facets(
         closure = directory.joinpath(f"{artifact_stem(facet.package)}.native.json")
         if not closure.is_file():
             continue
-        externs = native_bindings(closure, readings)?
-        for index in range(len(facet.registry)):
-            alias = facet.registry_aliases[index].replace("-", "_")
-            demand = RegistryDemand(selection=registry_selection(facet.registry[index])?, domain=facet.domain.value())
-            paths = [path for name, path in externs if name == alias]
-            if len(paths) != 1:
-                return Err(f"{closure.0}: expected one installed registry binding for `{alias}`")
-            path = closure_reference(directory, paths[0], anchors)?
-            found = bindings.find(registry.units, Path(path)).map_err(
-                (reason) => f"{closure.0}: installed registry binding for `{alias}`: {reason}",
-            )?
-            slot = match found:
-                Some(index) => index
-                None => return Err(f"{closure.0}: installed registry binding for `{alias}` names no registry entry")
-            request = restrict_demands([demand], registry.offers)?[0]
-            if not request.qualifies(registry.units[slot])?:
-                return Err(f"{closure.0}: installed registry binding for `{alias}` does not satisfy its declaration")
-            key = demand.key()
-            entry = str(registry.units[slot].entry)
-            if key in registry.bindings and registry.bindings[key] != entry:
-                return Err(f"{closure.0}: conflicting installed registry binding for `{alias}`")
-            registry.bindings[key] = entry
+        bind_recorded_aliases(registry, bindings, production_facet(facet, reader)?, closure, readings, anchors)?
     return Ok(None)
+
+
+pub def bind_support_registry_facets(
+    mut registry: BorrowedMut[RegistryUnits],
+    facets: Borrowed[list[LocalFacet]],
+    producers: Dict[str, Path],
+    readings: NativeClosureInput,
+    reader: ManifestReader,
+) -> Result[None, str]:
+    """
+    Keep the native support generation's exact registry edges for the facets it built. `producers` maps a facet's
+    key to the directory of its installed support artifact. Support selects the registry closure of all its facets
+    together, so a standard Loaf that describes its own Rust facet (the Platform's among them) binds that facet's
+    registry aliases to the entries its producer was compiled against: one build of the crate serves every closure,
+    instead of a second build against the entries the facet's own requests would select alone.
+    """
+    if len(producers) == 0:
+        return Ok(None)
+    mut bindings = RegistryBindings.index(registry.units, readings)
+    anchors = native_anchors()?
+    for facet in facets:
+        if len(facet.registry) == 0 or facet.key() not in producers:
+            continue
+        production = production_facet(facet, reader)?
+        if len(production.registry) == 0:
+            continue
+        closure = producers[facet.key()].joinpath("native.json")
+        if not closure.is_file():
+            return Err(binding_refusal(
+                facet.package, registry_selection(production.registry[0])?, registry.units,
+                f"installed native support producer has no native closure: {closure.0}",
+            ))
+        bind_recorded_aliases(registry, bindings, production, closure, readings, anchors)?
+    return Ok(None)
+
+
+def bind_recorded_aliases(
+    mut registry: BorrowedMut[RegistryUnits],
+    mut bindings: BorrowedMut[RegistryBindings],
+    facet: Borrowed[LocalFacet],
+    closure: Path,
+    readings: NativeClosureInput,
+    anchors: NativeAnchors,
+) -> Result[None, str]:
+    """
+    Bind the production facet's declared aliases to its installed entries. Test-only edges never enter this boundary.
+    Translate standard-source mismatches here, after the exact-entry checks, without copying the catalog into an error
+    closure on successful requests.
+    """
+    if len(facet.registry) == 0:
+        return Ok(None)
+    externs = match native_bindings(closure, readings):
+        Ok(found) => found
+        Err(reason) => return Err(binding_refusal(
+            facet.package, registry_selection(facet.registry[0])?, registry.units, reason,
+        ))
+    aliases = native_alias_index(externs)
+    for index in range(len(facet.registry)):
+        alias = facet.registry_aliases[index].replace("-", "_")
+        demand = RegistryDemand(selection=registry_selection(facet.registry[index])?, domain=facet.domain.value())
+        bound = recorded_alias_binding(registry, bindings, demand, alias, aliases, closure, anchors)
+        match bound:
+            Ok((key, entry)) => registry.bindings[key] = entry
+            Err(reason) => return Err(binding_refusal(facet.package, demand.selection, registry.units, reason))
+    return Ok(None)
+
+
+def native_alias_index(externs: Borrowed[list[Tuple[str, str]]]) -> Dict[str, Tuple[str, int]]:
+    """Index one closure's paths and multiplicities once; duplicate aliases must still refuse."""
+    mut aliases: Dict[str, Tuple[str, int]] = {}
+    for name, path in externs:
+        count = match aliases.get(name):
+            Some(previous) => previous.1 + 1
+            None => 1
+        aliases[name] = (path, count)
+    return aliases
+
+
+def recorded_alias_binding(
+    registry: Borrowed[RegistryUnits],
+    mut bindings: BorrowedMut[RegistryBindings],
+    demand: RegistryDemand,
+    alias: str,
+    aliases: Borrowed[Dict[str, Tuple[str, int]]],
+    closure: Path,
+    anchors: NativeAnchors,
+) -> Result[Tuple[str, str], str]:
+    """Resolve one installed alias only when its recorded entry, payload and declared supply all agree."""
+    if alias not in aliases or aliases[alias].1 != 1:
+        return Err(f"{closure.0}: expected one installed registry binding for `{alias}`")
+    path = closure_reference(closure.parent(), aliases[alias].0, anchors)?
+    found = bindings.find(registry.units, Path(path)).map_err(
+        (reason) => f"{closure.0}: installed registry binding for `{alias}`: {reason}",
+    )?
+    slot = match found:
+        Some(index) => index
+        None => return Err(f"{closure.0}: installed registry binding for `{alias}` names no registry entry")
+    request = restrict_demands([demand], registry.offers)?[0]
+    if not request.qualifies(registry.units[slot])?:
+        return Err(f"{closure.0}: installed registry binding for `{alias}` does not satisfy its declaration")
+    key = demand.key()
+    entry = str(registry.units[slot].entry)
+    if key in registry.bindings and registry.bindings[key] != entry:
+        return Err(f"{closure.0}: conflicting installed registry binding for `{alias}`")
+    return Ok((key, entry))
 
 
 pub def standard_source_root(root: Path) -> Result[bool, str]:
@@ -460,7 +546,8 @@ pub def resolve_registry(
 ) -> Result[RegistryUnits, str]:
     """
     Resolve exact registry producers without importing their payloads, as `oven lock` requires. With `root`, only the
-    root facet's requirements are the project's own; without it, every requirement is.
+    root facet's requirements are the project's own; without it, every requirement is. A miss names the requested
+    unit and states that selection did not consult registry transport; it cannot start an online fallback.
     """
     mut demands: list[RegistryDemand] = []
     for facet in facets:
@@ -472,7 +559,9 @@ pub def resolve_registry(
                     direct=root == "" or facet.project == root,
                 ),
             )
-    return registry.select(demands, profile)
+    return registry.select(demands, profile).map_err(
+        (reason) => f"{reason}\n  = note: the registry was not consulted; this build selects installed compiled units",
+    )
 
 
 pub def registry_features(value: JsonValue) -> Result[list[str], str]:

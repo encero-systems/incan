@@ -28,16 +28,18 @@ from rust::std::string import String as RustString
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
-from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
-from loaf.store.page_request import PageRequest, page_request
+from loaf.store.page_request import PageRequest, page_request, private_page_request
 from loaf.store.page_proofs import PageProof, RequestPages, Span
 from loaf.store.index_packs import PageWriter, install_pack
-from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
+from loaf.store.index_page_encoding import encode_page, page_version
+from loaf.store.segment_data import INLINE_VALUE_DIGEST_KIND
 
-const FANOUT: int = 32
-const NAME_BYTES: int = 64
+# The page fan-out shared by ordinary insertion and ordered streaming construction.
+pub const FANOUT: int = 32
+# The encoded width of a content-named index pack or record segment.
+pub const NAME_BYTES: int = 64
 const DIGEST_BYTES: int = 32
 pub const CHECKED_PAGE_BYTES: int = 8388608
 # Where each part sits in a packed page reference `PACK:OFFSET:LENGTH:DIGEST`.
@@ -46,42 +48,7 @@ pub const REFERENCE_OFFSET_PART: int = 1
 pub const REFERENCE_LENGTH_PART: int = 2
 pub const REFERENCE_DIGEST_PART: int = 3
 
-# Framed locations use nonnegative offsets. A whole shared value needs no range offset.
-const WHOLE_VALUE_OFFSET: int = -1
-const PAGE_VERSION_BYTE: int = 7
-
-
-pub model Location:
-    """Where a key's checked value lives, in a record frame or a content-addressed shared payload."""
-
-    pub segment: str
-    pub offset: int
-    pub length: int
-    pub digest: bytes
-    pub tombstone: bool
-    # An inline value can authenticate just its payload while retaining the complete frame extent.
-    pub inline_value: bool = false
-
-    @staticmethod
-    pub def shared_value(segment: str, length: int, digest: bytes) -> Location:
-        """Locate a shared value that occupies its full content-addressed file."""
-        return Location(segment=segment, offset=WHOLE_VALUE_OFFSET, length=length, digest=digest, tombstone=false)
-
-    pub def is_shared(self) -> bool:
-        """Whether the selected value occupies a whole raw file instead of a framed segment range."""
-        return self.offset == WHOLE_VALUE_OFFSET
-
-    pub def physical_offset(self) -> int:
-        """Return the byte offset to read from either representation."""
-        if self.is_shared():
-            return 0
-        return self.offset
-
-    pub def value_prefix_length(self, key: str) -> int:
-        """The bytes before the payload within this extent, regardless of its digest kind."""
-        if self.is_shared():
-            return 0
-        return COORDINATE_BYTES + len(key.encode("utf-8"))
+pub from loaf.store.frame_location import Location
 
 
 pub model Entry:
@@ -327,6 +294,84 @@ pub def find(root: Path, top: str, key: str) -> Result[Option[Location], IndexEr
     return find_location(root, top, key, false, pages)
 
 
+model LookupPage:
+    """One pending key range; it owns a reference and scalars, never an ancestor layout."""
+
+    reference: str
+    lower: int
+    upper: int
+    parent_level: int = 64
+
+
+pub def find_many(
+    root: Path, top: str, keys: Borrowed[list[str]], page_allowance: Option[int] = None,
+) -> Result[dict[str, Location], IndexError]:
+    """Return present locations through one union of search paths; missing keys are omitted and repeats coalesce."""
+    mut request = page_request()
+    return find_many_in(request, root, top, keys, page_allowance)
+
+
+pub def find_many_in(
+    mut request: BorrowedMut[PageRequest], root: Path, top: str, keys: Borrowed[list[str]],
+    page_allowance: Option[int] = None,
+) -> Result[dict[str, Location], IndexError]:
+    """
+    Borrow an existing request and checked-page policy. Each needed page opens once per batch; its layout closes
+    before queued children open. The caller owns query, frontier and result metadata and the request's admissions;
+    `page_allowance` bounds the single active page and its spans. Keys need not be sorted or unique.
+    """
+    mut found: dict[str, Location] = {}
+    if top == "" or len(keys) == 0:
+        return Ok(found)
+    ordered = sorted([key.clone() for key in keys])
+    mut pending = [LookupPage(reference=top, lower=0, upper=len(ordered))]
+    while len(pending) > 0:
+        job = pending.pop()
+        lookup_page(request, root, job, ordered, pending, found, page_allowance)?
+    return Ok(found)
+
+
+def lookup_page(
+    mut request: BorrowedMut[PageRequest], root: Path, job: LookupPage, keys: Borrowed[list[str]],
+    mut pending: BorrowedMut[list[LookupPage]], mut found: BorrowedMut[dict[str, Location]], allowance: Option[int],
+) -> Result[None, IndexError]:
+    """Read one page, resolve its leaf requests or queue disjoint child ranges, then release its layout on return."""
+    page = mapped_page_at(request, located_page(root, job.reference)?, true, allowance)?
+    if page.level > 63 or (job.parent_level < 64 and page.level + 1 != job.parent_level):
+        return Err(malformed_at(job.reference, "a child has the wrong index level"))
+    if page.level == 0:
+        for position in range(job.lower, job.upper):
+            if let Some(span) = select_span(page, keys[position], false).map_err(
+                (detail) => malformed_at(job.reference, detail),
+            )?:
+                location = location_at(page, span).map_err((detail) => malformed_at(job.reference, detail))?
+                # The answer owns this bounded key after the sorted request vector leaves.
+                _ = HashMap.insert(found, keys[position].clone(), location)
+        return Ok(None)
+    # Copy this scalar counter rather than borrowing the read-only job descriptor.
+    mut start = job.lower.clone()
+    while start < job.upper:
+        span = match select_span(page, keys[start], true).map_err((detail) => malformed_at(job.reference, detail))?:
+            Some(found) => found
+            None =>
+                start += 1
+                continue
+        mut end = start + 1
+        while end < job.upper:
+            same = match select_span(page, keys[end], true).map_err((detail) => malformed_at(job.reference, detail))?:
+                Some(candidate) => candidate.key == span.key
+                None => false
+            if not same:
+                break
+            end += 1
+        pending.append(LookupPage(
+            reference=child_at(page, span).map_err((detail) => malformed_at(job.reference, detail))?,
+            lower=start, upper=end, parent_level=page.level,
+        ))
+        start = end
+    return Ok(None)
+
+
 pub def search(root: Path, top: str, key: str) -> Result[SearchResult, IndexError]:
     """Find one location and bind the answer to every authenticated page examined on its search path."""
     mut pages: list[str] = []
@@ -427,6 +472,7 @@ pub class IndexCursor:
     request: PageRequest
     stack: list[CursorPage] = []
     allowance: Option[int] = None
+    detached: bool = false
     pub working_bytes: int = 0
     pub peak_working_bytes: int = 0
 
@@ -439,6 +485,14 @@ pub class IndexCursor:
     pub def seek(root: Path, top: str, prefix: str, lower: str) -> Self:
         """Start the prefix walk at a checked inclusive lower key in that prefix."""
         return IndexCursor(root=root, prefix=prefix, lower=lower, top=top, request=page_request())
+
+    @staticmethod
+    pub def open_private(root: Path, top: str, allowance: int, prefix: str = "") -> Self:
+        """Read private pages into bounded owned extents, releasing each pack before its descendants open."""
+        return IndexCursor(
+            root=root, prefix=prefix, lower=prefix, top=top, request=private_page_request(), allowance=Some(allowance),
+            detached=true,
+        )
 
     pub def limit_next(mut self, allowance: int) -> None:
         """Share the caller's remaining capacity and measure the peak of the next advance."""
@@ -479,7 +533,13 @@ pub class IndexCursor:
         capacity = match self.allowance:
             Some(ceiling) => Some(ceiling - self.working_bytes)
             None => None
-        page = mapped_page_at(self.request, location, keep=false, cursor_capacity=capacity)?
+        mut page = mapped_page_at(self.request, location, keep=false, cursor_capacity=capacity)?
+        if self.detached:
+            # Keep only this page's bytes, not its whole pack once per ancestor. No retained cache or file admission.
+            page = Layout(
+                view=checked_copy(location.file, page.view)?, level=page.level, spans=page.spans,
+                version=page.version, pack=page.pack,
+            )
         mut reserved = 0
         if capacity is not None:
             reserved = cursor_page_bytes(page.view.len(), len(page.spans.as_ref()))
@@ -690,12 +750,19 @@ pub def read_page(root: Path, reference: str) -> Result[Page, IndexError]:
     return decoded_page(mapped_page(request, root, reference)?, reference)
 
 
+pub def read_publication_page(
+    mut request: BorrowedMut[PageRequest], root: Path, reference: str,
+) -> Result[Page, IndexError]:
+    """Decode one changed page using the publication's bounded admission rather than a global backing inventory."""
+    return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
+
+
 pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError]:
     """Reserve decode space from the checked locator before opening an owned page."""
     location = located_page(root, reference)?
     mut length = location.length.clone()
     if length < 0:
-        length = location.file.store_stat().map_err((error) => unreadable(location.file, error))?.length
+        length = location.file.store_stat().map_err((error) => unmeasured(location.file, error))?.length
     if length > (9223372036854775807 - 4096) // 16:
         return Err(IndexError(
             kind=StoreFailure.Resource, object=reference,
@@ -704,10 +771,31 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
     return Ok(4096 + length * 16)
 
 
-pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
-    """Decode one collection page within the caller's bounded request, outside the persistent page cache."""
+pub def read_collection_page(root: Path, reference: str, trusted: str) -> Result[tuple[Page, str], IndexError]:
+    """
+    Decode one collection page within the caller's bounded request, outside the persistent page cache, with the
+    identity stamp of the file it was read from. The page is not hashed only when `trusted`, the stamp an earlier
+    collection recorded when it checked the file, equals the stamp of the file now mapped; the layout is validated
+    either way. A placement that gives no stamp is always hashed.
+    """
     mut request = page_request()
-    return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
+    page, stamp = stamped_page_at(request, located_page(root, reference)?, false, None, trusted)?
+    return Ok((decoded_page(page, reference)?, stamp))
+
+
+pub def page_stamp(root: Path, reference: str) -> Result[str, IndexError]:
+    """
+    The identity stamp of the file a page reference reads, as this request admits it, without mapping or reading it;
+    empty when the placement gives none.
+    """
+    mut request = page_request()
+    location = located_page(root, reference)?
+    path = location.file
+    physical = f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}"
+    backing = request.admit(path, physical).map_err((error) => unreadable(path, error))?
+    match backing.generation:
+        Some(stamp) => return Ok(stamp)
+        None => return Ok("")
 
 
 def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
@@ -728,9 +816,23 @@ def mapped_page(
 def mapped_page_at(
     mut request: BorrowedMut[PageRequest], location: PageLocation, keep: bool, cursor_capacity: Option[int] = None,
 ) -> Result[Layout, IndexError]:
+    """Check one page at an exact location; the file's identity stamp is not needed."""
+    page, _stamp = stamped_page_at(request, location, keep, cursor_capacity, "")?
+    return Ok(page)
+
+
+def stamped_page_at(
+    mut request: BorrowedMut[PageRequest],
+    location: PageLocation,
+    keep: bool,
+    cursor_capacity: Option[int],
+    trusted: str,
+) -> Result[tuple[Layout, str], IndexError]:
     """
     Bind the extent to an admitted backing before reusing checked evidence. Scoped span proofs borrow only this
-    request's existing mapping; independent requests authenticate again unless an owned checked page remains.
+    request's existing mapping; independent requests authenticate again unless an owned checked page remains. A
+    transient read whose file still has the `trusted` stamp skips the digest, and leaves no proof that would let
+    another reader skip it. Returns the layout and the stamp of the file it was read from.
     """
     path = location.file
     physical = f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}"
@@ -741,32 +843,39 @@ def mapped_page_at(
     if location.offset > backing.length or length > backing.length - location.offset:
         return Err(malformed(path, "the page lies outside its file"))
     generation = request.generation(backing)
+    mut stamp = ""
+    if backing.generation is not None:
+        stamp = generation.clone()
     binding = f"{physical}{len(generation)}:{generation}:{location.offset}:{length}:{location.digest}"
     pages_read["pages"] = pages_read.get("pages", 0) + 1
     if let Some(checked) = CHECKED.checked(binding):
         admit_cursor_page(path, length, len(checked.spans.as_ref()), cursor_capacity)?
-        return Ok(checked)
+        return Ok((checked, stamp))
     needs_mapping = not backing.is_mapped()
-    mapped = backing.map().map_err((detail) => unreadable(path, StoreIoError(path=path.value, detail=detail)))?
+    mapped = backing.map().map_err(
+        (detail) => unreadable(path, StoreIoError(path=path.value.clone(), detail=detail))
+    )?
     if needs_mapping:
         pages_read["mappings"] = pages_read.get("mappings", 0) + 1
         request.store_mapping(physical, backing)
         if request.generation(backing) != generation:
             # The file was replaced after it was observed; the request now holds the replacement mapped.
-            return mapped_page_at(request, location, keep, cursor_capacity)
+            return stamped_page_at(request, location, keep, cursor_capacity, trusted)
     match mapped.view(location.offset, length):
         None => return Err(malformed(path, "the page lies outside its file"))
         Some(view) =>
             if request.shared:
                 if let Some(proof) = SCOPED.find(request.serial, binding):
                     admit_cursor_page(path, length, len(proof.spans.as_ref()), cursor_capacity)?
-                    return Ok(Layout(
+                    return Ok((Layout(
                         view=view, level=proof.level, spans=proof.spans, version=proof.version, pack=proof.pack,
-                    ))
-            pages_read["checked"] = pages_read.get("checked", 0) + 1
-            pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
-            if hexlify(view_digest(view)) != location.digest:
-                return Err(damaged(path.value, "index page does not match its digest"))
+                    ), stamp))
+            unchanged = not keep and stamp != "" and stamp == trusted
+            if not unchanged:
+                pages_read["checked"] = pages_read.get("checked", 0) + 1
+                pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
+                if hexlify(view_digest(view)) != location.digest:
+                    return Err(damaged(path.value, "index page does not match its digest"))
             count = scalar(view, 16).map_err((detail) => malformed(path, detail))?
             if count > (view.len() - 24) // 16:
                 return Err(malformed(path, "index entry count exceeds its extent"))
@@ -774,18 +883,18 @@ def mapped_page_at(
             usage = PageCacheUsage(mapping_bytes=length, span_bytes=count * 48, metadata_bytes=256 + len(binding) * 2)
             if not keep or usage.bytes() > CHECKED_PAGE_BYTES:
                 decoded = layout(view, location.pack, count).map_err((detail) => malformed(path, detail))?
-                if request.shared and cursor_capacity is None:
+                if request.shared and cursor_capacity is None and not unchanged:
                     SCOPED.keep(request.serial, binding, PageProof(
                         level=decoded.level, spans=decoded.spans, version=decoded.version, pack=decoded.pack,
                     ))
-                return Ok(decoded)
+                return Ok((decoded, stamp))
             decoded = layout(checked_copy(path, view)?, location.pack, count).map_err(
                 (detail) => malformed(path, detail),
             )?
-            return CHECKED.keep(binding, decoded, usage)
+            return Ok((CHECKED.keep(binding, decoded, usage)?, stamp))
 
 
-def cursor_page_bytes(length: int, count: int) -> int:
+pub def cursor_page_bytes(length: int, count: int) -> int:
     """Charge the resident extent, span allocation with growth room, and the cursor's page descriptor."""
     return length + count * 48 + 256
 
@@ -837,18 +946,7 @@ def layout(view: MappedView, pack: str, count: int) -> Result[Layout, str]:
     """Validate the ordered UTF-8 keys and record the bounds of each entry in the checked page."""
     if view.len() < 24:
         return Err("not an index page")
-    magic = scalar(view, 0)?
-    mut version = 0
-    if magic == u64_at(inline_value_page_magic(), 0)?:
-        version = 4
-    elif magic == u64_at(shared_page_magic(), 0)?:
-        version = 3
-    elif magic == u64_at(page_magic(), 0)?:
-        version = 2
-    elif magic == u64_at(page_file_magic(), 0)?:
-        version = 1
-    else:
-        return Err("not an index page")
+    version = page_version(scalar(view, 0)?)?
     level = scalar(view, 8)?
     mut offset = 24
     mut spans: list[Span] = []
@@ -979,15 +1077,28 @@ def unreadable(path: Path, error: StoreIoError) -> IndexError:
     return IndexError(kind=unreadable_kind(path), object=path.value, detail=error.message())
 
 
+def unmeasured(path: Path, error: StoreIoError) -> IndexError:
+    """A pack whose metadata could not be read: damage when the read found it gone, an I/O failure otherwise."""
+    kind = match error.missing:
+        true => StoreFailure.Integrity
+        false => StoreFailure.Io
+    return IndexError(kind=kind, object=path.value, detail=error.message())
+
+
 pub def unreadable_kind(path: Path) -> StoreFailure:
     """
     The kind of a failure to open, map or read a file the store names: a segment, an index pack or page file, or a
-    manifest. One that is gone is damage, `integrity`, which its owner repairs. One that is there but cannot be opened,
-    mapped or read, as when the host's address space runs out, is `io`, and the records it holds stay intact.
+    manifest. One whose metadata read finds it gone is damage, `integrity`, which its owner repairs. One that is there
+    but cannot be opened, mapped or read, as when the host's address space runs out, is `io`, and the records it holds
+    stay intact; so is one whose metadata cannot be read for another cause, such as a link that names itself, which an
+    existence probe would report as gone.
     """
-    if path.exists():
-        return StoreFailure.Io
-    return StoreFailure.Integrity
+    match path.store_stat():
+        Ok(_) => return StoreFailure.Io
+        Err(error) =>
+            if error.missing:
+                return StoreFailure.Integrity
+            return StoreFailure.Io
 
 
 # ---- Writes ----
@@ -1122,7 +1233,7 @@ pub def write_index(root: Path, staged: Path, leaves: list[Entry]) -> Result[str
     return Ok(installed_reference(top, pack))
 
 
-def sorted_entries(additions: list[Entry]) -> list[Entry]:
+pub def sorted_entries(additions: list[Entry]) -> list[Entry]:
     """Additions in key order, the last one per key kept."""
     mut by_key: Dict[str, Entry] = {}
     for entry in additions:
@@ -1144,78 +1255,8 @@ pub def packed_page(root: Path, reference: str) -> Result[tuple[str, int], Index
     return Ok((location.pack, location.length))
 
 
-# ---- Encoding ----
-
-
-pub def encode_page(page: Page) -> Result[bytes, str]:
-    """The canonical bytes of a page written into a pack."""
-    mut buffer: list[u8] = []
-    append_bytes(buffer, page_magic())
-    append_u64(buffer, page.level, "index")?
-    append_u64(buffer, len(page.entries), "index")?
-    for entry in page.entries:
-        key = entry.key.encode("utf-8")
-        append_u64(buffer, len(key), "index")?
-        append_bytes(buffer, key)
-        match entry.location:
-            Some(location) =>
-                append_bytes(buffer, location.segment.encode("utf-8"))
-                append_u64(buffer, location.physical_offset(), "index")?
-                append_u64(buffer, location.length, "index")?
-                append_bytes(buffer, location.digest)
-                if location.inline_value:
-                    buffer[PAGE_VERSION_BYTE] = inline_value_page_magic()[PAGE_VERSION_BYTE]
-                    buffer.append(INLINE_VALUE_DIGEST_KIND)
-                elif location.is_shared():
-                    if buffer[PAGE_VERSION_BYTE] < shared_page_magic()[PAGE_VERSION_BYTE]:
-                        buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
-                    append_bytes(buffer, b"\x02")
-                elif location.tombstone:
-                    append_bytes(buffer, b"\x01")
-                else:
-                    append_bytes(buffer, b"\x00")
-            None =>
-                child = entry.child.encode("utf-8")
-                append_u64(buffer, len(child), "index")?
-                append_bytes(buffer, child)
-    return Ok(buffer)
-
-
-def page_magic() -> bytes:
-    """The header every page in a pack starts with: inner entries name their child by a length-prefixed reference."""
-    return b"INCIDX\x00\x02"
-
-
-def inline_value_page_magic() -> bytes:
-    """Identify a page with inline locations that authenticate the value extent."""
-    return b"INCIDX\x00\x04"
-
-
-def shared_page_magic() -> bytes:
-    """Identify a page with shared payload locations so earlier readers refuse its new location kind."""
-    return b"INCIDX\x00\x03"
-
-
-def page_file_magic() -> bytes:
-    """The header of a page file from a store written before packs: inner entries name a 64-character page file."""
-    return b"INCIDX\x00\x01"
-
-
 def text_of(data: bytes) -> Result[str, str]:
     """`data` as UTF-8 text."""
     match RustString.from_utf8(data):
         Ok(text) => return Ok(str(text))
         Err(_) => return Err("not text")
-
-
-def u64_at(data: bytes, offset: int) -> Result[int, str]:
-    """One little-endian u64 at `offset`, when eight bytes are there."""
-    if offset < 0 or offset + 8 > len(data):
-        return Err("field runs past the page")
-    return Ok(
-        int(data[offset]) + int(data[offset + 1]) * 256 + int(data[offset + 2]) * 65536 + int(data[offset + 3]) * 16777216 + int(
-            data[offset + 4],
-        ) * 4294967296 + int(data[offset + 5]) * 1099511627776 + int(data[offset + 6]) * 281474976710656 + int(
-            data[offset + 7],
-        ) * 72057594037927936,
-    )

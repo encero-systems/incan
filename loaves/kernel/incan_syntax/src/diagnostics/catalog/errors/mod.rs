@@ -13,12 +13,14 @@
 //! | `const_eval`  | Const-expression evaluation & builtin calls              |
 //! | `rust_module` | Retired Rust interop surface diagnostics (RFC 171)      |
 //! | `assignments` | Assignment compatibility and borrowed collection replacement |
+//! | `bound_static_calls` | Unsupported static lookup through native trait bounds |
 //! | `c_abi`       | Checked C ABI diagnostics (RFC 116)                      |
 //! | `capability_requirements` | Types lacking a derive or task capability a program needs of them |
 //! | `derive_contract` | Derive requirements and conflicts, dunder signatures, receivers of static methods |
 //! | `patterns_and_bounds` | Match-pattern literals, list-method forms, bounds owed to bounded nominals |
 
 mod assignments;
+mod bound_static_calls;
 mod c_abi;
 mod capability_requirements;
 mod const_eval;
@@ -29,18 +31,21 @@ mod rust_module;
 mod syntax;
 mod types;
 
+pub use types::capability_reserved_namespace;
 pub use types::{
     bare_callable_signature, duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait,
 };
 
 pub use assignments::{chained_assignment_value_has_no_one_type, iterated_place_replacement};
+pub use bound_static_calls::rust_bound_static_call;
 pub use c_abi::{public_checked_c_call_requires_private_bridge, scoped_c_string_view_escapes};
 pub use capability_requirements::{
-    AUTOMATIC_DERIVE_FIELD_CODE, DerivedMember, HASHED_COLLECTION_MEMBER_CODE, HashRemedy, HashedCollectionRole,
-    TASK_ARGUMENT_CODE, TaskArgument, argument_is_not_a_task, collection_member_lacks_hash_derives,
-    json_stringify_value_lacks_serialize, member_type_has_no_json_form, member_type_lacks_automatic_derives,
-    member_type_lacks_json_protocol, native_field_clone_not_retained, native_tuple_field_copy_not_retained,
-    type_argument_lacks_hash_derives,
+    AUTOMATIC_DERIVE_FIELD_CODE, DerivedMember, ENTRY_ERROR_REPORT_CODE, EqualityOwner, HASHED_COLLECTION_MEMBER_CODE,
+    HashRemedy, HashedCollectionRole, TASK_ARGUMENT_CODE, TaskArgument, UnhashedUnionMember, argument_is_not_a_task,
+    collection_member_lacks_hash_derives, entry_error_lacks_debug, json_stringify_value_lacks_serialize,
+    member_type_has_no_json_form, member_type_lacks_automatic_derives, member_type_lacks_json_protocol,
+    native_field_clone_not_retained, native_tuple_field_copy_not_retained, type_argument_lacks_hash_derives,
+    union_key_member_not_hashed_yet,
 };
 pub use const_eval::{
     builtin_arity, builtin_bool_type_not_supported, builtin_expects_iterable, builtin_expects_list,
@@ -66,13 +71,14 @@ pub use modules::{
     cannot_read_file, circular_import, duplicate_library_export, import_link_loop, import_made_private,
     import_not_exported, import_not_exported_by_module, import_not_reexported_by_namespace,
     invalid_std_testing_marker_metadata, library_pub_reexport_requires_from, library_reexport_unknown_module,
-    namespace_member_not_found, pub_library_import_name_collision, pub_library_module_member_ambiguous,
-    pub_library_module_not_found, pub_library_symbol_not_exported, pub_library_symbol_requires_features,
-    python_import_unsupported, qualified_name_head_not_namespace, qualified_type_names_surface_type,
-    qualified_type_not_declared, qualified_type_root_not_a_module, rust_crate_not_declared,
-    rust_crate_root_used_as_type, rust_item_not_in_crate, rust_item_not_public, rust_item_without_admitted_facts,
-    soft_keyword_requires_import, source_module_not_found, std_root_member_not_exported, stdlib_import_not_exported,
-    unknown_pub_library, unknown_stdlib_module, unsupported_rust_core_alloc,
+    namespace_member_not_found, project_library_lists_no_program_entries, pub_library_import_name_collision,
+    pub_library_module_member_ambiguous, pub_library_module_not_found, pub_library_symbol_not_exported,
+    pub_library_symbol_requires_features, python_import_unsupported, qualified_name_head_not_namespace,
+    qualified_type_names_surface_type, qualified_type_not_declared, qualified_type_root_not_a_module,
+    retired_rust_import_path, rust_crate_not_declared, rust_crate_root_used_as_type, rust_item_not_in_crate,
+    rust_item_not_public, rust_item_without_admitted_facts, soft_keyword_requires_import, source_module_not_found,
+    std_root_member_not_exported, stdlib_import_not_exported, unknown_pub_library, unknown_stdlib_module,
+    unsupported_rust_core_alloc,
 };
 pub use patterns_and_bounds::{
     comprehension_element_copy_missing_clone_bound, list_method_argument_count, nominal_type_argument_missing_bound,
@@ -82,12 +88,14 @@ pub use rust_module::{retired_rust_allow, retired_rust_extern, retired_rust_modu
 pub(crate) use syntax::applies_in_embedded_fragments;
 pub use syntax::{
     BidirectionalControlContext, PubImportForm, RustImportForm, annotated_chained_assignment,
-    bidirectional_control_in_source, closure_params_must_be_identifiers, declaration_without_value,
+    bidirectional_control_in_source, closure_params_must_be_identifiers,
+    conditional_expression_in_fstring_interpolation, control_character_in_code, declaration_without_value,
     decorator_path_expected, decorators_on_fields_not_supported, decorators_on_properties_not_supported,
-    duplicate_field_metadata_key, empty_index_not_allowed, enum_variant_assigned_values, enum_variant_contains_dots,
-    enum_variant_mapped_values, enum_variant_type_annotations, expected_declaration, expected_expression,
-    expected_identifier, expected_pattern, expected_string_literal, expected_token, expected_token_message,
-    expected_variant_name_after_dot, field_alias_as_conflict, import_list_empty,
+    duplicate_field_metadata_key, empty_fstring_interpolation, empty_index_not_allowed, enum_variant_assigned_values,
+    enum_variant_contains_dots, enum_variant_mapped_values, enum_variant_type_annotations, expected_declaration,
+    expected_expression, expected_identifier, expected_pattern, expected_string_literal, expected_token,
+    expected_token_message, expected_variant_name_after_dot, field_alias_as_conflict,
+    fstring_format_spec_trailing_text, fstring_interpolation_trailing_token, import_list_empty,
     import_path_expected_separator_after_super, inconsistent_indentation, invalid_assignment_target,
     invalid_compound_assignment_target, invalid_decimal_literal, invalid_dict_spread_marker,
     invalid_field_metadata_value, invalid_float_literal, invalid_hex_escape, invalid_integer_literal,
@@ -98,8 +106,8 @@ pub use syntax::{
     pub_modifier_not_allowed_on_trait_method, pub_reexport_only_allowed_in_src_modules, reserved_keyword_name,
     retired_source_import_root, rust_import_dot_notation, rust_import_features_require_version,
     set_literal_spread_not_supported, static_missing_initializer, static_missing_type_annotation,
-    static_only_allowed_at_module_scope, unexpected_bang, unexpected_character, unexpected_token,
-    unknown_field_metadata_key, unmatched_closing_bracket, unmatched_right_brace_in_fstring,
+    static_only_allowed_at_module_scope, stray_carriage_return, unexpected_bang, unexpected_character,
+    unexpected_token, unknown_field_metadata_key, unmatched_closing_bracket, unmatched_right_brace_in_fstring,
     unsupported_fstring_format_specifier, unterminated_byte_string, unterminated_byte_string_newline,
     unterminated_escape_sequence, unterminated_fstring, unterminated_fstring_escape, unterminated_string,
     unterminated_string_newline,
@@ -115,7 +123,7 @@ pub use types::{
     ambiguous_trait_method_call, assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,
     awaitable_adoption_not_realized, awaitable_future_bridge_blocked, borrowed_value_needs_explicit_clone,
-    borrowed_value_without_clone, break_outside_loop, break_value_requires_loop_expression,
+    borrowed_value_without_clone, break_outside_loop, break_value_requires_loop_expression, bytes_and_text_operands,
     call_argument_type_mismatch, call_unpack_without_rest, callable_marker_not_supported,
     caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, cannot_compare,
     cannot_instantiate_trait, cannot_order, canonical_not_supported_on_class, capability_description_must_be_text,
@@ -151,11 +159,12 @@ pub use types::{
     method_decorator_receiver_spelling, missing_field, missing_method, missing_required_argument,
     missing_required_constructor_field, missing_return_type, missing_rust_associated_type, missing_trait_method,
     missing_trait_property, mixed_width_integer_arithmetic, module_not_callable, module_private_method,
-    mut_marker_on_copied_scalar, mutable_c_borrow_requires_mut, mutable_rust_borrow_requires_mut, mutation_without_mut,
-    named_pattern_not_supported, native_attribute_argument_not_scalar, native_attribute_argument_unsupported,
-    newtype_coercion_cycle, newtype_constructor_shape, no_overload_accepts_call,
-    nominal_rust_trait_adoption_unsupported, nominal_rust_trait_method_unsupported, non_exhaustive_match, not_hashable,
-    not_indexable, operator_has_no_type_parameter_bound, pattern_alternation_binding_mismatch,
+    mut_marker_on_copied_scalar, mutable_c_borrow_requires_mut, mutable_callable_lent_shared,
+    mutable_rust_borrow_requires_mut, mutation_without_mut, named_pattern_not_supported,
+    native_attribute_argument_not_scalar, native_attribute_argument_unsupported, newtype_coercion_cycle,
+    newtype_constructor_shape, no_overload_accepts_call, nominal_rust_trait_adoption_unsupported,
+    nominal_rust_trait_method_unsupported, non_exhaustive_match, not_hashable, not_indexable,
+    operator_has_no_type_parameter_bound, pattern_alternation_binding_mismatch,
     pattern_alternation_binding_mutability_mismatch, pattern_alternation_binding_type_mismatch,
     positional_constructor_args_not_supported, positional_pattern_not_supported, private_class_constructor_field,
     private_field, private_method, private_property, property_called_as_method, protected_builtin_binding,
@@ -173,12 +182,12 @@ pub use types::{
     rust_trait_method_not_declared, rust_trait_receiver_mode_unavailable, rust_unsafe_call_not_supported,
     rusttype_foreign_trait_impl_orphan, rusttype_forwarding_generic_trait_blocked,
     rusttype_forwarding_requires_metadata, rusttype_forwarding_trait_not_implemented, rusttype_requires_rust_backing,
-    self_mutation_requires_mut_self, self_mutation_without_mut, shared_native_field_to_mut_parameter,
-    static_dependency_cycle, static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
-    static_type_cannot_be_shared, static_value_cannot_be_copied, store_reserved_model_field,
-    stored_callable_capture_not_thread_safe, string_index_assignment_not_allowed, supertrait_bound_arity_mismatch,
-    supertrait_bound_invalid, supertrait_bound_not_trait, supertrait_cycle, supertrait_method_ambiguity,
-    supertrait_property_ambiguity, supertrait_requires_conflict, taken_list_used_again,
+    self_mutation_requires_mut_self, self_mutation_without_mut, shared_collection_index_assignment,
+    shared_native_field_to_mut_parameter, static_dependency_cycle, static_initializer_requires_earlier_static,
+    static_initializer_static_write_not_allowed, static_type_cannot_be_shared, static_value_cannot_be_copied,
+    store_reserved_model_field, stored_callable_capture_not_thread_safe, string_index_assignment_not_allowed,
+    supertrait_bound_arity_mismatch, supertrait_bound_invalid, supertrait_bound_not_trait, supertrait_cycle,
+    supertrait_method_ambiguity, supertrait_property_ambiguity, supertrait_requires_conflict, taken_list_used_again,
     testing_marker_runtime_call_not_supported, trait_adoption_bound_arity_mismatch, trait_conflict,
     trait_default_requires_clone, trait_method_signature_mismatch, trait_not_implemented,
     trait_property_body_not_supported, trait_property_conflict, trait_property_signature_mismatch,
@@ -199,5 +208,10 @@ pub use types::{
     value_has_no_printed_form, value_not_callable, writable_binding_of_copied_element,
     writable_binding_of_read_only_place, yield_outside_generator,
 };
+pub use types::{CallableDefaultRemedy, with_callable_default_remedy};
+pub use types::{HookUse, ImmutableBinding, change_through_immutable_binding};
+pub use types::{
+    absent_payload_needs_context, binding_without_type, expression_type_not_inferred, expression_without_type,
+    local_type_not_inferred, trait_used_as_type_argument,
+};
 pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
-pub use types::{binding_without_type, expression_without_type, trait_used_as_type_argument};

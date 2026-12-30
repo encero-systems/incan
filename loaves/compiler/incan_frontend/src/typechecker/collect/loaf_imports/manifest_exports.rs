@@ -11,6 +11,7 @@ use super::{
 };
 use crate::library_manifest::{EnumExport, EnumVariantExport, TypeParamExport};
 use incan_lang::interop::RustItemMetadata;
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 /// Select one exact name without preparing a bulk index or resolving an unrelated alias.
@@ -296,7 +297,7 @@ impl TypeChecker {
             self.manifest_nominal_type_info(&artifact.manifest, &identity.public_name)
                 .map(SymbolKind::Type)
         } else {
-            Self::api_declaration_for_target_path(&artifact.manifest, &identity.source_path).and_then(|declaration| {
+            Self::api_declaration_at_source_path(&artifact.manifest, &identity.source_path).and_then(|declaration| {
                 self.symbol_kind_from_api_declaration(artifact.manifest.contract_metadata.api.as_ref(), declaration)
             })
         }?;
@@ -334,7 +335,7 @@ impl TypeChecker {
             .identity_graph
             .entries_for_declaration(canonical)
             .next()?;
-        let declaration = Self::api_declaration_for_target_path(&manifest, &identity.source_path)?;
+        let declaration = Self::api_declaration_at_source_path(&manifest, &identity.source_path)?;
         let mut kind = self.symbol_kind_from_api_declaration(manifest.contract_metadata.api.as_ref(), declaration)?;
         let root_remapping = self.public_library_canonical_type_remapping(&library);
         self.remap_symbol_kind_through_declaring_module(&library, &manifest, Some(canonical), &mut kind);
@@ -407,7 +408,7 @@ impl TypeChecker {
                 .find(|item| item.name == identity.public_name)
                 .map(|item| SymbolKind::Trait(self.trait_info_from_manifest(item)))
         } else {
-            Self::api_declaration_for_target_path(manifest, &identity.source_path).and_then(|declaration| {
+            Self::api_declaration_at_source_path(manifest, &identity.source_path).and_then(|declaration| {
                 self.symbol_kind_from_api_declaration(manifest.contract_metadata.api.as_ref(), declaration)
             })
         };
@@ -574,13 +575,14 @@ impl TypeChecker {
 
     /// Follow a published alias's retained declaration identity before its written target. Standard-library facades
     /// may spell a same-package target as `std.io.IoError`, while the package API stores its declaration at
-    /// `io.IoError`. Foreign projections without a declaration in this package retain their admitted target path.
+    /// `io.IoError`. Authored API spellings are resolved at this boundary when no local declaration record is present;
+    /// consumers always receive declaration coordinates, borrowing the checked path when it exists.
     pub(in crate::typechecker::collect) fn api_alias_target_path<'a>(
         manifest: &'a LibraryManifest,
         module_path: &[String],
         name: &str,
         target_path: &'a [String],
-    ) -> &'a [String] {
+    ) -> Cow<'a, [String]> {
         let public_path = std::iter::once(manifest.name.clone())
             .chain(module_path.iter().cloned())
             .chain(std::iter::once(name.to_string()))
@@ -589,21 +591,26 @@ impl TypeChecker {
         identities
             .canonical_for_public_path(&public_path)
             .and_then(|canonical| identities.declaration_source_path(&canonical))
-            .unwrap_or(target_path)
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| crate::api_metadata::api_alias_target_coordinates(module_path, target_path))
     }
 
-    /// Resolve an alias target path against the checked API metadata embedded in the manifest.
+    /// Resolve an authored API target's root marker before its exact declaration lookup. Checked row paths use
+    /// `api_declaration_at_source_path` directly.
     pub(in crate::typechecker::collect) fn api_declaration_for_target_path<'a>(
         manifest: &'a LibraryManifest,
         target_path: &[String],
     ) -> Option<&'a ApiDeclaration> {
-        let name = target_path.last()?;
-        let module_path = if target_path.first().is_some_and(|segment| segment == "crate") {
-            &target_path[1..]
-        } else {
-            target_path
-        };
-        let module_path = module_path.get(..module_path.len().saturating_sub(1))?;
+        let source_path = crate::api_metadata::api_alias_target_coordinates(&[], target_path);
+        Self::api_declaration_at_source_path(manifest, &source_path)
+    }
+
+    /// Read one checked declaration path exactly. Physical module names, including `crate`, are never qualifiers here.
+    pub(in crate::typechecker::collect) fn api_declaration_at_source_path<'a>(
+        manifest: &'a LibraryManifest,
+        source_path: &[String],
+    ) -> Option<&'a ApiDeclaration> {
+        let (name, module_path) = source_path.split_last()?;
         let api = manifest.contract_metadata.api.as_ref()?;
         let module = api.modules.iter().find(|module| module.module_path == module_path)?;
         module.declarations.iter().find(|declaration| match declaration {
@@ -621,16 +628,11 @@ impl TypeChecker {
         })
     }
 
-    /// Normalize one API declaration target into its authored module path and declaration name.
-    pub(in crate::typechecker::collect) fn normalized_api_declaration_target(
-        target_path: &[String],
+    /// Split checked declaration coordinates without interpreting any physical module segment as a qualifier.
+    pub(in crate::typechecker::collect) fn api_declaration_coordinates(
+        source_path: &[String],
     ) -> Option<(Vec<String>, String)> {
-        let path = if target_path.first().is_some_and(|segment| segment == "crate") {
-            &target_path[1..]
-        } else {
-            target_path
-        };
-        let (name, module_path) = path.split_last()?;
+        let (name, module_path) = source_path.split_last()?;
         Some((module_path.to_vec(), name.clone()))
     }
 
@@ -640,10 +642,20 @@ impl TypeChecker {
         manifest: &LibraryManifest,
         target_path: &[String],
     ) -> Option<SymbolKind> {
-        self.symbol_kind_from_api_target_path_inner(manifest, target_path, &mut HashSet::new())
+        let source_path = crate::api_metadata::api_alias_target_coordinates(&[], target_path);
+        self.symbol_kind_from_api_source_path(manifest, &source_path)
     }
 
-    /// Follow checked API alias targets while refusing cycles.
+    /// Read checked declaration coordinates through the ordinary alias walker without interpreting physical names.
+    pub(in crate::typechecker::collect) fn symbol_kind_from_api_source_path(
+        &self,
+        manifest: &LibraryManifest,
+        source_path: &[String],
+    ) -> Option<SymbolKind> {
+        self.symbol_kind_from_api_target_path_inner(manifest, source_path, &mut HashSet::new())
+    }
+
+    /// Walk exact declaration coordinates while refusing cycles; authored alias edges resolve before the next hop.
     pub(in crate::typechecker::collect) fn symbol_kind_from_api_target_path_inner(
         &self,
         manifest: &LibraryManifest,
@@ -657,7 +669,7 @@ impl TypeChecker {
         if let Some(kind) = Self::rust_reexport_symbol_kind(manifest, target_path) {
             return Some(kind);
         }
-        let declaration = Self::api_declaration_for_target_path(manifest, target_path)?;
+        let declaration = Self::api_declaration_at_source_path(manifest, target_path)?;
         match declaration {
             ApiDeclaration::Alias(alias) => {
                 if let Some(function) = &alias.projected_function {
@@ -666,7 +678,11 @@ impl TypeChecker {
                     ));
                 }
                 self.symbol_kind_from_type_projection(alias.projected_type.as_ref())
-                    .or_else(|| self.symbol_kind_from_api_target_path_inner(manifest, &alias.target_path, visited))
+                    .or_else(|| {
+                        let (_, module) = target_path.split_last()?;
+                        let target = crate::api_metadata::api_alias_target_coordinates(module, &alias.target_path);
+                        self.symbol_kind_from_api_target_path_inner(manifest, &target, visited)
+                    })
             }
             _ => self.symbol_kind_from_api_declaration(manifest.contract_metadata.api.as_ref(), declaration),
         }
@@ -888,6 +904,20 @@ impl TypeChecker {
                 is_used: false,
             }),
             ManifestExportRef::Alias(export) => {
+                if canonical.is_some_and(|identity| identity.kind == SemanticSourceTargetKind::TypeAlias)
+                    && let Some(projected) = &export.projected_type
+                {
+                    let mut target = resolved_type_from_manifest_type_ref(projected);
+                    Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);
+                    return Some((
+                        SymbolKind::Type(TypeInfo::TypeAlias),
+                        Some(crate::typechecker::TypeAliasTarget {
+                            type_params: Vec::new(),
+                            target,
+                            nominal_identities: Default::default(),
+                        }),
+                    ));
+                }
                 if let Some(projected) = export.projected_type.as_ref().filter(|ty| ty.has_native_union()) {
                     let mut target = resolved_type_from_manifest_type_ref(projected);
                     Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);

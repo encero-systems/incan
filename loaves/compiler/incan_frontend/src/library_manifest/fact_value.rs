@@ -6,28 +6,42 @@ use internal_models_native::library_declaration_rows::{
 };
 use internal_models_native::library_fact_families::RecordFamily;
 
-/// Write a selected checked value under the compiler's library fact schema.
+/// Construct old-format bytes only inside existing preservation fixtures, never in a production publisher.
+#[cfg(test)]
 pub(crate) fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, LibraryManifestError> {
-    internal_models_native::library_fact_values::encode(value).map_err(LibraryManifestError::Serialize)
+    use internal_models_bindings::{
+        RowRecord, Value, create_budget, crumb_message, empty_registry, encode_metadata,
+        invocation_manifest_hash_projection_description, write_rows,
+    };
+
+    let fields =
+        internal_models_native::library_fact_values::project(value).map_err(LibraryManifestError::Serialize)?;
+    let encode = || -> Result<Vec<u8>, String> {
+        let mut budget = create_budget(1_073_741_824, 16_777_216, 512).map_err(|error| crumb_message(&error))?;
+        let encoded = encode_metadata(&fields, &mut budget).map_err(|error| crumb_message(&error))?;
+        let registry = empty_registry(&mut budget).map_err(|error| crumb_message(&error))?;
+        let row = RowRecord {
+            key: b"libval\0".to_vec(),
+            value: Value::Record(vec![internal_models_native::crumb_rows::required_value(
+                b"value_",
+                Value::Binary(encoded),
+            )]),
+        };
+        write_rows(
+            &vec![invocation_manifest_hash_projection_description()],
+            &vec![row],
+            &registry,
+            false,
+            &mut budget,
+        )
+        .map_err(|error| crumb_message(&error))
+    };
+    encode().map_err(LibraryManifestError::Serialize)
 }
 
 /// Restore a selected checked value under the compiler's library fact schema.
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, LibraryManifestError> {
     internal_models_native::library_fact_values::decode(bytes).map_err(LibraryManifestError::Parse)
-}
-
-/// Write a nested checked value under its declaring record's model.
-pub(crate) fn encode_embedded<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, LibraryManifestError> {
-    use internal_models_native::library_fact_values::{encode_embedded, project};
-    let fields = project(value).map_err(LibraryManifestError::Serialize)?;
-    encode_embedded(&fields).map_err(LibraryManifestError::Serialize)
-}
-
-/// Restore a nested value after the declaring record has been admitted.
-pub(crate) fn decode_embedded<T: serde::de::DeserializeOwned>(bytes: Vec<u8>) -> Result<T, LibraryManifestError> {
-    use internal_models_native::library_fact_values::{read_embedded, restore};
-    let fields = read_embedded(bytes).map_err(LibraryManifestError::Parse)?;
-    restore(fields).map_err(LibraryManifestError::Parse)
 }
 
 /// Admit the registered declaration model before opening its signature; other families have their own value row.
@@ -39,17 +53,13 @@ pub(crate) fn decode_named<T: serde::de::DeserializeOwned>(
     if let Some(kind) = LibraryDeclarationKind::from_name(family) {
         let (identity, row) =
             decode_library_declaration_kind(kind, name, bytes).map_err(LibraryManifestError::Parse)?;
-        if internal_models_native::library_checked_signature::is_typed(&row.signature) {
-            return super::root_signature::read(kind, &row.signature, row.signature_positions.as_deref(), &identity)
-                .map_err(LibraryManifestError::Parse);
-        }
-        return super::signature_positions::decode(row.signature, row.signature_positions, &identity)
+        return super::root_signature::read(kind, &row.signature, row.signature_positions.as_deref(), &identity)
             .map_err(LibraryManifestError::Parse);
     }
-    if family == RecordFamily::InstallRecord.as_str()
-        && let Some(fields) =
-            super::install_record::project_typed_install_value(bytes).map_err(LibraryManifestError::Parse)?
-    {
+    if family == RecordFamily::InstallRecord.as_str() {
+        let fields = super::install_record::project_typed_install_value(bytes)
+            .map_err(LibraryManifestError::Parse)?
+            .ok_or_else(|| super::install_record::unsupported_install_form(bytes))?;
         return internal_models_native::library_fact_values::restore(fields).map_err(LibraryManifestError::Parse);
     }
     decode(bytes)

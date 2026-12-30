@@ -1,0 +1,43 @@
+# behavior: A Callable matched out of a Borrowed Option parameter, and a Borrowed Callable parameter, are called through the value they lend; a Borrowed Callable parameter takes a function, a closure, a capturing closure and a held Callable
+# expect-stdout:
+#   8
+#   9
+#   3
+#   9
+#   6
+#   12
+#   9
+
+def seven() -> int:
+    return 7
+
+
+def call_slot(slot: Borrowed[Option[Callable[() -> int]]]) -> int:
+    match slot:
+        Some(factory) => return factory() + 1
+        None => return 0
+
+
+def call_lent(make: Borrowed[Callable[() -> int]]) -> int:
+    return make() + 2
+
+
+def call_held(make: Callable[() -> int]) -> int:
+    return call_lent(make) + 3
+
+
+def main() -> None:
+    slot: Option[Callable[() -> int]] = Some(seven)
+    println(call_slot(slot))
+    println(call_lent(seven))
+    one = () => 1
+    println(call_lent(one))
+    mut held = seven
+    println(call_lent(held))
+    mut total = 3
+    total += 1
+    counted = () => total
+    println(call_lent(counted))
+    println(call_held(seven))
+    mut changed = () => 7
+    println(call_lent(changed))

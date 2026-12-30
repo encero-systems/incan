@@ -17,6 +17,7 @@ struct NativeSignature {
     position: usize,
     abi: Vec<u8>,
     distinct: bool,
+    contract: Option<incan_mir_plan_native::ExternalLoanContract>,
     sites: HashMap<Site, usize>,
 }
 
@@ -78,12 +79,14 @@ impl NativeSignatures {
                         position,
                         abi,
                         distinct: false,
+                        contract: external.callable_loan_contract().cloned(),
                         sites: HashMap::from([(site, position)]),
                     });
                 }
                 Entry::Occupied(mut slot) => {
                     let retained = slot.get_mut();
-                    retained.distinct |= retained.abi != abi;
+                    retained.distinct |=
+                        retained.abi != abi || retained.contract.as_ref() != external.callable_loan_contract();
                     retained.sites.entry(site).or_insert(position);
                 }
             }

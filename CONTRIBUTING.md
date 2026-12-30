@@ -22,6 +22,8 @@ git config core.hooksPath "$PWD/.githooks"
 incan run examples/simple/hello.incn
 ```
 
+On Windows, clone into a short folder such as `C:\src\incan`, or clone with `git clone -c core.longpaths=true`: a tracked path has at most 200 characters, and Windows opens a path of more than 259 only with the long-path setting, so a root of up to 58 characters works without it. Git on Windows does not see the executable bit, so mark a new program that starts with `#!` with `git update-index --chmod=+x PATH`; a check refuses one committed without it. The `make` recipes need a POSIX shell with `awk` and `xargs`: on Windows, run them from Git Bash with `make` installed. `.claude/skills` is the repository's one tracked link, to `.agents/skills`; a Windows checkout without link rights writes it as a small text file holding that target, so there the skills are read from `.agents/skills`.
+
 The hook setup selects `.githooks/`. Commit messages are authored by their committer and carry no tool attribution, session trailer or generation footer.
 
 ## Find the owning boundary
@@ -48,11 +50,11 @@ Application behavior and tooling whose home is Incan stay authored in Incan. Rus
 Extend an existing contract case in the same area before adding a case. Preserve the original expectations and establish a failing result before repairing behavior. The [contract runner guide](workspaces/contracts/README.md) documents selectors, scratch directories and worker limits. Run the smallest selector during development and the affected whole families at commit points.
 
 ```bash
-make fmt
-make pre-commit
+incan run scripts/develop.incn -- fmt
+incan run scripts/develop.incn -- pre-commit
 ```
 
-`make fmt` runs file-scoped rustfmt. Format Incan like the surrounding source. Every changed Rust function or method needs accurate rustdoc; every new Incan declaration needs a docstring. Use Result propagation rather than `.unwrap()` or `.expect()`, including in tests.
+`incan run scripts/develop.incn -- fmt` runs file-scoped rustfmt; `-- lint` checks the Rust library facets. The direct entry starts native tools with literal arguments and requires no make or shell. The Make targets delegate to the same entry. Format Incan like the surrounding source. Every changed Rust function or method needs accurate rustdoc; every new Incan declaration needs a docstring. Use Result propagation rather than `.unwrap()` or `.expect()`, including in tests.
 
 Run `make docs` when changing the docs site. Review each page's intent separately: a successful build proves links and rendering, while reference pages still need a complete public contract.
 

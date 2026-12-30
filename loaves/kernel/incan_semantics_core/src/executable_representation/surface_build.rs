@@ -3,10 +3,8 @@
 use super::{
     AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, ClassReceiverMembers,
     CompilerNodeId, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableRepresentationError,
-    PublicationSource, PublishedSource, SurfaceIndex,
-    checked_bodies::CheckedBodies,
-    crumb_projection::{self, Kind},
-    linked_layout_codec, publication, source_locations, trait_fields,
+    PublicationSource, PublishedSource, SurfaceIndex, checked_bodies::CheckedBodies, crumb_projection,
+    linked_layout_codec, publication, source_locations, surface_facts::declaration_facts, trait_fields,
 };
 use crate::{HirSourceSpan, canonical_module_identity};
 
@@ -55,7 +53,7 @@ pub struct PreparedSurface {
 }
 
 /// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutableDeclarationFacts {
     /// Direct declarations required to check or execute this fragment.
     pub requirements: BTreeSet<CanonicalSymbolId>,
@@ -83,6 +81,8 @@ pub struct SurfaceFragments {
     refusal_sites: BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
     receivers: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     receiver_context: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
+    /// Per-method evidence owned only until this producer encodes its fragments.
+    receiver_facts: BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>,
     /// The statics the plan must define before the fragments may be published.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
@@ -131,7 +131,7 @@ impl SurfaceFragments {
             .map(|modules| CheckedBodies::collect(modules, library, checked_archive))
             .transpose()?;
         let declaration_facts = if bodies.is_some() {
-            declaration_facts(&mut self.admitted)?
+            declaration_facts(&mut self.admitted, &self.receiver_facts)?
         } else {
             BTreeMap::new()
         };
@@ -180,38 +180,6 @@ impl SurfaceFragments {
             uncovered,
         })
     }
-}
-
-/// Take the existing portable closure as authority and bind its authored bodies without retaining a second frame.
-fn declaration_facts(
-    admitted: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
-) -> Result<BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>, ExecutableRepresentationError> {
-    admitted
-        .iter_mut()
-        .map(|(identity, entry)| {
-            let body_digest = entry
-                .declaration
-                .portable_body_mut()
-                .map(|body| {
-                    let value = crate::semantic_digest::body_semantic_digest(body)
-                        .map_err(|error| malformed(error.to_string()))?;
-                    let value = value
-                        .strip_prefix("sha256:")
-                        .ok_or_else(|| malformed("invalid checked body digest"))?;
-                    let mut digest = [0; 32];
-                    hex::decode_to_slice(value, &mut digest).map_err(|error| malformed(error.to_string()))?;
-                    Ok::<_, ExecutableRepresentationError>(digest)
-                })
-                .transpose()?;
-            Ok((
-                identity.clone(),
-                ExecutableDeclarationFacts {
-                    requirements: entry.requirements.clone(),
-                    body_digest,
-                },
-            ))
-        })
-        .collect()
 }
 
 /// Prepare one producer surface. Source-only interfaces cannot promise native storage and keep the original
@@ -267,17 +235,28 @@ pub fn prepare_surface_fragments(
         );
     }
     retain_only_satisfiable(library, &mut admitted, &mut declarations);
-    let mut receivers = if native_storage {
+    let (mut receivers, mut receiver_facts) = if native_storage {
         let classes = public
             .iter()
             .filter(|owner| owner.kind == crate::SemanticSourceTargetKind::Class && admitted.contains_key(*owner))
             .cloned()
             .collect();
-        super::class_receivers::project_receivers(modules, library, &classes, &candidates, unrepresentable)
+        super::class_receivers::project_receivers(modules, library, &classes, &candidates, unrepresentable)?
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
     let receiver_context = retain_reachable(library, public, &mut admitted, &mut declarations, &mut receivers);
+    let retained_members: BTreeSet<_> = receivers
+        .values()
+        .filter_map(|entry| {
+            let ExecutableDeclaration::ClassReceiverBodies(bundle) = &entry.declaration else {
+                return None;
+            };
+            Some(bundle.bodies.iter().filter_map(|body| body.canonical.as_ref()))
+        })
+        .flatten()
+        .collect();
+    receiver_facts.retain(|member, _| retained_members.contains(member));
     for coverage in declarations.values_mut() {
         if matches!(coverage, DeclarationCoverage::TypeContext { owner } if !admitted.contains_key(owner)) {
             *coverage = DeclarationCoverage::Uncovered(CoverageReason::RequiredDeclarationUnavailable);
@@ -303,6 +282,7 @@ pub fn prepare_surface_fragments(
         refusal_sites,
         receivers,
         receiver_context,
+        receiver_facts,
         linked_statics,
     })
 }
@@ -909,7 +889,7 @@ pub(super) fn record_type_context_members(
     }
 }
 
-/// Record how checked trait slots execute when they have no separately admitted fragment.
+/// Abstract methods and properties retain their declaring trait as type context instead of requiring a callable body.
 pub(super) fn record_trait_slots(
     admitted: &BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
@@ -920,13 +900,16 @@ pub(super) fn record_trait_slots(
         }
         let compiler_iterator = is_standard_iterator(identity);
         for (member, coverage) in declarations.iter_mut() {
-            if member.kind == crate::SemanticSourceTargetKind::Method
-                && member.origin == identity.origin
+            if matches!(
+                member.kind,
+                crate::SemanticSourceTargetKind::Method | crate::SemanticSourceTargetKind::Property
+            ) && member.origin == identity.origin
                 && member.declaration_span.start >= identity.declaration_span.start
                 && member.declaration_span.end <= identity.declaration_span.end
                 && !admitted.contains_key(member)
             {
                 if compiler_iterator
+                    && member.kind == crate::SemanticSourceTargetKind::Method
                     && incan_lang::lang::surface::methods::iterator_methods::from_str(&member.declaration_name)
                         .is_some()
                 {
@@ -1014,7 +997,7 @@ fn encode_surface(
         implementation,
     };
     // ---- Directory: use the same bounded Crumb model in streaming and in-memory readers ----
-    let mut bytes = crumb_projection::write(Kind::Index, &index)?;
+    let mut bytes = super::typed_pools::write(super::typed_pools::Record::Index(&index))?;
     let _ = crumb_projection::split(&bytes, super::MAX_SURFACE_INDEX_BYTES)?;
     bytes.extend(payload);
     Ok((bytes, uncovered))
@@ -1073,16 +1056,21 @@ fn encode_declaration<'source>(
     declaration: &ExecutableDeclaration,
     witness: Option<&(String, String)>,
     sources: &BTreeMap<&'source str, PublicationSource<'_>>,
-    line_indexes: &mut BTreeMap<&'source str, Vec<usize>>,
+    line_indexes: &mut BTreeMap<&'source str, Vec<u8>>,
 ) -> Result<Vec<u8>, ExecutableRepresentationError> {
-    let source = if let Some(body) = declaration.portable_body()
+    let source = if declaration.portable_body().is_some()
         && let Some(owner) = canonical_module_identity(identity)
         && let Some((owner, source)) = sources.get_key_value(owner.as_str())
     {
-        let starts = line_indexes
-            .entry(*owner)
-            .or_insert_with(|| source_locations::line_starts(source.text));
-        Some(PublishedSource::from_index(source.file, starts, body.span))
+        if !line_indexes.contains_key(*owner) {
+            let index = source_locations::PublishedFile::from_source(source)?;
+            let source = PublishedSource {
+                file: source.file.to_owned(),
+                index: std::sync::Arc::new(index),
+            };
+            line_indexes.insert(*owner, super::source_records::encode(&source)?);
+        }
+        line_indexes.get(*owner).map(Vec::as_slice)
     } else {
         None
     };
@@ -1093,7 +1081,12 @@ fn encode_declaration<'source>(
     if let Some((specialization, version)) = witness {
         linked_layout_codec::validate(specialization, version)?;
     }
-    crumb_projection::write(Kind::Declaration, &(declaration, source, witness, fields))
+    super::typed_pools::write(super::typed_pools::Record::Declaration(
+        declaration,
+        source,
+        witness,
+        fields,
+    ))
 }
 
 /// Normalize codec and contract errors without coupling this layer to package filesystem diagnostics.

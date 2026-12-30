@@ -1,0 +1,11 @@
+# behavior: a program reads a dependency Loaf that has Incan sources and its own Rust crate named after the package, through both `pub::duo` and `rust::duo` (once refused with `Rust crate duo names conflicting artifacts`)
+# expect-stdout:
+#   18
+
+from pub::duo import eleven
+from rust::duo import seven
+
+
+def main() -> None:
+    """Add the Loaf's Incan value to its Rust crate's value."""
+    println(eleven() + seven())

@@ -115,9 +115,13 @@ impl TypeChecker {
         manifest_bound_identifies_capability.then_some(capability)
     }
 
-    /// Resolve a bound spelling to its defining module path and trait name. A retained public Loaf identity already
-    /// names its provider module and must not be interpreted as a binding in the consumer's current module.
+    /// Resolve a bound spelling through its checked declaration before interpreting an unbound path.
+    /// A manifest-owned declaration keeps its package owner. A retained public Loaf path already names its provider
+    /// module and must not be interpreted in the consumer's current module.
     pub(in crate::typechecker) fn resolve_bound_trait_path(&self, bound: &str) -> Option<(Vec<String>, String)> {
+        if let Some(target) = self.checked_trait_source_target(bound) {
+            return Some(target);
+        }
         if let Some(qualified) = bound.strip_prefix("pub::") {
             let (module, name) = qualified.rsplit_once("::")?;
             let mut path = vec!["pub".to_string()];
@@ -364,13 +368,7 @@ impl TypeChecker {
             Some(TraitId::Clone | TraitId::Debug) => all_args_satisfy(),
             Some(TraitId::Default) => matches!(
                 kind,
-                CollectionTypeId::List
-                    | CollectionTypeId::FrozenList
-                    | CollectionTypeId::Dict
-                    | CollectionTypeId::FrozenDict
-                    | CollectionTypeId::Set
-                    | CollectionTypeId::FrozenSet
-                    | CollectionTypeId::Option
+                CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set | CollectionTypeId::Option
             ),
             Some(TraitId::Eq | TraitId::PartialEq) => all_args_satisfy(),
             Some(TraitId::Ord | TraitId::PartialOrd) => {

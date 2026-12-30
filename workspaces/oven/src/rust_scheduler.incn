@@ -1,66 +1,59 @@
 """Admit ready local Rust units within the host's CPU and declared memory budgets."""
 
 from rust::std::collections import BTreeSet
+from rust::std::env import current_exe
 from rust::std::process import Command, Stdio
-from rust::std::string import String as RustString
 from rust::std::thread import available_parallelism
 from request_environment import get_or
+from observation import trace
 from std.fs import Path
 from loaf_local_graph import LocalFacet
+from pub::incan_platform.probes import usable_physical_memory
 
 
-# A lowering activation may retain the compiler's largest semantic and native planning state.
-pub const LOWERING_RESERVATION_BYTES: int = 6442450944
-# Other project and standard units retain at most the ordinary compiler-worker footprint.
+# An unreadable host memory probe admits only one ordinary compiler at a time.
 pub const UNIT_RESERVATION_BYTES: int = 2147483648
-# Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
-const MEMINFO_LABEL_WORD: int = 0
-const MEMINFO_VALUE_WORD: int = 1
-const MEMINFO_UNIT_WORD: int = 2
 
 
 class ReadyRustUnits:
-    """Two ordered readiness ranges, one per memory reservation that this budget gives a facet."""
+    """Index ready ordinals by a tree of minimum reservations; insertion and admission visit one tree path."""
 
-    ordinary_bytes: int
-    lowering_bytes: int
-    ordinary: BTreeSet[int] = BTreeSet.new()
-    lowering: BTreeSet[int] = BTreeSet.new()
+    base: int
+    absent: int
+    minimum: list[int]
 
     @staticmethod
-    pub def within(memory: int) -> ReadyRustUnits:
-        """Empty ranges whose reservations are at most the whole budget."""
-        return ReadyRustUnits(
-            ordinary_bytes=min([UNIT_RESERVATION_BYTES, memory]),
-            lowering_bytes=min([LOWERING_RESERVATION_BYTES, memory]),
-        )
+    pub def within(count: int, memory: int) -> ReadyRustUnits:
+        """Allocate one bounded index for this graph, with absent leaves larger than every admitted reservation."""
+        mut base = 1
+        while base < count:
+            base *= 2
+        return ReadyRustUnits(base=base, absent=memory + 1, minimum=[memory + 1 for _ in range(2 * base)])
 
     pub def add(mut self, position: int, reservation: int) -> None:
-        """Place an ordinal in the range of its exact reservation."""
-        if reservation == self.lowering_bytes:
-            _ = self.lowering.insert(position)
-        else:
-            _ = self.ordinary.insert(position)
+        """Set one leaf and update the minima of its ancestors, without scanning other ready units."""
+        mut node = self.base + position
+        self.minimum[node] = reservation
+        while node > 1:
+            node //= 2
+            self.minimum[node] = min([self.minimum[2 * node], self.minimum[2 * node + 1]])
 
     pub def take(mut self, available: int) -> Option[int]:
-        """Take the earliest ready ordinal among the reservation sizes that fit."""
-        if available < self.ordinary_bytes:
+        """Remove the earliest ready ordinal whose actual reservation fits the remaining budget."""
+        if self.minimum[1] > available:
             return None
-        if available < self.lowering_bytes:
-            return self.ordinary.pop_first()
-        match self.lowering.first():
-            None => return self.ordinary.pop_first()
-            Some(large) =>
-                match self.ordinary.first():
-                    Some(small) =>
-                        if small.clone() < large.clone():
-                            return self.ordinary.pop_first()
-                    None => pass
-        return self.lowering.pop_first()
+        mut node = 1
+        while node < self.base:
+            node *= 2
+            if self.minimum[node] > available:
+                node += 1
+        position = node - self.base
+        self.add(position, self.absent)
+        return Some(position)
 
     pub def empty(self) -> bool:
-        """Whether no facet is ready in either reservation range."""
-        return self.ordinary.is_empty() and self.lowering.is_empty()
+        """Whether every leaf is absent."""
+        return self.minimum[1] == self.absent
 
 
 pub class RustUnitSchedule:
@@ -77,8 +70,12 @@ pub class RustUnitSchedule:
     memory: int
 
     @staticmethod
-    pub def start(facets: list[LocalFacet], jobs: int = 0, memory: int = -1) -> RustUnitSchedule:
+    pub def start(
+        facets: list[LocalFacet], reservations: list[int], jobs: int = 0, memory: int = -1,
+    ) -> RustUnitSchedule:
         """
+        Reserve one supplied positive estimate per facet; zero memory admits only one oversized unit at a time.
+
         1. Select the execution bounds and what each facet reserves of them.
         2. Index the graph's prerequisite counts and reverse edges.
         3. Admit initially independent facets to the readiness ranges.
@@ -90,7 +87,9 @@ pub class RustUnitSchedule:
         mut selected_memory = memory.clone()
         if selected_memory < 0:
             selected_memory = scheduler_memory()
-        reservations = [min([unit_reservation(facet), selected_memory]) for facet in facets]
+        if selected_memory == 0:
+            selected_jobs = 1
+        charged = [min([max([1, reservation]), selected_memory]) for reservation in reservations]
         # 2. A completed facet only visits the edges that name it.
         positions = {facets[position].key(): position for position in range(len(facets))}
         mut dependents: list[list[int]] = [[] for _ in facets]
@@ -100,12 +99,12 @@ pub class RustUnitSchedule:
                     dependents[prerequisite].append(position)
         # 3. Every other facet enters the readiness ranges when its last prerequisite finishes.
         prerequisites = [len(facet.local) for facet in facets]
-        mut ready = ReadyRustUnits.within(selected_memory)
+        mut ready = ReadyRustUnits.within(len(facets), selected_memory)
         for position in range(len(prerequisites)):
             if prerequisites[position] == 0:
-                ready.add(position, reservations[position])
+                ready.add(position, charged[position])
         return RustUnitSchedule(
-            remaining=len(facets), prerequisites=prerequisites, dependents=dependents, reservations=reservations,
+            remaining=len(facets), prerequisites=prerequisites, dependents=dependents, reservations=charged,
             ready=ready, jobs=selected_jobs, memory=selected_memory,
         )
 
@@ -120,6 +119,15 @@ pub class RustUnitSchedule:
                     self.held += self.reservations[position]
                     chosen.append(position)
         return chosen
+
+    pub def report_admission(self, facet: LocalFacet, reservation: int) -> None:
+        """Report one actual worker admission, including one visible explanation when it must run alone."""
+        trace(f"Rust scheduler admitted {facet.key()} reservation={reservation} active={self.active_count()}")
+        if reservation > self.memory:
+            println(
+                f"Rust unit {facet.package} needs {reservation} bytes, above the "
+                + f"{self.memory} byte memory limit; running alone",
+            )
 
     pub def finish(mut self, position: int) -> Result[None, str]:
         """Release an active reservation and advance only the completed facet's direct dependents."""
@@ -146,11 +154,12 @@ pub class RustUnitSchedule:
         return int(self.active.len())
 
 
-pub def unit_reservation(facet: LocalFacet) -> int:
-    """Reserve 6 GiB for lowering and 2 GiB for every other project or standard unit."""
-    if facet.package == "incan_lowering" or facet.project.endswith("/incan_lowering"):
-        return LOWERING_RESERVATION_BYTES
-    return UNIT_RESERVATION_BYTES
+pub def blocking_unit(facet: LocalFacet, failed: Dict[str, str]) -> str:
+    """The project of the first failed unit the facet links, or empty when it links none."""
+    for edge in facet.local:
+        if edge.key() in failed:
+            return failed[edge.key()]
+    return ""
 
 
 def scheduler_jobs() -> int:
@@ -166,30 +175,11 @@ def scheduler_jobs() -> int:
 
 
 def scheduler_memory() -> int:
-    """Read macOS or Linux physical memory; an unavailable probe fails closed to one 2 GiB unit at a time."""
-    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
-        Err(_) => pass
-        Ok(found) =>
-            if found.status.success():
-                match RustString.from_utf8(found.stdout):
-                    Err(_) => pass
-                    Ok(decoded) =>
-                        text = str(decoded).strip()
-                        if digits_only(text):
-                            return int(text)
-    meminfo = Path("/proc/meminfo")
-    if meminfo.is_file():
-        match meminfo.read_text("utf-8", "strict"):
-            Err(_) => pass
-            Ok(contents) =>
-                for line in contents.split("\n"):
-                    fields = [field for field in line.split(" ") if field != ""]
-                    if (
-                        len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:"
-                        and fields[MEMINFO_UNIT_WORD] == "kB" and digits_only(fields[MEMINFO_VALUE_WORD])
-                    ):
-                        return int(fields[MEMINFO_VALUE_WORD]) * 1024
-    return UNIT_RESERVATION_BYTES
+    """
+    Read physical memory from Darwin's `sysctl hw.memsize`, Linux's `/proc/meminfo` or, on Windows, the Platform's
+    `usable_physical_memory`; an unavailable probe fails closed to one 2 GiB unit at a time.
+    """
+    return usable_physical_memory().unwrap_or(UNIT_RESERVATION_BYTES)
 
 
 def digits_only(value: str) -> bool:
@@ -200,3 +190,15 @@ def digits_only(value: str) -> bool:
         if character not in "0123456789":
             return false
     return true
+
+
+pub model RustWorkerProgram:
+    """The engine implementation selected for this build's private worker codec, independent of ambient overrides."""
+
+    pub executable: str
+
+    @staticmethod
+    pub def current() -> Result[RustWorkerProgram, str]:
+        """Select the running engine; an in-process caller supplies its matching engine explicitly instead."""
+        found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
+        return Ok(RustWorkerProgram(executable=str(found.to_string_lossy().into_owned())))

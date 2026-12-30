@@ -1,0 +1,6 @@
+"""Declare a local frame independently of the dependency’s envelope."""
+
+pub model Envelope:
+    """Store the local frame size."""
+
+    pub size: int

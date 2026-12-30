@@ -2,14 +2,15 @@
 //! native layouts.
 
 use super::{
-    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CliDiagnosticFailure, CompilationAnalysis,
-    CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration, ParsedModule, Path, PathBuf,
-    PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup, SemanticSourceTargetKind,
-    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_modules_detailed_with_session,
-    graph_body_output, load_loaf_modules, lower_authored_modules, required_loaf_identities,
-    validate_module_declarations,
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckFailure, CheckedProgram, CliDiagnosticFailure,
+    CompilationAnalysis, CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration,
+    ParsedModule, Path, PathBuf, PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup,
+    SemanticSourceTargetKind, SymbolOrigin, UnitDescription, UnitKind, callable_products,
+    collect_modules_detailed_with_session, graph_body_output, load_loaf_modules, lower_authored_modules,
+    required_loaf_identities, validate_module_declarations,
 };
 use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
+use incan_frontend::library_manifest::package_internal::MissingProgramEntry;
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
@@ -19,10 +20,29 @@ mod inheritance;
 mod library_sources;
 mod resident_layouts;
 mod source_metadata;
+pub(super) use attempt::CheckedPlanning;
 pub(super) use attempt::CollectedAttempt;
 use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
 pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata};
+
+/// The checking boundary distinguishes an executable program from a check's optional planning inputs.
+pub(super) enum CheckedProduct {
+    /// The build owns an executable program ready for native preparation.
+    Program(CheckedProgram),
+    /// A check owns optional companion inputs and never exposes a native executable program.
+    Check(Option<CheckedPlanning>),
+}
+
+impl CheckedProduct {
+    /// A native caller requires the executable alternative; checking inputs cannot be silently promoted to it.
+    pub(super) fn into_program(self) -> Result<CheckedProgram, String> {
+        match self {
+            Self::Program(program) => Ok(program),
+            Self::Check(_) => Err("a build stopped at checking without producing a program".into()),
+        }
+    }
+}
 
 /// Recover the declaration that supplies each generated member reachable from the program.
 ///
@@ -101,7 +121,7 @@ fn remember_generated_member_owner<'a>(
 /// through its checked declaring owner before selecting the package root.
 fn retained_body_call_requirements<'a>(
     modules: impl Iterator<Item = (&'a BodyIrModule, &'a String)>,
-    package_identity: &str,
+    package_identity: Option<&str>,
     generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
     selected: &super::namespace_preparation::SelectedNamespaces,
     rebound: &incan_driver::body_ir::NamespaceRebindings,
@@ -111,7 +131,7 @@ fn retained_body_call_requirements<'a>(
 
     let mut retain = |identity: &CanonicalSymbolId| {
         let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
-        if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+        if incan_driver::body_ir::requires_package_artifact(requirement, package_identity) {
             requirements.insert(requirement.clone());
         }
     };
@@ -370,11 +390,15 @@ pub(super) fn checked_modules(
         inspection,
         None,
         None,
+        None,
     )
+    .map_err(String::from)?
+    .into_program()
 }
 
 /// Open the ordinary compilation's authored modules before Rust expansion. The resulting session keeps the
-/// parsed modules, source captures, and admitted dependencies for the body checker.
+/// parsed modules, source captures, and admitted dependencies for the body checker, with the tokens of a check's
+/// `document` module.
 pub(super) fn collect_mixed_sources(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
@@ -382,7 +406,8 @@ pub(super) fn collect_mixed_sources(
     receipt: &RefusalReceipt,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     test_layout: Option<&crate::test_unit::TestLayout>,
-) -> Result<CollectedAttempt, String> {
+    document: Option<PathBuf>,
+) -> Result<CollectedAttempt, CheckFailure> {
     attempt::collect_mixed_sources(
         &AttemptRequest {
             unit,
@@ -395,13 +420,17 @@ pub(super) fn collect_mixed_sources(
             inspection: false,
             checked_metadata: false,
             test_layout,
+            observation: None,
         },
         graph_body_records,
+        document,
     )
 }
 
 /// Check retained source modules against the same dependency inputs as ordinary compilation. If checked records
-/// reopen a module, the next attempt keeps the same resolved Rust header set.
+/// reopen a module, the next attempt keeps the same resolved Rust header set. With a check observation, returns
+/// the check alternative with its requested planning inputs; only a build, or a check that analyzes the unit's Rust
+/// crate, receives an executable program.
 pub(super) fn check_collected_modules(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
@@ -413,11 +442,12 @@ pub(super) fn check_collected_modules(
     inspection: bool,
     collected: Option<CollectedAttempt>,
     test_layout: Option<&crate::test_unit::TestLayout>,
-) -> Result<CheckedProgram, String> {
+    observation: Option<&std::cell::RefCell<crate::frontend::check_observation::CheckObservation>>,
+) -> Result<CheckedProduct, CheckFailure> {
     // A library's owner census has no Rust lookup rows; a library compiled with records publishes them as a
     // program does.
     let records = unit.kind != UnitKind::Library || !graph_body_records.is_empty();
-    let rust_lookup_capture = (graph_body_output.is_some() && records && unit.graph_rust_records.is_some())
+    let rust_lookup_capture = (graph_body_output.is_some() && records && unit.graph_rust_demand.is_some())
         .then(incan_frontend::loaf_index::RustLookupCapture::default);
     let request = AttemptRequest {
         unit,
@@ -430,32 +460,60 @@ pub(super) fn check_collected_modules(
         inspection,
         checked_metadata: false,
         test_layout,
+        observation,
     };
     let mut prior_body_evaluations = 0usize;
+    // Modules sent back to be checked because their stored namespace refused lowering's restore. After that check their
+    // namespace is fresh, so a second refusal for one of them is an internal error, never another round.
+    let mut rechecked_for_refusal = BTreeSet::new();
     let mut collected = collected.map(|sources| sources.bind_local_headers(rust));
     loop {
         let (attempt, warnings) =
             capture_warning_output(|| checked_attempt(&request, &graph_body_records, collected.take()));
         if !matches!(
             &attempt,
-            Ok(CheckedAttempt::Reopen(..) | CheckedAttempt::ReopenNamespaces(..))
+            Ok(CheckedAttempt::Reopen(..) | CheckedAttempt::ReopenNamespaces(..) | CheckedAttempt::RestoreRefused(..))
         ) {
             for warning in warnings {
                 emit_warning_output(warning);
             }
         }
         match attempt? {
+            CheckedAttempt::Checked(planning) => return Ok(CheckedProduct::Check(planning)),
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
-                return Ok(program);
+                return Ok(CheckedProduct::Program(program));
             }
             CheckedAttempt::ReopenNamespaces(sources, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
-                graph_body_records.reopen_namespace_headers(sources)?;
+                graph_body_records
+                    .reopen_namespace_headers(sources)
+                    .map_err(String::from)?;
+            }
+            CheckedAttempt::RestoreRefused(refused, body_evaluations) => {
+                if let Some((source, reason)) = refused
+                    .iter()
+                    .find(|(source, _)| rechecked_for_refusal.contains(*source))
+                {
+                    return Err(format!(
+                        "internal error: the namespace of {source} refused its restore again after its module was checked: {reason}"
+                    )
+                    .into());
+                }
+                for (source, reason) in &refused {
+                    tracing::debug!(target: "incan::invocation", module = %source, reason = %reason,
+                        "incan_driver::restored_namespace_checked_again");
+                }
+                prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
+                let sources = refused.into_keys().collect::<BTreeSet<_>>();
+                rechecked_for_refusal.extend(sources.iter().cloned());
+                graph_body_records
+                    .reopen_namespace_headers(sources)
+                    .map_err(String::from)?;
             }
             CheckedAttempt::Reopen(changes, current, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
-                graph_body_records.reopen_callers(changes)?;
+                graph_body_records.reopen_callers(changes).map_err(String::from)?;
                 graph_body_records.retain_current(current);
             }
         }
@@ -481,23 +539,32 @@ pub(super) fn take_captured_texts(program: &mut CheckedProgram) -> BTreeMap<Stri
 
 /// Resolve explicit program sources to checked main identities before joining module contexts. Ordinary imported
 /// functions named main remain ordinary calls; only these selected identities acquire program entry semantics.
+/// A program whose entry module its project library holds selects that module's `main` from the library, the identity
+/// its root bound from the library's program entries; a library that lists no entry for that module refuses the
+/// program with the list's own refusal, which `receipt` certifies.
 pub(super) fn program_entrypoints(
     unit: &UnitDescription,
+    loaves: &LoafIndex,
     bodies: &[BodyIrModule],
     files: &[String],
+    receipt: &RefusalReceipt,
 ) -> Result<Vec<CanonicalSymbolId>, String> {
     if !unit.program_entries.is_empty() && unit.kind != UnitKind::Program {
         return Err("program entries require a program unit".into());
     }
+    match library_program_entry(unit, loaves) {
+        Ok(Some(entry)) => return Ok(vec![entry]),
+        Ok(None) => {}
+        Err(_) => return Err(receipt.missing_entrypoint(&unit.source).to_string()),
+    }
     let mut entries = Vec::new();
     for source in &unit.program_entries {
         let selected = unit.project_root.join(source);
-        let path = selected
-            .canonicalize()
+        let path = incan_loaf_names::physical(&selected)
             .map_err(|error| format!("cannot resolve program entry {}: {error}", selected.display()))?;
         let index = files
             .iter()
-            .position(|file| Path::new(file) == path)
+            .position(|file| crate::frontend::source_keys::same_place(Path::new(file), &path))
             .ok_or_else(|| format!("program entry {} is not a collected module", source.display()))?;
         let body = bodies[index]
             .bodies
@@ -520,6 +587,30 @@ pub(super) fn program_entrypoints(
         entries.push(identity);
     }
     Ok(entries)
+}
+
+/// The library identity of this program's entry `main` when its project library holds the entry module: the identity
+/// the program's generated root bound, which the program links rather than compiles. `None` when no project library
+/// holds the entry module or the library keeps no program-entry list. A list without the module's entry refuses the
+/// program, through the list's own refusal.
+pub(super) fn library_program_entry(
+    unit: &UnitDescription,
+    loaves: &LoafIndex,
+) -> Result<Option<CanonicalSymbolId>, MissingProgramEntry> {
+    let Some(module) = unit.library_entry_module(&unit.source) else {
+        return Ok(None);
+    };
+    let Some(manifest) = unit
+        .project_library
+        .as_deref()
+        .and_then(|library| loaves.manifest(library))
+    else {
+        return Ok(None);
+    };
+    let Some(entries) = manifest.package_internal.as_ref() else {
+        return Ok(None);
+    };
+    Ok(entries.required_program_entry(&module)?.identity.hydrate())
 }
 
 /// Retain the producer's checked public identities for returning dependency edges. A foreign artifact gains no
@@ -572,9 +663,9 @@ fn retained_namespace_bodies(
             let start = callable_end;
             callable_end += module.loaf_callables.len();
             let callables = start..callable_end;
-            let relative = source.file_path.strip_prefix(project).ok()?.to_str()?;
-            if !records.retains_namespace(relative)
-                || (restored.contains(relative) && rebound.contains_key(&source.file_path))
+            let relative = crate::frontend::source_keys::source_key(project, &source.file_path)?;
+            if !records.retains_namespace(&relative)
+                || (restored.contains(&relative) && rebound.contains_key(&source.file_path))
             {
                 return None;
             }
@@ -954,8 +1045,6 @@ mod tests {
         let (callables, start) = retain_linked_loaf_declarations(&mut modules, 1, 1);
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
-            pending_graph_output: None,
-            native_meanings: Default::default(),
             signature_documentation: None,
             native_documentation: Default::default(),
             body_evaluations: 0,
@@ -995,6 +1084,7 @@ mod tests {
                 layout_admissions: Default::default(),
                 checked_callables: Default::default(),
                 package: String::new(),
+                owns_package: false,
                 layout_modules: Vec::new(),
             },
             cacheable_bodies: Vec::new(),

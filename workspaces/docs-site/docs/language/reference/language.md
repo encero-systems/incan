@@ -96,6 +96,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | Namespace | Runtime facet | Submodules | Activates soft keywords |
 |---|---|---|---|
 | `std.web` | `incan_std_web` | `std.web.app`, `std.web.routing`, `std.web.request`, `std.web.response`, `std.web.macros`, `std.web.prelude` | - |
+| `std.http` | `incan_std_web` | - | - |
 | `std.data` | `incan_std_data` | - | - |
 | `std.db` | - | - | - |
 | `std.testing` | `incan_std_testing` | - | - |
@@ -103,6 +104,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | `std.registry` | - | - | - |
 | `std.telemetry` | - | `std.telemetry.core` | - |
 | `std.environ` | - | - | - |
+| `std.process` | - | - | - |
 | `std.async` | `incan_std_async` | `std.async.time`, `std.async.task`, `std.async.channel`, `std.async.race`, `std.async.sync`, `std.async.prelude` | - |
 | `std.interop` | - | - | - |
 | `std.serde` | `incan_std_data` | `std.serde.json` | - |
@@ -116,7 +118,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | `std.math` | - | - | - |
 | `std.fs` | - | `std.fs.path`, `std.fs.file`, `std.fs.locking`, `std.fs.metadata`, `std.fs.glob`, `std.fs.prelude` | - |
 | `std.datetime` | - | `std.datetime.runtime`, `std.datetime.civil`, `std.datetime.civil.intervals`, `std.datetime.civil.naive`, `std.datetime.civil.offset`, `std.datetime.error`, `std.datetime.prelude` | - |
-| `std.runtime` | - | `std.runtime.prelude`, `std.runtime.host`, `std.runtime.host.clock`, `std.runtime.host.env`, `std.runtime.host.fs`, `std.runtime.host.http`, `std.runtime.host.model`, `std.runtime.host.process`, `std.runtime.host.tool` | - |
+| `std.runtime` | - | `std.runtime.prelude`, `std.runtime.capabilities`, `std.runtime.providers`, `std.runtime.host`, `std.runtime.host.clock`, `std.runtime.host.env`, `std.runtime.host.fs`, `std.runtime.host.http`, `std.runtime.host.model`, `std.runtime.host.process`, `std.runtime.host.tool` | - |
 | `std.graph` | - | - | - |
 | `std.uuid` | - | - | - |
 | `std.regex` | - | `std.regex._core`, `std.regex._replacement`, `std.regex.types`, `std.regex.prelude` | - |
@@ -125,7 +127,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | `std.encoding` | - | `std.encoding._shared`, `std.encoding.prelude`, `std.encoding.hex`, `std.encoding.base32`, `std.encoding.base64`, `std.encoding.base85`, `std.encoding.base58`, `std.encoding.bech32` | - |
 | `std.checksum` | - | - | - |
 | `std.hash` | - | `std.hash._core`, `std.hash._hmac`, `std.hash._streaming`, `std.hash.prelude` | - |
-| `std.compression` | - | `std.compression._core`, `std.compression._auto`, `std.compression.gzip`, `std.compression.zlib`, `std.compression.deflate`, `std.compression.zstd`, `std.compression.bz2`, `std.compression.lzma`, `std.compression.snappy`, `std.compression.snappy.raw` | - |
+| `std.compression` | - | `std.compression._core`, `std.compression._auto`, `std.compression.gzip`, `std.compression.zlib`, `std.compression.deflate`, `std.compression.zstd`, `std.compression.bz2`, `std.compression.lzma`, `std.compression.snappy`, `std.compression.snappy.raw`, `std.compression.brotli` | - |
 | `std.tempfile` | - | - | - |
 | `std.rust` | - | - | - |
 | `std.builtins` | - | - | - |
@@ -314,7 +316,7 @@ User-defined decorators are accepted on top-level `def` and `async def` declarat
 def parse(value: int) -> int:
     return value
 
-def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
+def as_int(func: (int) -> str) -> (int) -> int:
     return parse
 
 @as_int
@@ -336,7 +338,7 @@ def main() -> None:
 | Refusals | `INCAN-T0001`: a decorator that is not callable, a factory call that does not return a callable, a decorator result that is not callable, a decorated callable of a type the decorator does not accept, a type-valued factory argument such as `@name(int)`, and a user-defined decorator on a class, model, trait, enum, newtype, field, alias or module declaration. |
 
 ```incan
-def registered[F](function_ref: str) -> Callable[(F) -> F]:
+def registered[F](function_ref: str) -> ((F) -> F):
     return (func) => func
 
 @registered("incql.functions.col")
@@ -685,10 +687,15 @@ Class, model, trait, enum, newtype, field, alias and module declarations accept 
 | Insert | `insert` |  | Insert or overwrite a key/value pair. | RFC 009 | 0.1 | Stable |
 | ContainsKey | `contains_key` |  | Return true if the dict contains a key. | RFC 009 | 0.6 | Stable |
 | Clear | `clear` |  | Remove all elements from the dict in place. | RFC 129 | 0.6 | Stable |
+| Pop | `pop` |  | `pop(key)` removes the entry for `key` and returns `Some(value)`, or `None` when the key is absent; `pop(key, default)` returns the removed value, or `default` when the key is absent. The stored value moves out of the dict; nothing is copied. | RFC 009 | 0.6 | Stable |
+| SetDefault | `setdefault` |  | `setdefault(key, default)` inserts `default` for `key` when the key is absent, and returns the value stored for `key`. The result is a writable view of the stored value: `counts.setdefault(word, []).append(line)` changes the list in the dict. The default is evaluated before the call, whether or not it is inserted, and the key is copied only when it is inserted. While the view lives it is the only access to the dict; another access to the dict in that time is refused with `INCAN-T0126`. Bound to a new local, the result stays that view while the local lives: after `mut count = counts.setdefault(word, 0)`, `count += 1` changes the stored count. | RFC 009 | 0.6 | Stable |
+| Items | `items` |  | Return the key and value of every entry as pairs, in the dict's iteration order, as `keys()` and `values()` give them. A `for key, value in table.items():` loop reads each entry where it is stored, without copying the key or the value, and a body that changes `value` changes the value stored in the dict, as a loop over `values()` does. Any other use of the result is a list of copied pairs. | RFC 009 | 0.6 | Stable |
 
 #### Kept and in-place dict lookups
 
-A `get` result is kept, and holds its own copy of the stored value, unless the lookup is read in place. A `get(key)` on a `dict` is read in place when all of these hold:
+A `get` result refers to the stored value instead of holding its own copy whenever the statements after the lookup only read that value. The result can be named, matched, asked `is_some()` or `is_none()`, and opened with `unwrap` or `unwrap_or`; its value can be read, compared, printed and passed to a parameter that only reads it. The dict must stay in place and unchanged until the last read of the value; an arm that reads nothing of the value, such as the `None` arm that adds a missing key, can change it. Any other lookup, and every lookup in an `async` function or a generator, is kept: it holds its own copy of the stored value.
+
+A value that cannot be copied, such as a `Generator`, a task handle or a Rust type without `Clone`, can only be read in place by a `get(key)` on a `dict` when all of these hold:
 
 - the dict is not reached through a `static`, or through a local bound directly to a `static`;
 - the lookup is the subject of a `match`, `if let` or `while let`;
@@ -696,14 +703,14 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 - no closure captures a binding;
 - the name the dict is reached through is not used from the arm's guard up to the last statement that reads a binding.
 
-`get(key, default)` is always kept. A kept lookup whose value type cannot be copied, such as a `Generator`, a task handle or a Rust type without `Clone`, is refused with `INCAN-T0118`; a lookup read in place is accepted.
+Any other lookup of such a value is refused with `INCAN-T0118`: a named result (`found = streams.get(key)`), `streams.get(key).is_some()`, a binding passed to a function, and `get(key, default)`. To ask whether the key is present, write `key in streams`; to take the value out of the dict, write `streams.pop(key)`.
 
 
 ### Set methods
 
 | Id | Canonical | Aliases | Description | RFC | Since | Stability |
 |---|---|---|---|---|---|---|
-| Add | `add` |  | Add a value to the set. | RFC 009 | 0.1 | Stable |
+| Add | `add` |  | Add a value to the set, and return `true` when it was not there before. | RFC 009 | 0.1 | Stable |
 | Contains | `contains` |  | Return true if the set contains a value. | RFC 009 | 0.1 | Stable |
 | Clear | `clear` |  | Remove all elements from the set in place. | RFC 129 | 0.6 | Stable |
 
@@ -796,6 +803,7 @@ A `get` result is kept, and holds its own copy of the stored value, unless the l
 |---|---|---|---|---|---|---|
 | Decode | `decode` |  | Return `Result[str, ValidationError]`: the bytes decoded as UTF-8 text, or an error whose `code` is `invalid-utf8` (under `errors="strict"`, the default), `unknown-encoding`, or `unknown-errors-policy`; `errors="replace"` substitutes U+FFFD and always succeeds. | RFC 009 | 0.6 | Stable |
 | AsSlice | `as_slice` |  | Borrow the runtime byte buffer as an immutable native byte slice. | RFC 009 | 0.6 | Stable |
+| Len | `len` |  | Return the number of bytes. | RFC 009 | 0.6 | Stable |
 
 
 ### FrozenBytes methods

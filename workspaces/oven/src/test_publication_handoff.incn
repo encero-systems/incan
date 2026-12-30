@@ -1,0 +1,216 @@
+"""The release folder `oven publish` and `oven yank` write: its asset names, its hand-off and its compiled units."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import (
+    ClosureCompiler, ClosureRefusal, ClosureResult, ClosureUnit, HandoffAsset, PublicationHandoff, RecordCodec,
+)
+from authored_publication_fixtures import NAME, VERSION, names_asset, read_handoff
+from files import make_directory, read_bytes, write
+from installed_registry_fixtures import fixture_unit
+from publication_handoff import HANDOFF_FILE, ReleaseFolder, attested_line, require_asset_name
+from publication_units import PublishedUnits
+from publish_command import parse_publish
+from publish_verification import verification_command
+from registry_mirror import content_digest
+from scratch import scratch_directory
+from source_archive_codec import read_archive
+from yank_command import YankCommand, yank_version
+
+const UNIT: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const SOURCE: str = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+const STEM: str = "widgets-0.1.0"
+const LIBRARY: bytes = b"library"
+
+
+pub def test_a_release_folder_holds_what_its_hand_off_names() -> Result[None, str]:
+    """
+    1. An asset's name keeps to the characters a release takes, and never the hand-off's own name.
+    2. A hand-off carries a publication or a yank alone, and `closure.comic` exactly with units.
+    3. Opening the folder again removes the hand-off, the assets it named and what a stopped run left, and keeps a file
+       no one takes for an asset. A file that could be taken for one is refused before anything is removed.
+    4. A hand-off that does not read stops the next run and stays where it is.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("release")
+    # 1. The names.
+    for name in ["widgets-0.1.0.tar", "a_b-1.0.0+build.tar", "0.loaf"]:
+        require_asset_name(name)?
+    for name in ["", ".hidden", "-x", "a/b", "a b", "a\\b", "../a", "é.tar", HANDOFF_FILE]:
+        assert require_asset_name(name).is_err(), name
+    # 2. The shapes, each refused before anything is written.
+    folder = ReleaseFolder.open(root, NAME, VERSION)?
+    source = folder.add("widgets-0.1.0.tar", b"source")?
+    assert source.digest == content_digest(b"source")
+    request = folder.add("widgets-0.1.0.yank.comic", b"request")?
+    unit = HandoffAsset(name="unit.loaf", digest=SOURCE)
+    closure = HandoffAsset(name="closure.comic", digest=SOURCE)
+    refused(folder, handoff(None, [], None, None), "either a publication or a yank request")?
+    refused(folder, handoff(Some(source), [], None, Some(request)), "either a publication or a yank request")?
+    refused(folder, handoff(Some(source), [unit], None, None), "exactly when it names compiled units")?
+    refused(folder, handoff(Some(source), [], Some(closure), None), "exactly when it names compiled units")?
+    refused(folder, handoff(Some(source), [unit, unit], Some(closure), None), "two release assets are named")?
+    # 3. A second run starts from an empty release, beside whatever else the folder holds.
+    _ = folder.hand_off(handoff(Some(source), [], None, None))?
+    assert names_asset(read_handoff(root)?.archive, source.name, source.digest)
+    write(root.joinpath("notes.md"), "kept")?
+    _ = ReleaseFolder.open(root, NAME, VERSION)?
+    assert not root.joinpath(source.name).exists() and not root.joinpath(HANDOFF_FILE).exists()
+    # The request above was written, and no hand-off named it: the state a stopped run leaves.
+    assert root.joinpath("notes.md").is_file() and not root.joinpath(request.name).exists()
+    stopped = [f"{STEM}.tar", f"{STEM}-{UNIT}.loaf", "closure.comic", f"{STEM}-{UNIT}.loaf.17-3.tmp"]
+    for name in stopped:
+        write(root.joinpath(name), "stopped")?
+    unclear = root.joinpath(f"{STEM}-old.loaf")
+    write(unclear, "whose?")?
+    match ReleaseFolder.open(root, NAME, VERSION):
+        Ok(_) => return Err("a file that could be an asset was passed over")
+        Err(reason) => assert unclear.0 in reason and "no hand-off names this file" in reason, reason
+    for name in stopped:
+        assert root.joinpath(name).is_file(), f"{name} was removed before the refusal"
+    io_result(unclear.unlink())?
+    _ = ReleaseFolder.open(root, NAME, VERSION)?
+    for name in stopped:
+        assert not root.joinpath(name).exists(), f"{name} of a stopped run stayed"
+    assert root.joinpath("notes.md").is_file()
+    # 4. What an unreadable hand-off named is unknown.
+    write(root.joinpath(HANDOFF_FILE), "other")?
+    match ReleaseFolder.open(root, NAME, VERSION):
+        Ok(_) => return Err("a release folder with an unreadable hand-off was started over")
+        Err(reason) => assert "not a publication hand-off" in reason and "remove it" in reason, reason
+    assert root.joinpath(HANDOFF_FILE).is_file()
+    return Ok(None)
+
+
+pub def test_an_asset_name_writes_build_metadata_without_a_plus() -> Result[None, str]:
+    """
+    GitHub renames an asset with a `+`, so the asset names of `1.0.0+build.7` hold `_` and its hand-off keeps the
+    version. A folder that holds another version's release is refused with both versions.
+    """
+    scratch = scratch_directory()?
+    version = "1.0.0+build.7"
+    command = YankCommand(name=NAME, version=version, reason="unused", output=scratch.path().0, dry_run=true)
+    _ = yank_version(command)?
+    root = scratch.path().joinpath(f"{NAME}/yank/{version}")
+    record = read_handoff(root)?
+    request = root.joinpath("widgets-1.0.0_build.7.yank.comic")
+    assert record.version == version
+    assert names_asset(record.yank, request.name(), content_digest(read_bytes(request)?))
+    match ReleaseFolder.open(root, NAME, "1.0.0+BUILD.7"):
+        Ok(_) => return Err("one version replaced the release of another")
+        Err(reason) => assert f"{NAME} {version}" in reason and f"{NAME} 1.0.0+BUILD.7" in reason, reason
+    assert request.is_file(), "the refused run removed an asset"
+    return Ok(None)
+
+
+pub def test_a_release_carries_the_units_compiled_from_its_source() -> Result[None, str]:
+    """
+    1. Each unit of the version becomes one archive of its record, its library as `payload` and its other files; a
+       unit of another Loaf stays out and is named, since the closure states it.
+    2. Units compiled from another source Loaf, a changed library, a record that differs from the closure, a refused
+       version and a closure without the version are each refused.
+    3. `--closure` does not go with `--mirror`.
+    4. The build that verifies a source Loaf does not get the variables a workflow requests its identity with.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    ours = closure_unit(NAME, UNIT)
+    others = closure_unit("incan/other", UNIT.replace("1", "3"))
+    compiled = root.joinpath("compiled")
+    write_closure(compiled, [ours, others], [])?
+    # 1. The registry reads these three places and no other.
+    units = PublishedUnits.open(compiled, NAME, VERSION)?
+    units.require_source(SOURCE)?
+    assert units.others == ["incan/other 0.1.0"], f"others: {units.others}"
+    folder = ReleaseFolder.open(root.joinpath("release"), NAME, VERSION)?
+    assets, closure = units.write(folder, units.archives()?)?
+    assert [asset.name for asset in assets] == [f"widgets-{VERSION}-{UNIT}.loaf"]
+    archive = read_bytes(folder.root.joinpath(assets[0].name))?
+    assert assets[0].digest == content_digest(archive)
+    members = {entry.path: entry.data for entry in read_archive(archive)?}
+    assert sorted(list(members.keys())) == ["artifact.comic", "artifacts/widgets.incngraph", "payload"]
+    assert members["payload"] == LIBRARY and members["artifact.comic"] == RecordCodec.comic([ours])?
+    assert closure.name == "closure.comic"
+    source = HandoffAsset(name="widgets-0.1.0.tar", digest=SOURCE)
+    named = handoff(Some(source), assets, Some(closure), None)
+    assert attested_line(named) == f"  attest: {source.name}, {assets[0].name}, closure.comic"
+    assert read_bytes(folder.root.joinpath(closure.name))? == read_bytes(compiled.joinpath("closure.comic"))?
+    # 2. Every refusal names what differs.
+    expect(units.require_source(SOURCE.replace("2", "4")), "was compiled from the source Loaf")?
+    entry = compiled.joinpath(f"entries/sha256-{UNIT}")
+    write(entry.joinpath("artifacts/libwidgets.rlib"), "changed")?
+    expect(units.archives().map((_) => None), "does not have the digest its record states")?
+    io_result(entry.joinpath("artifacts/libwidgets.rlib").unlink())?
+    expect(units.archives().map((_) => None), "is missing")?
+    write(entry.joinpath("artifact.comic"), "other")?
+    expect(units.archives().map((_) => None), "differs from the unit's record")?
+    expect(PublishedUnits.open(compiled, NAME, "9.0.0").map((_) => None), "holds no compiled unit")?
+    expect(PublishedUnits.open(root, NAME, VERSION).map((_) => None), "oven compile-closure")?
+    declined = root.joinpath("declined")
+    write_closure(declined, [], [ClosureRefusal(loaf=NAME, version=VERSION, reason="no recorded fact")])?
+    expect(PublishedUnits.open(declined, NAME, VERSION).map((_) => None), "was not compiled: no recorded fact")?
+    # 3. A mirror's index line for the version is what the closure was compiled against.
+    assert parse_publish(["--closure", "compiled"])?.closure == "compiled"
+    both = parse_publish(["--closure", "compiled", "--mirror", "mirror"])
+    expect(both.map((_) => None), "does not take `--closure`")?
+    # 4. A variable the command removes is listed without a value.
+    command = verification_command("oven", root)
+    mut withheld: list[str] = []
+    for variable, value in command.get_envs():
+        if value.is_none():
+            withheld.append(str(variable.to_string_lossy()))
+    assert sorted(withheld) == ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"], f"{withheld}"
+    return Ok(None)
+
+
+def handoff(
+    archive: Option[HandoffAsset], units: list[HandoffAsset], closure: Option[HandoffAsset],
+    yank: Option[HandoffAsset],
+) -> PublicationHandoff:
+    """A hand-off of the fixture version with these assets."""
+    return PublicationHandoff(
+        package=NAME, version=VERSION, archive=archive, units=units, closure=closure, yank=yank,
+    )
+
+
+def refused(folder: ReleaseFolder, record: PublicationHandoff, expected: str) -> Result[None, str]:
+    """Require that the folder refuses `record` and holds no hand-off."""
+    expect(folder.hand_off(record).map((_) => None), expected)?
+    assert not folder.root.joinpath(HANDOFF_FILE).exists(), "a refused hand-off was written"
+    return Ok(None)
+
+
+def expect(result: Result[None, str], expected: str) -> Result[None, str]:
+    """Require a refusal whose words hold `expected`."""
+    match result:
+        Ok(_) => return Err(f"accepted, although `{expected}` was expected")
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def closure_unit(loaf: str, digits: str) -> ClosureUnit:
+    """One unit of `loaf` compiled from the fixture source, whose library holds `LIBRARY`."""
+    mut unit = fixture_unit(f"sha256:{digits}", f"entries/sha256-{digits}/artifacts/libwidgets.rlib")
+    unit.unit = unit.entry
+    unit.loaf = loaf
+    unit.version = VERSION
+    unit.checksum = SOURCE
+    unit.payload_digest = content_digest(LIBRARY)
+    return unit
+
+
+def write_closure(root: Path, units: list[ClosureUnit], refused: list[ClosureRefusal]) -> Result[None, str]:
+    """A closure folder as `oven compile-closure` lays it out, with one graph beside each library."""
+    make_directory(root)?
+    for unit in units:
+        library = root.joinpath(unit.artifact)
+        make_directory(library.parent())?
+        io_result(library.write_bytes(LIBRARY))?
+        write(library.parent().joinpath("widgets.incngraph"), "graph")?
+        io_result(library.parent().parent().joinpath("artifact.comic").write_bytes(RecordCodec.comic([unit])?))?
+    result = ClosureResult(
+        profile="release", toolchain=ClosureCompiler(rustc="rustc", target="target", compiler="incan"), locks=[],
+        units=units, externs=[], refused=refused, release_roots=None,
+    )
+    io_result(root.joinpath("closure.comic").write_bytes(RecordCodec.comic([result])?))?
+    return Ok(None)

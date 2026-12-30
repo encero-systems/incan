@@ -6,17 +6,19 @@ authorizing compilation.
 from std.toml import TomlValue
 from std.encoding.hex import hexlify
 from std.fs import Path
-from std.hash import sha256
+from project_files import admitted_lock_file
 from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
 from git_pins import DependencySource, GitLoaf, GitPins, GitSource, LocalPin
+from registry_build_sources import RegistryBuildSources, RegistryPlacement
+from closure_sources import LockedSource
 from jec import begin, record
 from loaf_identity import crate_name
 from local_admission import admit_local
 from lock_format import OvenLock, lock_path, read_lock
-from loaf_sources import source_root_for
-from observation import ObservationClock, observe
+from loaf_sources import require_source_directory, source_root_for
+from observation import FileMetadata, Observation, ObservationClock, observe
 from rust::incan_loaf_names import native_crate_name
 from rust::std::rc import Rc
 from rust::std::cell import RefCell
@@ -24,10 +26,11 @@ from rust::std::ops import Deref, DerefMut
 from manifest_intent import (
     LocalDependency,
     ManifestEvidence,
+    ManifestGeneration,
     ManifestSnapshot,
     ProjectIntent,
     RustInputRequest,
-    decoded_manifest,
+    manifest_generation,
     intent_from_snapshot,
     refusal,
     table,
@@ -35,8 +38,10 @@ from manifest_intent import (
 from manifest_tolerance import library_scripts, without_scripts
 from rust_activation import ActivationPurpose
 from error_text import intake_result, toml_result
-from workspace_inheritance import WorkspaceMembers, root_members
 from overlay_location import OverlayLocation
+from workspace_version import ResolvedVersion, VersionDocument, VersionLookup, resolve_version, resolve_version_with
+from pub::incan_platform.path_components import path_within
+from pub::incan_platform.path_places import folded_path
 
 
 pub model LocalProject:
@@ -45,6 +50,8 @@ pub model LocalProject:
     pub root: str
     pub evidence: ManifestEvidence
     pub intent: ProjectIntent
+    # The literal member manifest or shared root that owns the resolved version, for inspection only.
+    pub version_manifest_path: str = ""
     # The same parse used for intent, retained for dependency and Rust-facet views.
     pub parsed: TomlValue
     # The `[project.scripts]` entries that name the conventional library, ignored, with their authored paths.
@@ -71,10 +78,10 @@ model ManifestReading:
 
     stamp: str
     digest: str
-    snapshot: ManifestSnapshot
+    generation: ManifestGeneration
 
 
-model FileLock:
+model ReadLock:
     """A lock file's parsed content and the file generation it was parsed from."""
 
     lock: OvenLock
@@ -90,32 +97,58 @@ model ManifestStore:
     # The lock a command resolved in memory for each root whose oven.lock is missing or stale, by lock path.
     pub resolved_locks: Dict[str, OvenLock] = {}
     # Each lock file this preparation parsed, by path, so a selection parses one file generation once.
-    file_locks: Dict[str, FileLock] = {}
+    file_locks: Dict[str, ReadLock] = {}
     # The commit each Git dependency's revision is pinned to, and the trees this preparation handed out.
     pub git: GitPins = GitPins()
+    pub registry: RegistryBuildSources = RegistryBuildSources()
+    # Whether the root's lock is renewed from the toolchain's compiled Loaves, so its registry sources pin nothing.
+    pub releases_registry: bool = false
     # The preparation's root, which is read in place and never admitted, even when a path edge names it.
     pub root: str = ""
 
-    pub def snapshot(mut self, root: Path) -> Result[ManifestSnapshot, IntakeError]:
-        """Read or recall a snapshot while holding the preparation's one mutable memo view."""
+    pub def generation(
+        mut self, root: Path, source: Callable[(Path) -> Result[bytes, str]],
+    ) -> Result[ManifestGeneration, IntakeError]:
+        """Reuse a manifest generation or read it once, preserving read failures with a remedy at its required path."""
         manifest = root.joinpath("loaf.toml")
-        observed = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
+        observed = observe(manifest).map_err((error) => unreadable_manifest(manifest, error))?
         if manifest.0 in self.manifests:
             previous = self.manifests[manifest.0]
             if previous.stamp == observed.stamp:
-                return Ok(previous.snapshot)
+                return Ok(previous.generation)
         stamp = observed.retained(self.clock)
         clock = begin()
-        raw = manifest
-            .read_bytes()
-            .map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, f"cannot {error.message()}"))?
+        raw = source(manifest).map_err((error) => unreadable_manifest(manifest, error))?
         record(Operation.FileRead, manifest.0, clock, len(raw))
-        snapshot = decoded_manifest(raw, manifest.0)?
-        current = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
+        generation = manifest_generation(raw, manifest.0)
+        current = observe(manifest).map_err((error) => unreadable_manifest(manifest, error))?
         if current.stamp == observed.stamp:
-            digest = hexlify(sha256.digest(raw))
-            self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, snapshot=snapshot)
-        return Ok(snapshot)
+            # The snapshot already carries the digest of these exact bytes.
+            digest = hexlify(generation.evidence.sha256_digest)
+            self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, generation=generation)
+        return Ok(generation)
+
+    pub def snapshot(mut self, root: Path) -> Result[ManifestSnapshot, IntakeError]:
+        """Require a parsed view of the current generation for project intake and copy admission."""
+        return self.generation(root, (path) => manifest_bytes(path))?.snapshot()
+
+    pub def known(self, path: str, metadata: FileMetadata) -> Option[ManifestGeneration]:
+        """Reuse a generation against metadata capture already observed, without a second status query."""
+        if path in self.manifests:
+            previous = self.manifests[path]
+            if previous.stamp == metadata.stamp():
+                return Some(previous.generation)
+        return None
+
+    pub def retain(mut self, path: str, raw: bytes, metadata: FileMetadata) -> ManifestGeneration:
+        """Adopt bytes capture already authenticated, retaining their one parse and digest for every semantic view."""
+        if let Some(known) = self.known(path, metadata):
+            return known
+        generation = manifest_generation(raw, path)
+        stamp = Observation.editable(Path(path), metadata).retained(self.clock)
+        digest = hexlify(generation.evidence.sha256_digest)
+        self.manifests[path] = ManifestReading(stamp=stamp, digest=digest, generation=generation)
+        return generation
 
     pub def resolve(mut self, path: str, lock: OvenLock) -> None:
         """Record one resolved lock in the preparation's memo."""
@@ -128,8 +161,11 @@ model ManifestStore:
         return None
 
     pub def file_lock(mut self, path: Path) -> Result[Option[OvenLock], str]:
-        """The lock file at `path`, parsed once per file generation, or nothing when there is no file."""
-        if not path.is_file():
+        """
+        The lock file at `path`, parsed once per file generation, or nothing when there is no file. A file whose name
+        differs from the lock's only by case is refused, before a foreground command treats the lock as missing.
+        """
+        if not admitted_lock_file(path)?:
             return Ok(None)
         stamp = observe(path)?.stamp
         if path.0 in self.file_locks:
@@ -137,7 +173,7 @@ model ManifestStore:
             if held.stamp == stamp:
                 return Ok(Some(held.lock))
         lock = read_lock(path)?
-        self.file_locks[path.0] = FileLock(lock=lock.clone(), stamp=stamp)
+        self.file_locks[path.0] = ReadLock(lock=lock.clone(), stamp=stamp)
         return Ok(Some(lock))
 
     pub def selected_lock(mut self, path: Path) -> Result[Option[OvenLock], str]:
@@ -155,19 +191,37 @@ model ManifestStore:
 
     pub def project(
         mut self, root: Path, snapshot: ManifestSnapshot, issued: bool = false, standard: bool = false,
+        resolution: Option[ResolvedVersion] = None,
     ) -> Result[LocalProject, IntakeError]:
         """Normalize an exact snapshot once within the caller-owned preparation context."""
+        version = match resolution:
+            Some(value) => value
+            None => resolve_version(
+                VersionDocument(parsed=snapshot.parsed),
+                snapshot.evidence.path,
+            )?
+        version_manifest = version.workspace_manifest.unwrap_or(snapshot.evidence.path)
         if root.0 in self.projects:
             previous = self.projects[root.0]
-            if previous.evidence.sha256_digest == snapshot.evidence.sha256_digest:
+            same_source = previous.evidence.sha256_digest == snapshot.evidence.sha256_digest
+            same_version = (
+                previous.intent.version == version.value and previous.version_manifest_path == version_manifest
+            )
+            if same_source and same_version:
                 return Ok(previous)
         # The first project a preparation reads is its root; a path edge to a local Loaf is admitted where it resolves.
         if self.git.adopts():
             self.root = root.0
-            self.git.select_workspace(root)?
+            self.git.select_workspace(root, version.membership)?
             self.adopt_root_lock(root)
-        mut intent = intent_from_snapshot(snapshot, issued, standard)?
-        require_disjoint_sources(root, snapshot)?
+        mut intent = intent_from_snapshot(snapshot, issued, standard, Some(version.value))?
+        original = match self.git.admitted_source(root.0):
+            Some(pin) => pin.directory
+            None => root.0
+        self.registry.bind(root.0, intent.name, intent.version, original, self.git.source_of(root.0))
+        if issued:
+            require_issued_roots(root, snapshot)?
+        require_disjoint_sources(root, snapshot, issued)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
         library = Path(source_root_for(root, intent)).joinpath("lib.incn")
@@ -177,6 +231,7 @@ model ManifestStore:
             root=root.0,
             intent=intent,
             evidence=snapshot.evidence,
+            version_manifest_path=version_manifest,
             parsed=snapshot.parsed,
             library_scripts=ignored,
         )
@@ -185,13 +240,16 @@ model ManifestStore:
 
     def adopt_root_lock(mut self, root: Path) -> None:
         """
-        Pin the Git revisions the root's lock records: the lock this preparation resolved in memory, else the file. The
+        Pin the Git revisions and published registry sources the root's lock records: the lock this preparation resolved in memory, else the file. The
         first project a preparation reads is its root; a dependency's own lock is never consulted.
         """
         # Lock reconciliation names the root by its physical path.
         physical = root.resolve().unwrap_or(root.clone())
         match self.selected_lock(lock_path(physical)):
-            Ok(Some(lock)) => self.git.adopt(lock, root)
+            Ok(Some(lock)) =>
+                self.git.adopt(lock, root)
+                if not self.releases_registry:
+                    self.registry.adopt(lock, root)
             Ok(None) => pass
             # A lock that cannot be read or decoded pins nothing here; the root's lock reconciliation says why.
             Err(_) => pass
@@ -200,14 +258,15 @@ model ManifestStore:
         mut self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence,
     ) -> Result[ProjectIntent, IntakeError]:
         """
-        Select where every dependency reads its Loaf and hold a project read from a Git tree inside that tree.
+        Validate authored Git paths before locating each dependency's canonical source.
 
-        1. Production and environment edges are located; an edge to a Loaf whose library is its Rust crate becomes a
-           Rust-facet request at that directory, as `loaf` beside `path` does.
-        2. Each environment's Rust-facet requests gain the Git crates of the edges it selects.
-        3. A path dependency of a project read from a tree stays inside the tree.
+        1. A fetched Loaf's authored paths stay inside its repository before admission or relocation.
+        2. Production and environment edges are located; a Git Rust library becomes a Rust-facet request.
+        3. Each environment's Rust-facet requests gain the Git crates of the edges it selects.
         """
-        # 1. Every selected list is located.
+        # 1. Containment belongs to authored paths, before equivalent Git views are merged.
+        self.contained(root, intent, evidence)?
+        # 2. Every selected list is located.
         mut located = intent.clone()
         production = self.located(root, intent.dependencies, [], evidence)?
         located.dependencies = production.edges
@@ -218,7 +277,7 @@ model ManifestStore:
             overlay = self.located(root, selected, ["envs", environment], evidence)?
             located.environment_local_dependencies[environment] = overlay.edges
             overlays[environment] = overlay.crates
-        # 2. An environment without its own local list selects the production edges.
+        # 3. An environment without its own local list selects the production edges.
         for environment in sorted([name for name in intent.environment_rust_inputs.keys()]):
             mut crates = production.crates.clone()
             if environment in overlays:
@@ -226,8 +285,6 @@ model ManifestStore:
             requests = intent.environment_rust_inputs[environment].clone()
             placed = self.located_requests(root, requests, ["envs", environment], evidence)?
             located.environment_rust_inputs[environment] = placed + crates
-        # 3. A fetched Loaf reads nothing outside its repository.
-        self.contained(root, located, evidence)?
         return Ok(located)
 
     def located(
@@ -308,8 +365,11 @@ model ManifestStore:
         return Ok(Some(copy))
 
     def contained(self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence) -> Result[None, IntakeError]:
-        """A path dependency of a Loaf read from a Git tree stays inside that tree (RFC 117)."""
-        match self.git.tree_of(root.0):
+        """A path dependency of a fetched Loaf stays inside its admitted tree (RFC 117)."""
+        mut boundary = self.registry.tree_of(root.0)
+        if boundary is None:
+            boundary = self.git.tree_of(root.0)
+        match boundary:
             None => return Ok(None)
             Some(tree) =>
                 for dependency in intent.dependencies:
@@ -319,9 +379,9 @@ model ManifestStore:
                     match root.joinpath(dependency.path).resolve():
                         Err(_) => pass
                         Ok(found) =>
-                            if found.0 != tree and not found.0.startswith(tree + "/"):
+                            if not path_within(found.0, tree):
                                 field = ["dependencies", dependency.alias, "path"]
-                                detail = f"a path dependency of a Loaf fetched from Git stays inside its tree, {tree}"
+                                detail = f"a path dependency of a fetched Loaf stays inside its tree, {tree}"
                                 return Err(edge_refusal(evidence, field, detail))
                 return Ok(None)
 
@@ -348,12 +408,28 @@ def crate_request(edge: LocalDependency, selected: GitLoaf, version: Option[str]
     )
 
 
-pub model ManifestReader:
+pub model ManifestReader with VersionLookup:
     """One preparation's shared source readings; cloning its handle never snapshots the memo's document trees."""
 
     pub state: Rc[RefCell[ManifestStore]] = Rc.new(RefCell.new(ManifestStore()))
     # Exact physical manifest paths and digests already admitted by the source publisher.
     issued_manifests: Dict[str, str] = {}
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Lend the existing preparation memo to identity resolution without capturing it in a callback."""
+        return read_version_document(directory, self)
+
+    def permits_directory(self, directory: Path) -> bool:
+        """An editor preparation resolves identity through the member's ordinary filesystem ancestors."""
+        return true
+
+    @staticmethod
+    pub def for_inspection() -> ManifestReader:
+        """Read retained registry and Git sources only; a missing source names the explicit fetch remedy."""
+        mut store = ManifestStore()
+        store.registry.offline = true
+        store.git.available_only = true
+        return ManifestReader(state=Rc.new(RefCell.new(store)))
 
     @staticmethod
     pub def for_issued(admitted: Dict[str, str]) -> ManifestReader:
@@ -385,8 +461,77 @@ pub def read_manifest_snapshot(
     Reuse requires the same filesystem identity. A rewrite or replacement is read again, a missing file refuses,
     and a generation changed during the read never enters the snapshot table. The caller owns the context's lifetime.
     """
+    return read_manifest_snapshot_with_source(root, reader, (path) => manifest_bytes(path))
+
+
+pub def read_manifest_snapshot_with_source(
+    root: Path, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[ManifestSnapshot, IntakeError]:
+    """Share capture's content reader and the existing memo without converting a readonly function item to a default."""
+    return read_manifest_generation(root, reader, source)?.snapshot()
+
+
+pub def read_version_document(root: Path, reader: ManifestReader) -> Result[VersionDocument, IntakeError]:
+    """Share parsed source with version resolution, without another content read."""
+    snapshot = read_manifest_snapshot(root, reader)?
+    return Ok(VersionDocument(parsed=snapshot.parsed))
+
+
+pub model CapturedVersions with VersionLookup:
+    """Capture's existing content reader and preparation memo, scoped to one declaration projection."""
+
+    pub reader: ManifestReader
+    pub source: Callable[(Path) -> Result[bytes, str]]
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Use capture's content provider while retaining one authenticated parse in its shared memo."""
+        return read_version_document_with_source(directory, self.reader, self.source)
+
+    def permits_directory(self, directory: Path) -> bool:
+        """Capture follows the same filesystem workspace scope as ordinary intake."""
+        return true
+
+
+def read_version_document_with_source(
+    root: Path, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[VersionDocument, IntakeError]:
+    """Share capture's authenticated source generation with inherited identity resolution."""
+    snapshot = read_manifest_snapshot_with_source(root, reader, source)?
+    return Ok(VersionDocument(parsed=snapshot.parsed))
+
+
+pub def read_manifest_generation(
+    root: Path, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[ManifestGeneration, IntakeError]:
+    """Share source bytes and parse failures with capture; a malformed manifest is still an editable input."""
     mut held = reader.state.as_ref().borrow_mut()
-    return held.deref_mut().snapshot(root)
+    return held.deref_mut().generation(root, source)
+
+
+pub def known_manifest_generation(
+    reader: ManifestReader, path: str, metadata: FileMetadata,
+) -> Option[ManifestGeneration]:
+    """Share an already parsed version input with capture using capture's own observed file generation."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().known(path, metadata)
+
+
+pub def retain_manifest_generation(
+    reader: ManifestReader, path: str, raw: bytes, metadata: FileMetadata,
+) -> ManifestGeneration:
+    """Record capture-authenticated bytes in the preparation memo without rereading, reparsing or restatting them."""
+    mut held = reader.state.as_ref().borrow_mut()
+    return held.deref_mut().retain(path, raw, metadata)
+
+
+def manifest_bytes(path: Path) -> Result[bytes, str]:
+    """Read a manifest for normal intake; capture supplies its authenticated content reader instead."""
+    return path.read_bytes().map_err((error) => f"cannot {error.message()}")
+
+
+def unreadable_manifest(path: Path, reason: str) -> IntakeError:
+    """Retain the read failure and one remedy for a required project or dependency manifest, without another read."""
+    return refusal(path.0, [], IntakeErrorKind.Missing, f"{reason}; provide a readable loaf.toml at this path")
 
 
 pub def remember_resolved_lock(reader: ManifestReader, path: str, lock: OvenLock) -> None:
@@ -434,6 +579,39 @@ pub def restrict_git_pins(reader: ManifestReader, locked: bool, moving: list[str
     held.deref_mut().git.restrict(locked, moving)
 
 
+pub def release_registry_sources(reader: ManifestReader) -> None:
+    """Renew the root's lock from compiled Loaves alone: a registry source it recorded neither pins nor refuses one."""
+    mut held = reader.state.as_ref().borrow_mut()
+    held.deref_mut().releases_registry = true
+
+
+pub def registry_dependency_source(
+    reader: ManifestReader, project: str, alias: str, package: str, domain: str, required: bool = true,
+) -> Result[Option[RegistryPlacement], str]:
+    """Select an active registry slot from the root lock using the preparation's one source intake."""
+    mut held = reader.state.as_ref().borrow_mut()
+    mut state = held.deref_mut()
+    return state.registry.locate(project, alias, package, domain, state.clock, required)
+
+
+pub def registry_source_graph(reader: ManifestReader) -> bool:
+    """Whether this preparation adopted a root lock whose native edges carry explicit source targets."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().registry.source_graph
+
+
+pub def registry_source_of(reader: ManifestReader, project: str) -> Option[LockedSource]:
+    """Return the locked registry provenance of a source facet without re-reading a dependency lock."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().registry.source_of(project)
+
+
+pub def offline_sources(reader: ManifestReader, offline: bool) -> None:
+    """Set this preparation's transport policy before any source is read; it is not a compilation input."""
+    mut held = reader.state.as_ref().borrow_mut()
+    held.deref_mut().registry.offline = offline
+
+
 pub def git_source_of(reader: ManifestReader, project: str) -> Option[GitSource]:
     """The Git pin and repository place of a project this preparation read from a Git dependency's tree."""
     mut held = reader.state.as_ref().borrow_mut()
@@ -474,27 +652,60 @@ pub def read_project(
     """Normalize one parsed generation once, preserving its raw evidence and the independent parsed view."""
     snapshot = read_manifest_snapshot(root, reader)?
     issued = reader.admits_issued(snapshot)?
+    # Root snapshots share this preparation's memo, and their digests become lock dependencies.
+    version = resolve_version_with(
+        VersionDocument(parsed=snapshot.parsed), snapshot.evidence.path,
+        reader,
+    ).map_err((error) => error.with_source(snapshot.evidence.source))?
     mut held = reader.state.as_ref().borrow_mut()
-    return held.deref_mut().project(root, snapshot, issued, standard)
+    return held.deref_mut().project(root, snapshot, issued, standard, Some(version))
 
 
-def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
-    """Compare separately declared facet roots by physical path before either facet discovers sources."""
+def require_issued_roots(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
+    """
+    Refuse an issued manifest whose Incan or Rust source root lies outside its Loaf, by the rule a local Loaf's source
+    selection applies. The build table's source-root names the same Incan root and follows this boundary too.
+    The sources are not beside the manifest yet, so no later file check would see it.
+    """
+    for field in [["incan", "source", "root"], ["rust", "source", "root"], ["build", "source-root"]]:
+        if let Ok(Some(declared)) = snapshot.parsed.get_optional[str](".".join(field)):
+            require_source_directory(root, root.joinpath(declared)).map_err(
+                (reason) => refusal(snapshot.evidence.path, field, IntakeErrorKind.Invalid, reason),
+            )?
+    return Ok(None)
+
+
+def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot, issued: bool) -> Result[None, IntakeError]:
+    """
+    Compare separately declared facet roots by physical path before either facet discovers sources.
+
+    An issued manifest is compared by its folded places: a lock reads it without its sources, and the registry
+    archive it stands for holds no links, so the places are the physical paths.
+    """
     if let Ok(Some(incan)) = snapshot.parsed.get_optional[str]("incan.source.root"):
         if let Ok(Some(native)) = snapshot.parsed.get_optional[str]("rust.source.root"):
             field = ["rust", "source", "root"]
             manifest = snapshot.evidence.path
-            incan_path = root.joinpath(incan).resolve().map_err(
-                (error) => refusal(manifest, ["incan", "source", "root"], IntakeErrorKind.Invalid, error.message()),
-            )?.0
-            rust_path = root.joinpath(native).resolve().map_err(
-                (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
-            )?.0
-            if incan_path == rust_path or incan_path.startswith(rust_path + "/") or rust_path.startswith(incan_path + "/"):
+            incan_path = source_place(root, incan, issued).map_err(
+                (error) => refusal(manifest, ["incan", "source", "root"], IntakeErrorKind.Invalid, error),
+            )?
+            rust_path = source_place(root, native, issued).map_err(
+                (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error),
+            )?
+            if path_within(incan_path, rust_path) or path_within(rust_path, incan_path):
                 return Err(refusal(
                     manifest, field, IntakeErrorKind.Invalid, "the Incan and Rust source roots overlap",
                 ).with_source(snapshot.evidence.source))
     return Ok(None)
+
+
+def source_place(root: Path, declared: str, issued: bool) -> Result[str, str]:
+    """A declared facet root's place: folded for an issued manifest, resolved for a local tree."""
+    if issued:
+        return Ok(folded_path(root.0, declared))
+    match root.joinpath(declared).resolve():
+        Ok(resolved) => return Ok(resolved.0)
+        Err(error) => return Err(error.message())
 
 
 pub def has_explicit_incan_root(document: TomlValue) -> Result[bool, str]:
@@ -654,10 +865,20 @@ model IntakeLink:
     field: list[str]
 
 
+pub model RegistryIntakeEdge:
+    """One registry source edge the shared native graph already activated for an Incan target library."""
+
+    pub requester: str
+    pub dependency_root: str
+    pub alias: str
+    pub purpose: ActivationPurpose = ActivationPurpose.Normal
+
+
 pub def intake(
     root: Path,
     reader: ManifestReader = ManifestReader(),
     purpose: ActivationPurpose = ActivationPurpose.Normal,
+    registry_edges: list[RegistryIntakeEdge] = [],
 ) -> Result[LocalIntake, IntakeError]:
     """
     Read reachable local package requests and return their dependency-first topology.
@@ -670,6 +891,7 @@ pub def intake(
         root: Existing project directory whose loaf.toml starts the local dependency closure.
         reader: Shared source readings for this preparation; every manifest the closure visits is read through it.
         purpose: The root unit's selection. Dependencies always contribute their production edges.
+        registry_edges: Already activated registry source edges; empty keeps manifest-only intake free of transfers.
 
     Returns:
         Local projects, alias-bearing edges and dependency order, or a refusal for unsupported or missing intent.
@@ -685,6 +907,7 @@ pub def intake(
     mut projects: list[LocalProject] = []
     mut positions: Dict[str, int] = {}
     mut links: list[IntakeLink] = []
+    registry = registry_edges_by_owner(registry_edges)
     mut index = 0
     while index < len(owners):
         owner = owners[index].clone()
@@ -692,6 +915,7 @@ pub def intake(
             positions[owner.root] = len(projects)
             projects.append(load_project(Path(owner.root), reader)?)
         append_project_links(projects[positions[owner.root]], owner, owners, links)?
+        append_registry_links(owner, registry.get(owner.identity()).unwrap_or([]), owners, links)
         index += 1
     verify_acyclic(owners, links, projects, positions)?
     # Feature projection describes the selected root. Its production counterpart only participates in cycle checks.
@@ -716,6 +940,33 @@ def append_project_links(
                 project, owner, project.intent.environment_local_dependencies[environment], environment, owners, links,
             )
     return append_local_links(project, owner, project.intent.dependencies, "", owners, links)
+
+
+def registry_edges_by_owner(selected: list[RegistryIntakeEdge]) -> Dict[str, list[RegistryIntakeEdge]]:
+    """Index active registry edges once by requester and purpose, avoiding a graph-wide scan for every owner."""
+    mut grouped: Dict[str, list[RegistryIntakeEdge]] = {}
+    for edge in selected:
+        owner = IntakeOwner(root=edge.requester, purpose=edge.purpose).identity()
+        if owner not in grouped:
+            grouped[owner] = []
+        grouped[owner].append(edge)
+    return grouped
+
+
+def append_registry_links(
+    owner: IntakeOwner, selected: list[RegistryIntakeEdge], mut owners: list[IntakeOwner], mut links: list[IntakeLink],
+) -> None:
+    """Join already activated registry edges; manifest intake never fetches a merely declared optional source."""
+    for edge in selected:
+        mut field = ["dependencies", edge.alias]
+        if owner.purpose == ActivationPurpose.Test:
+            field = ["envs", owner.purpose.value()] + field
+        links.append(IntakeLink(
+            requester=owner, dependency_root=edge.dependency_root, alias=edge.alias, field=field,
+        ))
+        child = IntakeOwner(root=edge.dependency_root)
+        if child not in owners:
+            owners.append(child)
 
 
 def append_local_links(

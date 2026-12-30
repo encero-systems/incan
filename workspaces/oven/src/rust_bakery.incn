@@ -13,6 +13,7 @@ from bakery import (
     staging, view, view_directory,
 )
 from bakery_records import Fact
+from generated_members import reusable_members
 from bakery_registration import Registration, lease_unit
 from files import make_directory
 from observation import trace
@@ -90,6 +91,8 @@ pub def view_prior_evidence(
             expected = 2 + len([entry for entry in [receipt, sdk] if entry is not None])
             if sdk is not None and receipt is None:
                 return Err(f"bakery {identity[:12]}: binary SDK evidence has no compiler receipt")
+            if not reusable_members(fact, [binary, scan_name]):
+                return Ok(None)
             if len(fact.files) != expected or not program or not scan:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence members for {name}")
             view(store, fact, scan_name, evidence)?
@@ -101,17 +104,22 @@ pub def view_prior_evidence(
 pub def baked_rust(
     store: Path, identity: str, directory: Path, project: str, name: str,
     sysroot: str = "", private_test_view: bool = false, requires_macro_receipt: bool = false,
+    required_members: list[str] = [],
 ) -> Result[bool, str]:
-    """View the baked unit of `identity` into `directory` as `name`'s current result; false when it is not baked."""
+    """View a complete stored producer; absent required members supply no reusable result."""
     registration = Registration.start(store, project, name, [identity])?
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
-            if requires_macro_receipt and fact_member(fact, macro_receipt_name()) is None:
-                return Err(f"{name}: governed Rust product has no procedural macro compiler receipt")
+            required = match requires_macro_receipt:
+                true => required_members + [macro_receipt_name()]
+                false => required_members
+            if not reusable_members(fact, required):
+                return Ok(false)
             place_rust_view(store, fact, directory, private_test_view)?
             if requires_macro_receipt:
-                verify_macro_sdk(directory.joinpath(macro_receipt_name()), sysroot)?
+                if verify_macro_sdk(directory.joinpath(macro_receipt_name()), sysroot)? is not None:
+                    return Ok(false)
             registration.commit([identity])?
             return Ok(true)
 
@@ -135,17 +143,21 @@ pub def seal_rust(
     Each output's producer record, naming the native producer identity, goes with it, so consumers name it by that
     identity wherever it is viewed.
 
-    A unit the store already holds stays as it is, and `directory` becomes its view: another writer baked the identity
-    first. The compiler receipt and producer records of two bakes differ, so replacing the unit would give its library a
-    second layout while the units built against it still name the first.
+    A complete unit the store already holds stays as it is, and `directory` becomes its view: another writer baked the
+    identity first. A stored row missing a required output or proof is absent and replaced by this completed producer.
+    Compiler receipts and producer records of complete bakes may differ; replacing a complete unit would give its
+    library another layout while consumers still name the first.
     """
     registration = Registration.start(store, project, name, [identity])?
     if let Some(stored) = find(store, identity)?:
-        select_stored(store, name, identity)?
-        place_rust_view(store, stored, directory, private_test_view)?
-        registration.commit([identity])?
-        trace(f"bakery {identity[:12]}: kept the stored rust {name}")
-        return Ok(stored)
+        mut required = [output.name() for output in outputs] + [proof.name() for proof in evidence]
+        required.extend([record_path(output).name() for output in outputs])
+        if reusable_members(stored, required):
+            select_stored(store, name, identity)?
+            place_rust_view(store, stored, directory, private_test_view)?
+            registration.commit([identity])?
+            trace(f"bakery {identity[:12]}: kept the stored rust {name}")
+            return Ok(stored)
     staged = staging(store, identity, prior_size(store, name), rust_claim(name)?)?
     for output in outputs:
         record_payload(output, producer, provenance)?

@@ -1,0 +1,152 @@
+"""Merge ordered changes through affected index paths with a page frontier per level."""
+
+from rust::std::mem import take
+from loaf.store.index import CHECKED_PAGE_BYTES, Entry, Location, Page, read_publication_page
+from loaf.store.page_request import PageRequest, private_page_request
+from loaf.store.collection_page_runs import VisitStream
+from loaf.store.packed_index import OrderedIndex
+from loaf.store.path import StorePath as Path
+from loaf.store.files import StoreError, index_failure
+from loaf.store.work_budget import WorkBudget
+
+pub const PUBLICATION_PACK_BYTES: int = CHECKED_PAGE_BYTES
+
+
+pub class PublicationIndex:
+    """One head per input, one old page per changed path level, and the bounded output frontier."""
+
+    root: Path
+    changes: VisitStream
+    journal: Option[VisitStream] = None
+    main_head: Option[Entry] = None
+    journal_head: Option[Entry] = None
+    output: OrderedIndex
+    next: Option[Entry] = None
+    request: PageRequest = private_page_request()
+
+    @staticmethod
+    pub def open(
+        root: Path, scratch: Path, changes: VisitStream, work: WorkBudget, journal: Option[VisitStream] = None,
+    ) -> Result[Self, StoreError]:
+        """Reserve output independently from sequential change runs and the optional later journal input."""
+        return Ok(PublicationIndex(
+            root=root, changes=changes, journal=journal,
+            output=OrderedIndex.publication(root, scratch, PUBLICATION_PACK_BYTES, work)?,
+        ))
+
+    pub def merge(mut self, top: str) -> Result[str, StoreError]:
+        """
+        1. Read the ordered change stream once.
+        2. Visit only old pages whose ranges contain changes; share every untouched child.
+        3. Finish the bounded frontier and close the private input run before returning its installed root.
+        """
+        self.next = self.next_change()?
+        if self.next is None:
+            self.close_changes()?
+            return Ok(top)
+        if top != "":
+            page = read_publication_page(self.request, self.root, top).map_err(index_failure)?
+            self.changed_page(page, None)?
+        else:
+            while let Some(entry) = take(self.next):
+                self.emit(entry)?
+                self.next = self.next_change()?
+        installed = self.output.finish()?
+        self.close_changes()?
+        return Ok(installed)
+
+    def next_change(mut self) -> Result[Option[Entry], StoreError]:
+        """Merge disjoint publication runs with the later journal's small input using one head per source."""
+        if self.main_head is None:
+            self.main_head = self.changes.next()?
+        if let Some(mut journal) = take(self.journal):
+            if self.journal_head is None:
+                self.journal_head = journal.next()?
+            self.journal = Some(journal)
+        journal_first, repeated = journal_head_order(self.main_head, self.journal_head)
+        if journal_first:
+            if repeated:
+                _ = take(self.main_head)
+            return Ok(take(self.journal_head))
+        return Ok(take(self.main_head))
+
+    def close_changes(mut self) -> Result[None, StoreError]:
+        """Close both inputs, including any unconsumed private runs, before their staging owner leaves."""
+        self.changes.close()?
+        if let Some(mut journal) = take(self.journal):
+            journal.close()?
+        return Ok(None)
+
+    def changed_page(mut self, page: Page, upper: Option[str]) -> Result[None, StoreError]:
+        """Consume the changes in this page's range without copying their group into a second collection."""
+        if page.level == 0:
+            return self.changed_leaf(page.entries, upper)
+        for position in range(len(page.entries)):
+            entry = page.entries[position]
+            mut boundary = upper.clone()
+            if position + 1 < len(page.entries):
+                boundary = Some(page.entries[position + 1].key)
+            if self.has_change(boundary):
+                child = read_publication_page(self.request, self.root, entry.child).map_err(index_failure)?
+                self.changed_page(child, boundary)?
+            else:
+                self.output.share(entry, page.level)?
+        return Ok(None)
+
+    def changed_leaf(mut self, entries: list[Entry], upper: Option[str]) -> Result[None, StoreError]:
+        """Merge one old leaf with its ordered changes, emitting each resulting leaf entry exactly once."""
+        for entry in entries:
+            while let Some(change) = self.next:
+                if change.key >= entry.key:
+                    break
+                self.emit(change)?
+                self.next = self.next_change()?
+            if let Some(change) = self.next:
+                if change.key == entry.key:
+                    self.emit(change)?
+                    self.next = self.next_change()?
+                    continue
+            self.output.append(entry)?
+        while self.has_change(upper):
+            if let Some(change) = take(self.next):
+                self.emit(change)?
+            self.next = self.next_change()?
+        return Ok(None)
+
+    def has_change(self, upper: Option[str]) -> bool:
+        """Whether the lookahead belongs before this exclusive range boundary."""
+        if let Some(change) = self.next:
+            if let Some(key) = upper:
+                return change.key < key
+            return true
+        return false
+
+    def emit(mut self, entry: Entry) -> Result[None, StoreError]:
+        """A frame-free removal is omitted; tombstones remain ordinary located leaf entries."""
+        if entry.location is not None and not is_removal(entry):
+            self.output.append(entry)?
+        return Ok(None)
+
+
+def journal_head_order(main: Borrowed[Option[Entry]], journal: Borrowed[Option[Entry]]) -> tuple[bool, bool]:
+    """Finish borrowed key comparisons before either owning stream head moves; later journal keys win equality."""
+    if let Some(second) = journal:
+        if let Some(first) = main:
+            return (second.key <= first.key, second.key == first.key)
+        return (true, false)
+    return (false, false)
+
+
+pub def removal_location() -> Location:
+    """Represent a frame-free removal inside the private sort run; no real frame has zero length."""
+    return Location(
+        segment="".join(list.repeat("0", 64)), offset=0, length=0,
+        digest=list.repeat(0u8, 32), tombstone=true,
+    )
+
+
+pub def is_removal(entry: Entry) -> bool:
+    """Identify the private zero-length removal marker before it can enter a published leaf."""
+    if let Some(location) = entry.location:
+        return location.length == 0 and location.tombstone
+    return true

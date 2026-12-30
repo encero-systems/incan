@@ -30,6 +30,9 @@ pub(super) fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<Strin
 fn root(positions: &Positions, value: &Root, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
     match value {
         Root::Binding(identity) => fields.extend(["binding".into(), positions.identity(identity)?]),
+        Root::DeferredEnvironment { .. } => {
+            return Err(NodeBindingError::Unsupported("revision-local deferred environment"));
+        }
         Root::Temporary {
             owner,
             expression,
@@ -585,9 +588,12 @@ impl<'a> Reader<'a> {
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
             builtin_store_reads: BTreeSet::new(),
+            copyable_moves: BTreeSet::new(),
+            copy_holder_loans: BTreeSet::new(),
             pattern_reads: BTreeMap::new(),
             dependent_locals: self.ordered_map(Self::identity, Self::loan_ids)?,
             held: BTreeMap::new(),
+            lazy_escapes: Vec::new(),
             dependent_values: self.span_set()?,
             owned_locals: self.ordered_map(Self::identity, Self::owned_initialization)?,
             // The graph's `value-uses` row names nodes, so it restores after them.

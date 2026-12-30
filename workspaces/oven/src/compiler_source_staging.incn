@@ -4,12 +4,19 @@ from pub::incan_platform.store import Transaction, stage_put
 from pub::internal_models import CompiledBodyDependencyRead, CompiledNamespaceValue
 from pub::internal_models.checker_records import decode_owned_namespace_view
 from pub::internal_models.executable_body_wire import ExecutableLayoutReference, ExecutableLayoutReferences
+from pub::internal_models.executable_items import executable_item_key
 from pub::internal_models.records import RecordKey, encode_record_key
-from compiler_body_projection import ProjectDeclarationSpans, add_namespace_read, project_declaration_span_records
+from std.primitives.views import MappedFile, MappedView
+from compiler_body_projection import (
+    ProjectDeclarationSpans, add_namespace_read, project_declaration_span_records, source_projection,
+)
 from compiler_executable_metadata import executable_view
+from compiler_executable_scopes import ExecutableScopeInputs
 from compiler_prepared_records import PreparedBodyRecordSource
+from unit import UnitDescription
 from compiler_source_projection import SourceProjection, SourceProjectionRecord
 from compiler_projection_cache import (
+    uses_declaration_position,
     cached_editable_dependency_header_record,
     cached_editable_dependency_signature_record,
     cached_editable_dependency_span_records,
@@ -45,11 +52,17 @@ pub class ProjectDeclarationSpanStaging:
 
     pub def read_layout_references(
         mut self, mut prepared: Transaction, mut source: PreparedBodyRecordSource,
-        projections: Borrowed[Dict[str, SourceProjection]], project_sources: Borrowed[Dict[str, str]],
-        namespaces: Borrowed[list[CompiledNamespaceValue]],
+        mut projections: Dict[str, SourceProjection], project_sources: Borrowed[Dict[str, str]],
+        namespaces: Borrowed[list[CompiledNamespaceValue]], items: Borrowed[ExecutableScopeInputs], origin: str,
+        unit: UnitDescription,
     ) -> Result[None, str]:
-        """Bind declared inheritance and trait layouts even when no checked owner reads their members."""
-        if not has_project_layout_target(projections):
+        """
+        Bind declared inheritance and trait layouts even when no checked owner reads their members.
+
+        `items` holds the namespaces' checked items, from which only the nominal and trait implementation items are read.
+        A carried import left unprojected is projected when a layout targets it.
+        """
+        if not has_project_layout_target(projections) and not unprojected_imports(projections, namespaces):
             return Ok(None)
         reader = ExecutableLayoutReferences.open()?
         mut locators: Dict[str, list[RecordKey]] = {}
@@ -61,13 +74,36 @@ pub class ProjectDeclarationSpanStaging:
                 _ => decode_owned_namespace_view(namespace.published_record).map_err(
                     (error) => f"published namespace refused: {error:?}",
                 )?.body_ir
-            for target in reader.read(body)?:
+            # The pages of the directory's lists, level by level; a directory that holds its lists whole has none.
+            mut pages: Dict[str, bytes] = {}
+            mut missing = reader.missing_pages(body, pages)?
+            while len(missing) > 0:
+                for digest in missing:
+                    key = encode_record_key(executable_item_key(origin, namespace.module, digest)?)?
+                    if key not in items.values:
+                        return Err("published executable namespace names a list page it was not published with")
+                    pages[digest] = items.values[key].value.clone()
+                missing = reader.missing_pages(body, pages)?
+            # The namespace's directory is read once; each item is anchored once and admitted from that view.
+            layout = reader.layout_items(body, pages)?
+            mut selected: Dict[str, MappedView] = {}
+            for entry in layout:
+                key = encode_record_key(executable_item_key(origin, namespace.module, entry.digest)?)?
+                if key not in items.values:
+                    return Err("published executable namespace names an item it was not published with")
+                anchored = MappedFile.owned(items.values[key].value.clone())?
+                match anchored.view(0, anchored.len()):
+                    Some(view) => selected[entry.digest] = view
+                    None => return Err("executable item has no mapped view")
+            for target in reader.read(layout, selected)?:
                 if target.module not in project_sources or project_sources[target.module] == namespace.module:
                     continue
                 provider = project_sources[target.module]
                 address = f"{provider}\t{target.kind}\t{target.name}\t{target.start}"
                 if address not in locators:
                     mut keys: list[RecordKey] = []
+                    if provider not in projections:
+                        projections[provider] = source_projection(unit, origin, provider)?
                     for span in layout_target_spans(projections[provider], target):
                         stage_source_record(prepared, source, span)?
                         keys.append(span.key)
@@ -75,6 +111,17 @@ pub class ProjectDeclarationSpanStaging:
                 for key in locators[address]:
                     add_namespace_read(self.spans.modules, namespace.module, key)
         return Ok(None)
+
+
+def unprojected_imports(
+    projections: Borrowed[Dict[str, SourceProjection]], namespaces: Borrowed[list[CompiledNamespaceValue]],
+) -> bool:
+    """Whether a namespace imports a carried module this publication did not project."""
+    for namespace in namespaces:
+        for dependency in namespace.dependencies:
+            if dependency not in projections:
+                return true
+    return false
 
 
 def has_project_layout_target(projections: Borrowed[Dict[str, SourceProjection]]) -> bool:
@@ -138,16 +185,6 @@ def contains_position(text: str, position: int) -> bool:
     return false
 
 
-def uses_declaration_position(dependency: Borrowed[CompiledBodyDependencyRead]) -> bool:
-    """Select declaration references that reach executable IR as physical locators."""
-    kind = dependency.identity.split(":")[0]
-    if kind in ["trait", "member/variant", "member/method", "member/property", "member/field", "static"]:
-        return true
-    # A type annotation alone does not carry the locator a constructor uses.
-    if kind in ["model", "class", "enum", "newtype", "partial"]:
-        return dependency.reference_subject.startswith("expr:")
-    return false
-
 
 pub def stage_source_record(
     mut prepared: Transaction,
@@ -155,13 +192,32 @@ pub def stage_source_record(
     record: SourceProjectionRecord,
 ) -> Result[None, str]:
     """Stage a source value once for every reader of those bytes in the prepared transaction."""
-    key = encode_record_key(record.key)?
-    value = record.encoded()?
+    return stage_source_value(prepared, source, encode_record_key(record.key)?, record.encoded()?)
+
+
+pub def hold_selected_source(mut source: PreparedBodyRecordSource, key: str) -> Result[None, str]:
+    """Make a value the graph under this transaction already holds readable by its receipts, without staging it."""
+    if source.holds(key):
+        return Ok(None)
+    match source.staged_over_value(key)?:
+        Some(value) => source.add(key, value)
+        None => return Err(f"a carried source record is missing from the selected graph: {key}")
+    return Ok(None)
+
+
+pub def stage_source_value(
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, key: str, value: bytes,
+) -> Result[None, str]:
+    """
+    Make a source value readable by the transaction's receipts, and stage it unless the graph the transaction stages
+    over already holds those bytes: an unchanged value is not written again.
+    """
     if source.matches(key, value):
         return Ok(None)
-    stage_put(prepared, key, value)
-    source.add(key, value)
-    return Ok(None)
+    if not source.holds(key) and source.staged_over_holds(key, value)?:
+        source.add(key, value)
+        return Ok(None)
+    return source.stage_input(prepared, key, value)
 
 
 pub def stage_editable_dependency(

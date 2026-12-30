@@ -160,8 +160,15 @@ pub(super) trait NativeBodySource: Send + Sync {
         None
     }
 
-    /// Read one body for MIR conversion without retaining a source lock across rustc queries.
+    /// Transfer one body for MIR conversion without retaining a source lock across rustc queries. The caller
+    /// enforces one placement per position; consuming sources may release their pending owner here.
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String>;
+
+    /// Read a body for optional publication or reporting. Replayable sources override this independently of native
+    /// consumption. The default preserves existing claim behavior for sources without a separate report lifecycle.
+    fn read(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        self.claim(position, declarations)
+    }
 }
 
 /// One offer per checked owner whose executable product has already been positioned.
@@ -954,7 +961,13 @@ fn external_row(
         return Some(row);
     }
     let first = declared.next()?;
-    let abi = |index: usize| (&externals[index].parameters, &externals[index].return_type);
+    let abi = |index: usize| {
+        (
+            &externals[index].parameters,
+            &externals[index].return_type,
+            externals[index].callable_loan_contract(),
+        )
+    };
     (!call || declared.all(|index| abi(index) == abi(first))).then_some(first)
 }
 

@@ -1,0 +1,13 @@
+# behavior: a local bound to setdefault holds the dict's only access while it lives, so writing the dict before its last use is refused
+# expect-diagnostic: INCAN-T0126
+
+def bump(mut counts: dict[str, int], word: str) -> int:
+    mut seen = counts.setdefault(word, 0)
+    counts[word] = 3
+    seen += 1
+    return seen
+
+
+def main() -> None:
+    mut counts: dict[str, int] = {}
+    println(bump(counts, "a"))

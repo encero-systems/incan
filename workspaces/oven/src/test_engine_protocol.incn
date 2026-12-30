@@ -2,7 +2,7 @@
 
 from core_process import executable, spawn_detached
 from rust::std::io import Write
-from rust::std::os::unix::net import UnixStream
+from rust::std::mem import take
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from rust::std::string import String as RustString
@@ -11,29 +11,33 @@ from std.fs import Path
 from files import write, json_text, parse_json
 from bakery import find
 from bakery_roots import Collected, collect, leased_units
-from compiler_graph_records import ReceiptProjectionCache
+from bakery_selection_roots import native_selection_roots
 from engine_programs import (
     read_program,
     select_program,
+    standalone_selector,
     program_handle,
     NativeUnit,
     obtain,
     selected_program,
     view_sealed,
 )
-from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection
+from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection, program_key
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
 from engine_epochs import prepare_admitted_submit, prepare_submit
 from engine_client import service_generation, service_identity
 from engine_environment import encode_entries
-from request_environment import oven_environment
+from request_environment import begin_environment, end_environment
 from compiler_worker import relay_console
 from pub::incan_platform.store import SnapshotAdmission, Transaction, durable_commits, begin, get, put, commit, commit_group
 from store_path_conversion import compact, snapshot, store_path
 from engine_proofs import report
 from std.json import JsonValue, parse
 from rust::std::process import Child, Command
-from pub::incan_platform.ipc import Connection
-from engine_endpoint import owner_uid
+from pub::incan_platform.ipc import Connection, LocalStream, Owner
+from engine_endpoint import store_owner
 from engine_service import greet
 from toolchain import load_toolchain, toolchain_directory
 from home_paths import home
@@ -47,7 +51,7 @@ from engine_messages import (
     Submit,
     Accepted,
     Captured,
-    Event,
+    EngineEvent,
     Complete,
     Drain,
     Stop,
@@ -58,7 +62,8 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from engine_wire import RefusalKind, zero_id, joined, scalar
 from engine_protocol_fixtures import (
-    await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result,
+    await_connection, await_exit, await_service, detail, installed_library_environment, json_text_is, launch_service,
+    release_service_result,
 )
 from lowering_record_fixtures import stop_example_engine
 from trace_adapter import count_work, finish_counting
@@ -70,7 +75,7 @@ from pub::incan_platform.error_text import io_result, store_result
 
 pub def test_a_frame_read_waits_when_the_peer_would_block_between_parts() -> Result[None, str]:
     """A nonblocking transport resumes one frame after its peer pauses between partial writes."""
-    mut writer, peer = UnixStream.pair().map_err((error) => str(error))?
+    mut writer, peer = LocalStream.pair().map_err((error) => str(error))?
     reader = Connection.from_stream(peer)?
     writer.write_all([97u8 for _index in range(17)]).map_err((error) => str(error))?
     worker = spawn(() => read_split_frame(reader))
@@ -156,7 +161,7 @@ pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() ->
 
 
 def check_native_program_records(store: Path, unit: NativeUnit, handle: str, view: str) -> Result[None, str]:
-    """Reopen typed and legacy views, reject swapped rows, and preserve unchanged legacy descriptor bytes."""
+    """Reject swapped current rows; obsolete descriptors select nothing and are replaced by current records."""
     key = f"incan.engine.native-unit\t{handle}"
     selected = store_result(snapshot(store, view))?
     expected = unit.encoded(key)?
@@ -166,28 +171,56 @@ def check_native_program_records(store: Path, unit: NativeUnit, handle: str, vie
     assert store_result(get(selected, SELECTION_KEY))? == Some(pointer)
     assert read_program(store, handle)? == Some(unit)
     assert decode_program(key + "other", expected).is_err()
-    assert decode_program(key, pointer).is_err()
+    assert decode_program(key, expected[:len(expected) - 1]).is_err(), "a damaged current row became a cache miss"
+    assert decode_program(key, pointer)? is None
     assert decode_selection(view, expected).is_err()
     assert decode_selection("other", pointer).is_err()
     assert decode_selection(view, b"other").is_err()
-    assert decode_program(key, b'{"schema":"unrecognized","unit":"unit","binary":"program","payload":"payload"}').is_err()
+    assert decode_program(key, b"unrecognized")? is None
     legacy_view = "prior-native-selection"
     legacy_handle = program_handle("epoch", "compiler", legacy_view)?
     legacy_key = f"incan.engine.native-unit\t{legacy_handle}"
-    legacy = b'{"schema":"incan.engine.native-unit/1","unit":"unit","binary":"program","payload":"payload"}'
+    legacy = obsolete_native_descriptor(legacy_key)?
     initial = store_result(snapshot(store, legacy_view))?
     mut transaction = put(begin(initial), legacy_key, legacy)
     transaction = put(transaction, SELECTION_KEY, legacy_handle.encode("utf-8"))
     prior = store_result(commit(transaction))?
-    assert read_program(store, legacy_handle)? == Some(unit)
+    assert read_program(store, legacy_handle)? is None
     repeat = select_program(store, legacy_view, unit, legacy_handle)?
-    assert repeat.encodings == 0 and repeat.commits == 0 and repeat.snapshot.digest == prior.digest
+    assert repeat.encodings == 1 and repeat.commits == 1 and repeat.snapshot.digest != prior.digest
+    unchanged = select_program(store, legacy_view, unit, legacy_handle)?
+    assert unchanged.encodings == 0 and unchanged.commits == 0
     next_handle = program_handle("second epoch", "compiler", legacy_view)?
     select_program(store, legacy_view, unit, next_handle)?
     restored = select_program(store, legacy_view, unit, legacy_handle)?
-    assert store_result(get(restored.snapshot, legacy_key))? == Some(legacy)
+    assert store_result(get(restored.snapshot, legacy_key))? == Some(unit.encoded(legacy_key)?)
     assert store_result(get(restored.snapshot, SELECTION_KEY))? == Some(encode_selection(legacy_view, legacy_handle)?)
     return Ok(None)
+
+
+def obsolete_native_descriptor(key: str) -> Result[bytes, str]:
+    """Make an obsolete roster only to prove it is absent; none of its native payload may become a retry."""
+    row = b"natun6\x00"
+    fields = [
+        ModelField(identity=b"binary", name="binary", storage="string"),
+        ModelField(identity=b"ident_", name="identity", storage="string"),
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"paylod", name="payload", storage="string"),
+        ModelField(identity=b"warn__", name="warnings", storage="string"),
+        ModelField(identity=b"prepar", name="preparation", storage="binary"),
+        ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"),
+        ModelField(identity=b"zzview", name="views", storage="list<string>"),
+    ]
+    return encode_graph_row(row, model_description(row, "incan.engine.native-unit/6", fields), [
+        required_value(b"binary", Value.Text("obsolete-program")),
+        required_value(b"ident_", Value.Text("obsolete-unit")),
+        required_value(b"key___", Value.Text(key)),
+        required_value(b"paylod", Value.Text("obsolete-payload")),
+        required_value(b"warn__", Value.Text("obsolete-warnings")),
+        required_value(b"prepar", Value.Binary(b"obsolete diagnostics must not be replayed")),
+        required_value(b"zzpos_", Value.List([])),
+        required_value(b"zzview", Value.List([])),
+    ])
 
 
 pub def test_a_finished_request_s_spans_reach_the_trace_while_its_engine_runs() -> Result[None, str]:
@@ -275,23 +308,27 @@ pub def test_service_handshake_drain_and_idle() -> Result[None, str]:
         profile="profile",
         service_generation="service",
         compiler_generation="compiler",
-        uid=7u32,
+        owner=Owner("7"),
     )
     mut state = ServiceState(identity=identity, last_active=100)
-    state.negotiate(identity.hello(), 7u32).map_err(detail)?
+    state.negotiate(identity.hello(), Owner("7")).map_err(detail)?
     mut wrong = identity.hello()
     wrong.profile = "other"
-    assert handshake_refused(state, wrong, 7u32)
+    assert handshake_refused(state, wrong, Owner("7"))
     wrong = identity.hello()
     wrong.service_generation = "other"
-    assert handshake_refused(state, wrong, 7u32)
+    assert handshake_refused(state, wrong, Owner("7"))
     wrong = identity.hello()
     wrong.compiler_generation = "other"
-    assert handshake_refused(state, wrong, 7u32)
+    assert handshake_refused(state, wrong, Owner("7"))
     wrong = identity.hello()
     wrong.store_id = "other"
-    assert handshake_refused(state, wrong, 7u32)
-    assert handshake_refused(state, identity.hello(), 8u32)
+    assert handshake_refused(state, wrong, Owner("7"))
+    assert handshake_refused(state, identity.hello(), Owner("8"))
+    # A Hello that names another owner than the one the OS reports is refused, also when the OS reports the store's.
+    wrong = identity.hello()
+    wrong.peer_owner = Owner("8")
+    assert handshake_refused(state, wrong, Owner("7"))
     first = joined([scalar(1, 8), scalar(0, 8)])
     second = joined([scalar(2, 8), scalar(0, 8)])
     state.accept(first, "shared-work", "first").map_err(detail)?
@@ -328,9 +365,9 @@ pub def test_service_handshake_drain_and_idle() -> Result[None, str]:
     return Ok(None)
 
 
-def handshake_refused(state: ServiceState, hello: Hello, uid: u32) -> bool:
+def handshake_refused(state: ServiceState, hello: Hello, peer: Owner) -> bool:
     """Whether negotiation refused before accepting any work."""
-    match state.negotiate(hello, uid):
+    match state.negotiate(hello, peer):
         Ok(_) => return false
         Err(_) => return true
 
@@ -754,7 +791,18 @@ def trace_number(row: JsonValue, key: str) -> Result[int, str]:
 
 
 def check_collection_before_selection() -> Result[None, str]:
-    """A published cold unit and a reused warm unit remain selectable when collection runs before selection."""
+    """Use the ordinary installed-library request environment and restore it even if publication checks fail."""
+    begin_environment(Some(installed_library_environment()))
+    checked = verify_collection_before_selection()
+    end_environment()
+    return checked
+
+
+def verify_collection_before_selection() -> Result[None, str]:
+    """
+    An obsolete descriptor is absent, its unit is compiled and published in the current form, and a warm repeat reuses
+    it. Both publications remain selectable when collection runs before selection.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("project")
@@ -762,11 +810,10 @@ def check_collection_before_selection() -> Result[None, str]:
     source = project.joinpath("hello.incn")
     write(source, "def main() -> None:\n    println(\"hello\")\n")?
     store = root.joinpath("store")
-    mut receipts = ReceiptProjectionCache.empty()
     for turn in range(2):
         view = f"selection-{turn}"
         mut admission = SnapshotAdmission.for_store(store_path(store))
-        captured = prepare_admitted_submit(
+        mut captured = prepare_admitted_submit(
             admission,
             Submit(
                 command="build",
@@ -778,16 +825,33 @@ def check_collection_before_selection() -> Result[None, str]:
             ),
         )?
         handle = program_handle(captured.identity, "collection-proof", view)?
+        if turn == 0:
+            # Publish the captured epoch before a later transaction changes the same view.
+            if let Some(transaction) = take(captured.transaction):
+                _ = store_result(commit(transaction))?
+            # Obsolete project and standalone descriptors follow the ordinary missing-record route.
+            key = program_key(handle)
+            transaction = put(begin(store_result(admission.open(view))?), key, obsolete_native_descriptor(key)?)
+            _ = store_result(commit(put(transaction, SELECTION_KEY, encode_selection(view, handle)?)))?
+            assert read_program(store, handle)? is None, "an obsolete descriptor was partly admitted"
+            selector = match standalone_selector(captured.epoch, "collection-proof")?:
+                Some(found) => found
+                None => return Err("the fixture did not select a standalone index")
+            indexed = put(begin(store_result(snapshot(store))?), selector, obsolete_native_descriptor(selector)?)
+            _ = store_result(commit(indexed))?
+            assert decode_program(selector, obsolete_native_descriptor(selector)?)? is None
+            roots = native_selection_roots(store_result(snapshot(store))?)?
+            assert "obsolete-unit" not in roots and "obsolete-warnings" not in roots
         produced = obtain(
             store,
             admission,
             captured.revision,
             handle,
             root.joinpath("console").0,
-            receipts,
             captured.epoch,
             "collection-proof",
             Some(captured.selected),
+            record_writer="fixture-records-generation",
         )?
         if produced.code != 0:
             console = io_result(root.joinpath("console.err").read_text("utf-8", "strict"))?
@@ -807,6 +871,8 @@ def check_collection_before_selection() -> Result[None, str]:
             Some(unit) =>
                 selected = select_program(store, view, unit, handle)?
                 assert selected_program(selected.snapshot, handle)? == Some(unit), f"turn {turn} lost its selected program"
+                descriptor = program_key(handle)
+                assert store_result(get(selected.snapshot, descriptor))? == Some(unit.encoded(descriptor)?)
                 ran = Command.new(unit.binary).output().map_err((error) => str(error))?
                 assert ran.status.success() and ran.stdout == b"hello\x0a", f"turn {turn} selected an unusable program"
         assert committed.generation > 0, f"turn {turn} committed no store generation"
@@ -953,7 +1019,7 @@ def process_lifecycle() -> Result[None, str]:
         profile="v1",
         service_generation="service",
         compiler_generation="compiler",
-        uid=owner_uid(root).map_err(detail)?,
+        owner=store_owner(root).map_err(detail)?,
     )
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut first = launch_service(binary, root, identity)?
@@ -1042,7 +1108,7 @@ def lifecycle_submit(command: str, view: str, source: Path, observations: str = 
         requested_roots=source.0,
         options="",
         observation_policy=observations,
-        runtime_environment=encode_entries(oven_environment()),
+        runtime_environment=encode_entries(installed_library_environment()),
     )
 
 
@@ -1123,7 +1189,7 @@ def check_service_reuse(mut channel: Channel, root: Path, source: Path, turn: in
                 match read_program(root, value.result_handles)?:
                     None => return Err("completed program descriptor is missing")
                     Some(unit) =>
-                        assert Path(f"{unit.binary}.native-shared.json").is_file()
+                        assert Path(f"{unit.binary}.native-shared.crumb").is_file()
                         output = Command.new(unit.binary).output().map_err((error) => str(error))?
                         assert output.status.success()
                         assert output.stdout == b"hello\x0a"
@@ -1144,3 +1210,39 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+pub def test_a_positioned_native_selection_keeps_its_unit_and_warnings_through_the_retention_scan() -> Result[None, str]:
+    """
+    The retention scan that Bakery status and collection share reads a positioned selection and one that names its bound
+    views, keeps both of its units, and refuses a descriptor that names another key than the one it is stored under.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    positioned = NativeUnit(
+        identity="positioned-unit", payload="payload", binary="program", warnings="positioned-warnings",
+        position_sources=["library\tselected.incnlib"],
+    )
+    viewed = NativeUnit(
+        identity="viewed-unit", payload="payload", binary="program", warnings="viewed-warnings",
+        position_sources=["library\tselected.incnlib"], views=["target/library\tselected"],
+    )
+    mut stored: list[tuple[str, str]] = []
+    for name, unit in [("prior-positioned-selection", positioned), ("prior-viewed-selection", viewed)]:
+        handle = program_handle("positioned epoch", "compiler", name)?
+        key = program_key(handle)
+        mut transaction = put(begin(store_result(snapshot(store, name))?), key, unit.encoded(key)?)
+        transaction = put(transaction, SELECTION_KEY, encode_selection(name, handle)?)
+        _ = store_result(commit(transaction))?
+        stored.append((name, key))
+    roots = native_selection_roots(store_result(snapshot(store))?)?
+    for identity in ["positioned-unit", "positioned-warnings", "viewed-unit", "viewed-warnings"]:
+        assert identity in roots, f"the retention scan dropped {identity}: {roots}"
+
+    name, key = stored[0]
+    swapped = put(begin(store_result(snapshot(store, name))?), key, positioned.encoded(key + "-other")?)
+    _ = store_result(commit(swapped))?
+    match native_selection_roots(store_result(snapshot(store))?):
+        Ok(_) => return Err("the retention scan accepted a positioned descriptor stored under another key")
+        Err(reason) => assert "native descriptor was stored under a different key" in reason, reason
+    return Ok(None)

@@ -26,8 +26,15 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
     for ty in [
         PlanType::LendingClosure(vec![PlanType::Unit]),
         PlanType::LendingClosureRef(vec![PlanType::Unit]),
+        PlanType::BorrowingClosureOnce(vec![PlanType::Unit]),
     ] {
         function.locals.push(crate::Local { ty, span: span.clone() });
+    }
+    for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+        function.locals.push(crate::Local {
+            ty: PlanType::NativeClosureOnce(vec![PlanType::Model(4, "Item".into()), PlanType::Unit], send, sync),
+            span: span.clone(),
+        });
     }
     let leaf = ListLeaf::Model(4, "Item".into());
     for kind in [
@@ -36,6 +43,11 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
         CalleeKind::CollectGenerator(leaf, 2),
         CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
         CalleeKind::CallLendingClosure(vec![PlanType::Unit]),
+        CalleeKind::CallBorrowingClosureOnce(vec![PlanType::Unit]),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], false, false),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], true, false),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], false, true),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], true, true),
         CalleeKind::CloneModel(4, "Item".into()),
     ] {
         let call = TerminatorKind::Call(
@@ -270,6 +282,7 @@ fn check_authored_export(plan: &mut Plan) -> Result<(), String> {
 /// Keep computed storage and its slot references, library names and generic declarations, and test registration.
 #[test]
 fn complete_native_inventory() -> Result<(), String> {
+    check_frame_request_admission()?;
     let span = source_span("native_tables.incn", 12, 8);
     let mut initialize = empty_function("initialize", PlanType::String, &span);
     for kind in [
@@ -349,6 +362,71 @@ fn complete_native_inventory() -> Result<(), String> {
     Ok(())
 }
 
+/// Each typed frame-request root admits its input once, including callers carrying no declared-content rows.
+fn check_frame_request_admission() -> Result<(), String> {
+    crate::records::frame_requests::check_malformed_closures()?;
+    use crate::{
+        CallableDefaultInstanceRecord, CallableDefaultSourceRecord, DeclaredContentRecord,
+        DeclaredContentSupplierRecord, FrameRequestRecord, decode_frame_request, encode_callable_default_instance,
+        encode_declared_content_native, encode_declared_content_supplier, encode_instance_request,
+    };
+
+    let int = CheckedType::Primitive(CheckedPrimitiveType::Int);
+    let ordinary = encode_instance_request("generic", std::slice::from_ref(&int), &[], false)?;
+    let specialized = encode_callable_default_instance(CallableDefaultInstanceRecord {
+        declaration: "generic".into(),
+        arguments: vec![int],
+        owned_callable_slots: Vec::new(),
+        original_callable: false,
+        default_sources: vec![CallableDefaultSourceRecord {
+            slot: 0,
+            supplier: "supplier".into(),
+            supplier_type_arguments: Vec::new(),
+            omitted: vec![1],
+            witness: "source".into(),
+            provider_item: None,
+        }],
+    })?;
+    let supplier = encode_declared_content_supplier(DeclaredContentSupplierRecord {
+        kind: "default".into(),
+        name: "supplier|with|delimiters".into(),
+        closing: "closed".into(),
+        slot: 1,
+        witness: "source".into(),
+        shape: None,
+    })?;
+    let native = encode_declared_content_native("effective")?;
+    for (kind, encoded) in [(0, ordinary), (1, specialized), (2, supplier), (3, native)] {
+        crate::wire::take_family_input_copies();
+        let record = decode_frame_request(&encoded)?;
+        assert_eq!(crate::wire::take_family_input_copies(), (1, encoded.len()));
+        match (kind, record) {
+            (
+                0,
+                FrameRequestRecord::Instance {
+                    declaration, arguments, ..
+                },
+            ) => {
+                assert_eq!(declaration, "generic");
+                assert_eq!(arguments.len(), 1);
+            }
+            (1, FrameRequestRecord::CallableDefault(record)) => {
+                assert_eq!(record.declaration, "generic");
+                assert_eq!(record.default_sources.len(), 1);
+            }
+            (2, FrameRequestRecord::DeclaredContent(DeclaredContentRecord::Supplier(record))) => {
+                assert_eq!(record.name, "supplier|with|delimiters");
+                assert_eq!(record.slot, 1);
+            }
+            (3, FrameRequestRecord::DeclaredContent(DeclaredContentRecord::Native(witness))) => {
+                assert_eq!(witness, "effective");
+            }
+            _ => return Err("frame request selected another typed root".into()),
+        }
+    }
+    Ok(())
+}
+
 /// Attach generic layout declarations that the unit-table and whole-Plan readers must both preserve.
 fn add_generic_native_inventory(plan: &mut Plan, span: crate::SourceSpan) {
     let parameter = GenericLayoutType::Parameter("T".to_owned());
@@ -406,6 +484,7 @@ fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
     let first = empty_function("first", PlanType::Unit, &span);
     let second = empty_function("second", PlanType::Unit, &span);
     let runtime = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::println_text".to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::String],

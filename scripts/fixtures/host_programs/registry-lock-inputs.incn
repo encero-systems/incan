@@ -1,0 +1,21 @@
+"""Stop a registry publisher at the ordinary lock boundary after checking its actual input paths."""
+
+from std.environ import args, get_or
+from std.fs import Path
+
+
+def main() -> Result[None, str]:
+    """Require the publisher's source plan, index and carrier to exist before reporting the checked boundary."""
+    arguments = args().map_err((error) => error.message())?[1:]
+    if len(arguments) != 4 or arguments[:3] != ["lock", "--versions", "lowest"]:
+        return Err("registry lock fixture received an unexpected command")
+    named = get_or("INCAN_TARGET_SOURCES", "")
+    println(named)
+    plan = Path(named)
+    if named == "" or not plan.is_file():
+        return Err("registry lock input source plan is missing")
+    if not plan.parent().joinpath("index/keys/root").is_file():
+        return Err("registry lock input index root is missing")
+    if not Path(arguments[3]).joinpath("loaf.toml").is_file():
+        return Err("registry lock input carrier is missing")
+    return Err("registry lock inputs checked")

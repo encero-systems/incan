@@ -1,0 +1,39 @@
+# behavior: a local bound to setdefault passes to a parameter as the stored entry: a plain parameter reads it, a mut parameter changes the dict's list, and a scalar entry copies into a mut int parameter, which leaves the dict unchanged
+# expect-stdout:
+#   0
+#   2
+#   5
+
+def total(values: list[int]) -> int:
+    return len(values)
+
+
+def grow(mut values: list[int]) -> None:
+    values.append(9)
+
+
+def bump(mut value: int) -> None:
+    value += 1
+
+
+def gather(mut table: dict[str, list[int]], word: str) -> None:
+    mut lines = table.setdefault(word, [])
+    grow(lines)
+
+
+def tally(mut counts: dict[str, int], word: str) -> None:
+    count = counts.setdefault(word, 5)
+    bump(count)
+
+
+def main() -> None:
+    mut fresh: dict[str, list[int]] = {}
+    lines = fresh.setdefault("a", [])
+    println(total(lines))
+    mut table: dict[str, list[int]] = {}
+    gather(table, "x")
+    gather(table, "x")
+    println(len(table["x"]))
+    mut counts: dict[str, int] = {}
+    tally(counts, "a")
+    println(counts["a"])

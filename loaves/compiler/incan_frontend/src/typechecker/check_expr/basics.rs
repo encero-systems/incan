@@ -87,7 +87,8 @@ impl TypeChecker {
         let Ok(source_target) = self.identifier_value_surface(name, sym_id, span) else {
             return ResolvedType::Unknown;
         };
-        self.resolve_identifier_symbol(name, sym_id, span, source_target)
+        let ty = self.resolve_identifier_symbol(name, sym_id, span, source_target);
+        self.empty_local_read_type(span, Some(&ty)).unwrap_or(ty)
     }
 
     /// Report an unresolved value, pointing to an enclosing chain's pattern when it bound this spelling.
@@ -102,6 +103,7 @@ impl TypeChecker {
         {
             error = error.with_related_span(*binding, format!("`{name}` exists only in this branch's body"));
         }
+        let error = self.explain_unbound_name(error, name);
         self.errors.push(error);
     }
 
@@ -215,6 +217,14 @@ impl TypeChecker {
             SymbolKind::Variable(info) => (IdentKind::Value, info.ty.clone()),
             SymbolKind::Static(info) => (IdentKind::Static, info.ty.clone()),
             SymbolKind::Function(info) => {
+                if let Some(error) = self
+                    .type_info
+                    .resolved_identity(span)
+                    .and_then(|identity| self.erased_reader_source_error(identity, &info.return_type, span))
+                {
+                    self.errors.push(error);
+                    return ResolvedType::Unknown;
+                }
                 if self.decorator_callable_span == Some(span) {
                     self.decorator_callable_type_params = info.type_params.clone();
                     self.decorator_callable_result_dependency = info.result_dependency;
@@ -334,8 +344,9 @@ impl TypeChecker {
         self.finish_identifier_read(span, IdentKind::TypeName, ty, source_target)
     }
 
-    /// Resolve a Rust item through the same stable symbol ID, retaining canonical constants before signature
-    /// resolution and publishing function-value metadata only after immutable symbol inspection has finished.
+    /// Resolve a Rust item through its stable symbol and checked canonical provider, including a facade collected
+    /// before native metadata was demanded. Retain constant reads and publish function-value metadata only after
+    /// immutable symbol inspection has finished.
     fn check_rust_identifier(
         &mut self,
         name: &str,
@@ -351,8 +362,14 @@ impl TypeChecker {
             self.errors.push(errors::unknown_symbol(name, span));
             return ResolvedType::Unknown;
         };
+        // A source facade can bind the path before its native declaration has been requested. Read the same
+        // canonical provider now, as constant evaluation does; cloning this Arc shares the immutable metadata.
+        let metadata = info
+            .metadata
+            .clone()
+            .or_else(|| self.rust_item_metadata_for_path(&info.path));
         let mut native_function_value = None;
-        if let Some(meta) = &info.metadata
+        if let Some(meta) = &metadata
             && meta.visibility == incan_lang::interop::RustVisibility::Restricted
         {
             self.errors
@@ -363,13 +380,13 @@ impl TypeChecker {
                 .insert(span, IdentKind::RustImport);
             return ResolvedType::Unknown;
         }
-        let kind = match &info.metadata {
+        let kind = match &metadata {
             Some(meta) if matches!(meta.kind, incan_lang::interop::RustItemKind::Constant { .. }) => {
                 IdentKind::RustValue
             }
             _ => IdentKind::RustImport,
         };
-        let ty = match &info.metadata {
+        let ty = match &metadata {
             Some(meta) => match &meta.kind {
                 incan_lang::interop::RustItemKind::Function(sig) => {
                     native_function_value = Some((info.path.clone(), sig.clone()));

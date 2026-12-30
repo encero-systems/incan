@@ -1,4 +1,4 @@
-# behavior: collection honors the explicit test marker and never runs an unmarked helper or a skipped test
+# behavior: collection honors the explicit test marker and never runs an unmarked helper or a skipped test, and a test may call its own main
 # expect-stdout-contains:
 #   test_discovery.incn::explicit_case PASSED
 #   test_discovery.incn::test_skipped SKIPPED (must not execute)
@@ -6,6 +6,11 @@
 """Test collection belongs to the checked session's marker semantics."""
 
 from std.testing import skip, test
+
+
+def main() -> None:
+    """The program entry is also an ordinary callable in a test unit."""
+    pass
 
 
 def helper() -> None:
@@ -16,6 +21,7 @@ def helper() -> None:
 @test
 def explicit_case() -> None:
     """The marker collects a function without the test prefix."""
+    main()
     assert true
 
 

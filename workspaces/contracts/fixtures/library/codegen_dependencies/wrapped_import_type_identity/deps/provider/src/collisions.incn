@@ -1,0 +1,60 @@
+"""Publish declarations whose short names a consumer may also declare in its own modules."""
+
+from errors import IoError
+
+
+pub class ForeignReader:
+    """Keep the foreign error in a method signature after a source facade imports it."""
+
+    pub def read(self) -> Result[int, IoError]:
+        """Return a count while retaining the declared error package in the result type."""
+        return Ok(1)
+
+
+pub model Entry:
+    """One named provider value."""
+
+    pub name: str
+
+
+pub enum Envelope:
+    """Wrap an entry independently of a consumer's frame model."""
+
+    Plain(Entry)
+
+
+pub class Channel:
+    """Name the provider's channel independently of a consumer's counter."""
+
+    pub name: str
+
+
+pub enum Choice:
+    """Carry a provider string rather than a consumer integer."""
+
+    Foreign(str)
+
+
+pub type Measure = newtype str:
+    """Keep the provider’s string payload independent of a consumer’s numeric measure."""
+
+
+pub trait Describe:
+    """Require a provider name rather than a consumer size."""
+
+    def name(self) -> str
+
+
+pub type Count = str
+
+pub const LIMIT: str = "x"
+
+
+pub def value() -> str:
+    """Return the provider's string through its own callable binding."""
+    return LIMIT
+
+
+pub def entry() -> Envelope:
+    """Construct the provider's enum through its declaring module."""
+    return Envelope.Plain(Entry(name=value()))

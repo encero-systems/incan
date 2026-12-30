@@ -1,15 +1,12 @@
-# Former case comparison_trait_adopters_compare_and_sort: types that adopt Eq or Ord and define their dunders compare with every operator, sort, serve as set elements with a derived Hash and meet Eq and Ord bounds, an Ord adopter's own __le__ and a dunder taking the declaring type included, and a cloneable Ord adopter that inherits its other comparison methods orders a priority queue
+# Former case comparison_trait_adopters_compare_and_sort: an Ord adopter that defines its dunders compares with every operator, sorts and meets an Ord bound, a type that derives Eq with Hash meets an Eq bound and serves as a set element, an Ord adopter's own __le__ and a dunder taking the declaring type included, and a cloneable Ord adopter that inherits its other comparison methods orders a priority queue
 
 from std.collections import PriorityQueue
 from std.derives.comparison import Eq, Ord
 
 
-@derive(Hash)
-model UserKey with Eq:
+@derive(Eq, Hash)
+model UserKey:
     id: int
-
-    def __eq__(self, other: UserKey) -> bool:
-        return self.id == other.id
 
 
 model Score with Ord:

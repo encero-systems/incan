@@ -7,7 +7,7 @@
 //! its laid-out Body IR types (`incan_semantics_core::body_ir::held_rust_items`). Native types with an admitted Incan
 //! meaning (collections, strings, options) already have that checked storage; copying it never reclassifies the type.
 
-use super::{IncanType, TypeCheckInfo, bir};
+use super::{BodyBuilder, IncanType, TypeCheckInfo, ast, bir, hir_span};
 use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeMap;
 
@@ -116,4 +116,50 @@ pub(super) fn project(display: &str, facts: &TypeCheckInfo) -> Option<IncanType>
 /// collection freezes text and bytes instead, so that view cannot type a place holding this storage.
 pub(super) fn native_frozen_storage(ty: &IncanType) -> bool {
     matches!(ty, IncanType::Generic { base, .. } if crate::typechecker::native_frozen_constructor(base))
+}
+
+impl BodyBuilder<'_, '_> {
+    /// Retain the checked native item and its ABI independently of the source expression's adapted result type. Only
+    /// native text constants have a distinct ABI override; other constants already have their checked type. Borrow the
+    /// path until its consumer selects a result or argument, so an unmatched destination copies no path.
+    pub(super) fn native_constant(&self, span: ast::Span) -> Option<(&str, IncanType)> {
+        let path = self.type_info.rust.checked_constants.get(&span)?;
+        let native = self
+            .type_info
+            .expressions
+            .body_ir_expr_types
+            .get(&span)
+            .map(|ty| self.checked_type(ty))
+            .unwrap_or_else(|| self.resolve_ty(span));
+        Some((path, native))
+    }
+
+    /// Forward a constant through a temporary at its exact checked native parameter ABI. Native argument borrowing
+    /// reads a place, as for any other reference; retaining the native ABI avoids allocating a source text owner and
+    /// preserves the constant's static backing. Grouping is transparent and the enclosed checked constant supplies the
+    /// identity and type.
+    pub(super) fn native_constant_argument(
+        &mut self,
+        mut expression: &ast::Spanned<ast::Expr>,
+        destination: Option<&IncanType>,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<bir::Operand> {
+        let destination = destination?;
+        while let ast::Expr::Paren(inner) = &expression.node {
+            expression = inner;
+        }
+        let (path, native) = self.native_constant(expression.span)?;
+        if &native != destination {
+            return None;
+        }
+        let constant = bir::Constant::RustItem(path.to_owned(), native.clone());
+        Some(self.push_assign_temp(
+            bir::Rvalue::Use(bir::Operand::Constant(constant)),
+            native,
+            scope,
+            hir_span(expression.span),
+            out,
+        ))
+    }
 }

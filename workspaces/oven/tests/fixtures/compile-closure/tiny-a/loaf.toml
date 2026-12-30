@@ -10,3 +10,6 @@ wide = []
 name = "tiny_a"
 type = "lib"
 edition = "2021"
+
+[rust.source]
+inputs = ["src/docs/method/merge.md", "src/docs/route/merge.md"]

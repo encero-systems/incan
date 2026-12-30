@@ -19,17 +19,15 @@ from compiler_source_projection import (
     SourceProjectionRecord,
     compiled_owner_source,
     declaration_position_records,
-    project_source,
+    project_source_file,
 )
 from compiler_projection_cache import (
     cached_editable_dependency_interface_keys,
-    cached_editable_dependency_span_records,
     cached_project_signature_key,
     editable_dependency_projection,
     project_dependency_module,
 )
 from unit import UnitDescription, dependency_source_roots
-from pub::internal_models import record_root
 from pub::incan_platform.error_text import store_result
 
 
@@ -137,7 +135,7 @@ pub def source_projection(unit: UnitDescription, origin: str, module: str) -> Re
     """Recreate one already-published projection to select its logical owner and header keys."""
     path = Path(unit.project_root).joinpath(module)
     source = unit.source_text(path)?
-    return project_source(origin, module, source, unit.declared_features, Some(unit.active_features))
+    return project_source_file(origin, module, path, unit.declared_features, Some(unit.active_features), Some(source))
 
 
 pub def retained_owner_record(projection: SourceProjection, name: str) -> Result[Option[SourceProjectionRecord], str]:
@@ -208,26 +206,6 @@ pub def dependency_read_keys(
     match dependency.package:
         Some(_) => return dependency_interface_keys(projections, dependency, editable_packages)
         None => return Ok([project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)])
-
-
-pub def dependency_span_keys(
-    projections: Borrowed[Dict[str, SourceProjection]],
-    dependency: CompiledBodyDependencyRead,
-    editable_packages: list[str],
-) -> Result[list[RecordKey], str]:
-    """
-    A checked body names an editable dependency's declaration by its span, so it reads that declaration's span record: an
-    edit that moves the declaration or changes its length rechecks the body, and any other edit in the Loaf does not.
-    """
-    match dependency.package:
-        Some(package) =>
-            if package in editable_packages:
-                records = cached_editable_dependency_span_records(
-                    projections, package, dependency.module, dependency.name, dependency.identity,
-                )?
-                return Ok([record.key for record in records])
-            return Ok([])
-        None => return Ok([])
 
 
 pub def project_declaration_span_records(
@@ -314,8 +292,6 @@ pub def namespace_dependency_reads(
             named.append((fallback.module, fallback.dependency_reads))
         for module, reads in named:
             for dependency in reads:
-                for key in dependency_span_keys(projections, dependency, editable_packages)?:
-                    add_namespace_read(modules, module, key)
                 for key in dependency_interface_keys(projections, dependency, editable_packages)?:
                     add_namespace_read(modules, module, key)
                 for key in dependency_provider_keys(provider_shapes, origin, dependency)?:
@@ -335,7 +311,7 @@ pub def namespace_dependency_reads(
                 add_retained_namespace_read(prior, modules, prior_values, module, key)?
             if not external:
                 continue
-            local_key = body_key("local", origin, record.identity, "checked", root(record.local)?)
+            local_key = body_key("local", origin, record.identity, "checked", record.local_root)
             local = match local_receipts.for_spans(prior, local_key, cutoff)?:
                 Some(found) => found
                 None => continue
@@ -398,16 +374,14 @@ pub def dependency_signature_key(
     projections: Borrowed[Dict[str, SourceProjection]],
     project_sources: Borrowed[Dict[str, str]],
     dependency: CompiledBodyDependencyRead,
+    carried: Borrowed[Dict[str, RecordKey]],
 ) -> Result[Option[RecordKey], str]:
     """Expose each editable callee's signature as a direct checker and lowering invalidation dependency."""
     if dependency.package is not None:
         return Ok(None)
+    if dependency.identity in carried:
+        return Ok(Some(carried[dependency.identity]))
     key = cached_project_signature_key(
         projections, project_sources, dependency.module, dependency.name, dependency.identity,
     )?
     return Ok(Some(key))
-
-
-pub def root(encoded: bytes) -> Result[str, str]:
-    """Map codec faults at the engine boundary without weakening checker-record validation."""
-    return record_root(encoded).map_err((error) => f"compiled checker root refused: {error:?}")

@@ -1,0 +1,16 @@
+# behavior: Capturing closures return frozen dict handles with the ordinary function result contract
+# expect-stdout:
+#   true
+
+"""Exercise the frozen dict closure result contract."""
+
+const VALUES: FrozenDict[str, int] = {"x": 7}
+
+
+def main() -> None:
+    """Return a captured frozen dict handle on repeated calls."""
+    values = VALUES
+    result: Callable[() -> FrozenDict[str, int]] = () => values
+    assert len(result()) == 1
+    assert len(result()) == 1
+    println(true)

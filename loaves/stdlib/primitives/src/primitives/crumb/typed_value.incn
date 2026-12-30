@@ -194,7 +194,9 @@ def nominal_description(
     ))
 
 
-def field_metadatas(fields: FrozenList[FieldInfo], owner: str, mut budget: Budget) -> Result[list[Metadata], CrumbError]:
+def field_metadatas(
+    fields: FrozenList[FieldInfo], owner: str, mut budget: Budget,
+) -> Result[list[Metadata], CrumbError]:
     """Describe each field under the enclosing operation's allowance."""
     mut result: list[Metadata] = []
     for field in fields:

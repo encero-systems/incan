@@ -336,6 +336,12 @@ pub(super) fn restore(
         ("input-flow", "pattern-reads") if schema == 1 => {
             value_uses::restore_pattern_reads(&mut reader, value_uses::graph(local, anchor)?)?;
         }
+        ("input-flow", "transfer-holders") if schema == 1 => {
+            value_uses::restore_copy_holder_loans(&mut reader, value_uses::graph(local, anchor)?)?;
+        }
+        ("input-flow", "transfer-copies") if schema == 1 => {
+            value_uses::restore_copyable_moves(&mut reader, value_uses::graph(local, anchor)?)?;
+        }
         ("input-flow", "value-uses") if schema == 1 => {
             value_uses::restore(&mut reader, value_uses::graph(local, anchor)?)?;
         }

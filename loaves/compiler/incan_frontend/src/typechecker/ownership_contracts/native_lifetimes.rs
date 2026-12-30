@@ -73,26 +73,31 @@ impl TypeChecker {
     /// return type describe invocations, while the stored value's loans are its checked captures. An authored type
     /// parameter receives dependencies through checked substitutions, not from its placeholder alone.
     pub(super) fn type_holds_source_storage_loan(&self, ty: &ResolvedType) -> bool {
-        self.answer_type(TypeQuestion::HoldsStorageLoan, ty, || self.stores_native_loan(ty))
+        self.answer_type(TypeQuestion::HoldsStorageLoan, ty, || self.stores_native_loan(ty, true))
     }
 
-    /// Visit the storage a source value owns for a reference, an unresolved type or a native owner with lifetime
-    /// parameters.
-    fn stores_native_loan(&self, ty: &ResolvedType) -> bool {
+    /// A returned value retains known storage loans, excluding unresolved payloads and a callable's invocation
+    /// signature. Nominal fields use the same checked borrow-layout relation as ordinary function results.
+    pub(super) fn type_holds_result_storage_loan(&self, ty: &ResolvedType) -> bool {
+        self.type_holds_borrow(ty) || self.stores_native_loan(ty, false)
+    }
+
+    /// Visit owned storage for references and native owners with lifetime parameters. A source evaluation treats
+    /// unresolved storage conservatively; a result admission check waits for its ordinary inference diagnostic.
+    fn stores_native_loan(&self, ty: &ResolvedType, unresolved: bool) -> bool {
         match ty {
-            ResolvedType::Ref(_)
-            | ResolvedType::RefMut(_)
-            | ResolvedType::SelfType
-            | ResolvedType::CallSiteInfer
-            | ResolvedType::Unknown => true,
+            ResolvedType::Ref(_) | ResolvedType::RefMut(_) => true,
+            ResolvedType::SelfType | ResolvedType::CallSiteInfer | ResolvedType::Unknown => unresolved,
             ResolvedType::Generic(_, members) | ResolvedType::Tuple(members) => {
                 self.rust_type_path_with_lifetimes(ty).is_some()
-                    || members.iter().any(|member| self.stores_native_loan(member))
+                    || members.iter().any(|member| self.stores_native_loan(member, unresolved))
             }
             ResolvedType::FrozenList(value) | ResolvedType::FrozenSet(value) | ResolvedType::TypeToken(value) => {
-                self.stores_native_loan(value)
+                self.stores_native_loan(value, unresolved)
             }
-            ResolvedType::FrozenDict(key, value) => self.stores_native_loan(key) || self.stores_native_loan(value),
+            ResolvedType::FrozenDict(key, value) => {
+                self.stores_native_loan(key, unresolved) || self.stores_native_loan(value, unresolved)
+            }
             _ => self.rust_type_path_with_lifetimes(ty).is_some(),
         }
     }

@@ -1,0 +1,17 @@
+"""A manifest edit planned by `oven add` keeps the line ends the manifest is written with."""
+
+from dependency_plans import plan_add
+from registry_units import RegistryUnit
+
+
+pub def test_a_dependency_added_to_a_crlf_manifest_ends_its_line_as_the_file_does() -> Result[None, str]:
+    """A manifest written with `\\r\\n` gains lines that end with `\\r\\n`, in a new table or after the last entry."""
+    units = [RegistryUnit(loaf="crates-io/serde", version="1.0.0", domain="target", directory="serde", entry="serde")]
+    project = "[project]\r\nname = \"app\"\r\nversion = \"0.1.0\"\r\n"
+    line = "serde = { loaf = \"crates-io/serde\", version = \"1.0.0\" }"
+    added = plan_add("crates-io/serde", "", "", project, "loaf.toml", units)?
+    assert added.text == project + "\r\n[dependencies]\r\n" + line + "\r\n", added.text
+    table = project + "\r\n[dependencies]\r\nother = { loaf = \"crates-io/other\", version = \"1\" }\r\n"
+    second = plan_add("crates-io/serde", "", "", table, "loaf.toml", units)?
+    assert second.text == table + line + "\r\n", second.text
+    return Ok(None)

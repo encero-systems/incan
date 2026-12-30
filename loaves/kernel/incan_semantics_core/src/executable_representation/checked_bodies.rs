@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use crate::CompilerNodeId;
 use crate::body_ir::{BodyIrModule, IdentityScope, SharedIdentities, StaticInitializer};
 
-use super::crumb_projection::{self, Kind};
 use super::{BTreeMap, Body, CanonicalSymbolId, ExecutableRepresentationError, malformed, surface_build::owned_by};
 
 /// A checked body addressed relative to the checked implementation archive. Its digest is authenticated by the
@@ -196,7 +195,7 @@ impl<'a> CheckedBodies<'a> {
                         named_type_identities: SharedIdentities::default(),
                         ..body.clone()
                     };
-                    let encoded = crumb_projection::write(Kind::CheckedBody, &unscoped)?;
+                    let encoded = super::typed_pools::write(super::typed_pools::Record::Body(&unscoped))?;
                     let range = self.archive.append(&encoded)?;
                     CatalogFrame {
                         range,
@@ -373,7 +372,7 @@ impl<'a> BodyArchive<'a> {
 
     /// Write the trailing catalog, flush the completed archive and return how many bodies it holds.
     fn finish(self, catalog: &BodyCatalog<'_>) -> Result<usize, ExecutableRepresentationError> {
-        let catalog = crumb_projection::write(Kind::BodyCatalog, catalog)?;
+        let catalog = super::typed_pools::write(super::typed_pools::Record::Catalog(catalog))?;
         self.writer.write_all(&catalog).map_err(archive_io)?;
         self.writer
             .write_all(&wire_length(catalog.len())?.to_le_bytes())

@@ -1,0 +1,412 @@
+"""A compiled registry unit stands only for a unit of the target it was compiled for; a host-domain unit for any."""
+
+from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
+from registry_profile_bakes import realize_profiles
+from registry_build_records import retain_registry_inputs
+from registry_metadata import complete_legacy
+from registry_codec import Catalog
+from registry_pages import admit_catalog, current as catalog_current
+from closure_output import producer_profile
+from provider_body_work import ProviderBodyWork
+from git_store import GitStore
+from source_tree_digest import tree_digest
+from scratch import scratch_directory
+from std.fs import Path
+from files import make_directory, read, remove, write
+from target_selection import build_host
+from toolchain import load_toolchain, rust_compiler
+from rust_target import compiler_version
+from rust_fact_out import PreparedOut
+from rust_freshness import reconciled_rust_key, source_paths
+from unit_freshness import Key
+from observation import load_ledger
+from source_archive_codec import TarEntry, encoded_archive_digest, write_archive
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+from native_receipt_records import NativeUnitReceipt
+from rust_unit_receipts import receipt_report
+from json_fields import required_items, required_text
+
+const DARWIN: str = "aarch64-apple-darwin"
+const WINDOWS: str = "x86_64-pc-windows-msvc"
+
+
+def unit(domain: str, target: str, entry: str = "sha256:crypto") -> RegistryUnit:
+    """A compiled unit of one domain, recorded as compiled for `target` (empty: a closure that did not record it)."""
+    return RegistryUnit(
+        loaf="crypto-common", version="0.1.6", domain=domain, directory="/store", target=target, entry=entry,
+        profile="release",
+    )
+
+
+pub def test_a_darwin_target_unit_does_not_stand_for_a_windows_unit() -> Result[None, str]:
+    """A target-domain unit compiled for an Apple target is never linked into a Windows binary."""
+    darwin = unit("target", DARWIN)
+    assert not darwin.compiled_for(WINDOWS, DARWIN), "a darwin unit was taken for a Windows binding"
+    assert darwin.compiled_target(WINDOWS) == DARWIN, "a recorded target was replaced by the host"
+    assert darwin.compiled_for(DARWIN, DARWIN), "a darwin unit was refused for its own target"
+    return Ok(None)
+
+
+pub def test_a_host_domain_unit_stands_for_any_target() -> Result[None, str]:
+    """A procedural macro or build tool runs on the host whatever the target, so it serves every target's build."""
+    macro = unit("host", DARWIN)
+    assert macro.compiled_for(WINDOWS, DARWIN) and macro.compiled_for(DARWIN, DARWIN)
+    return Ok(None)
+
+
+pub def test_a_unit_without_a_recorded_target_stands_for_the_host_target_only() -> Result[None, str]:
+    """A unit of a closure that named no target was built natively: it serves the host's target and no other."""
+    legacy = unit("target", "")
+    assert legacy.compiled_target(DARWIN) == DARWIN, "the legacy native target is not the toolchain host"
+    assert legacy.compiled_for(DARWIN, DARWIN), "a native unit was refused for its host's target"
+    assert not legacy.compiled_for(WINDOWS, DARWIN), "a native unit was taken for another target"
+    return Ok(None)
+
+
+pub def test_registry_unit_selection_preserves_target_and_profile_domains() -> Result[None, str]:
+    """
+    1. Keep only the selected target's producers and preserve host code and compatible installation choices.
+    2. Require release target producers through roots, exact bindings and transitive entries, preserving host reuse.
+    3. Bake admitted source once through the ordinary producer, report its actual profile and reuse the bake.
+    """
+    # 1. A foreign target never inherits a native target artifact or its installed binding.
+    darwin = unit("target", DARWIN, "sha256:darwin")
+    native = unit("target", "", "sha256:native")
+    macro = unit("host", DARWIN, "sha256:macro")
+    installed = RegistryUnits(
+        units=[darwin, native, macro], search=["/store"],
+        installation_bindings=[("target", "sha256:darwin"), ("target", "sha256:native"), ("host", "sha256:macro")],
+    )
+    windows = installed.for_target(WINDOWS, DARWIN)
+    assert [kept.entry for kept in windows.units] == ["sha256:macro"], f"kept {windows.units}"
+    assert windows.installation_bindings == [("host", "sha256:macro")], f"bindings {windows.installation_bindings}"
+    own = installed.for_target(DARWIN, DARWIN)
+    assert len(own.units) == 3 and len(own.installation_bindings) == 3, "the host's own build lost a unit"
+    # 2. The same selection boundary checks profiles and retains exact producer coherence.
+    profile_selection_controls()?
+    # 3. Only completed source producers become linkable artifacts and receipt rows.
+    source_profile_controls()?
+    return Ok(None)
+
+
+def profile_selection_controls() -> Result[None, str]:
+    """Exercise the normal selector's profile rule through roots, exact bindings and a transitive closure."""
+    mut debug = unit("target", DARWIN, "debug")
+    debug.profile = "debug"
+    debug.features = ["selected"]
+    request = RegistryDemand(
+        selection=RegistrySelection(loaf=debug.loaf, requirement="0.1.6", features=debug.features), domain="target",
+    )
+    assert producer_profile("debug", "target", Some("release")) == "release"
+    assert producer_profile("release", "host", Some("debug")) == "debug"
+    assert producer_profile("release", "host", Some("release")) == "release"
+    assert producer_profile("release", "host") == "debug"
+    assert producer_profile("debug", "target") == "release"
+    registry = RegistryUnits(units=[debug], search=[])
+    assert_profile_refusal(registry, request)?
+    assert registry.select([request], "debug").is_err()
+    mut recorded = registry.clone()
+    recorded.recorded_bindings = [("target", debug.entry)]
+    assert_profile_refusal(recorded, request)?
+    mut resolved = registry.clone()
+    resolved.bindings = {request.key(): debug.entry}
+    assert_profile_refusal(resolved, request)?
+    mut release = debug.clone()
+    release.entry = "release"
+    release.profile = "release"
+    release.directory = "/release-store"
+    both = RegistryUnits(units=[debug, release], search=[])
+    selected_release = both.select([request], "release")?
+    assert selected_release.bindings[request.key()] == release.entry
+    assert both.select([request], "debug")?.bindings[request.key()] == release.entry
+    assert selected_release.search == [release.directory], "an unselected debug artifact remained searchable"
+    assert RegistryUnits(units=[release], search=[]).select([request], "debug")?.units[0].profile == "release"
+    mut host = debug.clone()
+    host.domain = "host"
+    host.kind = "proc-macro"
+    hosted = RegistryUnits(units=[host], search=[])
+    assert hosted.select([request], "release")?.units[0] == host, "the host producer was rebuilt for a profile"
+    mut parent = release.clone()
+    parent.loaf = "parent"
+    parent.entry = "parent"
+    parent.dependencies = [debug.entry]
+    transitive = RegistryUnits(units=[parent, debug], search=[])
+    parent_request = RegistryDemand(
+        selection=RegistrySelection(loaf="parent", requirement="0.1.6", features=[]), domain="target",
+    )
+    assert_profile_refusal(transitive, parent_request)?
+    return Ok(None)
+
+
+def assert_profile_refusal(registry: RegistryUnits, request: RegistryDemand) -> Result[None, str]:
+    """A refused release names the actual blocked unit, version, exact features and available producer profiles."""
+    match registry.select([request], "release"):
+        Ok(_) => return Err("a release selected a debug target producer without source")
+        Err(reason) =>
+            for detail in ["crypto-common", "0.1.6", "selected", "profile release", "debug", "source"]:
+                assert detail in reason, reason
+    return Ok(None)
+
+
+def source_profile_controls() -> Result[None, str]:
+    """Both consumer profiles share one authenticated release producer and preserve source and warm reuse."""
+    temporary = scratch_directory()?
+    archive = temporary.path().joinpath("profile.loaf")
+    rustc = rust_compiler(load_toolchain()?)
+    version = compiler_version(rustc)?.split("\n")[0].strip()
+    digest = profile_source_archive(archive, version)?
+    source = RegistryUnit(
+        loaf="fixture/profile", version="1.0.0", domain="target", directory="", entry="source",
+        features=["selected"], source_archive=archive.0, source_digest=digest, target=build_host(),
+        source_revision="9223372036854775807",
+    )
+    request = RegistryDemand(
+        selection=RegistrySelection(loaf=source.loaf, requirement="1", features=source.features), domain="target",
+    )
+    # 1. A legacy debug row with authenticated source describes work, never a linkable target artifact.
+    mut debug = source.clone()
+    debug.entry = "old-debug"
+    debug.profile = "debug"
+    debug.artifact = "/old-debug/libfixture.rlib"
+    debug.directory = "/old-debug"
+    available = RegistryUnits(units=[debug], search=[])
+    planned = available.select([request], "debug")?
+    assert planned.artifact_for(request.selection, "target").is_err(), "source work exposed a debug artifact"
+    assert len(planned.search) == 0, "source work retained the replaced debug artifact's search directory"
+    # 2. A debug consumer produces exactly one release unit; its actual profile reaches the caller report.
+    cold = ProviderBodyWork()
+    compiled = realize_profiles(planned, "debug", Some(cold), project=temporary.path().0)?
+    assert cold.total().registry_bakes == 1 and cold.total().rust_unit_builds == 1
+    assert cold.total().with_native_bakes(1) == 2, "the report omitted the registry producer's native work"
+    assert len(compiled.units) == 1 and compiled.units[0].profile == "release"
+    assert compiled.bindings[request.key()] == compiled.units[0].entry
+    assert compiled.units[0].entry != debug.entry, "a debug artifact was relabeled as release"
+    preferred = RegistryUnits(
+        units=[debug, compiled.units[0]], search=[], installation_bindings=[("target", debug.entry)],
+    ).select([request], "debug")?
+    assert preferred.bindings[request.key()] == compiled.units[0].entry, "source work displaced a baked release"
+    mixed_archive = temporary.path().joinpath("other.loaf")
+    mixed_digest = profile_source_archive(mixed_archive, version, "zzz/other")?
+    mut other = source.clone()
+    other.loaf = "zzz/other"
+    other.entry = "other-source"
+    other.source_archive = mixed_archive.0
+    other.source_digest = mixed_digest
+    other_request = RegistryDemand(
+        selection=RegistrySelection(loaf=other.loaf, requirement="1", features=other.features), domain="target",
+    )
+    mixed_plan = RegistryUnits(
+        units=[debug, compiled.units[0], other], search=[], installation_bindings=[("target", debug.entry)],
+    ).select([request, other_request], "debug")?
+    assert mixed_plan.bindings[request.key()] == compiled.units[0].entry, "a source root displaced a baked release"
+    assert len([unit for unit in mixed_plan.units if unit.profile == ""]) == 1, "unrelated source work was added"
+    transitive_profile_controls(temporary.path(), version, debug, compiled.units[0])?
+    captured = retain_registry_inputs(compiled)?
+    assert len(captured) == 1 and captured[0].domain == "target" and captured[0].profile == "release"
+    report = receipt_report(NativeUnitReceipt(units=[], registry_units=captured))?
+    assert required_text(required_items(report, "registry_units")?[0], "profile")? == "release"
+    release_only = compiled.select([request], "debug")?
+    accepted = realize_profiles(release_only, "debug", project=temporary.path().0)?
+    assert accepted.units == compiled.units, "a debug consumer rebuilt an available release producer"
+    # 3. Warm and source-only requests reuse the same bake; source bytes stay immutable and changed bytes refuse.
+    warm = ProviderBodyWork()
+    reused = realize_profiles(planned, "release", Some(warm), project=temporary.path().0)?
+    assert warm.total().registry_bakes == 0 and warm.total().rust_unit_builds == 0, "unchanged source was rebuilt"
+    assert reused.units == compiled.units, "reuse selected another producer"
+    match GitStore.selected()?.admitted(archive.0, digest)?:
+        Some(root) =>
+            assert tree_digest(root)? == digest, "a bake changed admitted source"
+            generated_input_controls(temporary.path(), root)?
+        None => return Err("the source bake retained no source admission")
+    mut source_only = source.clone()
+    source_only.refusal = "no earlier compiled producer"
+    admitted = complete_legacy([source_only])?
+    assert admitted == [source_only], "source-only admission inspected a nonexistent compiled producer"
+    mut legacy = compiled.units[0].clone()
+    legacy.recorded = false
+    mixed = complete_legacy([source_only, legacy])?
+    assert mixed[0] == source_only and mixed[1].recorded, "legacy completion changed a source-only alternative"
+    catalog = Catalog(units=admitted, listings=[""], artifacts=[""], offers=[])
+    admit_catalog(catalog)?
+    assert catalog_current(catalog), "a source-only catalog required a compiled artifact observation"
+    only_source = RegistryUnits(units=admitted, search=[]).select([request], "release")?
+    source_reused = realize_profiles(only_source, "release", project=temporary.path().0)?
+    assert source_reused.units == compiled.units, "a source-only request chose another build"
+    write(archive, "changed archive")?
+    assert realize_profiles(planned, "release").is_err(), "changed source bytes were admitted"
+    remove(archive)?
+    assert RegistryUnits(units=admitted, search=[]).select([request], "debug").is_err()
+    return Ok(None)
+
+
+
+pub def test_a_consumer_refuses_to_compile_the_c_objects_of_a_source_row() -> Result[None, str]:
+    """
+    A source row whose fact links C objects names the release unit that is missing, before any compiler owner is
+    looked for: also where the registry recorded the binding's fact under two owners.
+    """
+    temporary = scratch_directory()?
+    archive = temporary.path().joinpath("native.loaf")
+    version = compiler_version(rust_compiler(load_toolchain()?))?.split("\n")[0].strip()
+    for owners in [["1"], ["1", "2"]]:
+        digest = profile_source_archive(archive, version, "fixture/native", owners=owners)?
+        source = RegistryUnit(
+            loaf="fixture/native", version="1.0.0", domain="target", directory="", entry="native-source",
+            features=["selected"], source_archive=archive.0, source_digest=digest, target=build_host(),
+        )
+        request = RegistryDemand(
+            selection=RegistrySelection(loaf=source.loaf, requirement="1", features=source.features), domain="target",
+        )
+        planned = RegistryUnits(units=[source], search=[]).select([request], "debug")?
+        match realize_profiles(planned, "debug", project=temporary.path().0):
+            Ok(_) => return Err("a consumer compiled a registry unit's C objects")
+            Err(reason) =>
+                for detail in [
+                    "fixture/native 1.0.0", f"release unit for {build_host()}", "[selected]", "compiled C",
+                    "that this build can link", "install a toolchain release",
+                ]:
+                    assert detail in reason, reason
+    return Ok(None)
+
+
+def generated_input_controls(root: Path, project: Path) -> Result[None, str]:
+    """Only exact issued files may leave admitted source; their logical paths and OUT_DIR preserve portable reuse."""
+    source = project.joinpath("src/lib.rs").0
+    mut identities: list[str] = []
+    for name in ["view-a", "view-b"]:
+        output = root.joinpath(name)
+        out = PreparedOut(root=output.joinpath("out"), files={"one/generated.txt": "fact", "two/generated.txt": "fact"})
+        first = out.root.joinpath("one/generated.txt")
+        second = out.root.joinpath("two/generated.txt")
+        make_directory(first.parent())?
+        make_directory(second.parent())?
+        write(first, "first committed input")?
+        write(second, "second committed input")?
+        paths = [source, first.0, second.0]
+        dep_info = output.joinpath("library.d")
+        assert source_paths(project, dep_info, [source], paths, Some(out))? == paths
+        assert source_paths(project, dep_info, [source], paths).is_err(), "unissued external source was accepted"
+        key = publisher_key(project, out, paths, output)?
+        assert key.refusal == "", key.refusal
+        identities.append(key.digest)
+        write(second, "changed committed input")?
+        changed = publisher_key(project, out, paths, output)?
+        assert changed.digest != key.digest, "generated source bytes were omitted from the producer identity"
+        unexpected = out.root.joinpath("unexpected.txt")
+        write(unexpected, "unissued")?
+        assert source_paths(project, dep_info, [source], paths + [unexpected.0], Some(out)).is_err()
+    assert identities[0] == identities[1], "output placement changed an otherwise identical producer"
+    # Authored and generated logical names stay distinct even when their apparent path components match.
+    authored = root.joinpath("identity-source")
+    selected = authored.joinpath("issued-out/one/generated.txt")
+    out = PreparedOut(root=root.joinpath("identity-out"), files={"one/generated.txt": "fact"})
+    generated = out.root.joinpath("one/generated.txt")
+    make_directory(selected.parent())?
+    make_directory(generated.parent())?
+    write(selected, "authored")?
+    write(generated, "generated")?
+    paths = [selected.0, generated.0]
+    first = publisher_key(authored, out, paths, root)?
+    write(selected, "generated")?
+    write(generated, "authored")?
+    second = publisher_key(authored, out, paths, root)?
+    assert first.digest != second.digest, "authored and generated logical bindings collided"
+    return Ok(None)
+
+
+def publisher_key(project: Path, out: PreparedOut, paths: list[str], output: Path) -> Result[Key, str]:
+    """Reconcile a publisher's exact source and environment inputs with one ordinary observation ledger."""
+    return reconciled_rust_key(
+        project, output, paths, ["OUT_DIR"], [paths[0]], {"OUT_DIR": out.root.0}, [], "compiler",
+        load_ledger(output.joinpath("observations.crumb")), published=Some(out),
+    )
+
+
+def transitive_profile_controls(
+    root: Path, compiler: str, debug: RegistryUnit, release: RegistryUnit,
+) -> Result[None, str]:
+    """Rebuild an exact parent with its changed child, preserving the same child's separately selected host producer."""
+    archive = root.joinpath("parent.loaf")
+    digest = profile_source_archive(archive, compiler, "fixture/parent", true)?
+    parent = RegistryUnit(
+        loaf="fixture/parent", version="1.0.0", domain="target", directory="", entry="parent-source",
+        features=["selected"], source_archive=archive.0, source_digest=digest, target=build_host(),
+        dependencies=[debug.entry],
+    )
+    demand = RegistryDemand(
+        selection=RegistrySelection(loaf=parent.loaf, requirement="1", features=parent.features), domain="target",
+    )
+    mut host = release.clone()
+    host.domain = "host"
+    hosted = RegistryDemand(
+        selection=RegistrySelection(loaf=host.loaf, requirement="1", features=host.features), domain="host",
+    )
+    available = RegistryUnits(units=[parent, debug, host], search=[])
+    planned = available.select([demand, hosted], "debug")?
+    completed = realize_profiles(planned, "debug", project=root.0)?
+    for unit in completed.units:
+        if unit.domain == "target":
+            assert unit.profile == "release", f"a target retained profile {unit.profile}"
+            if unit.loaf == parent.loaf:
+                assert unit.dependencies == [release.entry], "a parent kept its old debug child"
+                assert unit.entry != parent.entry, "a parent's artifact was relabeled"
+        else:
+            assert unit == host, "an available host producer was rebuilt for the consumer's profile"
+    return Ok(None)
+
+
+def c_link(owner: str) -> str:
+    """A link record that compiles one C object under `owner`; its digests are never read."""
+    return (
+        f"[[rust.facts.link]]\nname='native'\ntarget='{build_host()}'\n"
+        + f"executable={{name='cc',owner='{owner}',path='bin/cc',digest='{owner}'}}\n"
+        + f"sources=[{{name='c',kind='file',path='c/native.c',digest='{owner}'}}]\n"
+        + "objects=[{name='native.o',language='c',arguments=[{literal='-resource-dir'},{owner='resource'},"
+        + "{literal='-isysroot'},{owner='sdk'},{literal='-c'},{input='c'},{literal='-o'},{output='native.o'}]}]\n"
+        + "library={kind='static',name='native'}\n"
+    )
+
+
+def profile_source_archive(
+    path: Path, compiler: str, loaf: str = "fixture/profile", dependency: bool = false, owners: list[str] = [""],
+) -> Result[str, str]:
+    """
+    A canonical archive of existing Rust fixture bytes and authenticated out files for both exact profiles. Each of the
+    `owners`, a digest's repeated digit, records each profile's fact once more, with one C library to link.
+    """
+    generated = b"committed registry fact\n"
+    digest = "sha256:" + hexlify(sha256.digest(generated))
+    mut manifest = (
+        f"[project]\nname='{loaf}'\nversion='1.0.0'\n"
+        + "[project.features]\nselected=[]\n[rust]\ntype='lib'\nbuild-script=true\n"
+    )
+    for profile in ["debug", "release"]:
+        for owner in owners:
+            manifest += (
+                f"[[rust.facts]]\ntoolchain='{compiler}'\ntarget='{build_host()}'\nprofile='{profile}'\n"
+                + "features=['selected']\ncfg=[]\n[[rust.facts.out]]\nname='generated.txt'\n"
+                + f"path='out/generated.txt'\ndigest='{digest}'\n"
+            )
+            if owner != "":
+                manifest += c_link("sha256:" + "".join(list.repeat(owner, 64)))
+    if dependency:
+        manifest += (
+            "[dependencies]\nchild={loaf='fixture/profile',version='1',features=['selected'],default-features=false}\n"
+        )
+    # Counter proof needs text this Bakery has never compiled; repeated requests retain these exact bytes.
+    entries = [
+        TarEntry(path="loaf.toml", executable=false, data=manifest.encode("utf-8")),
+        TarEntry(path="out/generated.txt", executable=false, data=generated),
+        TarEntry(
+            path="src/lib.rs", executable=false,
+            data=(
+                read(Path("tests/fixtures/local-test-graph/leaf/src/lib.rs"))?
+                + "\n// fixture " + path.parent().name() + "\n"
+            ).encode("utf-8"),
+        ),
+    ]
+    archive = write_archive(entries)?
+    io_result(path.write_bytes(archive))?
+    return Ok(encoded_archive_digest(archive))

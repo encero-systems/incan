@@ -1,0 +1,105 @@
+"""
+A registry of a test's own that `oven compile-closure` runs select: a signed index, and the operator's registration of
+its root key for those runs alone.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from rust::toml import Value as TomlDocumentValue
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from closure_fixture import index_record, installed_oven
+from files import make_directory, write
+from home_paths import home
+from lock_format import LockDependency, LockFeatures, LockLoaf
+from test_authored_index_fixture import AuthoredRegistry
+
+
+pub class ClosureRegistry:
+    """One signed index of adopted Loaves under a test root key, and the home whose configuration pins that key."""
+
+    pub signed: AuthoredRegistry
+    pub home: Path
+
+    @staticmethod
+    pub def create(root: Path) -> Result[ClosureRegistry, str]:
+        """
+        Serve an index below `root` and register its root key in a home of its own.
+
+        1. Sign the fixture index with its own keys.
+        2. Share the installation's toolchains through the fixture home.
+        3. Register the fixture's root and the shared Bakery without changing the installation's configuration or feed
+           observations.
+        """
+        # 1. The fixture's signing keys are independent of the installed registry.
+        signed = AuthoredRegistry.create(root.joinpath("index"))?
+        # 2. Only toolchains are shared; observations remain in this test's home.
+        selected = root.joinpath("home")
+        make_directory(selected)?
+        installed = home()?
+        io_result(selected.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+        # 3. The configuration names the same Bakery as the caller, preserving the path's exact text.
+        registry = ClosureRegistry(signed=signed, home=selected)
+        bakery = get_or("INCAN_BAKERY", installed.joinpath("bakery").0)
+        write(selected.joinpath("config.toml"), registry.configuration(bakery)?)?
+        return Ok(registry)
+
+    pub def configuration(self, bakery: str) -> Result[str, str]:
+        """The operator registration and shared Bakery, with the path quoted by the TOML value formatter."""
+        return Ok(
+            '[registries.fixture]\nkind = "loaf"\ntrust = "require-signature"\n'
+            + f'id = "{self.signed.issuer()}"\nroot-keys = ["{self.signed.feed.encoded_root()?}"]\n'
+            + 'endpoints = ["https://registry.example"]\n'
+            + f"[storage]\nroot = {str(TomlDocumentValue.String(bakery))}\n"
+        )
+
+    pub def publish(self, name: str, version: str, manifest: str, checksum: str) -> Result[None, str]:
+        """Publish one adopted Loaf version's signed manifest and index line at revision 1."""
+        loaf = f"crates-io/{name}"
+        _ = self.signed.publish_manifest(loaf, version, manifest.encode("utf-8"))?
+        return self.publish_revision(loaf, version, checksum, 1)
+
+    pub def publish_revision(self, loaf: str, version: str, checksum: str, revision: int) -> Result[None, str]:
+        """Publish the package's signed index file with this one adopted revision."""
+        return self.signed.publish_line(
+            index_record(loaf, version, checksum, revision, f"{loaf}/{version}/loaf.toml"),
+        )
+
+    pub def entry(
+        self, name: str, checksum: str, target: str, enabled: list[str], dependencies: list[LockDependency],
+        revision: int = 1,
+    ) -> LockLoaf:
+        """A lock entry for one fixture Loaf at version 1.0.0, issued by this registry."""
+        return LockLoaf(
+            name=f"crates-io/{name}",
+            version="1.0.0",
+            origin="registry",
+            registry=self.signed.issuer(),
+            revision=revision,
+            checksum=checksum,
+            adopted=true,
+            entry=f"sha256:{name}",
+            dependencies=dependencies,
+            features=[LockFeatures(target=target, domain="target", requested=enabled, enabled=enabled)],
+        )
+
+    pub def produce(
+        self, root: Path, locks: list[Path], sources: Path, out: Path, owners: str = "", substitute: str = "",
+    ) -> Result[tuple[i32, str, str], str]:
+        """Run the installed Oven producer on this registry's index, in its own home, with the operator's owners."""
+        mut arguments = ["compile-closure"]
+        for lock in locks:
+            arguments.append(lock.0)
+        for argument in [
+            "--profile", "release", "--sources", sources.0, "--index", self.signed.root.0, "--out", out.0,
+        ]:
+            arguments.append(argument)
+        mut command = Command.new(installed_oven()?.0)
+        command.args(arguments).current_dir(root.0).env("INCAN_HOME", self.home.0)
+        command.env("INCAN_OVEN_LINK_OWNERS", owners).env("OVEN_OWNER", "off")
+        command.env("INCAN_OVEN_LINK_OWNER_SUBSTITUTE", substitute)
+        result = command.output().map_err((error) => str(error))?
+        stdout = from_utf8(result.stdout).map_err((error) => str(error))?
+        stderr = from_utf8(result.stderr).map_err((error) => str(error))?
+        return Ok((result.status.code().unwrap_or(-1), str(stdout), str(stderr)))

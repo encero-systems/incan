@@ -1,0 +1,375 @@
+"""Append bounded encoded groups to leased immutable backing before the final graph publication."""
+
+from rust::std::mem import drop
+from rust::std::rc import Rc
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.entropy import fresh_identity
+from loaf.store import PreparedPayload, Snapshot, Transaction, snapshot
+from loaf.store.codec import (
+    EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write, encoded_frames, fingerprint, frame_digest, frame_digest_key, frame_prefix,
+    leaf_entries, matches_value_frame,
+)
+from loaf.store.files import (
+    StoreError, begin_work, ensure_directory, failure, file_digest, publication_boundary, record_work,
+    sync_directory, sync_file,
+)
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import Location
+from loaf.store.installed_extent import InstalledExtent
+from loaf.store.relocated_frames import open_frame
+from std.primitives.views import MappedView
+from loaf.store.view_layers import binding_location
+from loaf.store.path import StorePath as Path
+from loaf.store.payloads import payload_path, record_payload_io
+from loaf.store.publication_payloads import PublicationPayloads
+from loaf.store.segment_data import DeferredValue, PENDING_PAYLOAD_CODE, SegmentData, SegmentFrame
+from loaf.store.segment_io import write_segment
+from loaf.trace.schema import Operation
+
+pub const PENDING_GROUP_BYTES: int = 8388608
+pub const PENDING_GROUP_RECORDS: int = 2048
+
+
+pub def stage_pending_if_full(mut transaction: Transaction) -> Result[None, StoreError]:
+    """
+    Count each newly appended write once and spill only after the pending byte or record allowance is reached.
+
+    Call after each producer record to retain at most the byte allowance plus that record's encoded owner. Small
+    groups stay resident until another producer fills the group or the caller explicitly calls `stage_pending`.
+    Like forced staging, this cursor is valid only during the transaction's append-only preparation phase.
+    """
+    while transaction.pending_seen < len(transaction.writes):
+        write = transaction.writes[transaction.pending_seen].clone()
+        value = write.as_ref()
+        if value.kind != KIND_REMOVE and value.prepared_location() is None:
+            transaction.pending_estimated_bytes += pending_charge(value)
+            transaction.pending_estimated_records += 1
+        transaction.pending_seen += 1
+    if (
+        transaction.pending_estimated_bytes >= PENDING_GROUP_BYTES
+        or transaction.pending_estimated_records >= PENDING_GROUP_RECORDS
+    ):
+        return stage_pending(transaction)
+    return Ok(None)
+
+
+pub def stage_pending(mut transaction: Transaction) -> Result[None, StoreError]:
+    """
+    Install new encoded owners in append-only groups without selecting a graph or holding the publication lock.
+
+    1. Visit only writes appended since the preceding successful call, preserving every operation and guard.
+    2. Reuse equal installed extents under their compared snapshot lease; encode other bounded groups once.
+    3. Replace shared encoded custody with a lazy authenticated extent reader, retaining no payload mapping.
+
+    A group admits at most the byte allowance or one larger record, and at most the record allowance. Call after each
+    bounded producer group. Reordering/removing writes ends this append-only phase; reconciliation may still consume
+    them and commit normally. A failed stage leaves its uncompleted group available for retry.
+    """
+    # 1. The cursor advances only after a group's replacement backing is fully installed.
+    # Copy constant-size progress metadata so advancing the local cursor never borrows a payload or transaction.
+    if transaction.pending_snapshot is None:
+        transaction.pending_snapshot = Some(snapshot(transaction.root, transaction.view)?)
+    compared = match transaction.pending_snapshot:
+        Some(selected) => selected
+        None => return Err(pending_failure(StoreFailure.Integrity, transaction.root.value, "missing compared snapshot"))
+    mut position = transaction.pending_cursor.clone()
+    mut group: list[Rc[Write]] = []
+    mut bytes = 0
+    while position < len(transaction.writes):
+        # This shared handle outlives the container borrow while a completed group updates transaction metadata.
+        write = transaction.writes[position].clone()
+        let value: Borrowed[Write] = write.as_ref()
+        if value.kind != KIND_REMOVE and value.prepared_location() is None:
+            reuse_installed(compared, value)?
+        if value.kind == KIND_REMOVE or value.prepared_location() is not None:
+            position += 1
+            continue
+        size = pending_charge(value)
+        if len(group) > 0 and (len(group) >= PENDING_GROUP_RECORDS or bytes + size > PENDING_GROUP_BYTES):
+            stage_group(transaction, group)?
+            transaction.pending_cursor = position
+            group = []
+            bytes = 0
+        if value.shared and value.prepared_location() is None:
+            if len(group) > 0:
+                stage_group(transaction, group)?
+                transaction.pending_cursor = position
+                group = []
+                bytes = 0
+            stage_group(transaction, [write])?
+            transaction.pending_cursor = position + 1
+        elif value.kind != KIND_REMOVE and value.prepared_location() is None:
+            group.append(write.clone())
+            bytes += size
+        position += 1
+    if len(group) > 0:
+        stage_group(transaction, group)?
+    transaction.pending_cursor = position
+    transaction.pending_seen = position
+    transaction.pending_estimated_bytes = 0
+    transaction.pending_estimated_records = 0
+    return Ok(None)
+
+
+def reuse_installed(compared: Snapshot, write: Borrowed[Write]) -> Result[None, StoreError]:
+    """Retain an equal operation as explicit installed custody, leased to the exact root used for comparison.
+
+    This is only a backing replacement. The write and every guard remain in the transaction, so publication can
+    restore these bytes if CURRENT advances between preparation and selection.
+    """
+    if compared.index == "" or write.kind != KIND_VALUE:
+        return Ok(None)
+    # Repair operations must retain their good producer bytes even if a damaged extent has an equal index digest.
+    if write.expect in [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR]:
+        return Ok(None)
+    found = match binding_location(compared, write.key):
+        Ok((location, _)) => location
+        # Preparation preserves the operation; final grouped selection decides whether damaged evidence is repairable.
+        Err(_) => return Ok(None)
+    location = match found:
+        Some(found) => found
+        None => return Ok(None)
+    if not matches_value_frame(write, location)?:
+        return Ok(None)
+    lease = match compared.pin:
+        Some(held) => held
+        None => return Err(pending_failure(StoreFailure.Integrity, write.key, "compared snapshot has no extent lease"))
+    installed = InstalledExtent(root=compared.root, location=location, open=read_installed_extent)
+    owner = PreparedPayload(digest=location.segment, pin=Rc.new(lease), installed=Some(installed))
+    source = deferred_value(compared.root, owner, location, write.payload_length(), write.payload_digest())
+    write.prepare(location, source).map_err((detail) => failure(StoreFailure.Integrity, write.key, detail))?
+    return Ok(None)
+
+
+def read_installed_extent(root: Path, location: Location, length: int) -> Result[MappedView, str]:
+    """Open an existing or evacuated frame through the store's single relocation route, without retaining its mapping."""
+    path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
+    mapped, offset = open_frame(root, path, location).map_err(
+        (error) => f"{PENDING_PAYLOAD_CODE}: {error.message()}; retain the store and retry the producer",
+    )?
+    if let Some(view) = mapped.as_ref().view(offset + location.length - length, length):
+        return Ok(view)
+    return Err(f"{PENDING_PAYLOAD_CODE}: installed extent at {path.value} is truncated; retry the producer")
+
+
+def pending_charge(value: Borrowed[Write]) -> int:
+    """Bound the encoded frame directory, key and payload without retaining another key encoding."""
+    return value.payload_length() + len(value.key.encode("utf-8")) + 128
+
+
+pub def held_pending_bytes(transaction: Borrowed[Transaction]) -> int:
+    """Count encoded bytes still held by write custody cells, conservatively charging repeated shared handles."""
+    mut bytes = 0
+    for write in transaction.writes:
+        bytes += write.as_ref().held_payload_bytes()
+    return bytes
+
+
+def stage_group(mut transaction: Transaction, group: list[Rc[Write]]) -> Result[None, StoreError]:
+    """Lend the private inode's nonce lease to prepared owners; collection retires abandoned files after it ends."""
+    nonce = hexlify(fresh_identity().map_err(
+        (detail) => pending_failure(StoreFailure.Io, transaction.root.value, detail),
+    )?)
+    token = hexlify(sha256.digest(
+        f"pending-segment\t{transaction.id}\t{transaction.pending_groups}\t{nonce}".encode("utf-8"),
+    ))
+    if transaction.pending_lease is None:
+        transaction.pending_lease = Some(PublicationPayloads.create(transaction.root)?)
+    lease = match transaction.pending_lease:
+        Some(owner) => owner
+        None => return Err(pending_failure(StoreFailure.Integrity, transaction.root.value, "missing publication lease"))
+    lease.enroll([token])?
+    pin = lease.owner(token)
+    base = payload_path(transaction.root, token)
+    ensure_directory(base.parent()).map_err(
+        (error) => pending_failure(StoreFailure.Io, base.parent().value, error.message()),
+    )?
+    private = base.at(f"{base.value}.0.tmp")
+    staged = encode_group(transaction.root, private, pin, lease, group)
+    drop(pin)
+    bytes = staged?
+    if bytes > transaction.pending_peak_bytes:
+        transaction.pending_peak_bytes = bytes
+    transaction.pending_groups += 1
+    return Ok(None)
+
+
+def encode_group(
+    root: Path, private: Path, capture: PreparedPayload, lease: PublicationPayloads, group: list[Rc[Write]],
+) -> Result[int, StoreError]:
+    """Install the exact encoded segment as an immutable leased payload before changing any shared owner."""
+    if len(group) == 1 and group[0].as_ref().shared:
+        return encode_shared(root, private, capture, lease, group[0])
+    # 2. The nonce lease keeps this group's checked inode independent of every equal-content preparation.
+    data, frames = encoded_frames(group)?
+    size = data.length
+    digest = write_pending(private, data)?
+    drop(data)
+    pin = checked_pending(private, capture, lease, digest)?
+    locations = leaf_entries(frames, digest)
+    # 3. Match every duplicate input to its canonical extent by sorted coordinates, without a text map.
+    mut previous: Option[tuple[str, str, str]] = None
+    mut frame_position = -1
+    for locator, key, digest_kind, position in pending_order(group)?:
+        coordinate = (locator, key, digest_kind)
+        if previous != Some(coordinate):
+            frame_position += 1
+            previous = Some(coordinate)
+        if frame_position >= len(locations) or locations[frame_position].key != key:
+            return Err(pending_failure(StoreFailure.Integrity, key, "staged segment lost its frame"))
+        location = match locations[frame_position].location:
+            Some(found) => found
+            None => return Err(pending_failure(StoreFailure.Integrity, key, "staged segment lost its extent"))
+        let value: Borrowed[Write] = group[position].as_ref()
+        source = deferred_value(root, pin, location, value.payload_length(), value.payload_digest())
+        value.prepare(location, source).map_err((detail) => failure(StoreFailure.Integrity, value.key, detail))?
+    return Ok(size)
+
+
+def pending_order(group: Borrowed[list[Rc[Write]]]) -> Result[list[tuple[str, str, str, int]], StoreError]:
+    """Capture at most one bounded group's coordinates before any shared custody cell changes its backing."""
+    mut order: list[tuple[str, str, str, int]] = []
+    for position in range(len(group)):
+        let value: Borrowed[Write] = group[position].as_ref()
+        key = value.key.encode("utf-8")
+        inline = value.kind == KIND_VALUE and not value.legacy_digest
+        prefix = match inline:
+            true => b""
+            false => frame_prefix(key)?
+        digest = frame_digest(prefix, value)?
+        digest_key = frame_digest_key(digest, value.kind != KIND_VALUE, inline)
+        order.append((fingerprint(key), value.key, digest_key, position))
+    return Ok(sorted(order))
+
+
+def encode_shared(
+    root: Path, private: Path, capture: PreparedPayload, lease: PublicationPayloads, write: Rc[Write],
+) -> Result[int, StoreError]:
+    """Keep raw shared-value placement intact while releasing its encoded owner through the same lease protocol."""
+    value = write.as_ref()
+    if value.kind != KIND_VALUE:
+        return Err(failure(StoreFailure.Format, value.key, "only values can share a payload"))
+    data = SegmentData(
+        directory=b"", frames=[SegmentFrame(prefix=b"", payload=Some(write))], length=value.payload_length(),
+    )
+    digest = write_pending(private, data)?
+    drop(data)
+    pin = checked_pending(private, capture, lease, digest)?
+    location = Location.shared_value(digest, value.payload_length(), value.payload_digest())
+    source = deferred_value(root, pin, location, value.payload_length(), value.payload_digest())
+    value.prepare(location, source).map_err((detail) => failure(StoreFailure.Integrity, value.key, detail))?
+    return Ok(location.length)
+
+
+def checked_pending(
+    private: Path, capture: PreparedPayload, lease: PublicationPayloads, digest: str,
+) -> Result[PreparedPayload, StoreError]:
+    """Sync the private stream, then append its nonce and future segment name to the publication lease."""
+    sync_file(private)?
+    sync_directory(private.parent())?
+    lease.enroll([capture.digest, digest])?
+    mut pin = lease.owner(digest)
+    pin.source = Some(private)
+    return Ok(pin)
+
+
+def deferred_value(root: Path, pin: PreparedPayload, location: Location, length: int, digest: bytes) -> DeferredValue:
+    """Capture the existing preparation lease in the extent reader, independently of transaction lifetime."""
+    path = match pin.source:
+        Some(private) => private
+        None => match pin.installed:
+            Some(_) => root.joinpath("segments").joinpath(f"{pin.digest}.seg")
+            None => payload_path(root, pin.digest)
+    return DeferredValue(
+        path=path, pin=pin, published=Some(root.joinpath("segments").joinpath(f"{location.segment}.seg")),
+        offset=location.physical_offset() + location.length - length, length=length, digest=digest,
+    )
+
+
+pub def promote_pending(root: Path, _staged: Path, digest: str, owner: PreparedPayload) -> Result[None, StoreError]:
+    """Retain an installed extent or move checked private bytes; a refused move admits only a verified equal target."""
+    if owner.digest != digest:
+        return Err(pending_failure(StoreFailure.Integrity, digest, "prepared owner names another segment"))
+    if let Some(installed) = owner.installed:
+        if (
+            owner.source is not None or installed.location.segment != digest
+            or installed.root.placement != root.placement or installed.root.value != root.value
+        ):
+            return Err(pending_failure(StoreFailure.Integrity, digest, "installed extent names another custody"))
+        return Ok(None)
+    source = match owner.source:
+        Some(private) => private
+        None => return Err(pending_failure(StoreFailure.Integrity, digest, "prepared owner has no checked source"))
+    target = root.joinpath("segments").joinpath(f"{digest}.seg")
+    ensure_directory(target.parent())?
+    if not owner.is_promoted():
+        # A concurrent preparation owns a different nonce inode, even when both streams have the same digest.
+        if not source.is_file():
+            return Err(pending_failure(StoreFailure.Io, source.value, "checked source disappeared before promotion"))
+        match source.store_replace(target):
+            Ok(_) => owner.mark_promoted()
+            Err(error) =>
+                if not accept_pending_target(target, owner)?:
+                    return Err(pending_failure(StoreFailure.Io, target.value, error.message()))
+    if not target.is_file():
+        return Err(pending_failure(StoreFailure.Io, target.value, "promoted segment disappeared under its lease"))
+    sync_directory(source.parent())?
+    sync_directory(target.parent())?
+    publication_boundary("segment-installed")
+    return Ok(None)
+
+
+pub def accept_pending_target(target: Path, owner: PreparedPayload) -> Result[bool, StoreError]:
+    """
+    Finish a refused replacement while the caller holds publication order and this owner's preparation lease.
+
+    1. Validate this owner's unpublished source and the destination's content name.
+    2. Authenticate the entire destination with bounded reads, accounting for the failed move's extra work.
+    3. Retire only this owner's private source and authorize its readers to follow the verified destination.
+
+    Missing or different target bytes leave the source and marker untouched. A read or retirement failure returns an
+    error without authorizing the owner's readers to follow another inode.
+    """
+    # 1. Publication order and the preparation lease keep both names stable throughout this decision.
+    if target.name() != f"{owner.digest}.seg" or owner.is_promoted():
+        return Err(pending_failure(StoreFailure.Integrity, target.value, "target does not name this pending owner"))
+    source = match owner.source:
+        Some(private) => private
+        None => return Err(pending_failure(StoreFailure.Integrity, target.value, "pending owner has no source"))
+    if not source.is_file():
+        return Err(pending_failure(StoreFailure.Io, source.value, "checked source disappeared before promotion"))
+    # 2. The normal move performs no read; only its refusal can enter this bounded verification.
+    if not target.is_file():
+        return Ok(false)
+    length = target.store_stat().map_err(
+        (error) => pending_failure(StoreFailure.Io, target.value, error.message()),
+    )?.length
+    hashing = begin_work()
+    observed = file_digest(target, "sha256").map_err(
+        (error) => pending_failure(StoreFailure.Io, target.value, error.message()),
+    )?
+    record_payload_io(read_bytes=length)
+    record_work(Operation.FileHash, target.value, hashing, bytes=length)
+    if hexlify(observed) != owner.digest:
+        return Ok(false)
+    # 3. Mark only after retiring this source, so a failed unlink leaves the original owner retryable.
+    source.store_unlink().map_err((error) => pending_failure(StoreFailure.Io, source.value, error.message()))?
+    owner.mark_promoted()
+    return Ok(true)
+
+
+def write_pending(private: Path, data: SegmentData) -> Result[str, StoreError]:
+    """Account the actual completed private segment write before its leased content capture begins."""
+    writing = begin_work()
+    digest = write_segment(private, data, create_new=true).map_err(
+        (error) => pending_failure(StoreFailure.Io, private.value, error.message()),
+    )?
+    record_payload_io(written_bytes=data.length)
+    record_work(Operation.StoreFileWrite, private.value, writing, bytes=data.length)
+    return Ok(digest)
+
+
+def pending_failure(kind: StoreFailure, object: str, detail: str) -> StoreError:
+    """Name this publication boundary and the recovery action for an unreadable or inconsistent pending object."""
+    return failure(kind, object, f"{PENDING_PAYLOAD_CODE}: {detail}; retain the store and retry the producer")

@@ -13,7 +13,7 @@ use crate::ast::{
 };
 use crate::decorator_resolution;
 use crate::diagnostics::{CompileError, errors};
-use crate::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
+use crate::module::canonicalize_source_module_segments;
 use crate::ownership_metadata::StoredBorrows;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{
@@ -43,11 +43,13 @@ use declaration_exports::{
 use members::is_exported_method_name;
 pub(crate) use members::qualify_checked_default_for_manifest;
 use members::{
-    map_fields, map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, sorted_vec,
+    map_fields, map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties,
+    map_trait_properties, sorted_vec,
 };
 #[cfg(test)]
 use partials_and_defaults::checked_preset_value;
 use partials_and_defaults::{checked_param_default, checked_partial_export};
+pub(crate) use public_exports::checked_program_entry;
 #[cfg(test)]
 use public_exports::checked_projected_function_export;
 pub use public_exports::{
@@ -235,7 +237,7 @@ impl<'a> DefaultPathContext<'a> {
 /// Return the non-root source module path that should qualify provider-owned default expressions.
 fn non_root_module_path(path: Option<&[String]>) -> Option<&[String]> {
     let path = path?;
-    if matches!(path, [segment] if segment == "main" || segment == "lib") {
+    if matches!(path, [segment] if segment == "lib") {
         None
     } else {
         Some(path)
@@ -294,6 +296,8 @@ pub struct CheckedField {
 /// Public computed-property metadata preserved for compiled-library consumers.
 #[derive(Debug, Clone)]
 pub struct CheckedProperty {
+    /// Producer-checked immutable receiver and result-source contract, keyed by this property declaration.
+    pub ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub name: String,
     pub canonical: Option<CanonicalSymbolId>,
     pub return_type: ResolvedType,
@@ -530,7 +534,7 @@ pub struct CheckedAliasExport {
     pub name: String,
     pub target_path: Vec<String>,
     pub projected_function: Option<CheckedFunctionExport>,
-    /// Checked nominal target retained by a public type re-export.
+    /// Checked nominal target or normalized concrete transparent-alias target retained by a public type re-export.
     pub projected_type: Option<ResolvedType>,
 }
 
@@ -583,6 +587,8 @@ pub struct CheckedTraitExport {
     /// Direct supertraits after typechecking (RFC 042), including resolved owner module metadata.
     pub supertraits: Vec<CheckedTypeBound>,
     pub requires: Vec<(String, ResolvedType)>,
+    /// Computed property requirements and their checked result contracts.
+    pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
 }
 
@@ -715,10 +721,11 @@ impl CheckedNamedExport {
     /// Project this provider export through the entrypoint binding that actually re-exports it.
     ///
     /// The provider export retains the concrete declaration shape (model, trait, function, and so on), while the
-    /// entrypoint's checked export owns the re-export path and target identity. Combining those two checked products
-    /// avoids relabeling a renamed declaration as a direct export whose public name no longer matches its canonical
-    /// declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the name is
-    /// adopted without one, and with no candidate at all the renamed provider identity stands.
+    /// entrypoint's checked export owns the re-export path and target identity. The signature's foreign origins stay
+    /// with the provider's shape: the entrypoint need not import the types that shape mentions. Combining these
+    /// products avoids relabeling a renamed declaration as a direct export whose public name no longer matches its
+    /// canonical declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the
+    /// name is adopted without one, and with no candidate at all the renamed provider identity stands.
     pub fn projected_through_reexport(&self, exported_name: &str, candidates: &[&CheckedNamedExport]) -> Self {
         let mut projected = self.renamed(exported_name);
         let checked_projection = candidates
@@ -727,6 +734,7 @@ impl CheckedNamedExport {
             .or_else(|| (candidates.len() == 1).then(|| &candidates[0]));
         if let Some(checked_projection) = checked_projection {
             projected.identity = checked_projection.identity.clone();
+            projected.identity.type_origins = std::sync::Arc::clone(&self.identity.type_origins);
         }
         projected
     }

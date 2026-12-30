@@ -18,8 +18,11 @@ use crate::crumb::wide_count;
 
 #[path = "semantic_metadata_write.rs"]
 mod metadata_write;
+#[path = "semantic_prepared_root.rs"]
+mod prepared_root;
 #[path = "semantic_description_references.rs"]
 mod references;
+pub use prepared_root::PreparedRecordRoot;
 
 use metadata_write::charge_repeated;
 pub use metadata_write::{MetadataRefusal, encode_metadata, write_metadata};
@@ -292,6 +295,32 @@ pub fn read_rows(data: &[u8], inputs: &ReadInputs, mapped: Option<&RowView>, bud
     })
 }
 
+/// Admit an exact unsealed envelope against its complete current reference dictionary and sole record root, then
+/// validate that root's required-field index and absence bitmap. This publication check borrows the payload and
+/// materializes no field values; it is not a substitute for the selected family reader's value checks.
+pub fn admit_record_root(data: &[u8], inputs: &ReadInputs, root: &[u8], budget: &mut Budget) -> Positioned<()> {
+    if !inputs.exact || inputs.require_sealed {
+        return Err(at("unsupported_profile", 6));
+    }
+    let (dictionary, mut body, sealed, _) = read_envelope(data, inputs, budget)?;
+    if sealed || dictionary.len() != inputs.supplied.len() || dictionary.iter().any(|entry| entry.supplied.is_none()) {
+        return Err(at("invalid_description", 0));
+    }
+    let origin = body.absolute();
+    if body.length(budget)? != 1 {
+        return Err(at("record_index", origin));
+    }
+    let slot = body.length(budget)?;
+    let stored = dictionary
+        .get(slot)
+        .filter(|entry| entry.record && entry.key == root)
+        .ok_or_else(|| at("description_index", origin))?;
+    let raw = body.frame(budget)?;
+    let offset = body.absolute() - raw.len();
+    body.finished()?;
+    super::row_cells::admit_record_index(stored, raw, offset, budget)
+}
+
 /// Admit the envelope and closed schemas before a caller chooses how to read its rows.
 pub(super) fn read_envelope<'a>(
     data: &'a [u8],
@@ -347,7 +376,7 @@ static RECENT_DICTIONARIES: std::sync::Mutex<std::collections::VecDeque<Admitted
 
 /// Reuse reference metadata only when a previous admission validated exactly the same complete D inputs.
 pub fn cached_reference_metadata(encoded: &[Vec<u8>]) -> Option<std::sync::Arc<[Meta]>> {
-    if !(2..=1024).contains(&encoded.len()) {
+    if !(1..=1024).contains(&encoded.len()) {
         return None;
     }
     RECENT_DICTIONARIES
@@ -370,7 +399,7 @@ fn admitted_dictionary<'a>(
     let mut body = Span::new(payload, origin);
     let eligible = inputs
         .encoded_descriptions
-        .filter(|(descriptions, _)| (2..=1024).contains(&descriptions.len()));
+        .filter(|(descriptions, _)| (1..=1024).contains(&descriptions.len()));
     let before = budget.left();
     let depth = budget.depth();
     if let Some((supplied, _)) = eligible {

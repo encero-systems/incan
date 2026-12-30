@@ -1,0 +1,294 @@
+"""Project complete Crumb descriptions into COMIC without a second model definition."""
+
+from std.primitives.crumb import Budget, TextContext, TextDescription, TextDocument, print_comic
+from std.primitives.crumb.descriptions import Description, StoredDescription, StoredField, admit
+from std.primitives.crumb.identity import closed_selector, member_identity
+from std.primitives.crumb.metadata_values import get, text
+from std.primitives.crumb.types import ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
+from std.primitives.crumb.values import MapEntry, Value, ValueField
+from std.primitives.hex import hexlify
+
+
+# How a record of another revision of the contract is refused, so a caller can tell it from a damaged one.
+pub const OTHER_REVISION: str = "registry COMIC descriptions differ from the declared contract"
+
+
+model ComicMembers:
+    """Index checked member positions and both identity spellings once for a held description closure."""
+
+    order: list[int]
+    text_ids: list[bytes]
+    binary_positions: Dict[bytes, int]
+    text_positions: Dict[bytes, int]
+
+    @staticmethod
+    def create(stored: Borrowed[list[StoredField]], mut work: Budget) -> Result[Self, str]:
+        """Borrow field shapes while indexing their admitted contiguous positions and unique identities."""
+        mut positions: Dict[int, int] = {}
+        mut text_ids: list[bytes] = []
+        mut binary: Dict[bytes, int] = {}
+        mut textual: Dict[bytes, int] = {}
+        for index in range(len(stored)):
+            field = stored[index]
+            text_id = label_identity(field.shape, work)?
+            positions[field.position] = index
+            text_ids.append(text_id)
+            binary[field.shape.identity] = index
+            textual[text_id] = index
+        return Ok(ComicMembers(
+            order=[positions[position] for position in range(len(stored))], text_ids=text_ids,
+            binary_positions=binary, text_positions=textual,
+        ))
+
+    def position(self, identity: bytes, writing: bool) -> Result[int, str]:
+        """Find one member in the selected held index, retaining the unknown-member refusal."""
+        if writing:
+            if identity in self.binary_positions:
+                return Ok(self.binary_positions[identity])
+        elif identity in self.text_positions:
+            return Ok(self.text_positions[identity])
+        return Err("unknown registry member identity")
+
+
+model ComicDeclaration:
+    """Own one checked nominal description and its reusable record and variant member indexes."""
+
+    source: StoredDescription
+    fields: ComicMembers
+    variants: Dict[bytes, int]
+    variant_members: list[ComicMembers]
+
+
+
+pub model ComicSchema:
+    """Own a reusable verified description closure, nominal bindings and printable descriptions."""
+
+    pub context: TextContext
+    pub text: list[TextDescription]
+    declarations: list[ComicDeclaration]
+    nominal_positions: Dict[bytes, int]
+    canonical: bytes = b""
+    comparison_bytes: int = 0
+    comparison_elements: int = 0
+
+    @staticmethod
+    pub def create(sources: list[Description], mut work: Budget) -> Result[Self, str]:
+        """
+        1. Admit and index the complete dependency closure, including enum payloads.
+        2. Bind nominal paths and project members in checked declaration order.
+        3. Retain canonical descriptions and their comparison cost for later documents.
+        """
+        # 1. Build immutable indexes once for this held schema.
+        core = TextContext.core(work).map_err((error) => error.message())?
+        mut declarations: list[ComicDeclaration] = []
+        mut nominal_positions: Dict[bytes, int] = {}
+        mut names: list[str] = []
+        mut shapes: Dict[str, NominalKind] = {}
+        mut identities: Dict[str, bytes] = {}
+        for source in sources:
+            checked = admit(source, core.kinds, work).map_err((error) => error.message())?
+            path = description_path(checked, work)?
+            names.append(path)
+            shapes[path] = checked.kind
+            identities[path] = checked.key[:6]
+            if checked.key not in nominal_positions:
+                nominal_positions[checked.key] = len(declarations)
+            fields = ComicMembers.create(checked.fields, work)?
+            mut variants: Dict[bytes, int] = {}
+            mut variant_members: list[ComicMembers] = []
+            for index in range(len(checked.variants)):
+                variant = checked.variants[index]
+                variants[variant.identity] = index
+                variant_members.append(ComicMembers.create(variant.fields, work)?)
+            # Index construction borrows the fields; this declaration takes their sole owner afterward.
+            declarations.append(ComicDeclaration(
+                source=checked, fields=fields, variants=variants, variant_members=variant_members,
+            ))
+        # 2. Every referenced nominal is admitted before any field type is projected.
+        context = TextContext.create_nominals([], names, shapes, identities, work)
+            .map_err((error) => error.message())?
+        mut schema = ComicSchema(
+            context=context, text=[], declarations=declarations, nominal_positions=nominal_positions,
+        )
+        for declaration in schema.declarations:
+            schema.text.append(schema.project(declaration, work)?)
+        # 3. Later documents compare these bytes without rebuilding the description closure.
+        before = work.codec_allowance()
+        schema.canonical = print_comic(TextDocument(descriptions=schema.text, values=[]), schema.context, work)
+            .map_err((error) => error.message())?
+        after = work.codec_allowance()
+        schema.comparison_bytes = before[0] - after[0]
+        schema.comparison_elements = before[1] - after[1]
+        return Ok(schema)
+
+    pub def root(self, key: bytes, mut work: Budget) -> Result[TypeNode, str]:
+        """Bind a complete selector to its one compiler-derived display path."""
+        if key not in self.nominal_positions:
+            return Err("unknown registry nominal identity")
+        declaration = self.declarations[self.nominal_positions[key]]
+        path = description_path(declaration.source, work)?
+        # The returned node owns this two-state enum; the checked description remains borrowed.
+        return Ok(TypeNode.Nominal(declaration.source.kind.clone(), path, Some(key[:6]), []))
+
+    pub def check_root(self, node: TypeNode, expected: bytes, mut work: Budget) -> Result[None, str]:
+        """Require both the exact closed selector and the model's declared path."""
+        actual = closed_selector(node, work).map_err((error) => error.message())?
+        match (node, self.root(expected, work)?):
+            (TypeNode.Nominal(kind, path, _, _), TypeNode.Nominal(wanted, name, _, _)) =>
+                if kind == wanted and path == name and actual == expected:
+                    return Ok(None)
+            _ => pass
+        return Err("wrong registry nominal identity")
+
+    pub def check(self, supplied: list[TextDescription], mut work: Budget) -> Result[None, str]:
+        """Compare canonical complete descriptions before trusting any input value."""
+        actual = TextDocument(descriptions=supplied, values=[])
+        a = print_comic(actual, self.context, work).map_err((error) => error.message())?
+        work.charge_bytes(self.comparison_bytes).map_err((error) => error.message())?
+        work.charge_elements(self.comparison_elements).map_err((error) => error.message())?
+        if a != self.canonical:
+            return Err(str(OTHER_REVISION))
+        return Ok(None)
+
+    def project(self, checked: Borrowed[ComicDeclaration], mut work: Budget) -> Result[TextDescription, str]:
+        """Restore this description's declaration order, retaining the original first-match nominal lookup."""
+        declaration: Borrowed[StoredDescription] = checked.source
+        mut positions: Dict[int, int] = {}
+        for index in range(len(declaration.variants)):
+            positions[declaration.variants[index].position] = index
+        mut variants: list[VariantShape] = []
+        for position in range(len(declaration.variants)):
+            variant = declaration.variants[positions[position]]
+            name = text(get(variant.metadata, "name", work).map_err((error) => error.message())?)
+                .map_err((error) => error.message())?
+            variants.append(VariantShape(
+                identity=variant.identity, name=name, renamed_from=[],
+                fields=self.fields(variant.fields, checked.variant_members[positions[position]], work)?,
+            ))
+        properties = get(declaration.source.metadata, "properties", work).map_err((error) => error.message())?
+        kind = match declaration.kind:
+            NominalKind.Record => "Record"
+            NominalKind.Enum => "Enum"
+        return Ok(TextDescription(
+            path=description_path(declaration, work)?, kind=kind,
+            shape=declaration.kind.clone(), identity=Some(declaration.key[:6]), properties=properties,
+            fields=self.fields(declaration.fields, checked.fields, work)?, variants=variants,
+        ))
+
+    def fields(
+        self, stored: Borrowed[list[StoredField]], members: Borrowed[ComicMembers], mut work: Budget,
+    ) -> Result[list[FieldShape], str]:
+        """Project fields in checked declaration order using the held member index."""
+        mut result: list[FieldShape] = []
+        for index in members.order:
+            shape = stored[index].shape
+            result.append(FieldShape(
+                identity=members.text_ids[index], name=label(shape.name), renamed_from=shape.renamed_from,
+                storage_type=self.named(shape.storage_type, work)?,
+                canonical=shape.canonical, absent=shape.absent,
+            ))
+        return Ok(result)
+
+    def named(self, node: TypeNode, mut work: Budget) -> Result[TypeNode, str]:
+        """Resolve nominal selectors recursively inside containers; never invent their paths or identities."""
+        match node:
+            TypeNode.Nominal(_, _, _, _) =>
+                key = closed_selector(node, work).map_err((error) => error.message())?
+                return self.root(key, work)
+            TypeNode.Container(kind, children) =>
+                mut result: list[TypeNode] = []
+                for child in children:
+                    result.append(self.named(child, work)?)
+                return Ok(TypeNode.Container(kind, result))
+            TypeNode.Underlying(children) => return self.named(children[0], work)
+            _ => return Ok(node)
+
+    pub def value(self, value: Value, node: TypeNode, writing: bool, mut work: Budget) -> Result[Value, str]:
+        """Bind only tuple payload member labels; traverse declared types so every nominal boundary stays exact."""
+        work.charge_elements(1).map_err((error) => error.message())?
+        match node:
+            TypeNode.Nominal(_, _, _, _) =>
+                key = closed_selector(node, work).map_err((error) => error.message())?
+                if key not in self.nominal_positions:
+                    return Err("unknown registry nominal identity")
+                declaration = self.declarations[self.nominal_positions[key]]
+                match value:
+                    Value.Record(fields) =>
+                        return Ok(Value.Record(self.members(
+                            fields, declaration.source.fields, declaration.fields, writing, work,
+                        )?))
+                    Value.Enum(identity, fields) =>
+                        if identity not in declaration.variants:
+                            return Err("unknown registry variant identity")
+                        index = declaration.variants[identity]
+                        return Ok(Value.Enum(identity, self.members(
+                            fields, declaration.source.variants[index].fields,
+                            declaration.variant_members[index], writing, work,
+                        )?))
+                    _ => return Err("expected a declared registry value")
+            TypeNode.Container(ContainerKind.Option, children) =>
+                match value:
+                    Value.NoneValue => return Ok(value)
+                    Value.Some(items) =>
+                        return Ok(Value.Some([self.value(items[0], children[0], writing, work)?]))
+                    _ => return Err("expected an optional registry value")
+            TypeNode.Container(ContainerKind.List, children) =>
+                match value:
+                    Value.List(items) =>
+                        mut result: list[Value] = []
+                        for item in items:
+                            result.append(self.value(item, children[0], writing, work)?)
+                        return Ok(Value.List(result))
+                    _ => return Err("expected a registry list")
+            TypeNode.Container(ContainerKind.Map, children) =>
+                match value:
+                    Value.Map(entries) =>
+                        mut result: list[MapEntry] = []
+                        for entry in entries:
+                            result.append(MapEntry(
+                                key=self.value(entry.key, children[0], writing, work)?,
+                                value=self.value(entry.value, children[1], writing, work)?,
+                            ))
+                        return Ok(Value.Map(result))
+                    _ => return Err("expected a registry map")
+            TypeNode.Underlying(children) => return self.value(value, children[0], writing, work)
+            _ => return Ok(value)
+
+    def members(
+        self, values: list[ValueField], stored: Borrowed[list[StoredField]], declared: Borrowed[ComicMembers],
+        writing: bool, mut work: Budget,
+    ) -> Result[list[ValueField], str]:
+        """Translate each supplied identity by its held index and recurse through the checked stored type."""
+        mut result: list[ValueField] = []
+        for value in values:
+            index = declared.position(value.identity, writing)?
+            shape = stored[index].shape
+            target = match writing:
+                true => declared.text_ids[index]
+                false => shape.identity
+            result.append(ValueField(
+                identity=target, canonical=value.canonical, absent=value.absent,
+                value=self.value(value.value, shape.storage_type, writing, work)?,
+            ))
+        return Ok(result)
+
+
+def description_path(declaration: StoredDescription, mut work: Budget) -> Result[str, str]:
+    """Carry the full nominal selector in the text path; display names alone cannot prove package identity."""
+    path = get(declaration.source.metadata, "path", work).map_err((error) => error.message())?
+    name = text(path).map_err((error) => error.message())?
+    return Ok("n_" + hexlify(declaration.key) + "." + name.replace("/", ".v"))
+
+
+def label(name: str) -> str:
+    """Give anonymous tuple positions a COMIC identifier without changing the model declaration."""
+    if (name != "" and name[0] in "0123456789"):
+        return "item_" + name
+    return name
+
+
+def label_identity(shape: FieldShape, mut work: Budget) -> Result[bytes, str]:
+    """Retain named identities; derive the sole text-only binding from a numeric payload position."""
+    if (shape.name != "" and shape.name[0] in "0123456789"):
+        return member_identity(label(shape.name), work).map_err((error) => error.message())
+    return Ok(shape.identity)

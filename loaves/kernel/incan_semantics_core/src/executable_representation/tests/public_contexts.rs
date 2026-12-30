@@ -114,7 +114,7 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
 fn the_streaming_and_borrowed_readers_share_the_crumb_index() -> Result<(), Box<dyn std::error::Error>> {
     let module = module(vec![body("exported", 1)]);
     let bytes = publish(&module, &BTreeSet::from([identity("exported", 1)]))?;
-    assert!(bytes.starts_with(b"CRMB"));
+    assert!(bytes.starts_with(b"INCPOL\x01"));
     let reader = SurfaceReader::open(&bytes)?;
     let mut stream = std::io::Cursor::new(bytes.as_slice());
     let (decoded, payload_offset) = super::super::read_surface_index(&mut stream, u64::try_from(bytes.len())?)?;
@@ -196,19 +196,21 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
         source: "Reading",
         check: |_source, mut owner| {
             owner.kind = SemanticSourceTargetKind::Trait;
-            let mut slot = identity("get", 3);
-            slot.kind = SemanticSourceTargetKind::Method;
-            slot.namespace = SymbolNamespace::Member;
-            slot.declaration_span = HirSourceSpan::new(210, 225);
-            let mut module = module(Vec::new());
-            module.trait_declarations.push(owner.clone());
-            let bytes = publish(&module, &BTreeSet::from([owner.clone(), slot.clone()]))?;
-            let reader = SurfaceReader::open(&bytes)?;
-            assert!(matches!(reader.fragment(&owner)?, ExecutableDeclaration::Trait(value) if value == owner));
-            assert!(
-                matches!(reader.index().coverage(&slot)?, DeclarationCoverage::TypeContext { owner: selected } if selected == &owner)
-            );
-            assert!(reader.declaration(&slot).is_err());
+            for kind in [SemanticSourceTargetKind::Method, SemanticSourceTargetKind::Property] {
+                let mut slot = identity("get", 3);
+                slot.kind = kind;
+                slot.namespace = SymbolNamespace::Member;
+                slot.declaration_span = HirSourceSpan::new(210, 225);
+                let mut module = module(Vec::new());
+                module.trait_declarations.push(owner.clone());
+                let bytes = publish(&module, &BTreeSet::from([owner.clone(), slot.clone()]))?;
+                let reader = SurfaceReader::open(&bytes)?;
+                assert!(matches!(reader.fragment(&owner)?, ExecutableDeclaration::Trait(value) if value == owner));
+                assert!(
+                    matches!(reader.index().coverage(&slot)?, DeclarationCoverage::TypeContext { owner: selected } if selected == &owner)
+                );
+                assert!(reader.declaration(&slot).is_err());
+            }
             Ok(())
         },
     },

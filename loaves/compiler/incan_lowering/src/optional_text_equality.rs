@@ -36,6 +36,7 @@ impl<'a> OptionalTextComparison<'a> {
     pub(crate) fn declaration(&self, span: &SourceSpan) -> ExternalFunction {
         let parameters = self.payloads.map(text_argument_type).to_vec();
         ExternalFunction {
+            loan_contract: Default::default(),
             path: crate::patterns::TEXT_PATTERN_EQUAL.to_owned(),
             type_arguments: parameters.clone(),
             parameters,

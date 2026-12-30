@@ -1,0 +1,55 @@
+"""
+The totals installed-verification gates write for the receipt: the Oven test gate's `oven-tests.comic`, as a typed
+COMIC record, and the name of the census gate's `counts.comic`.
+
+The Oven totals are the passed and failed tests, the expected passing set's size and whether the registry's staged feed
+was read whole; the id lists stay in their text files.
+"""
+
+from std.fs import Path
+from check_support import read
+from release_steps import (
+    FieldValue, count_field, count_of, flag_field, flag_of, publish_record, read_fields, require_canonical,
+)
+
+pub const OVEN_TEST_TOTALS: str = "oven-tests.comic"
+# The installed census's contract counts; their codec is `release_receipt_record`.
+pub const CENSUS_COUNTS: str = "counts.comic"
+const OVEN_TOTALS_TYPE: str = "incan.OvenTestTotals"
+
+
+pub model OvenTestTotals:
+    """The installed Oven test gate's totals: passed and failed tests, and the expected passing set's size."""
+
+    pub passed: int = 0
+    pub failed: int = 0
+    pub expected: int = 0
+    # Whether the test that reads the registry's own staged feed whole ran and passed.
+    pub staged_feed_checked: bool = false
+
+    def fields(self) -> list[tuple[str, FieldValue]]:
+        """The totals in record order."""
+        return [
+            ("passed", count_field(self.passed)),
+            ("failed", count_field(self.failed)),
+            ("expected", count_field(self.expected)),
+            ("staged_feed_checked", flag_field(self.staged_feed_checked)),
+        ]
+
+    pub def write(self, path: Path) -> Result[None, str]:
+        """Publish the totals."""
+        return publish_record(path, OVEN_TOTALS_TYPE, self.fields())
+
+    @staticmethod
+    pub def read(path: Path) -> Result[OvenTestTotals, str]:
+        """Read totals the gate published."""
+        text = read(path)?
+        fields = read_fields(path, text, OVEN_TOTALS_TYPE)?
+        totals = OvenTestTotals(
+            passed=count_of(path, fields, "passed")?,
+            failed=count_of(path, fields, "failed")?,
+            expected=count_of(path, fields, "expected")?,
+            staged_feed_checked=flag_of(path, fields, "staged_feed_checked")?,
+        )
+        require_canonical(path, text, OVEN_TOTALS_TYPE, totals.fields())?
+        return Ok(totals)

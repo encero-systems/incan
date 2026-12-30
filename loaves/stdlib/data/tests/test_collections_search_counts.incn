@@ -1,0 +1,151 @@
+"""
+Count the key searches and key copies of the hashed `std.collections` containers.
+
+A key's equality runs once for each search that finds it, so comparisons of its `CountedId` count the searches of a
+present key. A copy runs the key's own `clone()` only where Incan source writes `.clone()`, so clone calls count those.
+The one copy of a new key that the hashed index keeps is made by the standard library's native search, field by field,
+so no authored clone runs for it.
+"""
+
+from rust::data_test_counted_key import CountedId, comparisons, reset_comparisons
+from std.collections import Counter, DefaultDict, OrderedDict, OrderedSet
+from loaf.collections._positions import _PositionIndex
+
+static CLONES: int = 0
+
+
+@derive(Eq, Hash)
+model Key:
+    """A key whose comparisons and written copies are counted."""
+
+    id: CountedId
+
+    def clone(self) -> Self:
+        """Copy the key and count the copy."""
+        CLONES += 1
+        return Key(id=self.id.clone())
+
+
+def key(id: int) -> Key:
+    """Make the key with this id."""
+    return Key(id=CountedId.new(id))
+
+
+def tallies() -> Tuple[int, int]:
+    """The comparisons and written copies since the last reset."""
+    return (comparisons(), CLONES)
+
+
+def reset_counts() -> None:
+    """Start counting from zero."""
+    reset_comparisons()
+    CLONES = 0
+
+
+def no_value() -> int:
+    """Supply the default for a missing key."""
+    return 0
+
+
+def test_ordered_dict_searches_once_per_call() -> None:
+    """Building, writing, reading and removing each search the index once and run no authored copy."""
+    reset_counts()
+    mut table: OrderedDict[Key, int] = OrderedDict.from_items([(key(1), 1), (key(2), 2), (key(1), 3)])
+    # The repeated key is found by its one search, and no new key runs an authored copy.
+    assert tallies() == (1, 0)
+    reset_counts()
+    table.set(key(3), 3)
+    table[key(4)] = 4
+    assert tallies() == (0, 0)
+    reset_counts()
+    table.set(key(3), 5)
+    assert table.get(key(3)) == Some(5)
+    assert key(4) in table
+    assert tallies() == (3, 0)
+    reset_counts()
+    # Removing the first key finds it once, and the later keys move up without being searched for.
+    assert table.remove(key(1)) == 3
+    assert tallies() == (1, 0)
+    assert [item.id.value() for item in table.keys()] == [2, 3, 4]
+    assert table.index_of(key(4)) == 2
+
+
+def test_default_dict_searches_once_per_call() -> None:
+    """Materializing a missing key searches once and runs no authored copy; a present key is found by one search."""
+    reset_counts()
+    mut table: DefaultDict[Key, int] = DefaultDict.with_factory(no_value)
+    assert table[key(1)] == 0
+    assert tallies() == (0, 0)
+    reset_counts()
+    assert table[key(1)] == 0
+    table.set(key(1), 2)
+    table[key(2)] = 3
+    assert tallies() == (2, 0)
+    reset_counts()
+    assert table.get(key(2)) == Some(3)
+    assert key(1) in table
+    assert tallies() == (2, 0)
+    assert [item.id.value() for item in table.keys()] == [1, 2]
+
+
+def test_ordered_set_searches_once_per_call() -> None:
+    """Building, adding, checking and removing each search the index once and run no authored copy."""
+    reset_counts()
+    mut values = OrderedSet[Key].from_iter([key(1), key(2), key(1), key(3)])
+    assert tallies() == (1, 0)
+    reset_counts()
+    values.add(key(2))
+    assert values.contains(key(3))
+    assert tallies() == (2, 0)
+    reset_counts()
+    # Removing the first value finds it once, and the later values move up without being searched for.
+    values.remove(key(1))
+    values.remove(key(9))
+    assert tallies() == (1, 0)
+    assert [value.id.value() for value in values.to_list()] == [2, 3]
+    assert values.index_of(key(3)) == 1
+
+
+def test_counter_searches_once_per_call() -> None:
+    """Counting up and setting a zero count search the index once; counting down to zero searches it twice."""
+    reset_counts()
+    mut counts = Counter.from_iter([key(1), key(2), key(1), key(3)])
+    assert tallies() == (1, 0)
+    reset_counts()
+    counts.increment(key(2), 2)
+    counts.decrement(key(2))
+    assert tallies() == (2, 0)
+    reset_counts()
+    # A count that reaches zero is found once and taken out with a second search, since a generic body cannot hold the
+    # entry it found. The later values move up unsearched.
+    counts.decrement(key(1), 5)
+    counts.set(key(2), 0)
+    assert tallies() == (3, 0)
+    assert [(item.id.value(), count) for item, count in counts.items()] == [(3, 1)]
+    assert counts.index_of(key(3)) == 0
+
+
+def lowered(index: _PositionIndex[int], first: int) -> int:
+    """Count the ranks from handle `first` on that a removal lowered below their starting value, `100 + handle`."""
+    mut count = 0
+    for handle in range(first, len(index.ranks)):
+        if index.ranks[handle] < 100 + handle:
+            count += 1
+    return count
+
+
+def test_a_removal_visits_only_the_positions_behind_it() -> None:
+    """Removing the last of eight keys renumbers no position, and removing the first renumbers only the six after it."""
+    mut index = _PositionIndex[int]()
+    for value in range(8):
+        assert index.claim(value) == Err(value)
+    # Eight ranks that no key holds, each past every position. A removal that visited every rank would lower each of
+    # them, so the ones lowered count the positions a removal visited beyond the keys it moved.
+    for handle in range(8, 16):
+        index.ranks.append(100 + handle)
+    assert index.remove(7) == 7
+    assert lowered(index, 8) == 0
+    assert [index.position(value) for value in range(7)] == [0, 1, 2, 3, 4, 5, 6]
+    assert index.remove(0) == 0
+    assert lowered(index, 8) == 0
+    assert [index.position(value) for value in range(8)] == [-1, 0, 1, 2, 3, 4, 5, -1]

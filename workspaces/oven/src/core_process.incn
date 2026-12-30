@@ -1,22 +1,34 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
-from rust::std::env import VarError, current_exe, var as launch_variable
+from pub::incan_platform.host_conventions import (
+    containment_mechanism as native_containment_mechanism, kept_variables as native_kept_variables,
+    temporary_variables as native_temporary_variables, search_path_minimum as native_search_path_minimum,
+    resident_program, finish_resident_arguments,
+)
+from rust::std::env import VarError, current_exe, var as launch_variable, var_os
 from rust::std::env::consts import OS
+from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::io import Error, Read
-from rust::std::os::unix::process import CommandExt
-from rust::std::process import Child, Command, ExitStatus, Stdio
+from rust::std::process import Child, Command, ExitStatus, Output, Stdio
 from std.io import BytesIO
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import open_stream
-from home_paths import home, release_directory
+from home_paths import home, release_directory, written_home
+from native_jobs import governed_jobs_ended, require_unit_job_share, withhold_request_jobs
+from native_job_lease import capture_limited_compiler
+from observation import trace
 from request_environment import issuing_executable, temporary_root
 from pub::incan_platform.children import (
-    ChildTerminal, OwnedChild, capture_contained, spawn_unmasked, terminal_from_status,
+    ChildTerminal, OwnedChild, capture_contained, capture_contained_with_jobs,
+    spawn_detached as start_service, spawn_unmasked, terminal_from_status,
 )
-from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
+from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
+from pub::incan_platform.toolchain_location import executable_generation
+from pub::incan_platform.path_components import same_place
 from pub::incan_platform.error_text import io_result
+from target_selection import host_program, oven_program
 
 
 pub model CompilerGrant:
@@ -53,29 +65,67 @@ pub model CompilerOutput:
 
 
 pub def capture_compiler(
-    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None,
+    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None, jobs: Option[tuple[File, int]] = None,
 ) -> Result[CompilerOutput, Error]:
     """
     Start and capture a foreground compiler. Its typed terminal distinguishes an exit code from a signal.
 
     A governed request installs its complete grant before the compiler can run, and carries the enforcing
-    mechanism and the retained child's PID with its result.
+    mechanism and the retained child's PID with its result. With `jobs`, from `governed_jobs`, a governed compiler
+    is handed that share of the request's pool through a private job pipe; the counts are traced, never recorded
+    with the result. The pipe needs no entry in the grant: it is a channel Oven hands the process at start, which the
+    containment model allows, and it comes only from this request's own pool. A governed command never keeps the
+    pool's path, whatever it was given before; a share given for an uncontained start is released unused.
     """
     if let Some(selected) = grant:
-        pid, output, denied = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
-        mut mechanism = "Landlock/seccomp"
-        if OS == "macos":
-            mechanism = "sandbox-exec"
+        require_unit_job_share(jobs.is_some()).map_err((reason) => Error.other(reason))?
+        withhold_request_jobs(command)
+        started = match jobs:
+            Some(taken) => capture_with_jobs(command, selected, taken)
+            None => capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)
+        pid, output, denied = started?
+        mechanism = containment_mechanism(OS)
         return Ok(CompilerOutput(
             terminal=terminal_from_status(output.status),
             stdout=output.stdout,
             stderr=output.stderr,
             containment=Some(CompilerContainment(pid=int(pid), mechanism=mechanism, grant=selected, denied_reads=denied)),
         ))
-    output = command.output()?
+    if let Some(_) = jobs:
+        governed_jobs_ended()
+    output = capture_limited_compiler(command)?
     return Ok(
         CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),
     )
+
+
+pub def containment_mechanism(host: str) -> str:
+    """
+    The mechanism that contains a governed compiler on `host` (the Platform's `OS` value), as its evidence names it:
+    `none` where the host has none, as Windows has none yet.
+    """
+    return native_containment_mechanism(host)
+
+
+def capture_with_jobs(
+    mut command: BorrowedMut[Command], grant: CompilerGrant, jobs: tuple[File, int],
+) -> Result[tuple[u32, Output, list[str]], Error]:
+    """
+    Start a governed compiler with its share of the request's jobs and trace what it ran with. Jobs the pool could not
+    take back are traced beside a compile whose own result stands.
+    """
+    pool, share = jobs
+    most: u32 = min([max([0, share]), 512]).wrapping_resize()
+    started = capture_contained_with_jobs(
+        command, grant.read, grant.directories, grant.write, grant.execute, pool, most,
+    )
+    governed_jobs_ended()
+    pid, output, denied, ran, lost, reason = started?
+    # The share it got: an emptier pool than its share hands it fewer tokens.
+    trace(f"native job pipe: pid={pid} share={ran - 1} offered={share} jobs={ran} lost={lost}")
+    if lost > 0:
+        trace(f"native job pool: {reason}")
+    return Ok((pid, output, denied))
 
 
 pub class Process:
@@ -126,10 +176,13 @@ pub def executable() -> Result[str, str]:
     """Keep internal children on the selected executable when the OS reports the home's public entry point."""
     running = str(current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned())
     if let Ok(carrier) = home():
-        if running in [carrier.joinpath(OVEN_MEMBER).0, carrier.joinpath("bin/oven").0]:
-            physical = release_directory()?.joinpath(OVEN_MEMBER).0
-            if executable_generation(carrier.0, physical).is_some():
-                return Ok(physical)
+        programs = carrier.joinpath("bin")
+        entries = [programs.joinpath(host_program(name)).0 for name in ["incan", "oven"]]
+        for entry in entries:
+            if same_place(running, entry):
+                physical = release_directory()?.joinpath(oven_program()).0
+                if executable_generation(carrier.0, physical).is_some():
+                    return Ok(physical)
     return Ok(running)
 
 
@@ -143,24 +196,125 @@ pub def issuing_oven() -> Result[str, str]:
 
 pub def spawn_detached(executable: str, arguments: list[str], environment: dict[str, str] = {}) -> Result[Process, str]:
     """
-    Start an internal service with its explicit environment, its own group and no command console streams, in the
-    resident directory: a service outlives its starter, whose working directory may be deleted before its next request.
+    Start an internal service through the Platform's detached start, with its explicit environment and no command
+    console streams, in the resident directory. The starter's console interrupts do not reach the service, which
+    outlives its starter, whose working directory may be deleted before its next request.
     """
-    mut command = Command.new(executable)
+    mut command = match OWNER_SCOPE in environment:
+        true => resident_program(executable, scoped_program(executable, environment[OWNER_SCOPE]))
+        false => Command.new(executable)
     for argument in arguments:
         command.arg(argument)
+    if OWNER_SCOPE in environment:
+        finish_resident_arguments(command, owner_scope_argument(environment[OWNER_SCOPE], ""))
     set_environment(command, environment)
     if "INCAN_HOME" not in environment:
         command.env("INCAN_HOME", home()?.0)
     command.current_dir(resident_directory()?.0)
-    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
-    child = spawn_unmasked(command).map_err((error) => f"cannot start service: {error}")?
+    child = start_service(command, None).map_err((error) => f"cannot start service: {error}")?
     return Ok(Process.from_child(child))
+
+
+# The option that carries a resident's owner scope as its last argument.
+const OWNER_SCOPE_OPTION: str = "--owner-scope="
+
+
+pub def kept_variables(host: str) -> list[str]:
+    """The names a child on `host` (the Platform's `OS` value) keeps from its starter when its environment is set."""
+    return native_kept_variables(host)
+
+
+pub def temporary_variables(host: str) -> list[str]:
+    """
+    The names that point a child at its temporary directory on `host`: `TMPDIR`, and on Windows also `TMP` and `TEMP`,
+    which Windows programs read instead (without them they write in the Windows folder).
+    """
+    return native_temporary_variables(host)
+
+
+pub def search_path_minimum(host: str, system_root: str) -> str:
+    """
+    The executable search path a compiler child gets on `host`: the system's own program folders, `/usr/bin:/bin` on
+    Unix and, on Windows, `System32` and the Windows folder `system_root` names.
+    """
+    return native_search_path_minimum(host, system_root)
+
+
+pub def minimal_search_path() -> str:
+    """`search_path_minimum` for this host, with this process's `SystemRoot`."""
+    mut root = ""
+    if let Some(value) = var_os("SystemRoot"):
+        root = str(value.to_string_lossy())
+    return search_path_minimum(OS, root)
+
+
+pub def kept_environment() -> list[tuple[OsString, OsString]]:
+    """This host's kept names with this process's values, in the list's order; a name this process lacks is left out."""
+    mut kept: list[tuple[OsString, OsString]] = []
+    for name in kept_variables(OS):
+        if let Some(value) = var_os(name):
+            kept.append((OsString.from(name), value))
+    return kept
+
+
+pub def clear_environment(mut command: BorrowedMut[Command]) -> None:
+    """
+    Start a child from an empty environment plus the names its host requires, taken from this process. Every program
+    Oven starts with a chosen environment begins here; values the caller sets afterwards replace a kept one.
+    """
+    command.env_clear()
+    for name, value in kept_environment():
+        command.env(name, value)
+
+
+pub def owner_scope_argument(scope: str, slot: str) -> str:
+    """
+    The last argument of a resident started in an owner's scope where the host gives a program no name of its own to
+    carry the scope's label, as Windows does not: `--owner-scope=<scope folder>:<slot>`, the slot empty for an engine.
+
+    Windows passes a program one command line, on which an argument with a space or a quote is quoted. So the folder's
+    and the slot's `%`, space, tab and `"` are written as `%25`, `%20`, `%09` and `%22`: the argument is never quoted,
+    and the text from the last ` --owner-scope=` to the end of the line, decoded, gives them back.
+    """
+    return f"{OWNER_SCOPE_OPTION}{scope_text(Path(scope).name())}:{scope_text(slot)}"
+
+
+pub def without_owner_scope(arguments: list[str]) -> list[str]:
+    """A resident's arguments without the owner-scope argument its starter may have put last."""
+    if len(arguments) > 0 and arguments[len(arguments) - 1].startswith(OWNER_SCOPE_OPTION):
+        return arguments[:len(arguments) - 1]
+    return arguments
+
+
+def scope_text(text: str) -> str:
+    """`text` with each character a Windows command line would quote written as `%` and its two hex digits."""
+    return text.replace("%", "%25").replace(" ", "%20").replace("\t", "%09").replace("\"", "%22")
+
+
+pub def owner_scope_of(line: str) -> Option[tuple[str, str]]:
+    """
+    The scope folder's name and the slot a resident's command line carries: the text after its last
+    ` --owner-scope=`, split at its first `:` and decoded as `owner_scope_argument` encodes it. A line without the
+    argument carries none.
+    """
+    marker = f" {OWNER_SCOPE_OPTION}"
+    if marker not in line:
+        return None
+    pieces = line.split(marker)
+    fields = pieces[len(pieces) - 1].split(":")
+    if len(fields) < 2:
+        return None
+    return Some((scope_value(fields[0]), scope_value(":".join(fields[1:]))))
+
+
+def scope_value(text: str) -> str:
+    """The text `scope_text` encoded, given back; `%25` last, so an encoded `%` is never read twice."""
+    return text.replace("%20", " ").replace("%09", "\t").replace("%22", "\"").replace("%25", "%")
 
 
 pub def set_environment(mut command: BorrowedMut[Command], environment: dict[str, str]) -> None:
     """Apply the complete launch configuration without carrying the process's own environment into the child."""
-    command.env_clear()
+    clear_environment(command)
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
 
@@ -217,8 +371,11 @@ pub def service_inputs(compiler: bool = false) -> Result[dict[str, str], str]:
         "INCAN_WORKER_RETENTION_BYTES", "INCAN_WORKER_FOOTPRINT_BOUND", "INCAN_WORKER_RELEASE_BOUND_MILLIS",
     ]
     if not compiler:
-        # The coordinator reserves its working budget at launch. The crash matrix arms the internal roles before work.
-        names.extend(["INCAN_WORKING_MEMORY_BYTES", "INCAN_ENGINE_INTERNAL_FAULT"])
+        # The coordinator reserves its working budget and reads how long a settlement may stay idle at launch. The
+        # crash matrix arms the internal roles before work.
+        names.extend(
+            ["INCAN_WORKING_MEMORY_BYTES", "INCAN_ENGINE_SETTLEMENT_IDLE_MILLIS", "INCAN_ENGINE_INTERNAL_FAULT"],
+        )
     for name in names:
         match launch_variable(name):
             Ok(value) => selected[name] = launch_value(name, str(value))?
@@ -241,7 +398,7 @@ def launch_value(name: str, value: str) -> Result[str, str]:
 
 pub def resident_directory() -> Result[Path, str]:
     """Where a resident starts: its home's owners directory, made when absent, which no command removes."""
-    directory = home()?.joinpath("owners")
+    directory = written_home()?.joinpath("owners")
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     return Ok(directory)
 

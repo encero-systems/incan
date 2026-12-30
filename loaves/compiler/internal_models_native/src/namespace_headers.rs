@@ -12,7 +12,11 @@ use internal_models_bindings::{Description, Value};
 const OLD_SELECTOR: &[u8] = b"grnmh1\x00";
 const SELECTOR: &[u8] = b"grnmh2\x00";
 const STORAGE_SELECTOR: &[u8] = b"grnmh3\x00";
+/// A header whose package roots name rows of its package path table in place of their spans.
+const PATHS_SELECTOR: &[u8] = b"grnmh4\x00";
+const ENTRY_SELECTOR: &[u8] = b"grnmh5\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
+/// The most package roots a header lists. Its lowering witnesses, one per body, are bounded by the record's bytes.
 const MAX_ENTRIES: usize = 4096;
 
 /// One checked namespace's admission facts: its module, the compiler's identity proof (module name and path bound to
@@ -20,20 +24,29 @@ const MAX_ENTRIES: usize = 4096;
 /// the settled call reads it consumed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamespaceHeaderValue {
+    /// Presence of checked entry-literal evidence, explicit for predecessor headers.
+    pub entry_exit_status_known: bool,
+    /// Out-of-range literal returned by the module-level main; only selection as a process entry consumes it.
+    pub invalid_exit_status: Option<i64>,
     pub module: String,
     pub identity_proof: Vec<u8>,
     pub lowering_inputs: Vec<Vec<String>>,
     pub package_roots: Vec<String>,
     pub call_reads: Vec<SettledCallRead>,
     pub stored_callable_evidence: Vec<u8>,
+    /// The namespace's package path table, one encoded path per row; empty in a predecessor's header.
+    pub package_paths: Vec<Vec<u8>>,
 }
 crate::incan_debug::incan_debug!(NamespaceHeaderValue {
+    entry_exit_status_known,
+    invalid_exit_status,
     module,
     identity_proof,
     lowering_inputs,
     package_roots,
     call_reads,
-    stored_callable_evidence
+    stored_callable_evidence,
+    package_paths
 });
 
 /// Describe the header and the diagnostics that can be delivered without opening the checked namespace frame.
@@ -44,17 +57,30 @@ fn description(version: u8) -> Description {
         ModelField::new(b"module", "module", "string"),
         ModelField::new(b"roots_", "package_roots", "list<string>"),
     ];
+    if version >= 4 {
+        fields.insert(3, ModelField::new(b"paths_", "package_paths", "list<binary>"));
+    }
     if version >= 3 {
         fields.push(ModelField::new(b"stores", "stored_callable_evidence", "binary"));
     }
     if version >= 2 {
         fields.push(ModelField::new(b"warn__", "warnings", "binary"));
     }
+    if version >= 5 {
+        fields.push(ModelField::new(b"xexit_", "invalid_exit_status", "option<i64>"));
+    }
     fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
-    let (selector, path) = if version >= 3 {
-        (STORAGE_SELECTOR, "incan.checker-graph-namespace-header/3")
+    let (selector, path) = if version >= 5 {
+        (ENTRY_SELECTOR, "incan.checker-graph-namespace-header/7/entry-status")
+    } else if version >= 4 {
+        (PATHS_SELECTOR, "incan.checker-graph-namespace-header/7/package-paths")
+    } else if version >= 3 {
+        (
+            STORAGE_SELECTOR,
+            "incan.checker-graph-namespace-header/7/stored-callables",
+        )
     } else if version == 2 {
-        (SELECTOR, "incan.checker-graph-namespace-header/2")
+        (SELECTOR, "incan.checker-graph-namespace-header/7/warnings")
     } else {
         (OLD_SELECTOR, "incan.checker-graph-namespace-header/1")
     };
@@ -67,8 +93,9 @@ fn validate(value: &NamespaceHeaderValue) -> Result<(), String> {
     if value.module.is_empty()
         || value.identity_proof.is_empty()
         || value.identity_proof.len() > MAX_PROOF_BYTES
-        || value.lowering_inputs.len() > MAX_ENTRIES
         || value.package_roots.len() > MAX_ENTRIES
+        || value.package_paths.len() > MAX_ENTRIES
+        || value.package_paths.iter().any(Vec::is_empty)
     {
         return Err("invalid checked namespace header".into());
     }
@@ -117,7 +144,26 @@ fn encode_header(value: &NamespaceHeaderValue, warnings: &[u8]) -> Result<Vec<u8
             Value::List(value.package_roots.iter().cloned().map(Value::Text).collect()),
         ),
     ];
-    let (selector, version) = if !value.stored_callable_evidence.is_empty() {
+    let (selector, version) = if value.entry_exit_status_known {
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(3, required_value(b"paths_", Value::List(paths)));
+        fields.push(required_value(
+            b"stores",
+            Value::Binary(value.stored_callable_evidence.clone()),
+        ));
+        fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        fields.push(required_value(b"xexit_", encode_exit_status(value.invalid_exit_status)));
+        (ENTRY_SELECTOR, 5)
+    } else if !value.package_paths.is_empty() {
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(3, required_value(b"paths_", Value::List(paths)));
+        fields.push(required_value(
+            b"stores",
+            Value::Binary(value.stored_callable_evidence.clone()),
+        ));
+        fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        (PATHS_SELECTOR, 4)
+    } else if !value.stored_callable_evidence.is_empty() {
         fields.push(required_value(
             b"stores",
             Value::Binary(value.stored_callable_evidence.clone()),
@@ -143,7 +189,13 @@ pub fn decode_namespace_header(encoded: &[u8]) -> Result<NamespaceHeaderValue, S
 pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(NamespaceHeaderValue, Vec<u8>), String> {
     let [row]: [_; 1] = decode_rows(
         encoded,
-        &vec![description(3), description(2), description(1)],
+        &vec![
+            description(5),
+            description(4),
+            description(3),
+            description(2),
+            description(1),
+        ],
         MAX_GRAPH_RECORD_BYTES,
     )?
     .try_into()
@@ -151,16 +203,43 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
     let Value::Record(mut fields) = row.value else {
         return Err("checked namespace header is not a record".into());
     };
-    let stored_callable_evidence = if row.key.as_slice() == STORAGE_SELECTOR && fields.len() == 7 {
+    let entry_exit_status_known = row.key.as_slice() == ENTRY_SELECTOR;
+    let invalid_exit_status = if entry_exit_status_known {
+        let position = fields
+            .len()
+            .checked_sub(2)
+            .ok_or("invalid namespace header exit field")?;
+        decode_exit_status(&fields.remove(position).value)?
+    } else {
+        None
+    };
+    let has_paths = row.key.as_slice() == PATHS_SELECTOR || entry_exit_status_known;
+    let package_paths = if has_paths && fields.len() == 8 {
+        let paths = items(&fields.remove(3).value)?
+            .iter()
+            .map(|value| match value {
+                Value::Binary(path) => Ok(path.clone()),
+                _ => Err("checked namespace header has an invalid package path".to_owned()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if paths.is_empty() && !entry_exit_status_known {
+            return Err("checked namespace header has an empty package path table".into());
+        }
+        paths
+    } else {
+        Vec::new()
+    };
+
+    let stored_callable_evidence = if (has_paths || row.key.as_slice() == STORAGE_SELECTOR) && fields.len() == 7 {
         match fields.remove(4).value {
-            Value::Binary(evidence) if !evidence.is_empty() => evidence,
+            Value::Binary(evidence) if has_paths || !evidence.is_empty() => evidence,
             _ => return Err("checked namespace header has no stored callable evidence".into()),
         }
     } else {
         Vec::new()
     };
     let warnings = match row.key.as_slice() {
-        STORAGE_SELECTOR if fields.len() == 6 => match fields.remove(4).value {
+        STORAGE_SELECTOR | PATHS_SELECTOR | ENTRY_SELECTOR if fields.len() == 6 => match fields.remove(4).value {
             Value::Binary(warnings) => warnings,
             _ => return Err("checked namespace header has invalid warnings".into()),
         },
@@ -182,12 +261,15 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
         return Err("checked namespace header has no binary identity proof".into());
     };
     let value = NamespaceHeaderValue {
+        entry_exit_status_known,
+        invalid_exit_status,
         module: text(&module.value)?,
         identity_proof,
         lowering_inputs: flattened.chunks_exact(2).map(<[String]>::to_vec).collect(),
         package_roots: items(&roots.value)?.iter().map(text).collect::<Result<Vec<_>, _>>()?,
         call_reads: decoded_call_reads(&calls.value).map_err(|fault| format!("{fault:?}"))?,
         stored_callable_evidence,
+        package_paths,
     };
     validate(&value)?;
     Ok((value, warnings))
@@ -218,13 +300,35 @@ fn header_from_view(view: GraphNamespaceView) -> Result<(Option<Vec<u8>>, Vec<St
     }
     let warnings = view.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes());
     let header = NamespaceHeaderValue {
+        entry_exit_status_known: view.entry_exit_status_known,
+        invalid_exit_status: view.invalid_exit_status,
         module: view.module,
         identity_proof: view.identity_proof,
         lowering_inputs: view.lowering_inputs,
         package_roots: view.package_roots,
         call_reads: view.call_reads,
         stored_callable_evidence: view.stored_callable_evidence,
+        package_paths: view.package_paths,
     };
     let encoded = encode_header(&header, warnings)?;
     Ok((Some(encoded), header.package_roots))
+}
+
+/// Encode the optional invalid integer in both namespace envelopes without changing its bits.
+pub(crate) fn encode_exit_status(value: Option<i64>) -> Value {
+    value.map_or(Value::NoneValue, |value| {
+        Value::Some(vec![crate::graph_crumb_fields::integer(value)])
+    })
+}
+
+/// Read exactly one signed integer or its explicit absence from the authenticated namespace row.
+pub(crate) fn decode_exit_status(value: &Value) -> Result<Option<i64>, String> {
+    match value {
+        Value::NoneValue => Ok(None),
+        Value::Some(values) => match values.as_slice() {
+            [value] => crate::graph_crumb_fields::number(value).map(Some),
+            _ => Err("invalid namespace entry status option".into()),
+        },
+        _ => Err("invalid namespace entry status fact".into()),
+    }
 }

@@ -1,0 +1,234 @@
+"""Check observed Rust reads against production declarations or the selected test unit's exact inputs."""
+
+from std.fs import Path
+from git_store import GitStore
+from intake import ManifestReader
+from loaf_sources import rust_source_trees
+from manifest_fields import RUST_MACRO_INPUTS
+from observation import entered
+from rust_literal_reach import absolute_literals
+from rust_macro_files import checked_macro_inputs
+from rust_source_literals import rust_literal_inputs
+from source_file_names import SourceFileNames
+from rust::std::fs import symlink_metadata
+from rust_fact_out import PreparedOut
+from rust_manifest import read_binaries
+from error_text import toml_result
+from toml_fields import optional_string, optional_strings, read_manifest, required_string
+from pub::incan_platform.path_components import path_below, place_below, same_place
+from pub::incan_platform.path_places import folded_path, is_absolute_path
+
+
+model RustReadSelection:
+    """One operation's static selection, with each reached source-directory boundary checked at most once."""
+
+    trees: list[Path]
+    explicit: set[str]
+    directories: Dict[str, bool] = {}
+
+    def contains(mut self, path: str) -> bool:
+        """Share admission's directory boundary rule without listing unrelated files or traversing the whole tree."""
+        if path in self.explicit:
+            return true
+        if not path.endswith(".rs"):
+            return false
+        for index in range(len(self.trees)):
+            root = Path(folded_path("", self.trees[index].0))
+            if path_below(path, root.0) and self.within_tree(path, root):
+                return true
+        return false
+
+    def within_tree(mut self, path: str, root: Path) -> bool:
+        """Check only ancestors beneath this selected tree, sharing each directory's boundary observation."""
+        mut parent = Path(path).parent()
+        while not same_place(parent.0, root.0):
+            if parent.0 not in self.directories:
+                self.directories[parent.0] = entered(parent)
+            if not self.directories[parent.0]:
+                return false
+            parent = parent.parent()
+        return true
+
+    def contains_test_input(mut self, path: str, owner: Path) -> bool:
+        """Admit an observed harness include inside this Loaf, never a folder, nested Loaf or symbolic-link alias."""
+        if not path_below(path, owner.0) or not self.within_tree(path, owner):
+            return false
+        file = Path(path)
+        if not file.is_file():
+            return false
+        match file.resolve():
+            Ok(physical) => return same_place(physical.0, path)
+            Err(_) => return false
+
+
+pub def require_declared_reads(
+    project: Path, paths: list[str], reader: ManifestReader = ManifestReader(),
+    published: Option[PreparedOut] = None, test_source: str = "",
+) -> Result[None, str]:
+    """
+    Refuse undeclared production reads; a selected test unit also admits its exact in-Loaf compiler inputs.
+
+    1. Read the owner's static Rust trees and explicit input declaration once, using the preparation's manifest memo.
+    2. Compare captured compiler inputs; a test scan must name its selected harness and only in-Loaf includes.
+    3. Name the authored Loaf and exact declaration for a missing selection, including in an admitted copy.
+    """
+    # 1. Raw compiler probes without a Loaf manifest do not publish or admit a source archive.
+    if not project.joinpath("loaf.toml").is_file():
+        return Ok(None)
+    document = read_manifest(project, reader)?
+    binaries = [binary.source for binary in read_binaries(document, project)?]
+    trees = rust_source_trees(project, optional_string(document, "rust.source.root")?.unwrap_or(""), binaries)
+    # Low-level native identity callers may describe an Incan-only Loaf, without declaring any Rust facet.
+    fields = toml_result(document.as_table())?
+    if len(trees) == 0 and "rust" not in fields:
+        return Ok(None)
+    names = optional_strings(document, "rust.source." + RUST_MACRO_INPUTS)?.unwrap_or([])
+    mut explicit = set(checked_macro_inputs(project, names)?)
+    # Issued outputs come only from the publisher's already verified exact fact, never a project path exemption.
+    if let Some(out) = published:
+        for name in out.files.keys():
+            explicit.add(out.root.joinpath(name).0)
+    mut selection = RustReadSelection(trees=trees, explicit=explicit)
+    # 2. The manifest itself participates in dependency identity, without being a Rust source.
+    mut missing: list[str] = []
+    mut reached_test = test_source == ""
+    test_root = match test_source:
+        "" => ""
+        _ => folded_path(project.0, test_source)
+    for path in paths:
+        selected = folded_path(project.0, path)
+        if test_source != "" and same_place(selected, test_root):
+            reached_test = true
+            if not selection.contains(selected) and not selection.contains_test_input(selected, project):
+                missing.append(place_below(selected, project.0).unwrap_or(path))
+            continue
+        if (
+            same_place(selected, project.joinpath("loaf.toml").0) or selection.contains(selected)
+            or (test_source != "" and selection.contains_test_input(selected, project))
+        ):
+            continue
+        missing.append(place_below(selected, project.0).unwrap_or(path))
+    if not reached_test:
+        return Err("unit identity refused: dependency scan does not name the selected Rust test root")
+    if len(missing) == 0:
+        return Ok(None)
+    # Only a previously unselected read needs literal discovery; ordinary tree-only reuse does no new reads.
+    literal = literal_read_closure(project, paths, selection)?
+    missing = [path for path in missing if folded_path(project.0, path) not in literal]
+    if len(missing) == 0:
+        return Ok(None)
+    # 3. A copied Loaf's diagnostic sends its author to the original manifest, never the immutable copy.
+    origin = GitStore.authored_path(project.0)?
+    name = required_string(document, "project.name")?
+    mut refusals: list[str] = []
+    for relative in missing:
+        refusals.append(
+            f"`{relative}` is not among the declared Rust sources of Loaf {name} at {origin}; "
+            + unselected_input_remedy(relative, origin),
+        )
+    return Err("\n".join(refusals))
+
+
+pub def unselected_input_remedy(relative: str, origin: str) -> str:
+    """Name the existing input declaration; an escaping read must first move inside the authored Loaf."""
+    if is_absolute_path(relative) or relative == ".." or relative.startswith("../"):
+        return (
+            f"move this file inside the Loaf at {origin}, list its relative name in [rust.source] inputs "
+            + "in loaf.toml, then run `oven update NAME` from the consumer"
+        )
+    return (
+        f'write inputs = ["{relative}"] under [rust.source] in {origin}/loaf.toml, '
+        + "keeping any other inputs, then run `oven update NAME` from the consumer"
+    )
+
+
+pub def refused_read_remedies(
+    project: Path, granted: list[str], diagnostics: str, denied: list[str] = [],
+) -> Result[str, str]:
+    """
+    One line for each file of the Loaf a contained compile was refused, saying what admits it.
+
+    `denied` holds the paths the system itself recorded; elsewhere the compiler's diagnostics name them. A name that is
+    no file of this Loaf, or one already granted, asks for no declaration.
+    """
+    root = project.resolve().map_err((error) => error.message())?
+    origin = GitStore.authored_path(project.0)?
+    held = set(granted)
+    absolute = absolute_literals(granted)
+    mut lines: list[str] = []
+    for name in denied + refused_names(diagnostics):
+        path = folded_path(root.0, name)
+        if path in held or not Path(path).is_file():
+            continue
+        if let Some(relative) = place_below(path, root.0):
+            line = refused_read_remedy(Path(path), relative, origin, absolute)
+            if line not in lines:
+                lines.append(line)
+    return Ok("".join(lines))
+
+
+def refused_names(diagnostics: str) -> list[str]:
+    """The quoted names on each diagnostic line that carries the system's refusal of an operation or a permission."""
+    mut names: list[str] = []
+    for line in diagnostics.split("\n"):
+        if "(os error 1)" in line or "(os error 13)" in line:
+            for mark in ["`", "\"", "'"]:
+                quoted = line.split(mark)
+                names.extend([quoted[index] for index in range(1, len(quoted), 2)])
+    return names
+
+
+def refused_read_remedy(path: Path, relative: str, origin: str, absolute: Dict[str, str]) -> str:
+    """
+    What admits one refused file of the Loaf: a relative path for a literal that names it absolutely, the stored
+    spelling for one that differs in case, a plain file for a linked one, and a declaration for any other.
+    """
+    if path.0 in absolute:
+        return (
+            f"`{relative}` is named by an absolute path at {absolute[path.0]}; "
+            + "use a path relative to the containing Rust file\n"
+        )
+    if let Ok(physical) = path.resolve():
+        if physical.0 == path.0:
+            unnamed = f"`{relative}` is not named by a literal path in this unit's Rust sources; "
+            return unnamed + unselected_input_remedy(relative, origin) + "\n"
+        if physical.0.lower() == path.0.lower():
+            stored = physical.0[len(physical.0) - len(relative):]
+            return f"`{relative}` is stored as `{stored}` in the Loaf at {origin}; use the stored spelling\n"
+    return f"`{relative}` is reached through a symbolic link; use a regular file in the Loaf at {origin}\n"
+
+
+def literal_read_closure(
+    project: Path, paths: list[str], mut selection: RustReadSelection,
+) -> Result[set[str], str]:
+    """Authorize captured reads through the same static literal rule as packing, rooted only at declared Rust files.
+
+    This lazy path runs only when tree and explicit input checks miss. It scans each reached Rust file once and
+    retains names only. Compiler observations still key every actual input, so no additional input identity or
+    persistent cache is introduced and ordinary tree-only builds keep their previous reuse path.
+    """
+    names = SourceFileNames()
+    names.archive_owner(project)
+    mut pending: list[str] = []
+    mut selected: set[str] = set()
+    for path in paths:
+        absolute = folded_path(project.0, path)
+        if absolute.endswith(".rs") and selection.contains(absolute) and absolute not in selected:
+            selected.add(absolute)
+            pending.append(absolute)
+    mut index = 0
+    while index < len(pending):
+        file = pending[index]
+        index += 1
+        names.require_parents(file)?
+        data = Path(file).read_bytes().map_err((error) => f"{file}: {error.message()}")?
+        for input in rust_literal_inputs(project, file, data, names)?:
+            if input in selected:
+                continue
+            info = symlink_metadata(input).map_err((error) => f"{input}: {error}")?
+            if info.file_type().is_symlink() or not info.is_file():
+                return Err(f"{input}: Rust literal input must be a regular file without links")
+            selected.add(input)
+            if input.endswith(".rs"):
+                pending.append(input)
+    return Ok(selected)

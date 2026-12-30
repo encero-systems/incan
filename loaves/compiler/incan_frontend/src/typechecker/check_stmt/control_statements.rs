@@ -213,12 +213,14 @@ impl TypeChecker {
         let loop_items = self.prepare_loop_item_candidate(for_stmt, &elem_ty, span);
         self.push_loop_context(LoopContextKind::Statement, None, span);
         self.note_borrowed_iteration_loop(&for_stmt.iter);
+        self.note_hashed_iteration(&for_stmt.iter, &for_stmt.pattern);
         let loop_body = self.enter_for_loop_body(&for_stmt.pattern.node, loop_view_param, derived_views);
 
         self.check_statement_block(&for_stmt.body);
         self.exit_for_loop_body(loop_body);
         self.leave_loop_item_candidate(loop_items);
-        let _ = self.pop_loop_context();
+        let context = self.pop_loop_context();
+        self.finish_hashed_iteration(context.as_ref());
         self.symbols.exit_scope();
     }
 
@@ -300,11 +302,7 @@ impl TypeChecker {
             }
             (LoopContextKind::Statement, None) => None,
             (LoopContextKind::Expression, Some(value)) => {
-                let value_ty = if let Some(expected) = expected_break_ty.as_ref() {
-                    self.check_expr_with_expected(value, Some(expected))
-                } else {
-                    self.check_expr(value)
-                };
+                let value_ty = self.check_branch_value(value, expected_break_ty.as_ref());
                 Some((value_ty, value.span))
             }
             (LoopContextKind::Expression, None) => Some((ResolvedType::Unit, span)),
@@ -707,7 +705,7 @@ impl TypeChecker {
         }
         if self.is_user_operator_receiver(iter_ty) {
             return self
-                .resolve_iteration_protocol(iter_ty, iter_expr.span)
+                .resolve_iteration_protocol(iter_expr, iter_ty, iter_expr.span)
                 .unwrap_or(ResolvedType::Unknown);
         }
         elem_ty

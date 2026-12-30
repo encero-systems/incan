@@ -7,11 +7,15 @@ The dependency commands (RFC 118, RFC 125): `oven dependency add|list|remove`, w
 from rust::std::io import IsTerminal, Write, stderr, stdin
 from rust::std::string import String as RustString
 from std.fs import Path
+from pub::incan_platform.path_places import relative_place
+from project_files import discover_project_file
 from cli_help import refused_option
 from error_text import intake_result
 from dependency_plans import (
     ManifestChange,
+    RegistryDependency,
     chosen_name,
+    full_name,
     listed_dependencies,
     name_question,
     plan_add,
@@ -28,8 +32,12 @@ from workspace_inheritance import root_members
 from pub::incan_platform.error_text import io_result
 from manifest_intent import parse_document
 from project_lock import LockCommand, lock_project, locked_report, root_project
-from rust_registry import read_registry_units
+from registry_route import RegistryRoute, registry_route
+from registry_units import RegistryUnit
+from rust_registry import installed_catalog, read_registry_units
+from semver_req import parse_requirement
 from toolchain import load_toolchain
+from withdrawn_pins import EVERY_REGISTRY_LOAF, registry_key
 
 
 pub enum DependencyVerb(str):
@@ -107,8 +115,8 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
     List the root project's dependencies, or change its `loaf.toml` as planned and lock it; return the lines to print.
 
     1. Find the root project and its manifest's text; a list reads nothing else.
-    2. Plan the change; an unchanged manifest is reported and neither written nor locked, unless `oven update` moves
-       a Git revision, which changes only the lock.
+    2. Plan the change; an unchanged manifest is reported and neither written nor locked, unless `oven update` may
+       move what an existing lock pins, which changes only the lock.
     3. Write it and lock; a failed lock restores the manifest's exact text and refuses with the lock's reason.
     """
     # 1. The root project at or above PATH.
@@ -119,56 +127,107 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
             original = read(manifest)?
             if request.verb == DependencyVerb.List:
                 return listed_dependencies(original, manifest.0)
+            # A lock whose name differs only by case is refused before the manifest changes.
+            existing = discover_project_file(lock_path(root))?
             # 2. Only a changed text is written.
             mut planned = ManifestChange(text=original, report=[])
             mut moving: list[str] = []
-            if request.verb == DependencyVerb.Update:
-                update = update_plan(request.name, original, manifest.0)?
+            mut route: Option[RegistryRoute] = None
+            if request.verb == DependencyVerb.Remove:
+                # What is left decides where it is locked from: a removed Loaf needs no registry any more.
+                planned = plan_remove(request.name, original, manifest.0)?
+                route = registry_route(root, planned.text, [], [])?
+            elif request.verb == DependencyVerb.Update:
+                route = dependency_route(request, root, original)?
+                update = update_plan(request.name, original, manifest.0, existing, offered_versions(route))?
                 planned = update[0]
                 moving = update[1]
             else:
-                planned = planned_change(request, original, manifest.0)?
+                mut added = request.clone()
+                if "/" not in request.name:
+                    names = compiled_names()?
+                    added.name = full_name(asked_name(request.name, names)?, names, "published Loaf")?
+                route = dependency_route(added, root, original)?
+                planned = planned_change(added, original, manifest.0, offered_versions(route))?
             if planned.text == original and len(moving) == 0:
                 return Ok(planned.report)
             # 3. The lock decides; a refused lock leaves the manifest as it was.
             if planned.text != original:
                 write(manifest, planned.text)?
-            match lock_project(LockCommand(path=root.0, moving=moving)):
-                Ok(locked) => return Ok(planned.report + locked_report(locked))
+            match locked_change(root, moving, route):
+                Ok(lines) => return Ok(planned.report + lines)
                 Err(reason) =>
                     write(manifest, original)?
                     return Err(f"{reason}\n{manifest.0} is unchanged")
 
 
-def update_plan(name: str, original: str, manifest: str) -> Result[tuple[ManifestChange, list[str]], str]:
+def dependency_route(request: DependencyRequest, root: Path, manifest: str) -> Result[Option[RegistryRoute], str]:
+    """The registered registry an add or an update reads; none when the toolchain's compiled Loaves serve it."""
+    if request.verb == DependencyVerb.Add:
+        # An unreadable `--version` is refused by the planner, which names the option.
+        mut added = RegistryDependency(key=request.name, loaf=request.name, requirement="*")
+        if request.version != "" and parse_requirement(request.version).is_ok():
+            added.requirement = request.version
+        return registry_route(root, manifest, [added], [])
+    moved = match request.name:
+        "" => EVERY_REGISTRY_LOAF
+        name => name
+    return registry_route(root, manifest, [], [registry_key(moved)])
+
+
+def offered_versions(route: Borrowed[Option[RegistryRoute]]) -> Option[list[RegistryUnit]]:
+    """The versions the command's registry offers; none when it reads no registry."""
+    if let Some(registry) = route:
+        return Some(registry.offered)
+    return None
+
+
+def locked_change(root: Path, moving: list[str], mut route: Option[RegistryRoute]) -> Result[list[str], str]:
+    """Lock the changed project from the registry the command read, or from the toolchain; return the lines to print."""
+    if let Some(mut registry) = route:
+        locked = registry.lock(moving)?
+        return Ok(registry.moved()? + locked_report(locked))
+    return Ok(locked_report(lock_project(LockCommand(path=root.0, moving=moving, compiled=true))?))
+
+
+def update_plan(
+    name: str, original: str, manifest: str, existing: bool, offered: Option[list[RegistryUnit]],
+) -> Result[tuple[ManifestChange, list[str]], str]:
     """
     `oven update [NAME]`: a NAME that is a Git dependency moves that dependency's revision alone, which resolves again
     instead of keeping its lock pin (RFC 117), and a NAME that is a local Loaf admitted by copy is admitted again from
-    its directory; any other NAME raises that registry requirement. Without a NAME every registry requirement
-    is raised, every Git revision moves and every admitted local Loaf is admitted again.
+    its directory; any other NAME raises that registry requirement and moves its locked version when that is withdrawn.
+    Without a NAME every registry requirement is raised, every Git revision and withdrawn registry version moves, and
+    every admitted local Loaf is admitted again.
     """
     revisions = git_revisions(original, manifest)?
     if name in revisions:
         request = revisions[name]
         change = ManifestChange(text=original, report=[f"{name}: {request.spelled()} resolved again"])
         return Ok((change, [request.key()]))
-    admitted = admitted_locals(original, manifest)?
+    admitted = admitted_locals(original, manifest, existing)?
     if name in admitted:
         change = ManifestChange(text=original, report=[f"{name}: admitted again from {admitted[name]}"])
         return Ok((change, [local_key(name)]))
-    planned = planned_change(DependencyRequest(verb=DependencyVerb.Update, name=name), original, manifest)?
+    planned = planned_change(
+        DependencyRequest(verb=DependencyVerb.Update, name=name), original, manifest, offered,
+    )?
     if name != "":
+        if existing:
+            return Ok((planned, [registry_key(name)]))
         return Ok((planned, []))
     aliases = sorted([key for key in revisions.keys()])
     loaves = sorted([key for key in admitted.keys()])
     moved = [f"{alias}: {revisions[alias].spelled()} resolved again" for alias in aliases]
     readmitted = [f"{loaf}: admitted again from {admitted[loaf]}" for loaf in loaves]
     report = planned.report + moved + readmitted
-    moving = [request.key() for request in revisions.values()] + [local_key(EVERY_LOCAL)]
+    moving = [request.key() for request in revisions.values()] + [
+        local_key(EVERY_LOCAL), registry_key(EVERY_REGISTRY_LOAF),
+    ]
     return Ok((ManifestChange(text=planned.text, report=report), moving))
 
 
-def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]:
+def admitted_locals(original: str, manifest: str, existing: bool) -> Result[Dict[str, str], str]:
     """
     The local Loaves admitted by copy that `oven update NAME` can name, by name, each with its path from the root:
     those the root's lock pins, and the path dependencies that are no workspace members, which a consumer without a
@@ -178,7 +237,7 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
     root = Path(manifest).parent()
     mut found: Dict[str, str] = {}
     path = lock_path(root)
-    if path.is_file():
+    if existing:
         for entry in read_lock_text(read(path)?, path.0)?.loaves:
             if entry.origin == "path" and entry.checksum != "":
                 found[entry.name] = entry.path
@@ -200,7 +259,7 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
             Ok(document_read) => document_read
             Err(_) => continue
         if directory.0 != start.0 and document.intent.name not in found:
-            found[document.intent.name] = relative_place(start, directory)
+            found[document.intent.name] = relative_place(start.0, directory.0)?
         for dependency in document.intent.dependency_paths():
             target = match directory.joinpath(dependency).resolve():
                 Ok(found_directory) => found_directory
@@ -214,17 +273,6 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
     return Ok(found)
 
 
-def relative_place(root: Path, directory: Path) -> str:
-    """How a manifest at `root` would spell the path to `directory`: relative when it is beside or below the root."""
-    common = root.0.split("/")
-    target = directory.0.split("/")
-    mut shared = 0
-    while shared < len(common) and shared < len(target) and common[shared] == target[shared]:
-        shared += 1
-    ups = [".." for step in range(len(common) - shared)]
-    return "/".join(ups + target[shared:])
-
-
 def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest], str]:
     """The root manifest's Git dependencies, by alias, as the revisions they name."""
     document = intake_result(parse_document(original.encode("utf-8"), manifest))?
@@ -235,16 +283,30 @@ def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest],
     return Ok(revisions)
 
 
-def planned_change(request: DependencyRequest, original: str, manifest: str) -> Result[ManifestChange, str]:
-    """The manifest text `request` asks for, planned against the toolchain's published registry units."""
-    if request.verb == DependencyVerb.Remove:
-        return plan_remove(request.name, original, manifest)
-    toolchain = load_toolchain()?
-    units = read_registry_units(Path(toolchain.registry_units), "", ManifestReader(), false)?.units
+def planned_change(
+    request: DependencyRequest, original: str, manifest: str, offered: Option[list[RegistryUnit]],
+) -> Result[ManifestChange, str]:
+    """
+    The manifest text `request` asks for, planned against the versions a registered registry `offered`, else against
+    the toolchain's published registry units.
+    """
+    units = match offered:
+        Some(versions) => versions
+        None => read_registry_units(Path(load_toolchain()?.registry_units), "", ManifestReader(), false)?.units
     if request.verb == DependencyVerb.Add:
-        name = asked_name(request.name, [unit.loaf for unit in units if unit.refusal == ""])?
-        return plan_add(name, request.version, request.key, original, manifest, units)
+        return plan_add(request.name, request.version, request.key, original, manifest, units)
     return plan_update(request.name, original, manifest, units)
+
+
+def compiled_names() -> Result[list[str], str]:
+    """
+    The full names a short one can mean: the Loaves the toolchain ships. A registered registry is asked by full name
+    only, since its index lists no names.
+    """
+    closure = load_toolchain()?.registry_units
+    if closure == "":
+        return Ok([])
+    return Ok([unit.loaf for unit in installed_catalog(Path(closure))?.units])
 
 
 def asked_name(name: str, published: list[str]) -> Result[str, str]:

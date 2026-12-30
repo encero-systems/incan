@@ -1,0 +1,6 @@
+"""An undeclared source module with no program entry."""
+
+
+pub def value() -> int:
+    """Return a value without declaring main."""
+    return 1

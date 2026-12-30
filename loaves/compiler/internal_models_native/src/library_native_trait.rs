@@ -21,7 +21,7 @@ const PATH: &[u8] = b"path__";
 const SLOTS: &[u8] = b"slots_";
 const SHAPE: &[u8] = b"trait_";
 
-static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
+pub(crate) static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     let shape = format!(
         "tuple<boolean,option<boolean>,boolean,boolean,list<string>,{BOUND_LAYOUT},list<tuple<string,option<{CALLABLE_LAYOUT}>,option<string>>>,option<{MACRO_LAYOUT}>>"
     );
@@ -47,20 +47,7 @@ pub fn encode(
     if info.implementations.len() != implementations.len() {
         return Err("native trait signature has mismatched implementation references".into());
     }
-    let declaration = Value::Tuple(vec![
-        Value::Boolean(info.is_in_prelude),
-        option(info.is_auto_trait.map(Value::Boolean)),
-        Value::Boolean(info.compiler_provided),
-        Value::Boolean(info.implementation_templates_complete),
-        texts(&info.type_params),
-        encode_bounds(&info.bounds),
-        Value::List(info.items.iter().map(associated_item).collect()),
-        option(
-            info.derive_macro
-                .as_ref()
-                .map(|derive| Value::Tuple(Vec::from(macro_fields(derive)))),
-        ),
-    ]);
+    let declaration = trait_value(info);
     encode_graph_row(
         ROOT,
         &DESCRIPTION,
@@ -76,6 +63,24 @@ pub fn encode(
     )
 }
 
+/// Project the trait surface once, independently of its implementation inventory.
+pub(crate) fn trait_value(info: &RustTraitInfo) -> Value {
+    Value::Tuple(vec![
+        Value::Boolean(info.is_in_prelude),
+        option(info.is_auto_trait.map(Value::Boolean)),
+        Value::Boolean(info.compiler_provided),
+        Value::Boolean(info.implementation_templates_complete),
+        texts(&info.type_params),
+        encode_bounds(&info.bounds),
+        Value::List(info.items.iter().map(associated_item).collect()),
+        option(
+            info.derive_macro
+                .as_ref()
+                .map(|derive| Value::Tuple(Vec::from(macro_fields(derive)))),
+        ),
+    ])
+}
+
 /// Own one associated declaration in the trait namespace, with callable and constant fields selected separately.
 fn associated_item(item: &RustTraitAssoc) -> Value {
     let (name, signature, constant) = match item {
@@ -88,9 +93,6 @@ fn associated_item(item: &RustTraitAssoc) -> Value {
 
 /// Recover the trait lookup projection and its template selectors without reading the referenced implementations.
 pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
-    if !bytes.starts_with(b"CRMB\x01") {
-        return crate::library_fact_values::read_embedded(bytes);
-    }
     let values = decode_graph_row(&bytes, ROOT, &DESCRIPTION, 4)?;
     let Ok(
         [
@@ -124,7 +126,7 @@ pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
 }
 
 /// Decode the checked trait shape, leaving the implementation inventory for its owning record reader.
-fn read_trait(fields: Vec<Value>) -> Result<RustTraitInfo, String> {
+pub(crate) fn read_trait(fields: Vec<Value>) -> Result<RustTraitInfo, String> {
     let Ok(
         [
             Value::Boolean(is_in_prelude),

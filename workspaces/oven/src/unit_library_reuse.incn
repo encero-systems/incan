@@ -1,0 +1,88 @@
+"""Select a sealed library by its conservative key or the same authenticated body reads native programs use."""
+
+from rust::incan_loaf_names import artifact_stem
+from std.fs import Path
+from bakery import fact_file, find, unit_identity
+from bakery_records import Fact
+from compiler_signature_documentation import SignatureDocSelection
+from native_body_reads import body_base, body_reads_match
+from observation import trace
+from provider_body_work import PreparedUnitCompletion
+from toolchain import Toolchain
+from unit import UnitDescription
+from unit_freshness import Key, archive_receipt_current
+from bakery_registration import Registration
+from compiler_refusals import replay_checked_warnings
+from provider_call_shapes import provider_call_shapes_member
+
+
+pub def registered_library(
+    store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, warnings: str,
+    documents: SignatureDocSelection, key: Key, mut registration: BorrowedMut[Registration],
+) -> Result[Option[PreparedUnitCompletion], str]:
+    """
+    1. Select an exact conservative key without reading the registration again.
+    2. On a miss, lease the slot's prior result and validate its compiler-certified body reads.
+
+    This is the executable's existing body-read model applied to a library, including the records-engine route.
+    The registration owns the previous-result leases until its caller commits the actual selected Fact identity.
+    """
+    # 1. An unchanged build requires no narrower evidence or prior-result lookup.
+    if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, "")?:
+        return Ok(Some(reused))
+    # 2. Only this slot's committed result is eligible; no store inventory or historical search is involved.
+    base = body_base(key, false)?
+    for candidate in registration.previous_units()?:
+        if candidate == identity:
+            continue
+        if let Some(fact) = current_library_fact(store, candidate, library, documents)?:
+            if fact.kind == "library" and body_reads_match(store, fact, library, base)?:
+                trace(f"unit {library.package} library: reused (body reads still current)")
+                return Ok(Some(retained_library(library, toolchain, store, fact, warnings)?))
+    return Ok(None)
+
+
+pub def reused_library(
+    store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, warnings: str,
+    documents: SignatureDocSelection, note: str,
+) -> Result[Option[PreparedUnitCompletion], str]:
+    """Deliver a current exact Fact, including a result sealed while this request waited for its claim."""
+    if let Some(fact) = current_library_fact(store, identity, library, documents)?:
+        trace(f"unit {library.package} library: reused{note}")
+        return Ok(Some(retained_library(library, toolchain, store, fact, warnings)?))
+    return Ok(None)
+
+
+def current_library_fact(
+    store: Path, identity: str, library: UnitDescription, documents: SignatureDocSelection,
+) -> Result[Option[Fact], str]:
+    """The sealed Fact of `identity`, when its signature documentation is the library's current one."""
+    if let Some(fact) = find(store, identity)?:
+        receipt = match fact_file(store, fact, artifact_stem(library.package) + ".incnfacts"):
+            Some(path) => path
+            None => return Ok(None)
+        if not archive_receipt_current(receipt)?:
+            return Ok(None)
+        if documents.matches_fact(library, store, fact)?:
+            return Ok(Some(fact))
+    return Ok(None)
+
+
+pub def keyed_library_is_sealed(store: Path, library: UnitDescription, key: Key) -> Result[bool, str]:
+    """Whether `store` holds the sealed Fact of a prepared library's `key`, with its current documentation."""
+    if key.refusal != "":
+        return Ok(false)
+    documents = SignatureDocSelection()
+    documents.bind_library(library, key)
+    return Ok(current_library_fact(store, unit_identity(key), library, documents)? is not None)
+
+
+def retained_library(
+    library: UnitDescription, toolchain: Toolchain, store: Path, fact: Fact, warnings: str,
+) -> Result[PreparedUnitCompletion, str]:
+    """Deliver a selected library's checked warnings and require its provider accounting members."""
+    if library.publication_profile() is not None:
+        _ = provider_call_shapes_member(store, fact)?
+    if warnings != "":
+        _ = replay_checked_warnings(store, warnings, library.project_root, library.source, toolchain.console)?
+    return Ok(PreparedUnitCompletion(code=0, library_fact=Some(fact)))

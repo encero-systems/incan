@@ -1,10 +1,13 @@
 """Pack the installed toolchain's named closure, rewriting paths at the archive boundary."""
 
+from observation import skipped_directory
+from pub::incan_platform.names import folder_name
 from pub::incan_platform.store import sync_durable
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
+from archive_tools import tar_program
 from bakery_views import FILE_VIEW_SUFFIX, LEGACY_VIEW, VIEW_RECORD
 from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
@@ -18,14 +21,20 @@ from std.hash import sha256
 from std.encoding.hex import hexlify
 from files import json_text, make_directory, read, read_bytes, read_json, remove, write
 from store_path_conversion import store_path
-from home import TOOLCHAIN, home, standard_library_dir, standard_packages
+from home import TOOLCHAIN, home, standard_library_dir, standard_packages, written_home
 from home_paths import qualify_generation
+from installed_macro_evidence import admit_archived_evidence, is_native_library, require_packable_evidence
 from intake import ManifestReader, read_manifest_snapshot
-from manifest_intent import intent_from_snapshot
+from manifest_intent import document_from_snapshot_with
+from local_admission import archive_manifest
+from workspace_version import inherits_version
+from publication import publish_binary
+from portable_publication import stage_publication
 from pub::incan_platform.toolchain_location import active_generation
+from pub::incan_platform.path_components import place_below
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
-from compiler_facts import SIGNATURE_CELLS, rust_fact_files, rust_fact_members
+from compiler_facts import SIGNATURE_CELLS, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -45,47 +54,56 @@ from native_references import (
     closure_reference,
     native_anchors,
 )
+from installed_registry_record import read_installed_registry, read_installed_selection
+from pub::incan_registry_contract import (
+    ClosureDependency, ClosureExtern, ClosureUnit, INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry,
+    InstalledSelection, InstalledUnit, registry_document, selection_document,
+)
 from rust_registry import read_registry_units
-from rust_macro_files import macro_receipt_name, macro_sdk_receipt, verify_macro_sdk
-from target_selection import cross_target
+from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name, macro_sdk_receipt
+from target_selection import cross_target, host_program
 from toolchain_target_pack import target_installation
 from rust_target import decoded
 from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_RELEASE, rust_install_command
 from registry_units import RegistryUnit
-from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
+from registry_shipping import packed_checkout, ships, ships_member, ships_search, shipped_entries
 from archive_graph_refresh import ArchiveGraphRefresh, RefreshedGraph
 from graph_cache import GraphUnit, read_origins_of
 from observation import FileMetadata, file_digest, observe, observed_metadata
 from unit_publication import (
     packing_payload, publication, published_identity, record_path, record_verified_payload, restate_packed_payload,
 )
-from toolchain_tar import ArchivePayloads
+from toolchain_tar import ArchivePayloads, PACKED_TREE_SUFFIX
+from toolchain_adopt import admit_packed_tree, stage_packed_tree
 from cli_help import render, unknown_option
 from jec import begin, record
 from installation_check import verify_runtime
 from installation_capability import probe_driver_capability
 from installation_runtime import install_runtime_link, retain_install_runtime
-from toolchain_switch import DECOMPRESSED_ARCHIVE, InstallSwitch, SIGNER_DIRECTORY, install_switch, trust_directory
+from toolchain_switch import InstallSwitch, SIGNER_DIRECTORY, install_switch, trust_directory
+from toolchain_members import admit_archive_listing, validate_paths, verify_contents
+from pub::incan_platform.archive_entries import verify_written
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
+pub from compiler_record_sources import shipped_manifests
+from compiler_record_sources import PACKED_RUST_FACTS
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
+from compile_memory_prior import COMPILE_MEMORY_MEMBER
 from error_text import intake_result, json_result
 from source_identity_inputs import LIBRARY_SOURCES, OVEN_SOURCE
 from pub::incan_platform.error_text import io_result
 
-# The file extensions of the native libraries an archive keeps in a Loaf's profile directory.
-const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".dylib", ".so", ".a", ".lib"]
 # The caches of file observations, keyed by the builder's paths; an installation observes its files afresh.
 const OBSERVATION_CACHES: FrozenList[str] = ["observations.crumb", "portable-observations.crumb", "observations.json", "portable-observations.json"]
 # The profile directories of a standard Loaf an archive keeps.
 const PACKED_PROFILES: FrozenList[str] = ["debug", "release"]
-# Independently authenticated Rust crate facts travel here under the toolchain's Rust ABI selection.
-const PACKED_RUST_FACTS: str = "rust-abi"
 # What a packed Loaf's native document is relative to: its profile directory, three levels below the archive root.
 const FROM_PROFILE: str = "../../../"
 # The producer record of a native document names the builder's bytes; the archive restates that document, so the
 # record stays behind.
 const RESTATED_RECORD_SUFFIX: str = "native.json.oven-unit"
+# The typed record of the commit an installation was built from, which its builder writes beside the manifest.
+const INSTALLED_SOURCE_RECORD: str = "installed-source.comic"
 pub const PACK_USAGE: str = "incan toolchain pack OUT"
 pub const INSTALL_USAGE: str = "incan toolchain install ARCHIVE"
 pub const VERIFY_USAGE: str = "incan toolchain verify ASSET"
@@ -175,9 +193,13 @@ pub def pack_toolchain(output: Path) -> Result[None, str]:
     return cleanup
 
 
-def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path, sealing: str) -> Result[None, str]:
+pub def pack_staged(
+    toolchain: Toolchain, directory: Path, stage: Path, output: Path, sealing: str,
+) -> Result[None, str]:
     """
-    Rewrite the three path-bearing documents before tar dereferences the staging links.
+    Pack an admitted installation through a caller-owned empty stage, rewriting its transport coordinates.
+    The directory supplies admitted standard and runtime support; the toolchain selects the registry closure.
+    An empty sealing driver leaves compiler records for the installer.
 
     1. Stage the registry closure.
     2. Link the driver and the Rust ABI caches.
@@ -198,6 +220,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     search = contents.search([path for path in toolchain.search if ships_search(path, shipped)], "")?
     contents.standard_loaves(directory.joinpath("loaves"))?
     stage_standard_sources(stage)?
+    require_packable_evidence(stage)?
     # 4. A release must be able to read the graphs in its final staged closure, including inherited companions.
     # Cross-target support is staged before its driver can run here. The target host qualifies it when it packs.
     mut refreshed: Dict[str, RefreshedGraph] = {}
@@ -209,6 +232,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     mut description = portable_description(driver, abi, externs, search)
     if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
         description = replaced(description, DISPATCH_DIGEST, JsonValue.string(dispatch))?
+    stage_installed_source(directory, stage)?
     installed = read_json(directory.joinpath("toolchain.json"))?
     if let Some(value) = installed.get(LIBRARY_SOURCES):
         description = replaced(description, LIBRARY_SOURCES, value)?
@@ -220,7 +244,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     # without them, and the target host seals them when it packs the installation again.
     if sealing != "":
         manifests = stage.parent().joinpath(f"{stage.name()}-manifests")
-        sealed = sealed_records(sealing, stage, manifests, toolchain.compiler_record_export_crumb)
+        sealed = sealed_records(sealing, stage, manifests)
         if manifests.is_dir():
             remove_dir_all(manifests.0).map_err((error) => f"cannot remove staged manifests {manifests.0}: {error}")?
         records = sealed?
@@ -228,7 +252,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     for key, relative in c_tools:
         description = replaced(description, key, JsonValue.string(relative))?
     if toolchain.registry_lock != "":
-        write_json(stage.joinpath("registry/selected.json"), shipped_lock(Path(toolchain.registry_lock), shipped)?)?
+        stage_selection(stage, shipped_lock(Path(toolchain.registry_lock), shipped)?)?
         description = replaced(description, "registry_lock", JsonValue.string("registry/selected.json"))?
     # The installed compiler keeps the capabilities it was relinked with.
     if toolchain.codegraph_on_request:
@@ -260,6 +284,9 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     if toolchain.captured_source_checks:
         description = replaced(description, "captured_source_checks", JsonValue.bool(true))?
     write_json(stage.joinpath("toolchain.json"), description)?
+    memory = directory.joinpath(COMPILE_MEMORY_MEMBER)
+    if memory.is_file():
+        link_file(memory, stage.joinpath(COMPILE_MEMORY_MEMBER))?
     # The release signer the installation carries travels inside the archive (DD-0016).
     _ = ship(directory, stage)?
     # 5. Published equivalents become tar hardlinks while their individual receipts travel with both profiles.
@@ -328,59 +355,66 @@ pub class ToolchainStage:
         for unit in registry.units:
             if ships(unit, shipped) and Path(unit.directory).is_dir():
                 self.directory(Path(unit.directory))?
-        # 2. The closure document names each extern relative to the toolchain, not to the machine that packed it. Its
-        # externs are keyed by registry entry, so an entry that stays behind takes its extern along.
-        document = read_json(source)?
-        mut externs: Dict[str, JsonValue] = {}
-        table = json_result(document.require("externs"))?
-        for name in table.keys():
-            if name.startswith("sha256:") and name not in shipped:
+        # 2. The record names each extern relative to the toolchain, not to the machine that packed it. Its externs are
+        # keyed by registry entry, so an entry that stays behind takes its extern along.
+        mut portable = read_installed_registry(source)?
+        installed = portable.closure.clone()
+        settled = portable.facts.clone()
+        portable.closure.externs = []
+        for native in installed.externs:
+            if native.unit.startswith("sha256:") and native.unit not in shipped:
                 continue
-            value = json_result(table.require(name))?
-            artifact = required_text(value, "path")?
-            path = Path(located(source.parent(), artifact))
+            path = Path(located(source.parent(), native.path))
             relative = self.artifact(path)?
             _, payload = publication(path)?
-            portable = replaced(value, "path", JsonValue.string(from_registry(relative)))?
-            externs[name] = replaced(portable, "payload_digest", JsonValue.string(payload))?
-        mut units: list[JsonValue] = []
-        records = required_items(document, "units")?
-        for index in range(len(records)):
+            portable.closure.externs.append(
+                ClosureExtern(unit=native.unit, path=from_registry(relative), payload_digest="sha256:" + payload),
+            )
+        portable.closure.units = []
+        portable.facts = []
+        for index in range(len(settled)):
             completed = registry.units[index]
-            if required_text(records[index], "entry")? != completed.entry:
+            if settled[index].entry != completed.entry:
                 return Err("registry closure changed while packing")
             if ships(completed, shipped):
-                units.append(self.registry_unit(source, records[index], completed)?)
-        portable = replaced(document, "externs", JsonValue.object(externs))?
-        write_json(self.path.joinpath("registry/closure.json"), replaced(portable, "units", JsonValue.array(units))?)?
+                unit, fact = self.registry_unit(source, installed.units[index], settled[index], completed)?
+                portable.closure.units.append(unit)
+                portable.facts.append(fact)
+        stage_registry(self.path, portable)?
         # 3. The shipped entries also decide which search directories and lock selections travel with the closure.
         return Ok(shipped)
 
-    pub def registry_unit(mut self, source: Path, document: JsonValue, unit: RegistryUnit) -> Result[JsonValue, str]:
-        """Bake one producer record and rewrite its optional artifacts at the toolchain archive boundary."""
-        return self.portable_unit(source, baked_registry_unit(document, unit)?)
-
-    def portable_unit(mut self, source: Path, unit: JsonValue) -> Result[JsonValue, str]:
-        """Name the unit and dependency artifacts relative to the staged registry."""
-        staged = self.registry_artifact(source, unit)?
-        portable = staged_source_archive(source, staged, self.path)?
-        match portable.get("dependencies"):
-            None => return Ok(portable)
-            Some(listed) =>
-                mut dependencies: list[JsonValue] = []
-                for dependency in array_value(listed)?:
-                    dependencies.append(self.registry_artifact(source, dependency)?)
-                return replaced(portable, "dependencies", JsonValue.array(dependencies))
-
-    def registry_artifact(mut self, source: Path, record: JsonValue) -> Result[JsonValue, str]:
-        """Rewrite a record's artifact to its staged path; a record without an artifact stays as it is."""
-        match record.get("artifact"):
-            None => return Ok(record)
-            Some(value) =>
-                if value.is_null():
-                    return Ok(record)
-                relative = self.artifact(Path(located(source.parent(), string_value(value)?)))?
-                return replaced(record, "artifact", JsonValue.string(from_registry(relative)))
+    pub def registry_unit(
+        mut self, source: Path, unit: ClosureUnit, fact: InstalledUnit, completed: RegistryUnit,
+    ) -> Result[Tuple[ClosureUnit, InstalledUnit], str]:
+        """
+        Ship the native facts already established by the producer, including exact legacy dependency completion, and
+        name the unit's library and source archive relative to the staged registry.
+        """
+        mut baked = unit.clone()
+        baked.name = completed.name
+        baked.crate_hash = completed.crate_hash
+        baked.kind = completed.kind
+        baked.registry = completed.registry
+        baked.checksum = completed.source_digest
+        baked.refusal = None
+        if completed.refusal != "":
+            baked.refusal = Some(completed.refusal)
+        mut settled = fact.clone()
+        settled.source = ""
+        if completed.source_archive != "" and completed.source_digest == "":
+            return Err(f"registry source archive for {completed.entry} has no checksum")
+        baked.artifact = ""
+        if completed.artifact != "":
+            relative = self.artifact(Path(located(source.parent(), completed.artifact)))?
+            baked.artifact = from_registry(relative)
+        if completed.source_archive != "":
+            archive = Path(located(source.parent(), completed.source_archive))
+            settled.source = staged_source_archive(archive, completed.source_digest, self.path)?
+        if completed.recorded:
+            baked.dependencies = [ClosureDependency(entry=entry) for entry in completed.dependencies]
+            settled.recorded = true
+        return Ok((baked, settled))
 
     pub def externs(mut self, externs: list[NativeCrate]) -> Result[list[JsonValue], str]:
         """Stage each native crate's library; the crates as the portable description names them."""
@@ -564,7 +598,7 @@ pub class ToolchainStage:
         make_directory(destination)?
         for name in sorted([entry.name() for entry in io_result(source.iterdir())?]):
             entry = source.joinpath(name)
-            if not portable_artifact(entry):
+            if not portable_artifact(entry) or not ships_member(relative, name):
                 continue
             if name == "native.json" or name.endswith(".native.json"):
                 self.native_document(entry, destination.joinpath(name), prefix)?
@@ -668,10 +702,10 @@ def restate_archive_transport(path: Path) -> Result[tuple[str, str, str, str], s
     return Ok((facts.0, digest, archive.0, result.record_set_payload))
 
 
-def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Result[CompilerRecordPin, str]:
+pub def sealed_records(driver: str, stage: Path, manifests: Path) -> Result[CompilerRecordPin, str]:
     """Seal the compiler records of the staged Loaves into the stage, exporting them from a view of their manifests."""
     shipped_manifests(stage, manifests)?
-    return convert(driver, manifests, stage, typed, portable=true)
+    return convert(driver, manifests, stage, portable=true)
 
 
 def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str], str]:
@@ -687,38 +721,11 @@ def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str],
     return Ok(Some(file_digest(source)?))
 
 
-pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
-    """
-    Copy the shipped manifests and their executable and facts sidecars as plain files at their staged relative paths.
-
-    The compiler exports the records of each manifest below one directory and follows no link. The packing home may
-    hold Loaves the archive leaves behind, such as a runtime an earlier compiler built, so the sealed set is exported
-    from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
-    which already authenticates each record set's files.
-    """
-    cells = stage.joinpath("loaves").joinpath(SIGNATURE_CELLS)
-    if cells.is_file():
-        link_file(cells, view.joinpath("loaves").joinpath(SIGNATURE_CELLS))?
-    mut pending = [stage]
-    mut index = 0
-    rust_facts = stage.joinpath(PACKED_RUST_FACTS)
-    while index < len(pending):
-        directory = pending[index]
-        index += 1
-        for entry in directory.iterdir().map_err((error) => f"staged toolchain: cannot {error.message()}")?:
-            if entry.is_dir():
-                if entry.0 != rust_facts.0 and not entry.is_symlink():
-                    pending.append(entry)
-            elif (
-                entry.name().endswith(".incnlib")
-                or entry.name().endswith(".incnbody")
-                or entry.name().endswith(".incnfacts")
-                or entry.name().endswith(".incnrecords")
-            ):
-                copy = view.joinpath(entry.0[len(stage.0) + 1:])
-                make_directory(copy.parent())?
-                contents = entry.read_bytes().map_err((error) => f"staged compiler artifact: cannot {error.message()}")?
-                copy.write_bytes(contents).map_err((error) => f"staged compiler artifact: cannot {error.message()}")?
+pub def stage_installed_source(directory: Path, stage: Path) -> Result[None, str]:
+    """Ship the typed record of the commit the installation was built from, where its builder wrote one."""
+    source = directory.joinpath(INSTALLED_SOURCE_RECORD)
+    if source.is_file():
+        link_file(source, stage.joinpath(INSTALLED_SOURCE_RECORD))?
     return Ok(None)
 
 
@@ -750,10 +757,11 @@ def stage_c_toolchain(toolchain: Toolchain, stage: Path) -> Result[list[Tuple[st
         compiler = compiler_path
             .resolve()
             .map_err((error) => f"C compiler: cannot {error.message()}")?
-        link_file(compiler, stage.joinpath("c/clang/bin/clang"))?
+        staged = f"c/clang/bin/{host_program("clang")}"
+        link_file(compiler, stage.joinpath(staged))?
         resources = compiler.parent().parent().joinpath("lib").joinpath("clang")
         link_file(resources, stage.joinpath("c/clang/lib/clang"))?
-        fields.append(("c_compiler", "c/clang/bin/clang"))
+        fields.append(("c_compiler", staged))
     return Ok(fields)
 
 
@@ -805,15 +813,22 @@ pub def archive(stage: Path, output: Path, payloads: ArchivePayloads = ArchivePa
     )
     # 2. Nothing is written at `output` until the archive is complete, and its name chooses the compression.
     pending = absolute.parent().joinpath(f".{absolute.name()}.pending-{id()}")
+    tree = output.name().endswith(PACKED_TREE_SUFFIX)
     match payloads.write(stage, pending, output.name()):
         Ok(_) => pass
         Err(message) =>
-            if pending.exists():
+            if tree and pending.is_dir():
+                remove_dir_all(pending.0).map_err((error) => f"cannot remove {pending.0}: {error}")?
+            elif pending.exists():
                 remove(pending)?
             return Err(message)
     # 3. The archive is the pack's one durable output: one flush, then the complete archive replaces any earlier one in
-    # a single step.
-    sync_durable(store_path(pending)).map_err((error) => f"cannot flush toolchain archive {pending.0}: {error.message()}")?
+    # a single step. A packed tree is read only by the installation that stages it, which verifies every payload it
+    # names, so it is renamed into place unflushed.
+    if not tree:
+        sync_durable(store_path(pending)).map_err(
+            (error) => f"cannot flush toolchain archive {pending.0}: {error.message()}",
+        )?
     rename(pending.0, f"{absolute.0}").map_err(
         (error) => f"cannot publish toolchain archive {pending.0} at {absolute.0}: {error}",
     )?
@@ -821,57 +836,36 @@ pub def archive(stage: Path, output: Path, payloads: ArchivePayloads = ArchivePa
     return Ok(None)
 
 
-def shipped_lock(lock: Path, shipped: set[str]) -> Result[JsonValue, str]:
+def shipped_lock(lock: Path, shipped: set[str]) -> Result[InstalledSelection, str]:
     """The registry lock restricted to the selections of shipped units."""
-    document = read_json(lock)?
-    mut selections: list[JsonValue] = []
-    for selection in required_items(document, "units")?:
-        if required_text(selection, "entry")? in shipped:
-            selections.append(selection)
-    return replaced(document, "units", JsonValue.array(selections))
+    mut selection = read_installed_selection(lock)?
+    selection.units = [unit for unit in selection.units if unit.entry in shipped]
+    return Ok(selection)
 
 
-def baked_registry_unit(document: JsonValue, unit: RegistryUnit) -> Result[JsonValue, str]:
-    """Ship the native facts already established by the producer, including exact legacy dependency completion."""
-    mut baked = without_fields(document, ["source", "checksum"])?
-    for name, value in [
-        ("name", unit.name),
-        ("crate_hash", unit.crate_hash),
-        ("kind", unit.kind),
-        ("registry", unit.registry),
-        ("artifact", unit.artifact),
-        ("refusal", unit.refusal),
-    ]:
-        baked = replaced(baked, name, JsonValue.string(value))?
-    if unit.source_archive != "":
-        if unit.source_digest == "":
-            return Err(f"registry source archive for {unit.entry} has no checksum")
-        baked = replaced(baked, "source", JsonValue.string(unit.source_archive))?
-    if unit.source_digest != "":
-        baked = replaced(baked, "checksum", JsonValue.string(unit.source_digest))?
-    if unit.artifact == "":
-        baked = replaced(baked, "artifact", JsonValue.null())?
-    if unit.recorded:
-        dependencies = [JsonValue.object({"entry": JsonValue.string(entry)}) for entry in unit.dependencies]
-        baked = replaced(baked, "dependencies", JsonValue.array(dependencies))?
-    return Ok(baked)
+def stage_registry(stage: Path, registry: InstalledRegistry) -> Result[None, str]:
+    """Write the staged closure's typed record and the JSON document of the same value beside it."""
+    directory = stage.joinpath("registry")
+    make_directory(directory)?
+    io_result(directory.joinpath(INSTALLED_REGISTRY).write_bytes(registry.comic()?))?
+    # Homes an earlier Oven reads know only the JSON document.
+    return write_json(directory.joinpath("closure.json"), registry_document(registry)?)
 
 
-def staged_source_archive(source: Path, record: JsonValue, stage: Path) -> Result[JsonValue, str]:
+def stage_selection(stage: Path, selection: InstalledSelection) -> Result[None, str]:
+    """Write the staged producer choices' typed record and the JSON document of the same value beside it."""
+    directory = stage.joinpath("registry")
+    make_directory(directory)?
+    io_result(directory.joinpath(INSTALLED_SELECTION).write_bytes(selection.comic()?))?
+    # Homes an earlier Oven reads know only the JSON document.
+    return write_json(directory.joinpath("selected.json"), selection_document(selection))
+
+
+def staged_source_archive(archive: Path, digest: str, stage: Path) -> Result[str, str]:
     """Stage one admitted source archive under its digest and express it from the registry closure."""
-    mut archive = ""
-    match record.get("source"):
-        None => return Ok(record)
-        Some(value) =>
-            if value.is_null():
-                return Ok(record)
-            archive = string_value(value)?
-    digest = required_text(record, "checksum")?
-    archive_name = source_archive_name(digest)?
-    origin = Path(located(source.parent(), archive))
-    destination = stage.joinpath("registry/sources").joinpath(archive_name)
-    link_file(origin, destination)?
-    return replaced(record, "source", JsonValue.string(from_registry("registry/sources/" + destination.name())))
+    destination = stage.joinpath("registry/sources").joinpath(source_archive_name(digest)?)
+    link_file(archive, destination)?
+    return Ok(from_registry("registry/sources/" + destination.name()))
 
 
 pub def source_archive_name(digest: str) -> Result[str, str]:
@@ -896,7 +890,8 @@ def standard_archive_member(artifact: Path) -> bool:
     name = artifact.name()
     return (
         portable_artifact(artifact) and name != "build.log" and ".unit.json" not in name and ".unit.crumb" not in name
-        and name != macro_receipt_name() and name != macro_sdk_receipt(Path(macro_receipt_name())).name()
+        and name != macro_receipt_name() and name != EARLIER_MACRO_RECEIPT
+        and name != macro_sdk_receipt(Path(macro_receipt_name())).name()
     )
 
 
@@ -928,23 +923,28 @@ pub def stage_standard_source_closure(
     2. Follow its production path declarations, including Rust dependencies.
     """
     source = stdlib.parent()
-    prefix = source.0 + "/"
-    standard_prefix = stdlib.0 + "/"
     mut staged: set[str] = set()
     while len(pending) > 0:
         # 1. The source layout must fit in the installation without rebinding a manifest's path edges.
         root = io_result(pending.pop().resolve())?
-        if not root.0.startswith(prefix):
-            return Err(f"standard source Loaf {root.0} is outside {source.0}")
+        place = match place_below(root.0, source.0):
+            Some(found) => found
+            None => return Err(f"standard source Loaf {root.0} is outside {source.0}")
         if root.0 in staged:
             continue
         staged.add(root.0)
         snapshot = intake_result(read_manifest_snapshot(root, reader))?
-        intent = intake_result(intent_from_snapshot(snapshot, standard=true))?
-        relative = match root.0.startswith(standard_prefix):
-            true => "stdlib/" + root.0[len(standard_prefix):]
-            false => root.0[len(prefix):]
-        stage_source_tree(root, stage.joinpath(relative))?
+        document = intake_result(document_from_snapshot_with(
+            snapshot, reader, standard=true,
+        ))?
+        intent = document.intent
+        relative = match place_below(root.0, stdlib.0):
+            Some(below) => "stdlib/" + below
+            None => place
+        mut manifest: Option[bytes] = None
+        if intake_result(inherits_version(snapshot.parsed, snapshot.evidence.path))?:
+            manifest = Some(archive_manifest(snapshot, intent.version)?)
+        stage_source_tree(root, stage.joinpath(relative), manifest)?
 
         # 2. A packed source manifest reaches the same Loaf as the one that built the installation.
         for path in intent.dependency_paths():
@@ -952,27 +952,24 @@ pub def stage_standard_source_closure(
     return Ok(None)
 
 
-def stage_source_tree(source: Path, destination: Path) -> Result[None, str]:
-    """Link a package's authored files into the stage, leaving out build output and hidden entries."""
+def stage_source_tree(source: Path, destination: Path, manifest: Option[bytes] = None) -> Result[None, str]:
+    """Link authored files, materializing inherited identity at the root without writing through a source link."""
     for entry in (
         source.iterdir().map_err((error) => f"standard source directory: cannot {error.message()}")?
     ):
         name = entry.name()
-        if name.startswith(".") or name == "target":
+        if skipped_directory(entry.0):
             continue
         if entry.is_dir():
             stage_source_tree(entry, destination.joinpath(name))?
         elif entry.is_file():
+            if name == "loaf.toml":
+                if let Some(content) = manifest:
+                    make_directory(destination)?
+                    publish_binary(destination.joinpath(name), content)?
+                    continue
             link_file(entry, destination.joinpath(name))?
     return Ok(None)
-
-
-def is_native_library(name: str) -> bool:
-    """Whether a file name is a native library an archive keeps."""
-    for suffix in NATIVE_LIBRARY_SUFFIXES:
-        if name.endswith(suffix):
-            return true
-    return false
 
 
 def link_file(source: Path, destination: Path) -> Result[None, str]:
@@ -995,30 +992,12 @@ def link_file(source: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def stage_publication(source: Path, destination: Path) -> Result[None, str]:
-    """Keep producer identity and payload proof while expressing provenance from the transported artifact's root."""
-    document = read_json(source)?
-    mut portable = replaced(document, "provenance", JsonValue.string(destination.name()))?
-    portable = replaced(portable, "source_provenance", JsonValue.array([JsonValue.string(".")]))?
-    portable = replaced(portable, "observation", JsonValue.string(""))?
-    return write_json(destination, portable)
-
-
 def replaced(document: JsonValue, key: str, value: JsonValue) -> Result[JsonValue, str]:
     """Replace one field while preserving all unrelated closure metadata."""
     mut fields: Dict[str, JsonValue] = {}
     for name in document.keys():
         fields[name] = json_result(document.require(name))?
     fields[key] = value
-    return Ok(JsonValue.object(fields))
-
-
-def without_fields(document: JsonValue, omitted: list[str]) -> Result[JsonValue, str]:
-    """Return one object without optional fields that the completed producer does not carry."""
-    mut fields: Dict[str, JsonValue] = {}
-    for name in document.keys():
-        if name not in omitted:
-            fields[name] = json_result(document.require(name))?
     return Ok(JsonValue.object(fields))
 
 
@@ -1057,13 +1036,17 @@ pub def install_toolchain(archive: Path) -> Result[None, str]:
     # 1. Refuse an unsigned or altered release before creating anything in the home.
     carrier = home()?
     active = active_generation(carrier.0)?
-    verified = admit_release(archive, anchor(stamped()?, trust_directory(carrier, active))?)?
+    signer = anchor(stamped()?, trust_directory(carrier, active))?
+    if archive.is_dir():
+        admit_packed_tree(archive, signer)?
+    verified = admit_release(archive, signer)?
     match verified:
         Some(proof) => println(f"verified release signature: {proof.identity}, log entry {proof.log_index}")
         None => println(f"installing {archive.0} unverified: this incan is a local build and carries no release signer")
     # 2. Validate local Rust before creating the claim or allocating an installation.
     rust_root = local_sysroot()?
-    make_directory(carrier)?
+    # The home is this user's own from its creation, also when every process of the machine is elevated.
+    _ = written_home()?
     held = io_result(carrier.joinpath(".toolchain-install.lock").lock_exclusive())?
     # 3. Only this writer can prepare and retire generations while it holds the claim.
     selection = install_switch(carrier, active)?
@@ -1114,23 +1097,39 @@ def install_staged(
     mut clock = begin()
     stage = selection.stage()
     selection.reclaim_interrupted()?
+    if archive.is_dir():
+        # A packed tree's members are admitted and cloned in one walk; the steps after the unpack are the same.
+        stage_packed_tree(archive, stage)?
+        record(Operation.ArchiveUnpack, archive.0, clock)
+        return install_unpacked(archive, selection, rust_root, verified)
     plain = selection.plain_archive()
     readable = plain_archive(archive, plain)?
-    listing = command_text("tar", ["-tf", readable.0]).map_err(
+    # The names come from `tar -tf`; their kinds from the first letter of the same tar's verbose listing.
+    names = command_text(tar_program(), ["-tf", readable.0]).map_err(
         (error) => f"cannot inventory toolchain archive {archive.0}: {error}",
     )?
+    kinds = command_text(tar_program(), ["-tvf", readable.0]).map_err(
+        (error) => f"cannot inventory toolchain archive {archive.0}: {error}",
+    )?
+    files = admit_archive_listing(archive.0, names, kinds)?
     record(Operation.ArchiveInventory, archive.0, clock)
-    for entry in listing.split("\n"):
-        if entry != "":
-            admit_archive_member(entry)?
-    # 2. The archive is unpacked into the stage.
+    # 2. The archive is unpacked into the stage; `-k` never replaces a file, and the stage must then hold every file.
     clock = begin()
-    run_command("tar", ["-xf", readable.0, "-C", stage.0]).map_err(
+    run_command(tar_program(), ["-xkf", readable.0, "-C", stage.0]).map_err(
         (error) => f"cannot unpack toolchain archive {archive.0} into {stage.0}: {error}",
     )?
+    verify_written(stage, files).map_err((reason) => f"toolchain archive {archive.0}: {reason}")?
     if readable.0 == plain.0:
         remove(plain)?
     record(Operation.ArchiveUnpack, archive.0, clock)
+    return install_unpacked(archive, selection, rust_root, verified)
+
+
+def install_unpacked(
+    archive: Path, selection: InstallSwitch, rust_root: Path, verified: Option[Verified],
+) -> Result[None, str]:
+    """Steps 3 to 6 of `install_staged`, on the stage that holds the archive's members."""
+    stage = selection.stage()
     # 3. The archive is a toolchain of this Oven, and every path its manifest names stays inside the toolchain.
     mut document = read_json(stage.joinpath("toolchain.json"))?
     name = required_text(document, "name")?
@@ -1147,18 +1146,13 @@ def install_staged(
         Some(value) => Some(string_value(value)?)
     sysroot = retain_install_runtime(rust_root, stage, dispatch)?
     sysroot_link = stage.joinpath("sysroot")
-    symlink(install_runtime_link(sysroot), sysroot_link.0).map_err(
-        (error) => f"cannot link Rust sysroot {sysroot.root()} at {sysroot_link.0}: {error}",
-    )?
+    folder_name(install_runtime_link(sysroot), sysroot_link.0)?
     if io_result(sysroot_link.resolve())?.0 != sysroot.root():
         return Err(f"{sysroot_link.0}: staged loader alias differs from the verified Rust runtime")
-    native = stage.joinpath("native")
-    if native.is_dir():
-        for receipt in io_result(native.rglob(macro_receipt_name()))?:
-            verify_macro_sdk(receipt, sysroot.root())?
+    admit_archived_evidence(stage, sysroot.root())?
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
-    pin = installed_records(toolchain.driver, stage, shipped_pin(document)?, toolchain.compiler_record_export_crumb)?
+    pin = installed_records(toolchain.driver, stage, shipped_pin(document)?)?
     document = read_json(stage.joinpath("toolchain.json"))?
     document = replaced(document, "compiler_records", pin.to_json())?
     write_json(stage.joinpath("toolchain.json"), document)?
@@ -1175,66 +1169,6 @@ def install_staged(
     record(Operation.ToolchainAdmission, stage.0, clock)
     qualify_generation(stage, admission, prepare_complete)?
     return verify_runtime(oven.0, selection.qualification_project())
-
-
-pub def admit_archive_member(path: str) -> Result[None, str]:
-    """Admit only portable members, reserving the locally bound runtime, Oven and verified trust record."""
-    if path.startswith("/"):
-        return Err(f"unsafe toolchain archive member: {path}")
-    mut parts: list[str] = []
-    for part in path.split("/"):
-        if part == "..":
-            return Err(f"unsafe toolchain archive member: {path}")
-        if part != "" and part != ".":
-            parts.append(part)
-    if len(parts) > 0 and parts[0] in ["sysroot", SIGNER_DIRECTORY, DECOMPRESSED_ARCHIVE]:
-        return Err(f"unsafe toolchain archive member: {path}")
-    if len(parts) > 1 and parts[0] == "bin" and parts[1] == "incan":
-        return Err(f"unsafe toolchain archive member: {path}")
-    return Ok(None)
-
-
-def verify_contents(toolchain: Toolchain) -> Result[None, str]:
-    """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
-    mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
-    if toolchain.registry_lock != "":
-        files.append(toolchain.registry_lock)
-    if toolchain.c_compiler != "":
-        files.append(toolchain.c_compiler)
-    for file in files + [native.path for native in toolchain.externs]:
-        if not Path(file).is_file():
-            return Err(f"missing toolchain artifact: {file}")
-    for directory in toolchain.search:
-        if not Path(directory).is_dir():
-            return Err(f"missing toolchain search directory: {directory}")
-    return Ok(None)
-
-
-def validate_paths(document: JsonValue) -> Result[None, str]:
-    """An installation accepts portable manifest paths only; bootstrap absolute paths belong to packing."""
-    for path in manifest_paths(document)?:
-        if path == "":
-            return Err(f"toolchain manifest path is not portable: {path}")
-        admit_archive_member(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
-    if required_text(document, "sysroot")? != "sysroot":
-        return Err("packed toolchain sysroot must name its local `sysroot` link")
-    return Ok(None)
-
-
-def manifest_paths(document: JsonValue) -> Result[list[str], str]:
-    """Every path a toolchain description names: driver, registry, C tools, ABI caches, search directories, externs."""
-    mut paths: list[str] = []
-    for key in ["driver", "registry_units"]:
-        paths.append(required_text(document, key)?)
-    for key in ["registry_lock", "c_compiler"]:
-        if document.get(key) is not None:
-            paths.append(required_text(document, key)?)
-    for key in ["rust_abi", "search"]:
-        for value in required_items(document, key)?:
-            paths.append(string_value(value)?)
-    for value in required_items(document, "externs")?:
-        paths.append(required_text(value, "path")?)
-    return Ok(paths)
 
 
 def local_sysroot() -> Result[Path, str]:

@@ -51,6 +51,19 @@ impl SymbolTable {
         symbols
     }
 
+    /// Borrow a visible source binding for one native path from its existing item index. Shadowed imports and bindings
+    /// whose scope has ended cannot name the type in a diagnostic.
+    pub(crate) fn visible_rust_item_name(&self, path: &str) -> Option<&str> {
+        let ids = self
+            .rust_items
+            .0
+            .get(TypeChecker::normalize_rust_namespace_path(path))?;
+        ids.iter().find_map(|id| {
+            let symbol = self.symbols.get(*id)?;
+            (self.lookup(&symbol.name) == Some(*id)).then_some(symbol.name.as_str())
+        })
+    }
+
     /// The metadata of the first symbol defined for the Rust item at the normalized `path`.
     pub(crate) fn attached_rust_metadata(&self, path: &str) -> Option<&Arc<RustItemMetadata>> {
         let ids = self.rust_items.0.get(path)?;
@@ -101,14 +114,18 @@ mod tests {
         };
         table.define(import("demo::Item", None));
         assert_eq!(definition(&table, "demo::Item"), None);
+        assert_eq!(table.visible_rust_item_name("demo::Item"), None);
         table.define_explicit_shadow(import("rust::demo::Item", Some("first")));
         table.define_explicit_shadow(import("demo::Item", Some("second")));
         assert_eq!(definition(&table, "demo::Item").as_deref(), Some("first"));
+        assert_eq!(table.visible_rust_item_name("demo::Item"), Some("Item"));
 
         let mark = table.mark_candidate_allocations();
         table.enter_scope(crate::symbols::ScopeKind::Block);
         table.define(import("demo::Trial", Some("trial")));
+        assert_eq!(table.visible_rust_item_name("demo::Item"), None);
         table.exit_scope();
+        assert_eq!(table.visible_rust_item_name("demo::Item"), Some("Item"));
         let trial = table.detach_candidate_allocations(mark);
         assert_eq!(definition(&table, "demo::Trial"), None);
         table.publish_candidate_allocations(trial);

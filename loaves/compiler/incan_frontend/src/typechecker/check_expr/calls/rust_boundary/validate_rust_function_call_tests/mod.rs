@@ -19,6 +19,8 @@ mod argument_boundaries;
 mod arity_and_callbacks;
 mod borrow_shapes;
 mod library_carriers;
+mod native_argument_storage;
 mod native_bytes;
 mod native_constants;
+mod native_variants;
 mod reexported_items;

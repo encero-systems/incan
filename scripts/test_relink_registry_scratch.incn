@@ -4,6 +4,9 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 from release_registry_index import RegistryIndexPins
+from release_archive_writer import read_index_root
+from test_release_registry_index import index_version
+from pub::incan_registry_contract import IndexDependency, PackageIndex, ROOT_FILE, RegistryRoot
 from release_registry_supply import clear_relink_registry_scratch
 
 
@@ -34,19 +37,34 @@ def test_staged_registry_rows_supply_alternatives_and_exact_archive_revisions() 
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     make_directory(root.joinpath("index/example"))?
-    write(root.joinpath("index/example/app"), """{"vers":"1.0.0","cksum":"app","yanked":false,
-"adopted":{"revision":2},"deps":[{"loaf":"example/lib","req":"^1"}]}""".replace("\n", ""))?
-    write(root.joinpath("index/example/lib"), """{"vers":"1.1.0","cksum":"first","yanked":false,"deps":[]}
-{"vers":"1.2.0","cksum":"second","yanked":false,"adopted":{"revision":3},"deps":[]}
-{"vers":"1.3.0","cksum":"withdrawn","yanked":true,"adopted":{"revision":1},"deps":[]}
-""")?
+    io_result(root.joinpath("index/example/app").write_bytes(PackageIndex.comic([
+        index_version("example/app", "1.0.0", "app", 2, deps=[IndexDependency(
+            name="lib", loaf="example/lib", req="^1", features=[], default_features=true, optional=false, target=None,
+        )]),
+    ])?))?
+    io_result(root.joinpath("index/example/lib").write_bytes(PackageIndex.comic([
+        index_version("example/lib", "1.1.0", "first", 1),
+        index_version("example/lib", "1.2.0", "old", 2),
+        index_version("example/lib", "1.2.0", "second", 3),
+        index_version("example/lib", "1.3.0", "withdrawn", 1, yanked=true),
+    ])?))?
+    make_directory(root.joinpath("keys"))?
+    io_result(root.joinpath(ROOT_FILE).write_bytes(RegistryRoot(registry="fixture-issuer", root="key").comic()?))?
     pins = RegistryIndexPins.read(json_result(JsonValue.parse("""{
 "source_archives":{"example/app":{"1.0.0":{"revision":"1"}},
                    "example/lib":{"1.2.0":{"revision":"3"},"1.3.0":{"revision":"1"}}},
 "checksums":{"example/app":{"1.0.0":"app"},"example/lib":{"1.1.0":"first","1.2.0":"second","1.3.0":"withdrawn"}}
 }"""))?)?
-    selected, sources = pins.select(root, "fixture-issuer")?
+    selected, sources = pins.select(root, "sha256:fixture-issuer", read_index_root(root, "sha256:fixture-issuer")?)?
     assert len(selected.alternatives["example/app@1.0.0"]) == 1
+    # Oven reads each page and manifest only under its statement and the feed, so staging takes both.
+    members = pins.members()?
+    assert members[:2] == ["keys", "audit/v2"], f"{members}"
+    assert "index/example/lib.statement" in members and "index/example/app.statement" in members, f"{members}"
+    assert len(selected.packages["example/lib"].records) == 4
+    match pins.select(root, "sha256:another", read_index_root(root, "sha256:fixture-issuer")?):
+        Ok(_) => return Err("selection admitted another registry root")
+        Err(message) => assert "another registry root" in message, message
     candidates = required_items(sources, "candidates")?
     assert len(candidates) == 1
     assert required_text(candidates[0], "version")? == "1.2.0"

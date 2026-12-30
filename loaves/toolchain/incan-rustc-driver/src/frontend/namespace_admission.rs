@@ -9,6 +9,8 @@ use incan_frontend::checker_records::{
     GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, NamespacePlanningSource, RecordAdapterFault,
 };
 use incan_frontend::diagnostics::{CompileError, ErrorKind};
+use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::package_paths::{PackageInterfaces, package_interfaces_current};
 use incan_frontend::typechecker::{DependencyInterfaceRelease, ModuleDependencyInterface};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
 use internal_models::NamespaceReference;
@@ -100,8 +102,7 @@ impl PlanningReads {
             if segment.len() != 64 || !segment.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
                 return None;
             }
-            let metadata = std::fs::metadata(root.join("segments").join(format!("{segment}.seg"))).ok()?;
-            FileGeneration::observe(&metadata)
+            FileGeneration::of_path(&root.join("segments").join(format!("{segment}.seg")))
         })
     }
 
@@ -150,17 +151,29 @@ pub(super) struct ResidentInterfaces {
 #[derive(Debug)]
 struct InterfaceRegistration {
     interface: Weak<ModuleDependencyInterface>,
+    /// The Loaf interfaces its package paths were resolved against; empty when it names none by path.
+    package_interfaces: PackageInterfaces,
     _release: DependencyInterfaceRelease,
 }
 
 impl ResidentInterfaces {
-    /// Borrow tables only from the exact authenticated revision currently selected in this program.
-    fn get(&self, revision: &FrameRevision) -> Option<Arc<ModuleDependencyInterface>> {
-        self.installed.lock().ok()?.get(revision)?.interface.upgrade()
+    /// Borrow tables only from the exact authenticated revision currently selected in this program, and, for one that
+    /// names package declarations by path, only while `loaves` still admit the Loaves it was resolved against.
+    fn get(&self, revision: &FrameRevision, loaves: &LoafIndex) -> Option<Arc<ModuleDependencyInterface>> {
+        let installed = self.installed.lock().ok()?;
+        let registration = installed.get(revision)?;
+        let current = registration.package_interfaces.is_empty()
+            || package_interfaces_current(loaves, &registration.package_interfaces);
+        current.then(|| registration.interface.upgrade())?
     }
 
     /// Keep a revision witness until its exact interface allocation releases this registration.
-    fn remember(self: &Arc<Self>, revision: FrameRevision, interface: &Arc<ModuleDependencyInterface>) {
+    fn remember(
+        self: &Arc<Self>,
+        revision: FrameRevision,
+        interface: &Arc<ModuleDependencyInterface>,
+        package_interfaces: PackageInterfaces,
+    ) {
         use std::collections::hash_map::Entry;
 
         let Ok(mut interfaces) = self.installed.lock() else {
@@ -171,7 +184,11 @@ impl ResidentInterfaces {
         let installed = Arc::downgrade(interface);
         let entry = interfaces.entry(Arc::clone(&revision));
         match &entry {
-            Entry::Occupied(entry) if entry.get().interface.ptr_eq(&installed) => return,
+            Entry::Occupied(entry)
+                if entry.get().interface.ptr_eq(&installed) && entry.get().package_interfaces == package_interfaces =>
+            {
+                return;
+            }
             Entry::Vacant(_) if !has_capacity => return,
             _ => {}
         }
@@ -186,6 +203,7 @@ impl ResidentInterfaces {
         };
         let registration = InterfaceRegistration {
             interface: installed,
+            package_interfaces,
             _release: release,
         };
         match entry {
@@ -315,6 +333,11 @@ pub(super) fn admit_header(
     let (value, warnings) =
         internal_models_native::namespace_headers::decode_namespace_header_with_warnings(view.0.as_bytes())
             .map_err(RecordAdapterFault::InvalidField)?;
+    if !value.entry_exit_status_known {
+        return Err(RecordAdapterFault::InvalidField(
+            "namespace header lacks checked entry literal evidence".into(),
+        ));
+    }
     if value.module != source {
         return Err(RecordAdapterFault::InvalidField(
             "graph namespace header disagrees with its requested source".into(),
@@ -344,10 +367,13 @@ pub(super) fn admit_header(
     super::checked_program::settle_lowering_witnesses(&mut lowering_inputs, call_reads.iter())
         .map_err(RecordAdapterFault::InvalidField)?;
     Ok(Arc::new(GraphNamespaceHeader {
+        invalid_exit_status: value.invalid_exit_status,
         source: value.module,
         call_reads,
         warnings: checked_warnings(&warnings)?,
         package_roots: checked_package_roots(value.package_roots)?,
+        package_paths: checked_package_paths(&value.package_paths)?,
+        resolved_rows: Default::default(),
         lowering_inputs: lowering_inputs.into(),
         planning,
         stored_callable_evidence: checked_stored_callables(&value.stored_callable_evidence)?,
@@ -381,6 +407,19 @@ pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[Canonic
         .collect()
 }
 
+/// Decode a namespace's package path table. Its rows are resolved against the Loaves when the namespace is admitted.
+pub(super) fn checked_package_paths(
+    encoded: &[Vec<u8>],
+) -> Result<Arc<[incan_semantics_core::stable_identity::package_path::PackageDeclarationPath]>, RecordAdapterFault> {
+    encoded
+        .iter()
+        .map(|path| {
+            incan_semantics_core::emitted_symbol::decode_package_path_bytes(path)
+                .map_err(|error| RecordAdapterFault::InvalidField(format!("graph namespace package path: {error}")))
+        })
+        .collect()
+}
+
 /// Decode the evidence witnessed by this exact positioned namespace, leaving old empty records empty.
 pub(super) fn checked_stored_callables(
     encoded: &[u8],
@@ -388,8 +427,8 @@ pub(super) fn checked_stored_callables(
     if encoded.is_empty() {
         return Ok(Arc::default());
     }
-    let evidence =
-        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    let evidence = super::namespace_auxiliary::read_callable(encoded)
+        .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
     Ok(Arc::new(evidence))
 }
 
@@ -398,8 +437,8 @@ pub(super) fn checked_warnings(encoded: &[u8]) -> Result<Arc<[CompileError]>, Re
     if encoded.is_empty() {
         return Ok(Arc::default());
     }
-    let warnings: Vec<CompileError> =
-        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    let warnings: Vec<CompileError> = super::namespace_auxiliary::read_warnings(encoded)
+        .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
     if warnings
         .iter()
         .any(|warning| !matches!(warning.kind, ErrorKind::Warning | ErrorKind::Lint))
@@ -427,7 +466,7 @@ struct FrameInterface {
 
 impl FrameInterface {
     /// Share the installed tables when the request selects their authenticated frame and matching header identity.
-    fn install(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
+    fn install(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
         let selection = self.resident.as_ref().map(|interfaces| {
             let frame = super::namespace_pages::frame_reference(&self.frame);
             let revision = FrameRevision {
@@ -439,16 +478,17 @@ impl FrameInterface {
             (interfaces, revision)
         });
         if let Some((interfaces, revision)) = &selection
-            && let Some(interface) = interfaces.get(revision)
+            && let Some(interface) = interfaces.get(revision, loaves)
         {
             if interface.module_name != self.name || interface.module_path != self.path {
                 return Err("checked namespace identity disagrees with its admitted header".into());
             }
             return Ok(interface);
         }
-        let interface = self.open()?.installable()?;
+        let opened = self.open()?;
+        let interface = opened.installable(loaves)?;
         if let Some((interfaces, revision)) = selection {
-            interfaces.remember(revision, &interface);
+            interfaces.remember(revision, &interface, opened.package_interfaces());
         }
         Ok(interface)
     }
@@ -480,19 +520,96 @@ impl GraphNamespaceInterface for FrameInterface {
         self.name == name && self.path == path
     }
 
-    fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
-        self.admitted.get_or_init(|| self.install()).clone()
+    /// Open the selected frame and restore its declarations, as lowering and publication will read them.
+    fn restore(&self, loaves: &Arc<LoafIndex>) -> Result<(), String> {
+        self.open()?.restore(loaves)
     }
 
-    fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
-        self.open()?.lowering_member_owners()
+    /// One unit's checkers load the same Loaves, so the first install serves every later one.
+    fn installable(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
+        self.admitted.get_or_init(|| self.install(loaves)).clone()
+    }
+
+    fn package_interfaces(&self) -> PackageInterfaces {
+        self.open()
+            .map(|opened| opened.package_interfaces())
+            .unwrap_or_default()
+    }
+
+    /// Read publication from the same authenticated interface frame that supplies its declarations.
+    fn publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+    ) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
+        self.open()?.publication(loaves)
+    }
+
+    /// Derive through the same authenticated frame and its single retained decode.
+    fn derive_publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+        program: &incan_frontend::ast::Program,
+        package: &str,
+        registry_path: Vec<String>,
+        published_path: &[String],
+    ) -> Result<Option<incan_frontend::typechecker::CheckedNamespaceInterface>, String> {
+        self.open()?
+            .derive_publication(loaves, program, package, registry_path, published_path)
+    }
+
+    /// Keep library documentation under the selected frame's declaring nominal scope.
+    fn publication_type_info(
+        &self,
+        loaves: &Arc<LoafIndex>,
+    ) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
+        self.open()?.publication_type_info(loaves)
+    }
+
+    fn lowering_member_owners(&self, loaves: &Arc<LoafIndex>) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
+        self.open()?.lowering_member_owners(loaves)
     }
 }
 
 #[cfg(test)]
 mod interface_tests {
-    use super::{Arc, FrameRevision, RecordKey, ResidentInterfaces};
+    use super::{Arc, FrameAccess, FrameInterface, FrameRevision, RecordKey, ResidentInterfaces};
+    use incan_frontend::checker_records::GraphNamespaceInterface;
     use incan_frontend::typechecker::TypeChecker;
+    use std::sync::OnceLock;
+
+    /// Wrap an already admitted checked value in the same frame indirection ordinary graph restoration uses.
+    fn admitted_frame(
+        rows: incan_frontend::typechecker::CheckedNamespaceInterface,
+        bakery: &std::path::Path,
+    ) -> FrameInterface {
+        let opened: Arc<dyn GraphNamespaceInterface> = Arc::new(rows);
+        FrameInterface {
+            source: "value.incn".into(),
+            name: "value".into(),
+            path: vec!["value".into()],
+            proof: Arc::default(),
+            resident: None,
+            admitted: OnceLock::new(),
+            opened: OnceLock::from(Ok(opened)),
+            access: FrameAccess::new(&bakery.to_string_lossy(), None),
+            frame: internal_models::NamespaceReference {
+                key: internal_models::RecordKey {
+                    family: String::new(),
+                    identity: "value.incn".into(),
+                    identity_profile: String::new(),
+                    origin: String::new(),
+                    facet: String::new(),
+                    context: String::new(),
+                },
+                segment: String::new(),
+                offset: 0,
+                length: 0,
+                frame_digest: Vec::new(),
+                value_digest: String::new(),
+                inline_value: false,
+            },
+        }
+    }
 
     /// A replaced entry survives the old interface's release, and leaves the index after its last reader drops.
     #[test]
@@ -501,9 +618,26 @@ mod interface_tests {
             .map_err(|errors| format!("{errors:?}"))?;
         let program = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(vec!["value".into()]));
         checker
             .check_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
+        let checked = incan_frontend::typechecker::CheckedNamespaceInterface::from_checked(
+            "value",
+            &["value".into()],
+            &program,
+            &checker,
+        )?
+        .ok_or("missing source namespace")?;
+        let temporary = tempfile::tempdir().map_err(|why| why.to_string())?;
+        let frame = admitted_frame(checked, temporary.path());
+        let declaring = Arc::new(incan_frontend::loaf_index::LoafIndex::default());
+        assert!(frame.publication(&declaring)?.is_none());
+        assert!(
+            frame
+                .derive_publication(&declaring, &program, "shelf", vec!["value".into()], &["value".into()])?
+                .is_some()
+        );
         let revision = || FrameRevision {
             key: RecordKey {
                 family: String::new(),
@@ -517,30 +651,31 @@ mod interface_tests {
             value_digest: "value".into(),
             proof: Arc::default(),
         };
+        let loaves = incan_frontend::loaf_index::LoafIndex::new([]).map_err(|error| error.to_string())?;
         let resident = Arc::new(ResidentInterfaces::default());
         let original = checker.seal_current_module_dependency_interface("value", &program, Arc::default(), true);
         let replacement = checker.seal_current_module_dependency_interface("value", &program, Arc::default(), true);
-        resident.remember(revision(), &original);
-        resident.remember(revision(), &replacement);
+        resident.remember(revision(), &original, Vec::new());
+        resident.remember(revision(), &replacement, Vec::new());
         resident.release(&revision(), &Arc::downgrade(&original));
         drop(original);
         let reader = resident
-            .get(&revision())
+            .get(&revision(), &loaves)
             .ok_or("replacement registration was removed")?;
         assert!(Arc::ptr_eq(&reader, &replacement));
         drop(replacement);
-        assert!(resident.get(&revision()).is_some());
+        assert!(resident.get(&revision(), &loaves).is_some());
         drop(reader);
         assert!(resident.installed.lock().map_err(|error| error.to_string())?.is_empty());
         Ok(())
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::{PlanningFrames, PlanningReads};
 
-    /// Each lease observes the current immutable inode, even when a replacement keeps the same name and length.
+    /// Each lease observes the current immutable file, even when a replacement keeps the same name and length.
     #[test]
     fn namespace_planning_observes_replacement_between_leases() -> Result<(), Box<dyn std::error::Error>> {
         let store = tempfile::tempdir()?;

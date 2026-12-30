@@ -79,6 +79,8 @@ fn check_graph(
 /// with a private evaluation per checker.
 #[test]
 fn a_loafs_canonical_type_remapping_is_evaluated_once_per_module_graph() -> TestResult {
+    checked_source_coordinates_preserve_physical_module_names()?;
+    super::import_scope_tests::dependency_imports_are_lexical()?;
     let root = tempfile::tempdir()?;
     let loaves = Arc::new(LoafIndex::new(reexport_chain(root.path())?)?);
     let shared = DependencyInterfacePreparationCache::default();
@@ -92,6 +94,55 @@ fn a_loafs_canonical_type_remapping_is_evaluated_once_per_module_graph() -> Test
     assert_eq!(
         checked,
         check_graph(&loaves, &DependencyInterfacePreparationCache::default)?
+    );
+    Ok(())
+}
+
+/// Checked source paths stay literal through canonical hydration and API alias source selection.
+fn checked_source_coordinates_preserve_physical_module_names() -> TestResult {
+    use crate::api_metadata::{
+        CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
+        materialize_checked_api_public_namespaces,
+    };
+    use crate::library_exports::collect_checked_public_exports;
+    use crate::library_manifest::LibraryManifest;
+
+    let source = parse("pub model Frame:\n    pub count: int\n")?;
+    let path = vec!["crate".to_owned(), "records".to_owned()];
+    let mut producer = TypeChecker::new();
+    producer.set_current_package_identity(Some("physical".into()));
+    producer.set_current_module_path(Some(path.clone()));
+    producer
+        .check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let exports = collect_checked_public_exports(&source, &producer);
+    let canonical = exports
+        .first()
+        .and_then(|export| export.identity.canonical.clone())
+        .ok_or("missing Frame identity")?;
+    let mut api = CheckedApiMetadataPackage {
+        schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+        package: None,
+        modules: vec![collect_checked_api_metadata(&source, &producer, path.clone())],
+        public_namespaces: Vec::new(),
+    };
+    materialize_checked_api_public_namespaces(&mut api)?;
+    let mut manifest = LibraryManifest::from_checked_exports("physical", "0.1.0", &exports);
+    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
+        "physical",
+        &api,
+        &[(path.clone(), exports)],
+    )?;
+    manifest.contract_metadata.api = Some(api);
+    let directory = tempfile::tempdir()?;
+    let entry = super::rust_reexport_chain_tests::installed(directory.path(), &manifest)?;
+    let mut consumer = TypeChecker::new();
+    consumer.set_loaves(Arc::new(LoafIndex::new([entry])?));
+    assert!(consumer.symbol_kind_from_canonical_identity(&canonical).is_some());
+    let coordinates = ["crate".to_owned(), "records".to_owned(), "Frame".to_owned()];
+    assert_eq!(
+        TypeChecker::api_declaration_coordinates(&coordinates),
+        Some((path, "Frame".into()))
     );
     Ok(())
 }

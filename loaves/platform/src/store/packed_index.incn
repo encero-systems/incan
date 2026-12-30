@@ -1,0 +1,338 @@
+"""Write immutable index pages in bounded packs, and build an ordered index without rewriting earlier pages."""
+
+from rust::std::mem import drop, take
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure
+from loaf.store.index import FANOUT, NAME_BYTES, Entry, Page, installed_reference, page_directory
+from loaf.store.index_page_encoding import encode_page
+from loaf.store.index_packs import PageWriter, install_pack
+from loaf.store.path import StorePath as Path
+from loaf.store.work_budget import WorkBudget, inventory_bytes
+
+
+pub class PackedPages:
+    """One bounded output buffer and the operation-owned names of packs its unresolved parents can still reference."""
+
+    root: Path
+    scratch: Path
+    limit: int
+    work: WorkBudget
+    writer: PageWriter
+    ordered: bool
+    packs: dict[str, str] = {}
+    held: int = 0
+    batch: int = 0
+    pub files: int = 0
+    pub bytes: int = 0
+    pub largest_page: int = 0
+    pub largest_pack: int = 0
+
+    @staticmethod
+    pub def open(
+        root: Path, scratch: Path, limit: int, work: WorkBudget, ordered: bool = true,
+    ) -> Result[Self, StoreError]:
+        """Charge pack names; disable ordering only for operation-private roots discarded before publication."""
+        ensure_directory(page_directory(root))?
+        return Ok(PackedPages(
+            root=root, scratch=scratch, limit=limit, work=work, writer=PageWriter(byte_limit=Some(limit)),
+            ordered=ordered,
+        ))
+
+    pub def place(mut self, page: Page, children: list[str] = []) -> Result[str, StoreError]:
+        """Place one page, installing the prior buffer first when necessary, and return a private batch reference."""
+        mut data = self.encoded(page, children)?
+        if len(data) > self.limit - self.writer.bytes() and self.writer.bytes() > 0:
+            self.flush()?
+            data = self.encoded(page, children)?
+        if len(data) > self.limit:
+            return Err(failure(StoreFailure.Resource, self.root.value, "one index page exceeds its output allowance"))
+        reference = self.writer.place(data).map_err(index_failure)?
+        self.largest_page = max([self.largest_page, len(data)])
+        return Ok(f"~{self.batch}{reference}")
+
+    def encoded(self, page: Page, children: list[str]) -> Result[bytes, StoreError]:
+        """Keep local references only for children in the pack receiving their parent."""
+        if page.level == 0:
+            return encode_page(page).map_err((error) => failure(StoreFailure.Format, self.root.value, error))
+        mut entries: list[Entry] = []
+        for position in range(len(page.entries)):
+            original = page.entries[position]
+            child = match len(children) > 0:
+                true => children[position]
+                false => original.child
+            mut entry = original.clone()
+            entry.child = self.resolve(child, true)?
+            entries.append(entry)
+        return encode_page(Page(level=page.level, entries=entries)).map_err(
+            (error) => failure(StoreFailure.Format, self.root.value, error),
+        )
+
+    pub def resolve(self, reference: str, local: bool = false) -> Result[str, StoreError]:
+        """Resolve an operation-local batch reference after its pack is installed."""
+        if not reference.startswith("~"):
+            return Ok(reference)
+        batch = reference.split(":")[0][1:]
+        suffix = reference[len(batch) + 1:]
+        if local and batch == str(self.batch):
+            return Ok(suffix)
+        pack = match self.packs.get(batch):
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Integrity, reference, "index names an uninstalled batch"))
+        return Ok(installed_reference(suffix, pack))
+
+    pub def flush(mut self) -> Result[None, StoreError]:
+        """Install one pack once, retaining only its charged name for unresolved ancestors."""
+        if self.writer.bytes() == 0:
+            return Ok(None)
+        length = self.writer.bytes()
+        pack = install_pack(self.root, self.writer, self.scratch, ordered=self.ordered).map_err(index_failure)?
+        charge = inventory_bytes(pack) + 32
+        self.work.reserve(charge, "ordered index pack names")?
+        self.packs[str(self.batch)] = pack
+        self.held += charge
+        self.files += 1
+        self.bytes += length
+        self.largest_pack = max([self.largest_pack, length])
+        self.writer = PageWriter(byte_limit=Some(self.limit))
+        self.batch += 1
+        return Ok(None)
+
+    pub def has_closed_batches(self) -> bool:
+        """Whether an installed pack still has operation-local references that its owner must settle."""
+        return self.held > 0
+
+    pub def is_closed(self, reference: str) -> bool:
+        """A private reference needs its installed pack name only after the referenced buffer has closed."""
+        if not reference.startswith("~"):
+            return false
+        return reference.split(":")[0][1:] != str(self.batch)
+
+    pub def release_names(mut self) -> Result[None, StoreError]:
+        """Release closed names once the owner settles every reference to them, including unfinished frontiers."""
+        prior = take(self.packs)
+        drop(prior)
+        self.work.release(self.held)?
+        self.held = 0
+        return Ok(None)
+
+
+model CarriedEntry:
+    """One incoming entry and its reservation while recursive emission can close the pack it references."""
+
+    entry: Entry
+    charge: int
+
+
+pub class OrderedIndex:
+    """One write-once B+tree frontier: at most one unfinished page per level, with every owned entry charged."""
+
+    pages: PackedPages
+    work: WorkBudget
+    width: int
+    page_limit: int
+    levels: list[list[Entry]] = []
+    carried: list[CarriedEntry] = []
+    charges: list[int] = []
+    level_bytes: int = 0
+    groups: int = 0
+    last: Option[Entry] = None
+    last_bytes: int = 0
+    pub height: int = 0
+    pub count: int = 0
+    output_bytes: int = 0
+
+    @staticmethod
+    pub def open(root: Path, limit: int, work: WorkBudget) -> Result[Self, StoreError]:
+        """Reserve encoding and pack buffers first; charge frontier entries and pack names as they arrive."""
+        work.reserve(4 * limit, "ordered index output")?
+        return Ok(OrderedIndex(
+            # OrderedIndex is used only for disposable sort runs and copied-location maps, never published roots.
+            pages=PackedPages.open(root, root.joinpath("staged"), limit, work, ordered=false)?, work=work,
+            output_bytes=4 * limit,
+            # Narrow private packs need smaller pages and frontiers than ordinary collection output.
+            width=private_width(limit), page_limit=limit,
+        ))
+
+    @staticmethod
+    pub def publication(root: Path, scratch: Path, limit: int, work: WorkBudget) -> Result[Self, StoreError]:
+        """Use ordered bounded packs for a published root; reserve output before retaining any frontier."""
+        work.reserve(4 * limit, "publication index output")?
+        return Ok(OrderedIndex(
+            pages=PackedPages.open(root, scratch, limit, work)?, work=work,
+            output_bytes=4 * limit, width=FANOUT, page_limit=limit,
+        ))
+
+    pub def share(mut self, entry: Entry, level: int) -> Result[None, StoreError]:
+        """Share an unchanged subtree after closing earlier lower-level frontiers in key order."""
+        for lower in range(level):
+            if lower < len(self.levels) and len(self.levels[lower]) > 0:
+                self.emit(lower)?
+        self.count += 1
+        return self.push(level, entry)
+
+    pub def append(mut self, entry: Entry) -> Result[None, StoreError]:
+        """Append a sorted leaf entry; equal keys must have identical locations and are emitted once."""
+        if let Some(prior) = self.last:
+            if entry.key < prior.key:
+                return Err(failure(StoreFailure.Format, entry.key, "ordered index input is not sorted"))
+            if entry.key == prior.key:
+                if same_entry(prior, entry):
+                    return Ok(None)
+                return Err(failure(StoreFailure.Integrity, entry.key, "duplicate index key has different locations"))
+        charge = entry_bytes(entry)
+        self.work.reserve(charge, "ordered index predecessor")?
+        prior = take(self.last)
+        drop(prior)
+        self.work.release(self.last_bytes)?
+        self.last = Some(entry)
+        self.last_bytes = charge
+        self.count += 1
+        return self.push(0, entry)
+
+    def push(mut self, level: int, entry: Entry) -> Result[None, StoreError]:
+        """Own one frontier entry, carrying a full page to its parent without retaining completed pages."""
+        while len(self.levels) <= level:
+            self.work.reserve(128, "ordered index levels")?
+            self.level_bytes += 128
+            self.levels.append([])
+            self.charges.append(0)
+        prepared = self.prepare_entry(level, entry)?
+        if len(self.levels[level]) == 0:
+            self.groups += 1
+        self.levels[level].append(prepared.entry)
+        self.charges[level] += prepared.charge
+        if len(self.levels[level]) == self.width:
+            self.emit(level)?
+        return Ok(None)
+
+    def prepare_entry(mut self, level: int, entry: Entry) -> Result[CarriedEntry, StoreError]:
+        """Reserve the incoming entry and keep its reference visible across any recursive frontier emission."""
+        charge = entry_bytes(entry)
+        self.work.reserve(charge, "ordered index incoming entry")?
+        prepared = CarriedEntry(entry=entry, charge=charge)
+        # An internal page must combine children; singleton chains cannot converge to one root.
+        minimum = match level == 0:
+            true => 1
+            false => 2
+        if len(self.levels[level]) >= minimum and charge > self.page_limit - self.charges[level]:
+            self.carried.append(prepared)
+            self.emit(level)?
+            return Ok(self.carried.pop())
+        return Ok(prepared)
+
+    def emit(mut self, level: int) -> Result[None, StoreError]:
+        """Move one complete or final partial page into its pack, then transfer just its first key to the parent."""
+        entries = take(self.levels[level])
+        charge = self.charges[level].clone()
+        self.charges[level] = 0
+        self.groups -= 1
+        first = entries[0].key
+        reference = self.pages.place(Page(level=level, entries=entries))?
+        self.settle_frontiers()?
+        self.push(level + 1, Entry(key=first, location=None, child=reference))?
+        drop(entries)
+        return self.work.release(charge)
+
+    def settle_frontiers(mut self) -> Result[None, StoreError]:
+        """Resolve closed batches in frontiers and recursive carries before releasing their pack-name ownership."""
+        if not self.pages.has_closed_batches():
+            return Ok(None)
+        for level in range(1, len(self.levels)):
+            for position in range(len(self.levels[level])):
+                reference = self.levels[level][position].child
+                if self.pages.is_closed(reference):
+                    # A content name adds at most NAME_BYTES characters to the private batch prefix.
+                    charge = NAME_BYTES * 8
+                    self.work.reserve(charge, "ordered index settled frontier")?
+                    self.levels[level][position].child = self.pages.resolve(reference)?
+                    self.charges[level] += charge
+        for position in range(len(self.carried)):
+            reference = self.carried[position].entry.child
+            if self.pages.is_closed(reference):
+                charge = NAME_BYTES * 8
+                self.work.reserve(charge, "ordered index settled carry")?
+                self.carried[position].entry.child = self.pages.resolve(reference)?
+                self.carried[position].charge = self.carried[position].charge + charge
+        return self.pages.release_names()
+
+    pub def finish(mut self) -> Result[str, StoreError]:
+        """Close partial pages bottom-up, return an installed root and release every frontier and pack-name owner."""
+        mut level = 0
+        mut root = ""
+        while self.groups > 0:
+            if len(self.levels[level]) == 0:
+                level += 1
+                continue
+            if level > 0 and self.groups == 1 and len(self.levels[level]) == 1:
+                root = self.levels[level][0].child
+                self.height = level
+                break
+            self.emit(level)?
+            level += 1
+        self.pages.flush()?
+        installed = self.pages.resolve(root)?
+        levels = take(self.levels)
+        drop(levels)
+        for charge in self.charges:
+            self.work.release(charge)?
+        self.charges = []
+        prior = take(self.last)
+        drop(prior)
+        self.work.release(self.last_bytes + self.level_bytes)?
+        self.last_bytes = 0
+        self.level_bytes = 0
+        self.pages.release_names()?
+        self.work.release(self.output_bytes)?
+        self.output_bytes = 0
+        return Ok(installed)
+
+    pub def files(self) -> int:
+        """The physical packs emitted, including the final partial pack."""
+        return self.pages.files
+
+    pub def bytes(self) -> int:
+        """The logical bytes emitted, with no rewritten earlier pages."""
+        return self.pages.bytes
+
+    pub def largest_pack(self) -> int:
+        """The largest installed backing, rather than the unused capacity of its output buffer."""
+        return self.pages.largest_pack
+
+    pub def largest_page(self) -> int:
+        """The largest encoded page, used to reserve a later cursor's complete path."""
+        return self.pages.largest_page
+
+
+def entry_bytes(entry: Entry) -> int:
+    """Charge owned names, a location and collection slots before retaining an entry."""
+    return inventory_bytes(entry.key) + inventory_bytes(entry.child) + 256
+
+
+def same_entry(left: Entry, right: Entry) -> bool:
+    """A repeated sorted key may coalesce only when every location fact agrees."""
+    match (left.location, right.location):
+        (Some(a), Some(b)) => return (
+            a.segment == b.segment and a.offset == b.offset and a.length == b.length and a.digest == b.digest
+            and a.tombstone == b.tombstone and a.inline_value == b.inline_value
+        )
+        (None, None) => return left.child == right.child
+        _ => return false
+
+
+def private_width(limit: int) -> int:
+    """The page width shared by private construction and its caller's pre-allocation bound."""
+    return min([FANOUT, max([2, limit // 1024])])
+
+
+pub def ordered_frontier_bytes(pack_limit: int, rows: int, largest: int) -> int:
+    """Bound frontier pages, one pending entry per level, a spare level, predecessor and settled pack references."""
+    width = private_width(pack_limit)
+    # A full locator has two content names and coordinates; settling can add one name to a frontier reservation.
+    growth = 8 * (3 * NAME_BYTES + 43)
+    branching = max([2, min([width, pack_limit // (largest + growth)])])
+    mut count = max([rows, 1])
+    mut levels = 1
+    while count > 1:
+        count = (count + branching - 1) // branching
+        levels += 1
+    return (width + 1) * (levels + 1) * (largest + growth) + largest + 128 * (levels + 1) + 2048

@@ -1,0 +1,233 @@
+"""Exact installed run/test authority report assertions for the existing receipt and redaction cases (#3542)."""
+
+from std.fs import Path
+from std.json import JsonValue
+from compare import compare
+from command_report import end_commands
+from files import items, parse_json, required, string_of
+from header import Header
+from run import Outcome, invoke, surface
+
+
+pub def compare_report_case(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+    """
+    Run the two receipt fixtures through their authored CLI surfaces.
+
+    1. Capture each command with the fixture's environment.
+    2. Compare its entire report and declared output without exposing protected values in failures.
+    """
+    mut failures: list[str] = []
+    for command in header.items("cli-commands"):
+        # 1. Keep stdout and stderr intact; either can expose a secret before JSON is parsed.
+        name, arguments = surface([word for word in command.split(" ") if word != ""])
+        outcome = invoke(incan, arguments, project, header.items("environment"), name)
+        # 2. Keep capture errors and remembered streams behind the same protected failure boundary.
+        for failure in protected_invocation_failures(header, outcome, project, arguments[0]):
+            failures.append(f"{command}: {failure}")
+    return Ok(failures)
+
+
+pub def protected_invocation_failures(
+    header: Header, outcome: Result[Outcome, str], project: Path, command: str = "run",
+) -> list[str]:
+    """Release saved captures and sanitize capture errors before comparison, so failure rendering cannot echo values."""
+    cleanup = end_commands(false)
+    match outcome:
+        Err(_) => return cleanup + ["cannot capture the protected report; retain valid UTF-8 output"]
+        Ok(captured) => return cleanup + report_failures(header, captured, project, command)
+
+
+pub def report_failures(header: Header, outcome: Outcome, project: Path, command: str = "run") -> list[str]:
+    """
+    Compare these two fixtures' complete evidence, returning only diagnostics that contain no captured values.
+
+    1. Refuse a protected environment value anywhere in either complete stream.
+    2. Keep the fixture's declared text and exit expectations.
+    3. Require the exact two-operation report and its receipt, denial and redaction relationships.
+    """
+    # 1. Check before parsing or ordinary comparison so malformed output cannot echo the protected value.
+    for setting in header.items("environment"):
+        if setting.startswith("REPORT_TOKEN="):
+            secret = setting[len("REPORT_TOKEN="):]
+            if secret != "" and (secret in outcome.stdout or secret in outcome.stderr):
+                return ["a protected environment value appeared in a captured stream; redact the operation's values"]
+
+    # 2. Text expectations remain useful to authors; they cannot establish receipt completeness.
+    mut failures = compare("cli", header, outcome, project)
+    # 3. Choose the fixture's exact capability identities from its declared environment, never from the report.
+    secret_case = len([item for item in header.items("environment") if item.startswith("REPORT_TOKEN=")]) > 0
+    key, capability, dimension = match secret_case:
+        true => ("REPORT_TOKEN", "host.fs.read", "path")
+        false => ("REPORT_ALLOWED", "host.env.read", "key")
+    secrets = [
+        setting[len("REPORT_TOKEN="):] for setting in header.items("environment")
+        if setting.startswith("REPORT_TOKEN=") and setting != "REPORT_TOKEN="
+    ]
+    fixture_variables = [setting.split("=")[0] for setting in header.items("environment")]
+    match check_report(outcome.stdout, command, key, capability, dimension, secrets, fixture_variables):
+        Ok(_) => pass
+        Err(reason) => failures.append(reason)
+    return failures
+
+
+def check_report(
+    text: str, command: str, key: str, denied: str, dimension: str, secrets: list[str],
+    fixture_variables: list[str],
+) -> Result[None, str]:
+    """Require one complete governed program, two exact operations and all summaries of those same operations."""
+    report = parse_json(text).map_err((_) => "stdout is not one JSON run report; print only the report on stdout")?
+    if contains_secret(report, secrets):
+        return Err("a protected environment value appeared in decoded report data; redact the operation's values")
+    fields_equal(report, {
+        "schema_version": JsonValue.int(1), "command": JsonValue.string(command), "exit_code": JsonValue.int(0),
+        "mode": JsonValue.string("governed"), "authority_reporting": JsonValue.string("enabled"),
+        "complete": JsonValue.bool(true), "diagnostics": JsonValue.array([]),
+    })?
+    mut terms = [f"host.env.read:key={key}"]
+    if command == "test":
+        terms.extend(harness_grants(report, key, fixture_variables)?)
+    grants = JsonValue.array([JsonValue.string(term) for term in sorted(terms)])
+    fields_equal(report, {"requested_capabilities": grants, "granted_capabilities": grants})?
+    programs = JsonValue.array([JsonValue.object({
+        "program": JsonValue.int(1), "mode": JsonValue.string("governed"), "receipts": JsonValue.int(2),
+        "records": JsonValue.bool(true), "complete": JsonValue.bool(true),
+    })])
+    fields_equal(report, {"programs": programs})?
+
+    receipts = items(report_field(report, "receipts")?).map_err((_) => "report.receipts must be an array")?
+    if len(receipts) != 2:
+        return Err("report.receipts must contain exactly the two attempted operations")
+    reason = match (denied, command):
+        ("host.fs.read", "run") => "not_granted"
+        _ => "out_of_scope"
+    check_receipt(receipts[0], "1.1", "host.env.read", "allowed", "key", Some(key), reason)?
+    check_receipt(receipts[1], "1.2", denied, "denied", dimension, None, reason)?
+    refusal = JsonValue.object({
+        "capability": JsonValue.string(denied), "reason": JsonValue.string(reason),
+        "receipts": JsonValue.array([JsonValue.string("1.2")]),
+    })
+    fields_equal(report, {"denied_capabilities": JsonValue.array([refusal])})?
+    check_summaries(report, denied, dimension)?
+    return Ok(None)
+
+
+def harness_grants(report: JsonValue, key: str, fixture_variables: list[str]) -> Result[list[str], str]:
+    """
+    Derive private-directory environment grants from this fixture's launch report, never a second host-name list.
+
+    The report producer records the selected launch policy. Only its auxiliary environment names vary by host;
+    their terms must be unique and nonempty, and may not grant a fixture variable the command did not authorize.
+    Exact comparison still rejects extra non-environment grants or disagreement between requested and granted terms.
+    """
+    requested = items(report_field(report, "requested_capabilities")?).map_err(
+        (_) => "report.requested_capabilities must be an array",
+    )?
+    prefix = "host.env.read:key="
+    mut environment: list[str] = []
+    for value in requested:
+        term = string_of(value).map_err((_) => "report.requested_capabilities must contain capability strings")?
+        if term.startswith(prefix):
+            name = term[len(prefix):]
+            if name == key:
+                continue
+            if name == "" or name in fixture_variables or term in environment:
+                return Err("report test harness environment grants must name distinct non-fixture variables")
+            environment.append(term)
+    if len(environment) == 0:
+        return Err("report test harness must request its private-directory environment variables")
+    return Ok(["host.fs.read:path", "host.fs.write:path", "host.process.spawn:executable"] + environment)
+
+
+def check_receipt(
+    receipt: JsonValue, identifier: str, capability: str, status: str, dimension: str, value: Option[str], reason: str,
+) -> Result[None, str]:
+    """Check stable receipt facts, a meaningful operation and span, and the exact visible or withheld scope."""
+    fields_equal(receipt, {
+        "id": JsonValue.string(identifier), "capability": JsonValue.string(capability),
+        "mode": JsonValue.string("governed"), "status": JsonValue.string(status), "ceiling": JsonValue.bool(false),
+    })?
+    operation = string_of(report_field(receipt, "operation")?).map_err((_) => "receipt.operation must be a string")?
+    if operation.strip() == "":
+        return Err("receipt.operation must name the checked operation")
+    if status == "denied":
+        fields_equal(receipt, {"reason": JsonValue.string(reason)})?
+    elif receipt.get("reason") is not None:
+        return Err("an allowed receipt must not carry a refusal reason")
+    mut scope = {
+        "dimension": JsonValue.string(dimension), "sensitivity": JsonValue.string("internal"),
+        "withheld": JsonValue.bool(true),
+    }
+    if let Some(visible) = value:
+        scope["value"] = JsonValue.string(visible)
+        scope["sensitivity"] = JsonValue.string("public")
+        scope["withheld"] = JsonValue.bool(false)
+    fields_equal(receipt, {"scope": JsonValue.array([JsonValue.object(scope)])})?
+    span = report_field(receipt, "source_span")?
+    start = nonnegative_count(span, "start")?
+    end = nonnegative_count(span, "end")?
+    if end < start:
+        return Err("receipt.source_span ends before it starts")
+    return Ok(None)
+
+
+def check_summaries(report: JsonValue, capability: str, dimension: str) -> Result[None, str]:
+    """Require redaction to count precisely the denied scope and cost to count the same program and receipts."""
+    redaction = JsonValue.object({
+        "operation_values": JsonValue.string("not recorded"), "withheld_values": JsonValue.int(1),
+        "withheld": JsonValue.array([JsonValue.object({
+            "capability": JsonValue.string(capability), "dimension": JsonValue.string(dimension),
+            "sensitivity": JsonValue.string("internal"), "count": JsonValue.int(1),
+        })]),
+    })
+    fields_equal(report, {"redaction": redaction})?
+    cost = report_field(report, "cost")?
+    fields_equal(cost, {
+        "programs": JsonValue.int(1), "receipts": JsonValue.int(2), "dropped_receipts": JsonValue.int(0),
+    })?
+    for name in ["receipt_batches", "receipt_bytes"]:
+        if nonnegative_count(cost, name)? == 0:
+            return Err(f"report.cost.{name} must account for the recorded receipts")
+    return Ok(None)
+
+
+def fields_equal(actual: JsonValue, expected: Dict[str, JsonValue]) -> Result[None, str]:
+    """Require each named field structurally, without printing a captured value in a mismatch diagnostic."""
+    for name in expected.keys():
+        found = report_field(actual, name)?
+        if not found.equals(expected[name]):
+            return Err(f"report field `{name}` differs from the fixture's exact receipt contract")
+    return Ok(None)
+
+
+def report_field(value: JsonValue, name: str) -> Result[JsonValue, str]:
+    """Require a known report field without forwarding any JSON library diagnostic or captured value."""
+    return required(value, name).map_err((_) => f"report field `{name}` is missing or its parent is not an object")
+
+
+def nonnegative_count(value: JsonValue, name: str) -> Result[int, str]:
+    """Read an unsigned count or source offset while keeping malformed captured values out of errors."""
+    item = report_field(value, name)?
+    if let Some(count) = item.as_int():
+        if count >= 0:
+            return Ok(count)
+    return Err(f"report field `{name}` must be a nonnegative integer")
+
+
+def contains_secret(value: JsonValue, secrets: list[str]) -> bool:
+    """Inspect decoded string values and object keys, including escaped or extra fields outside the report oracle."""
+    if let Some(text) = value.as_str():
+        for secret in secrets:
+            if secret in text:
+                return true
+    if let Some(values) = value.as_array():
+        for item in values:
+            if contains_secret(item, secrets):
+                return true
+    if let Some(fields) = value.as_object():
+        for name in fields.keys():
+            for secret in secrets:
+                if secret in name:
+                    return true
+            if contains_secret(fields[name], secrets):
+                return true
+    return false

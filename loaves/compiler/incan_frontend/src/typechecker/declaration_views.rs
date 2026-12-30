@@ -83,9 +83,16 @@ impl<'a> DeclarationView<'a> {
         self.checker.type_info.declarations.method_bindings_by_span.get(&span)
     }
 
-    /// Read the checked signature for this exact free function or nominal method.
+    /// Read the checked signature for this exact function, method or receiver-only property.
     pub(crate) fn callable(self, span: Span) -> Option<&'a FunctionBindingInfo> {
-        self.function(span).or_else(|| self.method(span))
+        self.function(span).or_else(|| self.method(span)).or_else(|| {
+            self.checker
+                .type_info
+                .declarations
+                .body_ir_property_bindings
+                .get(&span)
+                .map(|property| &property.callable)
+        })
     }
 
     /// Read a source alias's checked arguments, target and nominal provenance from its declaring authority.

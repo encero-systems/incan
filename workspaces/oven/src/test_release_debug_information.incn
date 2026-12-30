@@ -1,5 +1,6 @@
 """A release library carries no debug information; a debug library keeps it for edit-time diagnostics."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
@@ -51,7 +52,7 @@ def debug_sections(binary: str, project: Path, bakery: Path) -> Result[tuple[int
         if not built.status.success():
             diagnostic = built.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
             return Err(f"{profile} build: {diagnostic}")
-        archive = project.joinpath(f"target/incan/loaves/{LIBRARY}/{profile}/lib{LIBRARY}.rlib")
+        archive = project.joinpath(f"target/incan/loaves/{component(LIBRARY)}/{profile}/lib{LIBRARY}.rlib")
         contents = io_result(archive.read_bytes())?.decode("utf-8", "replace").map_err((error) => str(error))?
         counts.append(len(contents.split(DEBUG_SECTION)) - 1)
     return Ok((counts[0], counts[1]))

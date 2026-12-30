@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::columns::Budget;
 use super::hash::{self, Field, Node, Value};
+use super::row_items;
 use super::row_schemas::{self as schemas, AdmittedSchema, Charge};
 use super::row_write;
 use super::rows::{self, Stored};
@@ -127,10 +128,21 @@ impl RowWriteRequest {
 
     /// Admit, validate and encode the complete request without exposing a partial prefix.
     pub fn write(&self) -> RowWrite {
+        self.written(RowWriteState::write_with)
+    }
+
+    /// Admit and validate the request's one unsealed record and encode it as a bare item: no envelope and no
+    /// description list, to be read under the same descriptions by `RowAdmission.item`.
+    pub fn write_item(&self) -> RowWrite {
+        self.written(RowWriteState::item_with)
+    }
+
+    /// Run one encoding under the request's allowance and report what it charged.
+    fn written(&self, encode: fn(&RowWriteState, &mut Budget) -> Result<Vec<u8>, &'static str>) -> RowWrite {
         let state = self.locked();
         let (bytes, elements, depth) = state.allowance;
         let mut budget = Budget::new(bytes, elements, depth);
-        let result = state.write_with(&mut budget);
+        let result = encode(&state, &mut budget);
         let (bytes_left, elements_left) = budget.left();
         let charged = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         match result {
@@ -160,18 +172,7 @@ impl RowWriteState {
     /// Admit the descriptions, or charge a retained admission this allowance covers, then encode each record against
     /// its dictionary entry, seal when asked and lay out the envelope.
     fn write_with(&self, budget: &mut Budget) -> Result<Vec<u8>, &'static str> {
-        // A retained set this allowance covers charges what admitting it again would; the value stream is still parsed
-        // between the two steps it charges, as on first admission. Any other write admits and refuses on its own.
-        let retained = schemas::retained(&self.descriptions, &self.kinds).filter(|set| set.covers(self.allowance));
-        let (schema, values) = match retained {
-            Some(schema) => {
-                schema.charge_admission(budget);
-                let values = parse_records(&self.nodes, self.records.len())?;
-                schema.charge_entries(budget);
-                (schema, values)
-            }
-            None => self.admit(budget)?,
-        };
+        let (schema, values) = self.schema(budget)?;
         let dictionary = schema.dictionary.as_slice();
         let entries = schema.entries.clone();
         let mut slots = Vec::with_capacity(values.len());
@@ -198,6 +199,33 @@ impl RowWriteState {
         budget.bytes(u64::try_from(layout.byte_charge).map_err(|_| "limit_exceeded")?)?;
         budget.elements(u64::try_from(layout.element_charge).map_err(|_| "limit_exceeded")?)?;
         Ok(layout.data)
+    }
+
+    /// Admit the descriptions and encode the one record against its dictionary entry, with no envelope around it.
+    fn item_with(&self, budget: &mut Budget) -> Result<Vec<u8>, &'static str> {
+        if self.records.len() != 1 || self.sealed {
+            return Err("invalid_item");
+        }
+        let (schema, values) = self.schema(budget)?;
+        budget.elements(1)?;
+        let slot = dictionary_slot(&schema.dictionary, &self.records[0], budget)?;
+        row_items::write_item(slot, &values[0], &schema.dictionary, &schema.closures, budget)
+    }
+
+    /// The admitted description set and the parsed values. A retained set this allowance covers charges what
+    /// admitting it again would; the value stream is still parsed between the two steps it charges, as on first
+    /// admission. Any other write admits and refuses on its own.
+    fn schema(&self, budget: &mut Budget) -> Result<(Arc<AdmittedSchema>, Vec<Value>), &'static str> {
+        let retained = schemas::retained(&self.descriptions, &self.kinds).filter(|set| set.covers(self.allowance));
+        match retained {
+            Some(schema) => {
+                schema.charge_admission(budget);
+                let values = parse_records(&self.nodes, self.records.len())?;
+                schema.charge_entries(budget);
+                Ok((schema, values))
+            }
+            None => self.admit(budget),
+        }
     }
 
     /// Decode and admit the descriptions, parse the value stream, then encode the dictionary entries, in that order,

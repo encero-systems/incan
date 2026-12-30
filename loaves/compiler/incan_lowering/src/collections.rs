@@ -12,9 +12,10 @@ use crate::carrier_operands::element_plan_operand;
 use crate::dictionary_key_text::dictionary_key_text;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, value_type};
 use crate::layout_types::collection_leaf;
-use crate::lists::list_type_for_leaf;
+use crate::lists::{list_element, list_type_for_element, list_type_for_leaf};
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
+use crate::tuple_iterators::enumerated_element;
 use crate::types::primitive_type;
 
 /// Select the canonical collection leaf for an admitted primitive carrier. Hash keys include exact-width integers
@@ -202,6 +203,16 @@ pub(crate) fn collection_declaration(
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
     Ok(ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: match collection_owned(ty) {
+                PlanType::Dict(..) => vec![0, 1],
+                PlanType::Set(_) => vec![0],
+                _ => return Err("unsupported Body IR container payload contract".into()),
+            },
+            result_source: crate::explicit_arguments::reference_contract(&return_type)
+                .is_ok()
+                .then_some(0),
+        },
         path: format!("incan_native_runtime::{}", collection_name(ty, operation)?),
         type_arguments: collection_arguments(ty),
         parameters,
@@ -385,8 +396,38 @@ pub fn dictionary_method_signature(
     match method {
         DictMethodId::Keys => Ok(("keys".into(), Vec::new(), list_type_for_leaf(key)?)),
         DictMethodId::Values => Ok(("values".into(), Vec::new(), list_type_for_leaf(value)?)),
+        DictMethodId::Items => {
+            let pair = PlanType::Tuple(vec![
+                enumerated_element(&list_element(&key, 0))?,
+                enumerated_element(&list_element(&value, 0))?,
+            ]);
+            Ok(("items".into(), Vec::new(), list_type_for_element(&pair)?))
+        }
         _ => Err(format!("unsupported Body IR dictionary Method {method:?}")),
     }
+}
+
+/// Copy a dictionary's keys into an owned list the frame drops, as `keys()` returns them. A loop source that names the
+/// dictionary itself, such as a generator expression's clause, iterates these keys.
+pub(crate) fn dictionary_keys(builder: &mut Builder, receiver: &Place, span: &SourceSpan) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, receiver);
+    let (operation, parameters, result) = dictionary_method_signature(&ty, DictMethodId::Keys, 1)?;
+    let reference = borrow_collection(builder, receiver, false, span)?;
+    let output = temporary(builder, result.clone(), span);
+    let parameters = std::iter::once(collection_reference(&ty, false))
+        .chain(parameters)
+        .collect();
+    collection_call(
+        builder,
+        &ty,
+        &operation,
+        parameters,
+        result,
+        vec![reference],
+        output.clone(),
+        span,
+    )?;
+    Ok(output)
 }
 
 /// Require the frontend's exclusive-access decision before mutating a method receiver.

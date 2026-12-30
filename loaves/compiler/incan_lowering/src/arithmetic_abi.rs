@@ -62,6 +62,7 @@ impl ArithmeticCall {
             carrier.clone()
         };
         Some(ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: Vec::new(),
             parameters: vec![carrier.clone(), right],

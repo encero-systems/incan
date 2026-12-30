@@ -342,6 +342,7 @@ fn shape_api_function(result_dependencies: bool) -> Description {
         b"\xe1\xb4\x06\x3d\xa2\xe5\x00",
         "checked_namespace.ApiFunction",
         vec![
+            ModelField::new(b"srcid_", "source_identity", "option<string>"),
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
@@ -541,16 +542,24 @@ fn shape_api_projected_function() -> Description {
     )
 }
 
-/// The `checked_namespace.ApiProperty` record description: a property's name, canonical identity and return type.
-fn shape_api_property() -> Description {
+/// The `checked_namespace.ApiProperty` record description: a property's checked ownership, name, canonical identity,
+/// and result type.
+fn shape_api_property(ownership: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
+        ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
+    ];
+    if ownership {
+        fields.insert(
+            0,
+            ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
+        );
+    }
     model_description(
         b"\x65\xa8\x15\x37\x29\xb5\x00",
         "checked_namespace.ApiProperty",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
-            ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
-        ],
+        &fields,
     )
 }
 
@@ -568,27 +577,30 @@ fn shape_api_static() -> Description {
 }
 
 /// The `checked_namespace.ApiTrait` record description: a trait's name, anchor, noncanonical docstring and sections,
-/// decorators, type parameters, supertraits, required fields and methods.
-fn shape_api_trait() -> Description {
-    model_description(
-        b"\xe6\x32\xe4\x53\x86\xa4\x00",
-        "checked_namespace.ApiTrait",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
-            ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
-            ModelField::non_canonical(
-                b"\xf7\xea\x2f\x6a\xdd\xd6",
-                "docstring_sections",
-                "option<record@fefefb4a64ba>",
-            ),
-            ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
-            ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
-            ModelField::new(b"\x4b\x4a\x86\x41\x6d\x45", "supertraits", "list<record@520b906148ca>"),
-            ModelField::new(b"\xb9\x01\x4e\xaa\xb6\x26", "requires", "list<record@54738c6fe61a>"),
-            ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
-        ],
-    )
+/// decorators, type parameters, supertraits, required fields, properties and methods.
+fn shape_api_trait(properties: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
+        ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
+        ModelField::non_canonical(
+            b"\xf7\xea\x2f\x6a\xdd\xd6",
+            "docstring_sections",
+            "option<record@fefefb4a64ba>",
+        ),
+        ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
+        ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+        ModelField::new(b"\x4b\x4a\x86\x41\x6d\x45", "supertraits", "list<record@520b906148ca>"),
+        ModelField::new(b"\xb9\x01\x4e\xaa\xb6\x26", "requires", "list<record@54738c6fe61a>"),
+        ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
+    ];
+    if properties {
+        fields.insert(
+            fields.len() - 1,
+            ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
+        );
+    }
+    model_description(b"\xe6\x32\xe4\x53\x86\xa4\x00", "checked_namespace.ApiTrait", &fields)
 }
 
 /// The `checked_namespace.ApiTypeAlias` record description: an alias declaration's name, anchor and type alias export.
@@ -711,73 +723,6 @@ fn shape_checked_api_metadata() -> Description {
             ModelField::new(b"\x81\x51\x94\x99\x5b\xb8", "module_path", "list<string>"),
             ModelField::new(b"\x35\xe2\xc3\xde\x69\x80", "declarations", "list<enum@9708428a03cc>"),
         ],
-    )
-}
-
-/// Describe the registry-subject extension only when public registries contribute it.
-pub(crate) fn checked_namespace_interface_description(registries: bool) -> Description {
-    let mut fields = vec![
-        ModelField::new(NAMESPACE_SCHEMA, "schema", "u32"),
-        ModelField::new(NAMESPACE_MODULE_NAME, "module_name", "string"),
-        ModelField::new(NAMESPACE_MODULE_PATH, "module_path", "list<string>"),
-        ModelField::new(b"\x14\xc2\x52\x9e\xb4\x49", "api", "record@3ba324839c88"),
-        ModelField::new(
-            b"\x13\xc7\x35\x13\x60\xf0",
-            "identities",
-            "map<string,record@28cdd429f7ec>",
-        ),
-        ModelField::new(
-            b"\x17\x37\x3c\xa1\xc7\x63",
-            "members",
-            "map<string,record@6a5290805847>",
-        ),
-        ModelField::new(
-            b"\x6d\x7c\x78\x90\xae\xf6",
-            "constructor_defaults",
-            "list<tuple<record@28cdd429f7ec,list<option<enum@154e90b7aa31>>>>",
-        ),
-        ModelField::new(
-            b"\xad\xa3\x6c\x1b\xf6\x64",
-            "private_borrows",
-            "map<string,record@468af221f671>",
-        ),
-        ModelField::new(
-            b"\x04\x3a\x98\x79\x96\x75",
-            "nominal_scope",
-            "map<string,record@28cdd429f7ec>",
-        ),
-        ModelField::new(b"\x81\xb5\x3d\x1a\xc8\x77", "provider_carriers", "option<list<string>>"),
-        ModelField::new(b"\x91\x72\x25\x88\xbb\x63", "compiled_libraries", "list<string>"),
-        ModelField::new(
-            b"\xf6\x0c\x79\xee\x37\x14",
-            "compiled_providers",
-            "list<record@9779a056d087>",
-        ),
-        ModelField::new(
-            b"\x16\x79\x6a\x34\x8a\xef",
-            "compiled_types",
-            "map<string,record@488634673770>",
-        ),
-    ];
-    if registries {
-        fields.push(ModelField::new(
-            b"\x25\x8f\xb4\x24\x05\xb7",
-            "registry_subjects",
-            "list<tuple<string,list<u32>>>",
-        ));
-    }
-    crate::crumb_rows::model_description_with(
-        &namespace_root(),
-        "checked_namespace.CheckedNamespaceInterface",
-        &fields,
-        |field| {
-            let absence = if field.identity == REGISTRY_SUBJECTS.to_be_bytes()[2..] {
-                "empty"
-            } else {
-                "required"
-            };
-            crate::crumb_rows::description_field_with_absence(field, absence)
-        },
     )
 }
 
@@ -1190,6 +1135,38 @@ fn shape_incan_primitive_type() -> Description {
             variant_schema(b"\x4f\xab\xe1\x57\xe8\xf9", "FrozenStr", &[]),
             variant_schema(b"\xa5\x1a\x55\xd1\x3b\xee", "FrozenBytes", &[]),
             variant_schema(b"\x4e\x54\x59\x60\xf1\xbf", "Unit", &[]),
+        ],
+    )
+}
+
+/// The namespace frame field holding the package path table: absent when the namespace names no package declaration.
+const PACKAGE_PATHS: &[u8; 6] = b"\x27\xaf\xa8\xcc\xc6\xc0";
+
+/// The `checked_namespace.PackageDeclarationPath` record description: a package declaration's library and module, then
+/// the steps from its top-level declaration to it.
+pub(crate) fn shape_package_declaration_path() -> Description {
+    model_description(
+        b"\x43\x54\xdb\xcc\x30\xe7\x00",
+        "checked_namespace.PackageDeclarationPath",
+        &[
+            ModelField::new(CANONICAL_ORIGIN, "origin", "enum@ca6e161f17e2"),
+            ModelField::new(b"\xb7\x59\x5e\x2a\x86\x39", "steps", "list<record@091837d746ad>"),
+        ],
+    )
+}
+
+/// The `checked_namespace.PackagePathStep` record description: one declaration on a package path, by namespace, name,
+/// kind and signature, and whether the compiler generated it.
+pub(crate) fn shape_package_path_step() -> Description {
+    model_description(
+        b"\x09\x18\x37\xd7\x46\xad\x00",
+        "checked_namespace.PackagePathStep",
+        &[
+            ModelField::new(b"\x93\x59\xf3\xbb\x2e\xfa", "namespace", "enum@b3ba1ed741db"),
+            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+            ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@a9554703fa2e"),
+            ModelField::new(b"\x1a\x2f\xc2\x6d\xc7\xea", "signature", "option<string>"),
+            ModelField::new(b"\xe0\xcb\x80\x0a\x5c\xcd", "generated", "boolean"),
         ],
     )
 }

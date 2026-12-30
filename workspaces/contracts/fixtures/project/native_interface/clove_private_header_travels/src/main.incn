@@ -1,0 +1,15 @@
+# behavior: a Clove admitted by copy builds with a private header that stands beside its source, outside the declared include directories (#3731, RFC 159)
+# environment:
+#   INCAN_C_COMPILER=host
+# fresh-project:
+# cli-commands:
+#   oven run src/main.incn
+# expect-stdout:
+#   true
+
+from pub::tallies import ready
+
+
+def main() -> None:
+    """Reach the Clove, whose archive is built from its admitted copy."""
+    println(ready())

@@ -56,6 +56,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 let failure = self.lower_assertion_failure(message, scope, span);
                 self.lower_pattern_message(scrutinee, *pattern, failure, scope, span, out);
             }
+            (kind @ bir::AssertionKind::Raises { .. }, Some(message))
+                if !matches!(message.node, ast::Expr::Literal(ast::Literal::String(_))) =>
+            {
+                let message = self.deferred_assertion_expression(
+                    message,
+                    IncanType::Primitive(IncanPrimitiveType::Str),
+                    scope,
+                    out,
+                );
+                self.push_assertion(kind, Some(message), span, out);
+            }
             (kind, Some(message)) => {
                 let message = self.lower_expr_to_operand(message, scope, out);
                 self.push_assertion(kind, Some(message), span, out);
@@ -260,8 +271,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Retain a checked zero-argument unit function as an item instead of executing it before its unwind boundary.
     /// The checker need not type a callee as a value; project the verified call signature only onto this synthetic
-    /// read. Other call shapes keep their existing representation and remain refused by the direct assertion
-    /// consumer.
+    /// read. Other synchronous calls use a checked deferred frame, so neither the callee nor its arguments run
+    /// before the panic boundary.
     fn lower_deferred_raises_call(
         &mut self,
         call: &ast::Spanned<ast::Expr>,
@@ -300,11 +311,93 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             return operand;
         }
-        self.lower_expr_to_operand(call, scope, out)
+        self.deferred_assertion_expression(call, self.resolve_ty(call.span), scope, out)
+    }
+
+    /// Build a call-scoped frame around the already checked expression. A distinct zero-width source address gives
+    /// the synthetic callable its signature without replacing the expression's own checked result. Captures lend
+    /// their places, preserving argument evaluation and caller-visible mutation; explicit transfers move once.
+    fn deferred_assertion_expression(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        result: IncanType,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let mut address = expression.span;
+        address.end = address.start;
+        let signature = IncanType::Function {
+            params: Vec::new(),
+            return_type: Box::new(result),
+        };
+        let previous = self.type_overrides.insert(address, signature);
+        let value = self.lower_closure(&[], expression, address, scope, out);
+        match previous {
+            Some(previous) => {
+                self.type_overrides.insert(address, previous);
+            }
+            None => {
+                self.type_overrides.remove(&address);
+            }
+        }
+        if let Some(bir::Statement {
+            kind:
+                bir::StatementKind::Assign {
+                    rvalue:
+                        bir::Rvalue::Closure {
+                            captured_operands,
+                            body,
+                            ..
+                        },
+                    ..
+                },
+            ..
+        }) = out.last_mut()
+        {
+            body.consumes_environment = true;
+            let mut exclusive = std::collections::HashSet::new();
+            let mut moved = std::collections::HashSet::new();
+            super::shared_reads::walk(&body.stmts, &mut |statement| {
+                statement.kind.visit_storage_accesses(|access| {
+                    if let bir::StorageAccess::Operand(bir::Operand::Place(read), access) = access
+                        && let Some(local) = read.place.local_id()
+                    {
+                        if access == bir::OperandAccess::Write {
+                            exclusive.insert(local);
+                        }
+                        if access == bir::OperandAccess::Move {
+                            moved.insert(local);
+                        }
+                    }
+                });
+            });
+            for (capture, local) in captured_operands.iter_mut().zip(&body.capture_locals) {
+                if let bir::Operand::Place(read) = capture {
+                    read.last_use = false;
+                    let generator = self.locals.get(local.index()).is_some_and(|local| {
+                        matches!(
+                            local.ty.collection(),
+                            Some((incan_lang::lang::types::collections::CollectionTypeId::Generator, _))
+                        )
+                    });
+                    read.fact = if moved.contains(local) || generator && !exclusive.contains(local) {
+                        body.consumes_environment = true;
+                        read.last_use = true;
+                        bir::OwnershipFact::Move
+                    } else if exclusive.contains(local) {
+                        bir::OwnershipFact::MutBorrow
+                    } else {
+                        bir::OwnershipFact::Borrow
+                    };
+                }
+            }
+        }
+        value
     }
 
     /// Normalize only the canonical SDK testing helper into the same deferred assertion as the language form.
-    /// An omitted message uses its retained declaration constant; supplied messages remain literal-only here.
+    /// The common binder preserves named arguments, checked spreads and declaration evaluation order. An omitted
+    /// message uses its retained declaration constant; a supplied expression follows ordinary call evaluation.
     pub(super) fn lower_testing_raises_call(
         &mut self,
         callee: &ast::Spanned<ast::Expr>,
@@ -322,35 +415,63 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         };
         let expected_error = expected_runtime_error(&error_type.node)?;
-        let [ast::CallArg::Positional(block), messages @ ..] = args else {
+        let parameters = self.declarations.published_parameters(identity)?;
+        if parameters.len() != 2 {
+            return None;
+        }
+        let default = self.testing_raises_default_message(identity);
+        let slots = parameters
+            .iter()
+            .map(|parameter| super::args::DeclaredSlot {
+                name: Some(parameter.name.clone()),
+                accepts_position: true,
+                has_default: !matches!(parameter.default, bir::CallableParamDefault::Required),
+                is_partial_preset: false,
+                kind: parameter.kind,
+                ty: parameter.ty.clone(),
+                is_mut: parameter.mutable,
+                rest_element: None,
+            })
+            .collect();
+        let (arguments, binding) = match self.bind_declared_args_with_order(
+            "testing raises helper",
+            Some(slots),
+            args,
+            scope,
+            out,
+            true,
+            Some(span),
+        ) {
+            Ok(bound) => bound,
+            Err(reason) => return Some(self.unsupported_operand(reason, scope, hir_span(span), out)),
+        };
+        let bound = match binding {
+            bir::ArgumentBinding::Resolved { arguments, .. }
+            | bir::ArgumentBinding::ResolvedDeclarationOrder { arguments, .. } => arguments,
+            _ => {
+                return Some(self.unsupported_operand(
+                    "testing raises helper without fixed binding".into(),
+                    scope,
+                    hir_span(span),
+                    out,
+                ));
+            }
+        };
+        let mut selected = [None, None];
+        for (argument, bound) in arguments.into_iter().zip(bound) {
+            if let bir::ArgumentElement::One(value) = argument
+                && let Some(slot) = selected.get_mut(bound.slot)
+            {
+                *slot = Some(value);
+            }
+        }
+        let [Some(call), message] = selected else {
             return None;
         };
-        let text = match messages {
-            [ast::CallArg::Positional(message)] => {
-                let ast::Expr::Literal(ast::Literal::String(text)) = &message.node else {
-                    return Some(self.unsupported_operand(
-                        "computed raises Assert message".to_owned(),
-                        scope,
-                        hir_span(span),
-                        out,
-                    ));
-                };
-                text.clone()
-            }
-            [] => {
-                let Some(text) = self.testing_raises_default_message(identity) else {
-                    return Some(self.unsupported_operand(
-                        "testing raises helper without a retained default message".to_owned(),
-                        scope,
-                        hir_span(span),
-                        out,
-                    ));
-                };
-                text
-            }
-            _ => return None,
+        let message = match message {
+            Some(message) => message,
+            None => bir::Operand::Constant(bir::Constant::Str(default?)),
         };
-        let call = self.lower_expr_to_operand(block, scope, out);
         let span = hir_span(span);
         self.panic_facts.push(bir::PanicFact {
             span,
@@ -360,7 +481,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out.push(bir::Statement {
             kind: bir::StatementKind::Assert {
                 kind: bir::AssertionKind::Raises { call, expected_error },
-                message: Some(bir::Operand::Constant(bir::Constant::Str(text))),
+                message: Some(message),
                 may_panic: true,
             },
             span,

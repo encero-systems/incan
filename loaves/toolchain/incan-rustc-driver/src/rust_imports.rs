@@ -2,7 +2,12 @@
 //! `--source-graph`, what that graph's collection read and probed, which Oven keys a program or test unit by.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use internal_models::{
+    RustImportRequest, RustImportRequests, SourceCollection, SourceGraphReply, SourceSurface, SourceSurfaces,
+};
 
 use incan_driver::modules::{
     SourceFileSurface, collect_library_source_graph, collect_modules_detailed_with_session, collect_source_graph_reads,
@@ -17,7 +22,6 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_middle::ty::TyCtxt;
-use sha2::{Digest, Sha256};
 
 mod mixed_models;
 pub(crate) use mixed_models::require_layout as require_mixed_model_layout;
@@ -109,6 +113,7 @@ pub(crate) fn mixed_dependency_declarations(
 ) -> Result<MixedDependencyDeclarations, Box<dyn std::error::Error>> {
     let (capture, arguments) = captured_source_options(arguments)?;
     let mut unit = UnitDescription::read(Path::new(description)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = capture.map(Path::to_path_buf);
     let name = arguments
         .windows(2)
@@ -130,7 +135,8 @@ pub(crate) fn mixed_dependency_declarations(
         &modules,
         session.loaves(),
         name,
-        (unit.kind == incan_driver::unit::UnitKind::Library).then_some(unit.package.as_str()),
+        unit.source_package(),
+        unit.kind == incan_driver::unit::UnitKind::Library,
     )?;
     let search = crate::native_search::dependency_directories(
         unit.externs.iter().map(|native| native.path.as_path()),
@@ -141,11 +147,14 @@ pub(crate) fn mixed_dependency_declarations(
 
 /// Project the written Incan declarations from the shared source collection. The normal native declaration
 /// emitter consumes this plan header before Rust expansion, and native compilation binds the full plan to it.
+/// `package` is the owner the unit's checking gives its source declarations, a program's included, so a written
+/// model carries the name its checked declaration has. Only a unit that `publishes` exports its declarations.
 pub(crate) fn mixed_declarations(
     modules: &[ParsedModule],
     loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
     rust_crate: &str,
     package: Option<&str>,
+    publishes: bool,
 ) -> Result<MixedWrittenDeclarations, String> {
     use crate::plan::{Function, Plan};
     use incan_frontend::typechecker::TypeChecker;
@@ -169,7 +178,7 @@ pub(crate) fn mixed_declarations(
                 && let Some(mut model) =
                     mixed_models::project(&mut checker, model, mixed_source_span(module, declaration.span)?)
             {
-                if package.is_some()
+                if publishes
                     && model.public
                     && let Some(binding) = checker.check_environment().lookup(&model.source_name)
                     && let Some(identity) = binding.canonical
@@ -183,7 +192,7 @@ pub(crate) fn mixed_declarations(
                     }
                 }
                 // Published Loaves expose the native layout while the manifest keeps source visibility.
-                model.public |= package.is_some();
+                model.public |= publishes;
                 models.push(model);
                 continue;
             }
@@ -204,9 +213,7 @@ pub(crate) fn mixed_declarations(
             if !names.insert(function.name.as_str()) {
                 return Err(failure("the shared Rust crate needs a unique Incan declaration name"));
             }
-            if package.is_some()
-                && let Some(identity) = &header.identity
-            {
+            if publishes && let Some(identity) = &header.identity {
                 let stable = checker
                     .declaration_view()
                     .source_identity(identity)
@@ -319,11 +326,14 @@ fn mixed_source_span(
     module: &ParsedModule,
     span: incan_frontend::ast::Span,
 ) -> Result<crate::plan::SourceSpan, String> {
-    let position = module.source_positions.position_for_offset(&module.source, span.start);
+    // A plan's column counts bytes, as every other plan position does.
+    let position = module
+        .source_positions
+        .byte_coordinate_for_offset(&module.source, span.start);
     Ok(crate::plan::SourceSpan {
         file: incan_mir_plan_native::SpanFile::new(module.file_path.to_string_lossy().into_owned()),
-        line: i64::try_from(position.line).map_err(|error| error.to_string())?,
-        column: i64::try_from(position.column).map_err(|error| error.to_string())?,
+        line: position.line,
+        column: position.column,
     })
 }
 
@@ -379,18 +389,13 @@ fn inferred_callback_dependency(
     None
 }
 
-/// Print the source graph's Rust crate requests without checking Rust items or selecting artifacts. Oven resolves
+/// Write typed source discovery facts without checking Rust items or selecting artifacts. Oven resolves
 /// these requests before checking; parsing uses the same module collection and dependency vocabulary as compilation.
 ///
-/// `--rust-imports UNIT --source-graph` prints the files the collection read and the absent paths its imports looked
-/// for instead, as `{"read": [...], "absent": [...], "complete": bool, "imports": [...], "surfaces": [...]}`, with the
-/// same Rust crate requests when collection completes, so one request answers both questions. A collection the
-/// compiler would refuse still prints what it read and probed (`complete` is false, no `imports` or `surfaces`): the
-/// refusal depends on exactly those inputs. Each surface names one file read and the digest of what it contributed
-/// to the collection (see [`surface_digest`]). A library report also names its actual root files in `roots`.
-///
-/// `--rust-imports UNIT --source-surfaces FILE...` collects only the named files of that graph, as
-/// `{"surfaces": [...]}`: a recorded graph whose edited files kept their surfaces is still the unit's graph.
+/// `--source-graph` writes a typed reply with read/probed paths and optional completed collection facts. A
+/// refused collection retains its read/probed paths without imports or surfaces. A library also names its root
+/// census. `--source-surfaces FILE...` writes only the requested files' collection digests, so equal-surface
+/// edits keep the recorded graph. Resident and short-lived requests share these codecs and capture retention.
 pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::error::Error>> {
     let failure = || "usage: incan-rustc-driver --rust-imports UNIT [--captured-sources DIRECTORY] [--source-graph | --source-surfaces FILE...]";
     let (path, args) = arguments.split_first().ok_or_else(failure)?;
@@ -404,6 +409,7 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
         }
     };
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = captured_sources.map(Path::to_path_buf);
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     match mode.map(String::as_str) {
@@ -415,21 +421,30 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
                 let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
                 (None, reads, collected)
             };
-            let mut report = serde_json::json!({
-                "read": reads.read,
-                "absent": reads.absent,
-                "complete": collected.is_ok(),
-            });
-            if let Some(roots) = roots {
-                report["roots"] = serde_json::to_value(roots)?;
-            }
+            let mut report = SourceGraphReply {
+                read: reads
+                    .read
+                    .into_iter()
+                    .map(|path| source_path(&path))
+                    .collect::<Result<_, _>>()?,
+                absent: reads
+                    .absent
+                    .into_iter()
+                    .map(|path| source_path(&path))
+                    .collect::<Result<_, _>>()?,
+                roots: roots
+                    .map(|paths| paths.iter().map(|path| source_path(path)).collect::<Result<_, _>>())
+                    .transpose()?,
+                collection: None,
+            };
             if let Ok(modules) = collected {
-                report["surfaces"] =
-                    serde_json::Value::Array(collected_surfaces(&reads.surfaces, &modules, &unit.project_root));
-                report["imports"] = serde_json::Value::Array(rust_crate_requests(&modules));
+                report.collection = Some(SourceCollection {
+                    surfaces: collected_surfaces(&reads.surfaces, &modules, &unit.project_root)?,
+                    imports: rust_crate_requests(&modules),
+                });
                 retain_import_texts(&session, import_texts(modules), resident)?;
             }
-            println!("{}", serde_json::to_string(&report)?);
+            std::io::stdout().write_all(&internal_models::encode_source_graph_reply(&report)?)?;
         }
         Some(_) => {
             let mut surfaces = Vec::with_capacity(files.len());
@@ -437,18 +452,20 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
             for file in files {
                 let (surface, module) =
                     source_file_surface(PathBuf::from(file), &session).map_err(|failure| failure.render_human())?;
-                surfaces.push(surface_entry(&surface, &module, &unit.project_root));
+                surfaces.push(surface_entry(&surface, &module, &unit.project_root)?);
                 if resident && captured_sources.is_some() {
                     modules.push((module.file_path, module.source));
                 }
             }
             retain_import_texts(&session, modules, resident)?;
-            println!("{}", serde_json::to_string(&serde_json::json!({"surfaces": surfaces}))?);
+            std::io::stdout().write_all(&internal_models::encode_source_surfaces(&SourceSurfaces { surfaces })?)?;
         }
         None => {
             let modules = collect_modules_detailed_with_session(unit.source.clone(), &session)
                 .map_err(|failure| failure.render_human())?;
-            println!("{}", serde_json::to_string(&rust_crate_requests(&modules))?);
+            std::io::stdout().write_all(&internal_models::encode_rust_import_requests(&RustImportRequests {
+                requests: rust_crate_requests(&modules),
+            })?)?;
             retain_import_texts(&session, import_texts(modules), resident)?;
         }
     }
@@ -485,7 +502,7 @@ fn collected_surfaces(
     surfaces: &[SourceFileSurface],
     modules: &[ParsedModule],
     project: &Path,
-) -> Vec<serde_json::Value> {
+) -> Result<Vec<SourceSurface>, String> {
     let by_path: HashMap<&PathBuf, &ParsedModule> = modules.iter().map(|module| (&module.file_path, module)).collect();
     surfaces
         .iter()
@@ -498,15 +515,18 @@ fn collected_surfaces(
 }
 
 /// One file's surface entry: its path and [`surface_digest`].
-fn surface_entry(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> serde_json::Value {
-    serde_json::json!({"path": surface.path, "surface": surface_digest(surface, module, project)})
+fn surface_entry(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> Result<SourceSurface, String> {
+    Ok(SourceSurface {
+        path: source_path(&surface.path)?,
+        surface: surface_digest(surface, module, project)?,
+    })
 }
 
 /// The digest of what one file contributes to its graph's collection: the module files its imports resolve to, the
-/// absent paths their lookups probed, and its Rust crate requests. A graph whose edited files keep their digests is
-/// collected the same. Project-local coordinates are stable in an editor mirror. Paths outside the project still
-/// identify their original files.
-fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> String {
+/// absent paths their lookups probed, its Rust crate requests and Rust item paths. A graph whose edited files keep
+/// their digests is collected the same. Project-local coordinates are stable in an editor mirror. Paths outside the
+/// project still identify their original files.
+fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule, project: &Path) -> Result<String, String> {
     let modules = surface
         .modules
         .iter()
@@ -517,30 +537,32 @@ fn surface_digest(surface: &SourceFileSurface, module: &ParsedModule, project: &
         .iter()
         .map(|path| surface_coordinate(project, path))
         .collect::<Vec<_>>();
-    let document = serde_json::json!({
-        "modules": modules,
-        "absent": absent,
-        "imports": module_crate_requests(module, surface_coordinate(project, &module.file_path)),
-        "rust_items": imported_rust_paths(std::slice::from_ref(module)),
-    });
-    format!("{:x}", Sha256::digest(document.to_string().as_bytes()))
+    internal_models::source_surface_digest(
+        &modules,
+        &absent,
+        &module_crate_requests(module, &surface_coordinate(project, &module.file_path)),
+        &imported_rust_paths(std::slice::from_ref(module))
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )
 }
 
-/// Preserve each path's project-relative coordinate or its external identity.
-fn surface_coordinate<'a>(project: &Path, path: &'a Path) -> &'a Path {
-    path.strip_prefix(project).unwrap_or(path)
+/// Preserve each path's project-relative coordinate or its external identity, spelled with `/` on every host, so the
+/// digest is the same for either Windows spelling of the project and on every host.
+fn surface_coordinate(project: &Path, path: &Path) -> String {
+    crate::frontend::source_keys::source_key(project, path).unwrap_or_else(|| incan_loaf_names::portable(path))
 }
 
 /// Each Rust crate request the collected modules import, with its version, features and the module it came from.
-fn rust_crate_requests(modules: &[ParsedModule]) -> Vec<serde_json::Value> {
+fn rust_crate_requests(modules: &[ParsedModule]) -> Vec<RustImportRequest> {
     modules
         .iter()
-        .flat_map(|module| module_crate_requests(module, &module.file_path))
+        .flat_map(|module| module_crate_requests(module, &incan_loaf_names::portable(&module.file_path)))
         .collect()
 }
 
 /// Each Rust crate request one module imports, in declaration order.
-fn module_crate_requests(module: &ParsedModule, source: &Path) -> Vec<serde_json::Value> {
+fn module_crate_requests(module: &ParsedModule, source: &str) -> Vec<RustImportRequest> {
     let mut imports = Vec::new();
     for declaration in &module.ast.declarations {
         let Declaration::Import(import) = &declaration.node else {
@@ -561,12 +583,22 @@ fn module_crate_requests(module: &ParsedModule, source: &Path) -> Vec<serde_json
         else {
             continue;
         };
-        imports.push(serde_json::json!({
-            "crate": crate_name,
-            "version": version,
-            "features": features,
-            "source": source,
-        }));
+        imports.push(RustImportRequest {
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            features: features.clone(),
+            source: source.to_owned(),
+        });
     }
     imports
 }
+
+/// Require a UTF-8 path and preserve its exact native spelling at the typed source boundary.
+pub(crate) fn source_path(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "source discovery path is not UTF-8".to_owned())
+}
+
+#[cfg(test)]
+mod tests;

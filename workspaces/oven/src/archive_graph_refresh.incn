@@ -6,11 +6,14 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.toolchain_location import selected_generation
+from pub::incan_registry_contract import INSTALLED_REGISTRY
 from bakery_views import forget_view
 from driver_command import driver_command
 from error_text import json_result
 from files import json_text, read, read_json, write
 from graph_cache import GraphUnit, output_text, read_origins_of
+from graph_control import decode_origins
+from installed_registry_record import registry_links
 from json_fields import required_text
 from observation import FileMetadata, file_digest, observe, observed_metadata
 from toolchain import Toolchain, described_toolchain
@@ -85,7 +88,7 @@ pub class ArchiveGraphRefresh:
         generation = selected_generation(self.seed_home.0, "")?
         directory = io_result(self.seed_home.joinpath(generation).resolve())?
         seed = described_toolchain(read_json(directory.joinpath("toolchain.json"))?, directory)?
-        closure = read_json(self.stage.joinpath("registry/closure.json"))?
+        closure = registry_links(self.stage.joinpath("registry").joinpath(INSTALLED_REGISTRY))?
         externs = json_result(closure.require("externs"))?
         self.seed = Some(seed)
         self.externs = Some(externs)
@@ -110,15 +113,10 @@ def incompatible_graphs(candidate: Toolchain, batch: list[GraphUnit]) -> Result[
         return Err(output_text(output.stderr)?)
     mut seen: set[str] = set()
     mut stale: set[str] = set()
-    for line in output_text(output.stdout)?.split("\n"):
-        if line == "":
-            continue
-        answer = json_result(JsonValue.parse(line))?
-        path = required_text(answer, "graph")?
-        if path in seen:
-            return Err(f"the shipped reader answered twice for {path}")
+    for answer in decode_origins(output.stdout)?:
+        path = answer.graph
         seen.add(path)
-        if answer.get("incompatible_version") is not None:
+        if answer.incompatible_version is not None:
             stale.add(path)
     if seen != set([unit.path.0 for unit in batch]):
         return Err("the shipped reader did not qualify every staged graph in its batch")

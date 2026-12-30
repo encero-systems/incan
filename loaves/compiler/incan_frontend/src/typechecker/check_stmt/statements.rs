@@ -5,6 +5,7 @@ use super::{
     Statement, SymbolKind, TupleAssignStmt, TupleUnpackStmt, TypeChecker, compound_assignment_fallback_dunder, errors,
     numeric_op_from_ast, numeric_ty_from_resolved,
 };
+use crate::typechecker::helpers::{is_bytes_like, is_str_like};
 
 impl TypeChecker {
     // ========================================================================
@@ -17,7 +18,8 @@ impl TypeChecker {
     /// the assignment rule. So `s *= s` on an `f32` binding keeps `f32`, and `n += 1` and `n |= 1` on an `i32` binding
     /// combine two `i32` values, and all are accepted, while `x /= 2` on an `int` binding stays refused because its
     /// `float` result is not assignable to `int` (#1812). A user operator receiver resolves through its in-place or
-    /// binary hook, and any other value must be assignable to the binding.
+    /// binary hook, and any other value must be assignable to the binding. `+=` between bytes and text is refused with
+    /// the encode-or-decode remedy, as `+` between them is.
     pub(super) fn check_compound_assignment_value(
         &mut self,
         compound: &CompoundAssignmentStmt,
@@ -26,6 +28,17 @@ impl TypeChecker {
         stmt_span: Span,
     ) {
         let binop = compound.op.binary_op();
+        if matches!(binop, BinaryOp::Add)
+            && ((is_bytes_like(var_ty) && is_str_like(value_ty)) || (is_str_like(var_ty) && is_bytes_like(value_ty)))
+        {
+            self.errors.push(errors::bytes_and_text_operands(
+                &self.diagnostic_type(var_ty),
+                compound.op.source_spelling(),
+                &self.diagnostic_type(value_ty),
+                compound.value.span,
+            ));
+            return;
+        }
         if let (Some(lhs), Some(rhs)) = (numeric_ty_from_resolved(var_ty), numeric_ty_from_resolved(value_ty)) {
             let result_ty = if numeric_op_from_ast(&binop).is_some() {
                 let target = Spanned::new(Expr::Ident(compound.name.clone()), compound.name_span);
@@ -60,20 +73,14 @@ impl TypeChecker {
                 return;
             };
             if !self.types_compatible(&result_ty, var_ty) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&var_ty),
-                    &self.diagnostic_type(&result_ty),
-                    compound.value.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(&var_ty, &result_ty, compound.value.span));
             }
         } else if self.is_user_operator_receiver(var_ty) {
             match self.resolve_compound_assignment_operator(var_ty, compound.op, &compound.value, value_ty, stmt_span) {
                 Some(result_ty) if !self.types_compatible(&result_ty, var_ty) => {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&var_ty),
-                        &self.diagnostic_type(&result_ty),
-                        compound.value.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&var_ty, &result_ty, compound.value.span));
                 }
                 Some(_) => {}
                 None => self.errors.push(errors::missing_method(
@@ -83,11 +90,8 @@ impl TypeChecker {
                 )),
             }
         } else if !self.types_compatible(value_ty, var_ty) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&var_ty),
-                &self.diagnostic_type(&value_ty),
-                compound.value.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&var_ty, &value_ty, compound.value.span));
         }
     }
 
@@ -185,12 +189,14 @@ impl TypeChecker {
             Statement::Assert(assert_stmt) => self.check_assert_stmt(assert_stmt),
             Statement::Surface(surface_stmt) => self.check_surface_stmt(surface_stmt, stmt.span),
             Statement::Expr(expr) => {
-                if matches!(expr.node, Expr::Match(..)) {
-                    self.check_expr_with_expected(expr, Some(&ResolvedType::Unit));
+                if self.trailing_value_expressions.contains(&expr.span) {
+                    // An implicit return has the same destination as a written return.
+                    self.check_return(Some(expr), stmt.span);
                 } else {
-                    self.check_expr(expr);
+                    self.check_discarded_expr(expr);
+                    self.discard_async_call(expr);
+                    self.reject_discarded_open_rust_generic_call(expr.span);
                 }
-                self.reject_discarded_open_rust_generic_call(expr.span);
             }
             Statement::VocabExpressionItem(_item) => {
                 self.errors.push(crate::diagnostics::CompileError::new(
@@ -347,19 +353,20 @@ impl TypeChecker {
             match &target.node {
                 Expr::Index(object, _) | Expr::Field(object, _) => {
                     // Projection writes follow the same ownership checks as single field/element assignments.
-                    if matches!(target.node, Expr::Index(_, _))
-                        && let Some(object_ty) = self.type_info.expr_type(object.span).cloned()
-                    {
-                        self.refuse_unassignable_element_receiver(&object_ty, target.span);
-                    }
+                    let writes_builtin_slot = if matches!(target.node, Expr::Index(_, _)) {
+                        if let Some(object_ty) = self.type_info.expr_type(object.span).cloned() {
+                            let receiver = self.index_assignment_value_type(&object_ty);
+                            self.refuse_unassignable_element_receiver(receiver, target.span);
+                            Self::index_assignment_slot_types(receiver).is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
                     if let Some(place) = Self::self_rooted_place(target) {
                         self.reject_write_through_immutable_self(&place, SelfMutation::Assignment, target.span);
                     }
-                    let writes_builtin_slot = matches!(target.node, Expr::Field(_, _))
-                        || self
-                            .type_info
-                            .expr_type(object.span)
-                            .is_some_and(|ty| Self::index_assignment_slot_types(ty).is_some());
                     if writes_builtin_slot {
                         self.refuse_write_through_read_only_binding(object, target.span);
                     }
@@ -368,11 +375,8 @@ impl TypeChecker {
                 _ => self.errors.push(errors::invalid_tuple_assignment_target(target.span)),
             }
             if !self.types_compatible(&expected_ty, &target_ty) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&target_ty),
-                    &self.diagnostic_type(&expected_ty),
-                    target.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(&target_ty, &expected_ty, target.span));
             }
         }
     }

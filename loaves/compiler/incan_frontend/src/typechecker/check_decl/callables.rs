@@ -1,6 +1,10 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
+use incan_lang::lang::conventions::ENTRYPOINT_NAME;
+use incan_lang::lang::derives::DeriveId;
+
 use crate::ast::Program;
+use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::diagnostic_values::DiagnosticPositions;
 
 use super::{
@@ -203,6 +207,34 @@ impl TypeChecker {
         ));
     }
 
+    /// A module-level `def main` is a program entry, and an entry reports an `Err` by printing its error's `Debug`
+    /// form. Refuse, at the return annotation, an error type that has none, naming the type inside it that lacks
+    /// it.
+    fn refuse_unreportable_entry_error(&mut self, func: &FunctionDecl, return_type: &ResolvedType) {
+        if func.name != ENTRYPOINT_NAME {
+            return;
+        }
+        let Some(error) = return_type.result_err_type() else {
+            return;
+        };
+        let holder = match self.derive_support(error, DeriveId::Debug) {
+            DeriveSupport::Missing(holder) => holder,
+            DeriveSupport::Supported | DeriveSupport::Unknown => match callable_inside(error) {
+                Some(callable) => callable.clone(),
+                None => return,
+            },
+        };
+        let derivable = matches!(holder, ResolvedType::Named(_) | ResolvedType::Generic(_, _))
+            && callable_inside(&holder).is_none()
+            && self.rust_identity_for_type(&holder).is_none();
+        self.errors.push(errors::entry_error_lacks_debug(
+            &self.diagnostic_type(error),
+            &self.diagnostic_type(&holder),
+            derivable,
+            func.return_type.span,
+        ));
+    }
+
     /// Produce function validation, defaults and prepared lexical inputs without checking any statement.
     pub(in crate::typechecker) fn prepare_function_declaration(
         &mut self,
@@ -246,10 +278,12 @@ impl TypeChecker {
         }
         self.record_function_ownership(func, decl_span, &resolved_param_types, &return_type);
         self.check_route_handler_signature(func, &return_type, &resolved_param_types);
+        self.refuse_unreportable_entry_error(func, &return_type);
 
         // Define parameters after checking defaults so a declaration-owned default cannot resolve a callable-frame
         // binding. The function body still receives its ordinary parameter locals below. Its `mut` bindings are its
         // own: the set starts empty and the enclosing set is restored afterwards.
+        let has_yield = any_expr_in_body(&func.body, |expr| matches!(expr, Expr::Yield(_)));
         let previous_mutable_bindings = std::mem::take(&mut self.mutable_bindings);
         let mut_param_body = self.enter_mut_param_body(
             &func.name,
@@ -260,11 +294,13 @@ impl TypeChecker {
         );
         self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
+            if has_yield && fixture_args.is_none() && return_type.generator_element_type().is_some() {
+                self.refuse_generator_loan(&resolved_ty, param.span, "input");
+            }
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
 
         // ---- Yield and native-call contexts ----
-        let has_yield = any_expr_in_body(&func.body, |expr| matches!(expr, Expr::Yield(_)));
         // RFC 006 requires a reachable `yield`: one after an unconditional `return` in its block never runs.
         let has_reachable_yield = has_yield && super::reachability::body_has_reachable_yield(&func.body);
         if return_type.generator_element_type().is_some() && !has_reachable_yield && !body_has_return_value(&func.body)
@@ -273,12 +309,18 @@ impl TypeChecker {
                 .push(errors::generator_requires_yield(&func.name, func.return_type.span));
         }
         let yield_context = if fixture_args.is_some() {
-            YieldContext::Fixture
+            YieldContext::Fixture {
+                value_ty: return_type.clone(),
+                has_yield,
+            }
         } else if has_yield {
             match return_type.generator_element_type() {
-                Some(element_ty) => YieldContext::Generator {
-                    element_ty: element_ty.clone(),
-                },
+                Some(element_ty) => {
+                    self.refuse_generator_loan(element_ty, func.return_type.span, "yielded item");
+                    YieldContext::Generator {
+                        element_ty: element_ty.clone(),
+                    }
+                }
                 None => YieldContext::Disallowed,
             }
         } else {
@@ -549,8 +591,9 @@ impl TypeChecker {
         self.symbols.exit_scope();
     }
 
-    /// Check one callable's statements inside its already bound declaration frame. Defaults and declaration validation
-    /// remain with the caller and are not repeated here. Iterator, C-span and local callable state belongs to this body
+    /// Check one callable's statements inside its already bound declaration frame, and refuse a value-returning body
+    /// that can reach its end without a value. Defaults and declaration validation remain with the caller and are not
+    /// repeated here. Iterator, C-span and local callable state belongs to this body
     /// and is restored before another body enters; checked output and pending decisions stay in the active body's
     /// writer.
     pub(in crate::typechecker) fn check_callable_body_in_frame(
@@ -568,8 +611,25 @@ impl TypeChecker {
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
         let previous_function_values = self.mutation.replace_function_values(Default::default());
+        let returns_value = !matches!(
+            self.current_yield_context,
+            YieldContext::Generator { .. } | YieldContext::Fixture { has_yield: true, .. }
+        ) && self
+            .symbols
+            .current_return_type()
+            .is_some_and(|ty| !matches!(ty, ResolvedType::Unit | ResolvedType::Never | ResolvedType::Unknown));
+        let trailing = if returns_value {
+            super::super::reachability::trailing_value_expressions(body)
+        } else {
+            HashSet::new()
+        };
+        let previous_trailing = std::mem::replace(&mut self.trailing_value_expressions, trailing);
 
         self.check_statement_block(body);
+        self.trailing_value_expressions = previous_trailing;
+        if returns_value && let Some(declared) = self.symbols.current_return_type().cloned() {
+            self.refuse_value_body_fall_through(body, &declared);
+        }
         self.finalize_comprehension_collection_sources();
 
         self.consumed_iterator_bindings = previous_iterators;
@@ -727,6 +787,7 @@ impl TypeChecker {
                 let param_ty = self.callable_value_annotation(param_ty, &annotation.node, param.node.is_mut);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
                 if !param.node.kind.is_fixed() {
+                    self.refuse_rest_input_ownership(&param_ty, param.node.ty.span);
                     return param_ty;
                 }
                 let Some(default) = &param.node.default else {
@@ -749,11 +810,8 @@ impl TypeChecker {
                     && !self.types_compatible(&default_ty, &value_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&value_ty),
-                        &self.diagnostic_type(&default_ty),
-                        default.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&value_ty, &default_ty, default.span));
                 }
                 param_ty
             })
@@ -901,3 +959,21 @@ impl TypeChecker {
         ))
     }
 }
+
+/// The first callable inside `ty`, its own type or an argument's: a callable value has no Debug form, which the
+/// derive relation leaves unanswered.
+fn callable_inside(ty: &ResolvedType) -> Option<&ResolvedType> {
+    if matches!(ty, ResolvedType::Function(..)) || ty.stored_callable_signature().is_some() {
+        return Some(ty);
+    }
+    match ty {
+        ResolvedType::Generic(_, items) | ResolvedType::Tuple(items) => items.iter().find_map(callable_inside),
+        ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => callable_inside(inner),
+        ResolvedType::FrozenDict(key, value) => callable_inside(key).or_else(|| callable_inside(value)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "entry_error_tests.rs"]
+mod entry_error_tests;

@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,6 +12,7 @@ use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphBodyRecords, GraphNamespaceHeader, GraphNamespaceInterface,
 };
 use incan_frontend::loaf_index::RustLookupWitness;
+use incan_frontend::package_paths::{PackagePathBook, PackageRows};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
 use incan_frontend::typechecker::executable_frames::{
@@ -26,9 +26,14 @@ use sha2::{Digest, Sha256};
 
 mod attach;
 mod generic_members;
+mod package_roots;
+mod publication;
+mod row_publication;
+mod source_capture;
+use row_publication::publish_rows;
 
 const PROJECT_SOURCE_MODULES_MARKER: &str = ".project-source-modules-v1";
-const PROJECT_SOURCE_MODULES_FILE: &str = "project-source-modules-v1.json";
+use internal_models::project_source_modules_filename;
 
 /// Whether Oven requested exact project-module addresses in the compiler's output.
 pub(super) fn requests_exact_project_modules(output: &Path) -> bool {
@@ -66,6 +71,8 @@ pub(super) struct PendingBodyValue {
     pub(super) local: Vec<u8>,
     pub(super) final_value: Vec<u8>,
     body_ir: Vec<u8>,
+    /// The body item the owner row names, written in its module's item pack.
+    item: Option<Vec<u8>>,
     prepared_body_ir: Option<PreparedExecutableOwner>,
     dependency_reads: Vec<internal_models::CompiledBodyDependencyRead>,
     scope_names: Vec<String>,
@@ -79,6 +86,7 @@ pub(super) struct PendingBodyValue {
 
 /// One complete namespace value awaiting its whole-module Body IR row.
 struct PendingNamespaceValue {
+    invalid_exit_status: Option<i64>,
     module: String,
     interface: Vec<u8>,
     semantic_interface: Vec<u8>,
@@ -86,23 +94,33 @@ struct PendingNamespaceValue {
     warnings: Arc<[incan_frontend::diagnostics::CompileError]>,
     stored_callable_evidence: Arc<incan_frontend::typechecker::StoredCallableEvidence>,
     package_roots: Vec<CanonicalSymbolId>,
-    interface_owner: Arc<dyn GraphNamespaceInterface>,
+    interface_owner: Option<Arc<dyn GraphNamespaceInterface>>,
+    /// A library's checked declaration is encoded with its checked namespace, before native preparation.
+    pending_interface: Option<Arc<incan_frontend::typechecker::CheckedNamespaceInterface>>,
+    /// Settled owner inputs attached to this namespace's checked publication.
     settled_inputs: Vec<(CompilerNodeId, String)>,
     member_owners: std::collections::BTreeMap<incan_semantics_core::CanonicalSymbolId, String>,
     member_witnesses: Vec<Vec<String>>,
     call_reads: Vec<internal_models::SettledCallRead>,
     call_contracts: Option<Vec<internal_models::SettledCallContract>>,
     body_ir: Vec<u8>,
+    /// The namespace's executable items in its directory's order, written as one pack beside the rows.
+    executable_items: Vec<Vec<u8>>,
     executable_scopes: Vec<ExecutableScopeWitness>,
     preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     dependencies: Vec<String>,
     lowering_inputs: Vec<Vec<String>>,
+    /// The namespace's package path table, filled by each page its record stores.
+    rows: PackageRows,
+    /// Every package path the namespace's Body IR values name, with the identity each was written for.
+    tables: Option<incan_frontend::package_paths::AdoptedTables>,
 }
 
 /// Checked facts accompanying the immutable published row, without a second copy of the executable bytes.
 struct PublishedNamespace {
     header: Arc<GraphNamespaceHeader>,
     scopes: Vec<ExecutableScopeWitness>,
+    tables: Option<incan_frontend::package_paths::AdoptedTables>,
     preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
 }
 
@@ -118,7 +136,7 @@ impl PublishedNamespace {
         let digest = hex::encode(Sha256::digest(view.0.as_bytes()));
         let body = internal_models_native::checker_records::published_namespace_body(&view)
             .map_err(|error| format!("cannot open published namespace body {}: {error:?}", self.header.source))?;
-        selected.publish_namespace(self.header, digest, body, self.scopes, self.preparation);
+        selected.publish_namespace(self.header, digest, body, self.scopes, self.tables, self.preparation);
         Ok(())
     }
 }
@@ -184,7 +202,6 @@ fn fallback_identity(identity: Option<String>) -> Option<String> {
 pub(super) struct GraphBodyOutput {
     path: Option<PathBuf>,
     library_owner_census: bool,
-    defer_native_output: bool,
     import_closures: Option<BTreeMap<String, Vec<String>>>,
     project_source_modules: Option<BTreeMap<String, String>>,
     project_root: PathBuf,
@@ -193,6 +210,11 @@ pub(super) struct GraphBodyOutput {
     scope_values: BTreeMap<String, Arc<EncodedIdentityScope>>,
     rust_witnesses: BTreeMap<String, Arc<RustLookupWitness>>,
     fallbacks: Vec<PendingBodyFallback>,
+    /// The member rows of the package members this compilation's checkers named, for paths written after they are
+    /// gone.
+    book: Option<PackagePathBook>,
+    /// The package this compilation compiles, whose own declarations its stored values keep by their spans.
+    own_library: Option<String>,
     error: Option<String>,
 }
 
@@ -200,16 +222,6 @@ impl GraphBodyOutput {
     /// Whether this invocation requested graph rows for freshly checked modules.
     pub(super) fn enabled(&self) -> bool {
         self.path.is_some()
-    }
-
-    /// Keep a library's existing source projections until its native frame facts are complete. Module namespace
-    /// publication has earlier planning readers and cannot cross this boundary.
-    pub(super) fn for_native_preparation(mut self) -> Result<Self, String> {
-        if !self.namespaces.is_empty() {
-            return Err("native owner publication cannot defer a module namespace".into());
-        }
-        self.defer_native_output = true;
-        Ok(self)
     }
 
     /// Whether Oven's output path asked for contract rows, so the checker keeps the settled input access for them.
@@ -240,7 +252,7 @@ impl GraphBodyOutput {
             false
         };
         let project_root = if path.is_some() {
-            project_root.canonicalize().map_err(|error| {
+            incan_loaf_names::physical(&project_root).map_err(|error| {
                 format!(
                     "cannot resolve graph body project root {}: {error}",
                     project_root.display()
@@ -258,7 +270,6 @@ impl GraphBodyOutput {
             import_closures,
             project_source_modules,
             library_owner_census,
-            defer_native_output: false,
             path,
             project_root,
             values: Vec::new(),
@@ -266,6 +277,8 @@ impl GraphBodyOutput {
             scope_values: BTreeMap::new(),
             rust_witnesses: BTreeMap::new(),
             fallbacks: Vec::new(),
+            book: None,
+            own_library: None,
             error: None,
         })
     }
@@ -277,13 +290,31 @@ impl GraphBodyOutput {
         checker: &TypeChecker,
         provider: Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         dependencies: &[String],
-        package_identity: &str,
+        source_package: Option<&str>,
     ) {
         if self.path.is_none() || self.error.is_some() {
             return;
         }
-        let result = self.capture(module, checker, provider, dependencies, package_identity);
+        let result = self.capture(module, checker, provider, dependencies, source_package, None);
         if let Err(error) = result {
+            self.error = Some(error);
+        }
+    }
+
+    /// Capture the library contribution beside the checked declaration under one namespace identity.
+    pub(super) fn observe_publication(
+        &mut self,
+        module: &ParsedModule,
+        checker: &TypeChecker,
+        provider: Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
+        dependencies: &[String],
+        source_package: Option<&str>,
+        publication: Option<Arc<incan_frontend::library_publication::ModulePublication>>,
+    ) {
+        if self.path.is_none() || self.error.is_some() {
+            return;
+        }
+        if let Err(error) = self.capture(module, checker, provider, dependencies, source_package, publication) {
             self.error = Some(error);
         }
     }
@@ -304,13 +335,12 @@ impl GraphBodyOutput {
         };
         // The native interface also consumes the entry namespace when its checker was restored. Anchor its rank in
         // today's collected imports before filling in the predecessor closures needed to certify that entry.
-        if let Ok(relative) = entry.strip_prefix(&self.project_root) {
-            let module = relative.to_string_lossy();
-            if !closures.contains_key(module.as_ref()) {
+        if let Some(module) = crate::frontend::source_keys::source_key(&self.project_root, entry) {
+            if !closures.contains_key(&module) {
                 let index = indexes
                     .get(entry)
                     .ok_or_else(|| format!("missing collected entry {}", entry.display()))?;
-                closures.insert(module.into_owned(), dependencies(*index));
+                closures.insert(module, dependencies(*index));
             }
         }
         let missing = closures
@@ -319,98 +349,21 @@ impl GraphBodyOutput {
             .filter(|path| !closures.contains_key(*path))
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // One pass names every collected source by its key, whichever spelling of the root it was collected under.
+        let keyed: BTreeMap<String, usize> = indexes
+            .iter()
+            .filter_map(|(path, index)| {
+                crate::frontend::source_keys::source_key(&self.project_root, path).map(|key| (key, *index))
+            })
+            .collect();
         for module in missing {
-            let index = indexes
-                .get(&self.project_root.join(&module))
+            let index = keyed
+                .get(&module)
                 .ok_or_else(|| format!("ranked import {module} has no collected source"))?;
             closures.insert(module, dependencies(*index));
-        }
-        Ok(())
-    }
-
-    /// Capture one project-owned module while keeping dependency modules as inputs rather than publication owners.
-    ///
-    /// Analysis visits authored modules and dependency modules together. Only paths beneath `project_root` belong to
-    /// this publication; a dependency's checked bodies remain authenticated dependency facts and must never make a
-    /// successful project build fail.
-    fn capture(
-        &mut self,
-        module: &ParsedModule,
-        checker: &TypeChecker,
-        provider: Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
-        dependencies: &[String],
-        package_identity: &str,
-    ) -> Result<(), String> {
-        let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
-            return Ok(());
-        };
-        let module_path = module_path.to_string_lossy().into_owned();
-        if let Some(closures) = &mut self.import_closures {
-            let related = if self.library_owner_census {
-                Vec::new()
-            } else {
-                dependencies.to_vec()
-            };
-            closures.insert(module_path.clone(), related);
-        }
-        if let Some(provider) = provider
-            && let Some(mut interface) = incan_frontend::typechecker::CheckedNamespaceInterface::from_checked(
-                &module.name,
-                &module.path_segments,
-                &module.ast,
-                checker,
-            )?
-        {
-            interface.bind_provider_carriers(provider)?;
-            let published = super::namespace_crumb::publish(&interface)?;
-            let member_owners = interface.lowering_member_owners();
-            let (identity_proof, interface_owner) = super::namespace_crumb::remember_published(
-                &module_path,
-                &published.interface,
-                interface,
-                !self.library_owner_census,
-            )?;
-            let package_roots = incan_driver::body_ir::checked_package_roots(
-                &[(module.path_segments.as_slice(), checker.type_info())],
-                package_identity,
-            )
-            .into_iter()
-            .collect();
-            self.namespaces.push(PendingNamespaceValue {
-                package_roots,
-                interface_owner,
-                settled_inputs: Vec::new(),
-                module: module_path.clone(),
-                identity_proof,
-                warnings: checker.warnings().into(),
-                stored_callable_evidence: Arc::new(checker.type_info().stored_callable_evidence().clone()),
-                interface: published.interface,
-                semantic_interface: published.semantic_interface,
-                member_owners,
-                member_witnesses: Vec::new(),
-                call_reads: Vec::new(),
-                call_contracts: None,
-                body_ir: Vec::new(),
-                executable_scopes: Vec::new(),
-                preparation: None,
-                dependencies: dependencies.to_vec(),
-                lowering_inputs: Vec::new(),
-            });
-        }
-        self.capture_owner_outputs(module, checker, &module_path)?;
-        // A top-level partial lowers to a generated function with no checked owner record of its own, so its module's
-        // namespace record is its witness and it is checked again from source on each request.
-        for declaration in &module.ast.declarations {
-            if let incan_frontend::ast::Declaration::Partial(partial) = &declaration.node {
-                self.fallbacks.push(PendingBodyFallback {
-                    module: module_path.clone(),
-                    name: partial.name.clone(),
-                    identity: None,
-                    reason: PARTIAL_FALLBACK.into(),
-                    artifact_refusals: Vec::new(),
-                    dependency_reads: Vec::new(),
-                });
-            }
         }
         Ok(())
     }
@@ -502,20 +455,24 @@ impl GraphBodyOutput {
                                 ..value
                             });
                         }
-                        Err(refusal) => self.fallbacks.push(PendingBodyFallback {
-                            module: module_path.to_owned(),
-                            name: fields.name,
-                            identity: fallback_identity(Some(fields.identity)),
-                            reason: refusal.reason,
-                            artifact_refusals: refusal.artifact_refusals,
-                            dependency_reads: compiled_dependency_reads(
-                                &fields.dependency_reads,
-                                exact_project_modules,
-                            ),
-                        }),
+                        Err(refusal) => {
+                            tracing::debug!(target: "incan::invocation", module = module_path, owner = %fields.name, identity = %fields.identity, reason = %refusal.reason, "checked owner output refused");
+                            self.fallbacks.push(PendingBodyFallback {
+                                module: module_path.to_owned(),
+                                name: fields.name,
+                                identity: fallback_identity(Some(fields.identity)),
+                                reason: refusal.reason,
+                                artifact_refusals: refusal.artifact_refusals,
+                                dependency_reads: compiled_dependency_reads(
+                                    &fields.dependency_reads,
+                                    exact_project_modules,
+                                ),
+                            });
+                        }
                     }
                 }
                 incan_frontend::checker_records::CheckedOwnerRecordOutput::Fallback(fallback) => {
+                    tracing::debug!(target: "incan::invocation", module = module_path, owner = %fallback.name, identity = ?fallback.identity, reason = %fallback.reason, "checked owner output refused");
                     self.fallbacks.push(PendingBodyFallback {
                         module: module_path.to_owned(),
                         name: fallback.name,
@@ -590,28 +547,6 @@ impl GraphBodyOutput {
         }
     }
 
-    /// Encode every projected source owner once, attaching only native proofs requested by physical owners. No
-    /// statement payload is decoded or reprojected, and the invocation's projections are released as they encode.
-    fn complete_owner_projections(&mut self, recorded: Option<&incan_lowering::RecordedLayouts>) -> Result<(), String> {
-        let owners = self
-            .values
-            .iter()
-            .filter_map(|value| value.prepared_body_ir.as_ref()?.native_reader())
-            .map(|reader| reader.path())
-            .collect();
-        let native = recorded
-            .map(|recorded| recorded.prepared_native_meanings(&owners))
-            .transpose()?
-            .unwrap_or_default();
-        for value in &mut self.values {
-            if let Some(prepared) = value.prepared_body_ir.take() {
-                let meaning = prepared.native_reader().and_then(|reader| native.get(reader.path()));
-                value.body_ir = prepared.encode(meaning)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Keep newly evaluated owners inside this activation. The ordinary physical and settled-call guards are
     /// applied again. No provisional namespace, dependency receipt or partial output is published.
     pub(super) fn completed_owners(
@@ -627,7 +562,7 @@ impl GraphBodyOutput {
         }
         self.namespaces.clear();
         self.attach_body_ir(modules, bodies, &[], reads, None, false)?;
-        self.complete_owner_projections(None)?;
+        self.complete_owner_projections()?;
         let profile = incan_frontend::checker_records::GRAPH_BODY_RECORD_PROFILE.to_owned();
         self.values
             .into_iter()
@@ -637,7 +572,7 @@ impl GraphBodyOutput {
                         .and_then(|record| internal_models::checker_fields(&record))
                         .map_err(|error| format!("current checker output refused: {error:?}"))
                 };
-                let mut opened = open_graph_executable_owner(&value.body_ir)?;
+                let mut opened = open_graph_executable_owner(&value.body_ir)?.open(value.item.as_deref())?;
                 if let Some(digest) = opened.scope_digest {
                     let scope = self
                         .scope_values
@@ -712,7 +647,6 @@ impl GraphBodyOutput {
         mut self,
         selected: &incan_frontend::checker_records::GraphBodyRecords,
         signature_documentation: Option<&[u8]>,
-        native: Option<&incan_lowering::RecordedLayouts>,
     ) -> Result<(), String> {
         let Some(path) = self.path.take() else {
             return Ok(());
@@ -726,7 +660,7 @@ impl GraphBodyOutput {
             return Err(error);
         }
 
-        self.complete_owner_projections(native)?;
+        self.complete_owner_projections()?;
 
         // ---- Canonical order and companion reports ----
         self.values
@@ -758,7 +692,7 @@ impl GraphBodyOutput {
                 super::signature_documentation::write(directory, signature_documentation)?;
                 if !self.rust_witnesses.is_empty() {
                     crate::rust_record_export::write_witnesses(
-                        &directory.join(crate::rust_record_export::RUST_READ_WITNESSES),
+                        &directory.join(crate::rust_record_export::rust_read_witnesses_filename()),
                         &self.rust_witnesses,
                         &[],
                     )
@@ -779,8 +713,11 @@ impl GraphBodyOutput {
                     index += 1;
                     Ok::<_, String>(position)
                 };
+                for (module, items) in attach::item_packs(&mut self.namespaces, &mut self.values) {
+                    attach::write_item_pack(directory, &module, items)?;
+                }
                 for namespace in self.namespaces {
-                    let (namespace, resident) = namespace.encode()?;
+                    let (namespace, resident) = namespace.encode(self.book.as_ref(), self.own_library.as_deref())?;
                     let suffix = internal_models::compiled_namespace_row_suffix(&namespace.module);
                     let position = write(codec.namespace(std::borrow::Cow::Owned(namespace)), &suffix)?;
                     if let Some(resident) = resident {
@@ -800,6 +737,7 @@ impl GraphBodyOutput {
                             body_ir: value.body_ir,
                             dependency_reads: value.dependency_reads,
                             scope_names: value.scope_names,
+                            admitted: None,
                         })),
                         &suffix,
                     )?;
@@ -851,7 +789,11 @@ impl GraphBodyOutput {
 
 impl PendingNamespaceValue {
     /// Prepare the one durable namespace value and return the metadata that will bind to its published row.
-    fn encode(mut self) -> Result<(internal_models::CompiledNamespaceValue, Option<PublishedNamespace>), String> {
+    fn encode(
+        mut self,
+        book: Option<&PackagePathBook>,
+        own_library: Option<&str>,
+    ) -> Result<(internal_models::CompiledNamespaceValue, Option<PublishedNamespace>), String> {
         let mut package_roots = self
             .package_roots
             .iter()
@@ -865,24 +807,29 @@ impl PendingNamespaceValue {
             {
                 Vec::new()
             } else {
-                serde_json::to_vec(self.stored_callable_evidence.as_ref()).map_err(|error| error.to_string())?
+                super::namespace_auxiliary::write_callable(self.stored_callable_evidence.as_ref())?
             };
+            let stored = self.stored_package_fields(book, own_library, &package_roots)?;
             let value = internal_models::GraphNamespaceValue {
+                entry_exit_status_known: true,
+                invalid_exit_status: self.invalid_exit_status,
                 module: self.module.clone(),
                 interface: std::mem::take(&mut self.interface),
                 identity_proof: std::mem::take(&mut self.identity_proof),
                 body_ir: std::mem::take(&mut self.body_ir),
                 lowering_inputs: std::mem::take(&mut self.lowering_inputs),
-                package_roots: std::mem::take(&mut package_roots),
+                package_roots: stored.roots,
                 call_reads: self.call_reads.clone(),
                 call_reads_known: true,
                 stored_callable_evidence,
+                package_paths: stored.paths,
             };
             let warnings = if value.identity_proof.is_empty() {
                 Vec::new()
             } else {
-                serde_json::to_vec(self.warnings.as_ref()).map_err(|error| error.to_string())?
+                super::namespace_auxiliary::write_warnings(stored.warnings.as_deref().unwrap_or(&self.warnings))?
             };
+            package_roots.clear();
             published_record =
                 internal_models_native::checker_records::encode_graph_namespace_with_warnings(&value, &warnings)
                     .map_err(|error| format!("compiled namespace output refused: {error:?}"))?;
@@ -896,9 +843,14 @@ impl PendingNamespaceValue {
                 })
                 .collect();
             let header = Arc::new(GraphNamespaceHeader {
+                invalid_exit_status: self.invalid_exit_status,
                 source: self.module.clone(),
-                interface: self.interface_owner,
+                interface: self
+                    .interface_owner
+                    .ok_or("checked namespace has no declaration owner")?,
                 package_roots: self.package_roots.into(),
+                package_paths: Arc::default(),
+                resolved_rows: Default::default(),
                 call_reads,
                 warnings: self.warnings,
                 stored_callable_evidence: self.stored_callable_evidence,
@@ -910,6 +862,7 @@ impl PendingNamespaceValue {
                 retained = Some(PublishedNamespace {
                     header,
                     scopes: self.executable_scopes,
+                    tables: self.tables,
                     preparation: self.preparation,
                 });
             }
@@ -991,6 +944,7 @@ pub(super) fn encoded_body_value(
         local,
         final_value,
         body_ir: Vec::new(),
+        item: None,
         prepared_body_ir: None,
         dependency_reads,
         scope_names: Vec::new(),
@@ -1125,7 +1079,6 @@ fn dependency_module(module_path: &[String], exact_project_modules: bool) -> Str
     match module_path {
         [] if exact_project_modules => ".".to_owned(),
         [] => "lib".to_owned(),
-        [root] if !exact_project_modules && root == "main" => "lib".to_owned(),
         _ => module_path.join("/"),
     }
 }
@@ -1142,68 +1095,7 @@ fn publish(path: &Path, frames: Vec<Vec<u8>>) -> Result<(), String> {
     let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
-    let temporary = path.with_extension(format!("pending-{}", std::process::id()));
-    let mut output = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(|error| format!("cannot open compiled graph output {}: {error}", temporary.display()))?;
-    for frame in frames {
-        output
-            .write_all(&frame)
-            .map_err(|error| format!("cannot write compiled graph output {}: {error}", temporary.display()))?;
-    }
-    output
-        .flush()
-        .map_err(|error| format!("cannot flush compiled graph output {}: {error}", temporary.display()))?;
-    drop(output);
-    std::fs::rename(&temporary, path)
-        .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
-}
-
-/// Write an independently bounded row per file and expose the directory only after every row succeeds.
-fn publish_rows(
-    path: &Path,
-    import_order: Option<Vec<u8>>,
-    methods: Option<Vec<u8>>,
-    scopes: BTreeMap<String, Arc<EncodedIdentityScope>>,
-    project_source_modules: Option<BTreeMap<String, String>>,
-    write_rows: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
-    let staging = tempfile::Builder::new()
-        .prefix("compiled-output-")
-        .tempdir_in(parent)
-        .map_err(|error| format!("cannot create compiled graph output {}: {error}", path.display()))?;
-    let temporary = staging.path();
-    if let Some(modules) = project_source_modules {
-        let page = temporary.join(PROJECT_SOURCE_MODULES_FILE);
-        let encoded = serde_json::to_vec(&modules).map_err(|error| error.to_string())?;
-        std::fs::write(&page, encoded).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
-    }
-    if let Some(bytes) = import_order {
-        let page = temporary.join("import-closures.crumb");
-        std::fs::write(&page, bytes)
-            .map_err(|error| format!("cannot write compiler import closure {}: {error}", page.display()))?;
-    }
-    if let Some(bytes) = methods {
-        let page = temporary.join("method-lookups.crumb");
-        std::fs::write(&page, bytes).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
-    }
-    if !scopes.is_empty() {
-        let directory = temporary.join("executable-scopes");
-        std::fs::create_dir(&directory).map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-        for (digest, value) in scopes {
-            let page = directory.join(format!("{digest}.crumb"));
-            std::fs::write(&page, value.as_slice())
-                .map_err(|error| format!("cannot write {}: {error}", page.display()))?;
-        }
-    }
-    write_rows(temporary)?;
-    std::fs::rename(temporary, path)
+    crate::adapter::stable_link::whole_file::publish(path, frames)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 
@@ -1224,6 +1116,6 @@ pub(super) fn is_compiled_row_name(name: &[u8]) -> bool {
         && name.ends_with(b".crumb")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "graph_body_output_tests.rs"]
 pub(super) mod tests;

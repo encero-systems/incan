@@ -49,3 +49,15 @@ fn contains_checked_type(storage: &IncanType, checked: &IncanType) -> bool {
         .union_members()
         .is_some_and(|members| members.iter().any(|member| contains_checked_type(member, checked)))
 }
+
+/// Whether a checker-proven payload step changes representation without adding a source field or element.
+///
+/// Source ownership proofs name the carrier's original storage. Both alias-source construction and authentication omit
+/// these steps from source coordinates, while the operand retains their exact checked types for native layout
+/// validation.
+pub(super) fn is_payload_projection(projection: &PlaceElem) -> bool {
+    matches!(
+        projection,
+        PlaceElem::UnionMember { .. } | PlaceElem::OptionPayload { .. }
+    )
+}

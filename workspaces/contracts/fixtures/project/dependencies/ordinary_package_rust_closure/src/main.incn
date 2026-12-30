@@ -1,0 +1,15 @@
+# behavior: An ordinary package checks, builds and runs, and keeps its registry identities after the toolchain moves.
+# cli-commands:
+#   run src/main.incn --profile debug
+# fresh-project:
+# expect-stdout:
+#   <h1>Ordinary package</h1>
+# expect-stderr:
+# expect-exit: 0
+
+from rust::markdown import to_html
+
+
+def main() -> None:
+    """Render Markdown using the package's ordinary registry dependency."""
+    println(to_html("# Ordinary package"))

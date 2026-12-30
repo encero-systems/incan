@@ -9,6 +9,17 @@
 
 mod body_uses;
 mod debug;
+mod native_checked_identity;
+mod native_checked_types;
+mod native_declaration_tables;
+mod native_receipt_identity;
+mod native_receipt_types;
+
+pub use native_receipt_identity::{capture_native_identity, restore_native_identity};
+pub use native_receipt_types::{
+    capture_native_list_leaf, capture_native_numeric, capture_native_tuple_element, capture_native_type,
+    restore_native_list_leaf, restore_native_numeric, restore_native_tuple_element, restore_native_type,
+};
 
 pub mod body;
 pub mod carriers;
@@ -41,7 +52,7 @@ pub use nominal::{
     carrier_position, describe_nominals, is_carrier_index, resolve_nominals, unit_nominals, unresolved_nominal,
 };
 pub use plan::{
-    AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction,
+    AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction, ExternalLoanContract,
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
     NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenForwarder, OpenOwner, OpenParameter, OpenTrait,
@@ -51,6 +62,10 @@ pub use plan::{
 pub use positions::{PositionChange, WirePositions};
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
 pub use records::frame_headers::{encode_frame_headers, read_frame_headers};
+pub use records::frame_requests::{
+    DeclaredContentRecord, DeclaredContentSupplierRecord, FrameRequestRecord, decode_declared_content,
+    decode_frame_request, encode_declared_content_native, encode_declared_content_supplier,
+};
 pub use records::function::{
     NamedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, borrowed_product_nominals,
     decode_frames, decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_borrowed_product,
@@ -64,9 +79,10 @@ pub use records::interface_parts::{
     valid_interface_digest,
 };
 pub use records::layout::{
-    CallableDefaultInstanceRecord, CallableDefaultSourceRecord, decode_callable_default_instance, decode_enums,
-    decode_instance_request, decode_models, decode_zip_carriers, encode_callable_default_instance,
-    encode_checked_layout, encode_enums, encode_instance_request, encode_models, encode_zip_carriers,
+    CallableDefaultInstanceRecord, CallableDefaultSourceRecord, decode_callable_default_instance,
+    decode_checked_layout, decode_enums, decode_instance_request, decode_models, decode_zip_carriers,
+    encode_callable_default_instance, encode_checked_layout, encode_enums, encode_instance_request, encode_models,
+    encode_zip_carriers,
 };
 pub use records::lowering_events::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, AdmittedModule, AdmittedPlacement, EventPosition,
@@ -99,9 +115,26 @@ pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShap
 pub use span_file::{SpanFile, logical_span_path, with_logical_span_paths};
 pub use types::{
     ListLeaf, OPEN_CARRIER_PREFIX, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement,
-    list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,
+    callable_contains_loan, list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,
 };
 pub use types::{native_coordinate, with_native_positions};
 
 #[cfg(test)]
 mod tests;
+
+pub use records::native_handoff_fields::{
+    NativeCallableFacts, NativeCallableRecord, capture_native_callable, capture_native_callee,
+    capture_native_callee_kind, capture_native_external_function, capture_native_function,
+    capture_native_native_attribute, decode_staged_native_product, decode_staged_native_product_view,
+    decode_staged_retained_frame, encode_staged_native_product, encode_staged_retained_frame, restore_native_callable,
+    restore_native_callee, restore_native_callee_kind, restore_native_external_function, restore_native_function,
+    restore_native_native_attribute, restore_native_source_span, staged_native_product_schema,
+};
+
+pub use records::native_handoff_fields::{
+    capture_native_foreign_function, capture_native_stored_shape, restore_native_foreign_function,
+    restore_native_stored_shape,
+};
+
+pub use native_checked_types::{capture_native_checked_type, restore_native_checked_type};
+pub use native_declaration_tables::{capture_native_declaration_tables, restore_native_declaration_tables};

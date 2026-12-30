@@ -1,0 +1,292 @@
+"""Bounded page frontiers and exact visited membership, using ordinary immutable index pages."""
+
+from rust::std::mem import drop, take
+from rust::std::collections import VecDeque
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store.collection_names import membership_bytes
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import (
+    StoreError, begin_work, ensure_directory, failure, index_failure, io_failure, natural, record_work,
+)
+from loaf.trace.schema import Operation
+from loaf.store.frame_order import FrameOrder, FrameRun
+from loaf.store.index import Entry, IndexCursor, Location
+from loaf.store.path import StorePath as Path
+from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes
+
+
+pub class VisitStream:
+    """A charged sorted tail and disjoint runs, with at most one private cursor open at a time."""
+
+    work: WorkBudget
+    rows: list[Entry] = []
+    charge: int = 0
+    position: int = 0
+    cursor: Option[IndexCursor] = None
+    cursor_charge: int = 0
+    run: Option[FrameRun] = None
+    pending: VecDeque[FrameRun] = VecDeque.new()
+    pub count: int = 0
+
+    @staticmethod
+    pub def open(mut order: FrameOrder, work: WorkBudget) -> Result[Self, StoreError]:
+        """Transfer existing reservations for ordered runs/tail, or the general sorter's single merged run."""
+        if let Some((runs, run_charge, rows, row_charge)) = order.take_ordered()?:
+            count = len(rows) + sum([run.count for run in runs])
+            return Ok(VisitStream(
+                work=work, rows=rows, charge=run_charge + row_charge, count=count,
+                pending=VecDeque.from(runs),
+            ))
+        if let Some((rows, charge)) = order.take_memory()?:
+            return Ok(VisitStream(work=work, rows=rows, charge=charge, count=len(rows)))
+        if let Some(run) = order.take_run()?:
+            work.reserve(run.cursor_bytes(), "page frontier reader")?
+            return Ok(VisitStream(
+                work=work, charge=run.owned_bytes(), cursor_charge=run.cursor_bytes(),
+                cursor=Some(run.cursor()), run=Some(run), count=run.count,
+            ))
+        return Ok(VisitStream(work=work))
+
+    pub def next(mut self) -> Result[Option[Entry], StoreError]:
+        """Close each exhausted run before opening its successor, then move through the bounded memory tail."""
+        while true:
+            if let Some(mut cursor) = take(self.cursor):
+                found = cursor.next().map_err(index_failure)?
+                if found is not None:
+                    self.cursor = Some(cursor)
+                    return Ok(found)
+                drop(cursor)
+                if let Some(run) = take(self.run):
+                    run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
+                self.work.release(take(self.cursor_charge))?
+            match self.pending.pop_front():
+                Some(run) =>
+                    self.work.reserve(run.cursor_bytes(), "page frontier reader")?
+                    self.cursor_charge = run.cursor_bytes()
+                    self.cursor = Some(run.cursor())
+                    self.run = Some(run)
+                None => break
+        if self.position >= len(self.rows):
+            return Ok(None)
+        # Move the consumed row's payload, keeping only empty slots until this stream releases its reservation.
+        found = Entry(
+            key=take(self.rows[self.position].key), location=take(self.rows[self.position].location),
+            child=take(self.rows[self.position].child),
+        )
+        self.position += 1
+        return Ok(Some(found))
+
+    pub def close(mut self) -> Result[None, StoreError]:
+        """Close mappings and drop rows before unlinking the input run and releasing all transferred capacity."""
+        cursor = take(self.cursor)
+        rows = take(self.rows)
+        drop(cursor)
+        drop(rows)
+        if let Some(run) = take(self.run):
+            run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
+        while let Some(run) = self.pending.pop_front():
+            run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
+        drop(take(self.pending))
+        self.work.release(self.charge + self.cursor_charge)?
+        self.charge = 0
+        self.cursor_charge = 0
+        return Ok(None)
+
+
+model VisitFact:
+    """The checked level and whether the already visited leaf role includes payload interpretation."""
+
+    level: int
+    payloads: bool
+
+
+model SeenReader:
+    """One monotone membership reader and its pending row for a broad frontier."""
+
+    cursor: IndexCursor
+    head: Option[Entry] = None
+
+
+pub model SeenPage:
+    """Whether a page was checked already, and whether that traversal interpreted its payload owners."""
+
+    pub present: bool = false
+    pub payloads: bool = false
+
+
+pub class VisitLedger:
+    """The original bounded memory set, then immutable sorted membership cohorts with binary-rank merging."""
+
+    root: Path
+    work: WorkBudget
+    limit: int
+    allowance: int
+    memory: dict[str, VisitFact] = {}
+    memory_bytes: int = 0
+    spilled: bool = false
+    location: Option[Location] = None
+    value_bytes: int = 0
+    cohorts: FrameOrder
+    pending: FrameOrder
+    serial: int = 0
+    readers: list[SeenReader] = []
+    reader_bytes: int = 0
+
+    @staticmethod
+    pub def open(root: Path, work: WorkBudget, limit: int, tables: int) -> Self:
+        """Keep the same bounded memory share as the replaced page-name set; no larger cache is introduced."""
+        return VisitLedger(
+            root=root, work=work, limit=limit,
+            allowance=min([MARK_MEMORY_BYTES, work.remaining() // 2 // tables]),
+            cohorts=FrameOrder.open(root.joinpath("merged"), limit, work),
+            pending=FrameOrder.open(root.joinpath("stage-0"), limit, work),
+        )
+
+    pub def entry(mut self, key: str) -> Result[Entry, StoreError]:
+        """Use one existing typed empty membership row as the shared value of every private set key."""
+        if self.location is None:
+            self.work.reserve(4096, "page membership value")?
+            data = membership_bytes()?
+            digest = sha256.digest(data)
+            name = hexlify(digest)
+            directory = self.root.joinpath("segments")
+            ensure_directory(directory)?
+            path = directory.joinpath(name + ".seg")
+            writing = begin_work()
+            path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
+            record_work(Operation.StoreFileWrite, path.value, writing, bytes=len(data))
+            self.location = Some(Location.shared_value(name, len(data), digest))
+            drop(data)
+            self.work.release(2048)?
+            self.value_bytes = 2048
+        return Ok(Entry(key=key, location=self.location, child=""))
+
+    pub def prepare_page(mut self, bytes: int) -> Result[None, StoreError]:
+        """Close pending membership rows before opening a page that would crowd their output frontier."""
+        return self.pending.prepare_page(bytes)
+
+    pub def begin(mut self, count: int) -> Result[None, StoreError]:
+        """Scan at most twice the pending input count when readers fit; sparse roots seek only affected paths."""
+        mut rows = 0
+        mut charge = 0
+        for position in range(self.cohorts.run_count()):
+            run = self.cohorts.run(position)
+            rows += run.count
+            charge += run.cursor_bytes() + run.owned_bytes() + 512
+        if rows == 0 or count * 2 < rows or charge > self.work.remaining() // 4:
+            return Ok(None)
+        self.work.reserve(charge, "page membership merge readers")?
+        self.reader_bytes = charge
+        for position in range(self.cohorts.run_count()):
+            run = self.cohorts.run(position)
+            self.readers.append(SeenReader(cursor=run.cursor()))
+        return Ok(None)
+
+    pub def seen(mut self, reference: str, level: int) -> Result[SeenPage, StoreError]:
+        """Check exact membership; conflicting levels are damage, and a layout visit does not cover payload work."""
+        if let Some(fact) = self.memory.get(reference):
+            check_level(reference, fact.level, level)?
+            return Ok(SeenPage(present=true, payloads=fact.payloads))
+        mut found = SeenPage()
+        if len(self.readers) > 0:
+            for position in range(len(self.readers)):
+                mut reader = self.readers[position]
+                if reader.head is None:
+                    reader.head = reader.cursor.next().map_err(index_failure)?
+                while let Some(entry) = reader.head:
+                    name = entry.key.split("\u{0}")[0]
+                    if name > reference:
+                        break
+                    if name == reference:
+                        role = recorded_role(entry.key, level)?
+                        found.present = true
+                        found.payloads = found.payloads or role
+                    reader.head = reader.cursor.next().map_err(index_failure)?
+                self.readers[position] = reader
+            return Ok(found)
+        for position in range(self.cohorts.run_count()):
+            run = self.cohorts.run(position)
+            charge = run.cursor_bytes() + run.owned_bytes()
+            self.work.reserve(charge, "page membership seek")?
+            result = seek_seen(run, reference, level)
+            self.work.release(charge)?
+            previous = result?
+            found.present = found.present or previous.present
+            found.payloads = found.payloads or previous.payloads
+        return Ok(found)
+
+    pub def record(mut self, reference: str, level: int, payloads: bool) -> Result[None, StoreError]:
+        """Keep early roots in the existing memory share; later unique stage rows use bounded ordered packs."""
+        if let Some(prior) = self.memory.get(reference):
+            check_level(reference, prior.level, level)?
+            self.memory[reference] = VisitFact(level=level, payloads=payloads or prior.payloads)
+            return Ok(None)
+        charge = inventory_bytes(reference) + 32
+        if not self.spilled and charge <= self.allowance - self.memory_bytes:
+            self.work.reserve(charge, "visited page names")?
+            self.memory[reference] = VisitFact(level=level, payloads=payloads)
+            self.memory_bytes += charge
+            return Ok(None)
+        self.spilled = true
+        role = match payloads:
+            true => "1"
+            false => "0"
+        entry = self.entry(reference + "\u{0}" + str(level) + "\u{0}" + role)?
+        return self.pending.append(entry)
+
+    pub def end(mut self) -> Result[None, StoreError]:
+        """Close old readers before merging newly visited rows; replace the empty stage's unique scratch root."""
+        readers = take(self.readers)
+        drop(readers)
+        self.work.release(self.reader_bytes)?
+        self.reader_bytes = 0
+        if let Some(mut run) = self.pending.take_run()?:
+            self.cohorts.admit(run)?
+        self.serial += 1
+        self.pending = FrameOrder.open(self.root.joinpath(f"stage-{self.serial}"), self.limit, self.work)
+        return Ok(None)
+
+    pub def close(mut self) -> Result[None, StoreError]:
+        """Release visited names and descriptors after the final lease handshake; scratch owns their files."""
+        self.end()?
+        memory = take(self.memory)
+        drop(memory)
+        self.work.release(self.memory_bytes)?
+        self.memory_bytes = 0
+        location = take(self.location)
+        drop(location)
+        self.work.release(self.value_bytes)?
+        self.value_bytes = 0
+        return self.cohorts.release()
+
+
+def seek_seen(run: FrameRun, reference: str, level: int) -> Result[SeenPage, StoreError]:
+    """Visit just the affected prefix in one closed cohort; the caller owns the complete reader reservation."""
+    prefix = reference + "\u{0}"
+    mut cursor = IndexCursor.open_private(run.root, run.index, run.cursor_bytes(), prefix)
+    mut found = SeenPage()
+    while let Some(entry) = cursor.next().map_err(index_failure)?:
+        role = recorded_role(entry.key, level)?
+        found.present = true
+        found.payloads = found.payloads or role
+    return Ok(found)
+
+
+def recorded_role(key: str, level: int) -> Result[bool, StoreError]:
+    """Read private traversal facts; its ordinary leaf value remains an existing membership row."""
+    parts = key.split("\u{0}")
+    if len(parts) != 3 or (parts[2] != "0" and parts[2] != "1"):
+        return Err(failure(StoreFailure.Integrity, key, "invalid visited page key"))
+    actual = match natural(parts[1]):
+        Some(found) => found
+        None => return Err(failure(StoreFailure.Integrity, key, "invalid visited page level"))
+    check_level(parts[0], actual, level)?
+    return Ok(parts[2] == "1")
+
+
+def check_level(reference: str, actual: int, expected: int) -> Result[None, StoreError]:
+    """Root level 64 is unknown; every child must have the exact level its checked parent established."""
+    if actual < 0 or actual >= 64 or (expected != 64 and actual != expected):
+        return Err(failure(StoreFailure.Integrity, reference, "index page level disagrees with its parent"))
+    return Ok(None)

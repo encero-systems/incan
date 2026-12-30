@@ -28,10 +28,7 @@ pub class LoweringOrders:
 
     pub def fresh(self, module: str) -> LoweringOrder:
         """Use the current module rank and certificate, or the default compiled-check order."""
-        if module in self.current:
-            order = self.current[module]
-            return LoweringOrder(rank=order.rank, evidence=order.evidence)
-        return LoweringOrder()
+        return fresh_lowering_order(self.current, module)
 
     pub def covering_certificate(self, sources: Borrowed[set[str]], namespace: int) -> Result[str, str]:
         """Bind the native interface to a current compiler closure covering all its source modules."""
@@ -71,3 +68,11 @@ pub class LoweringOrders:
         if module in self.current and self.current[module].evidence != evidence:
             return Ok(conservative)
         return Ok(LoweringOrder(rank=order.rank, evidence=evidence))
+
+
+pub def fresh_lowering_order(current: Borrowed[Dict[str, NamespaceOrder]], module: str) -> LoweringOrder:
+    """Lend the checked rank to fresh witness capture before the same certificate inventory moves into lowering."""
+    if module in current:
+        order = current[module]
+        return LoweringOrder(rank=order.rank, evidence=order.evidence)
+    return LoweringOrder()

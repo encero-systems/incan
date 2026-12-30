@@ -1,0 +1,15 @@
+n_459684cf020700.ImageRef = Record { digest: string, tag: string, repository: string }
+
+n_7ec5066165de00.CToolchainRelease = Record {
+    sysroots: map<string, n_459684cf020700.ImageRef>
+    llvm_source_sha256: string
+    clang: map<string, n_459684cf020700.ImageRef>
+    llvm: string
+}
+
+n_7ec5066165de00.CToolchainRelease << (
+    sysroots={"target": (digest="sha256:fixture", tag="fixture", repository="fixture/image")},
+    llvm_source_sha256="source",
+    clang={"target": (digest="sha256:fixture", tag="fixture", repository="fixture/image")},
+    llvm="version",
+)

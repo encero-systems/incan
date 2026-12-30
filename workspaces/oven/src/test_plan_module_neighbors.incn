@@ -1,0 +1,115 @@
+"""A module's stored plan does not depend on which of its bodies, or of other modules' bodies, a build lowered."""
+
+from std.environ import get_or
+from std.fs import Path
+from compiler_body_keys import IDENTITY_PROFILE
+from compiler_graph_records import OutputSlots, reusable_family_records
+from compiler_plan_values import LOWERING_PROFILE
+from files import read_bytes, write
+from lowering_record_fixtures import lowering_example_run, stop_example_engine
+from scratch import scratch_directory
+from store_path_conversion import snapshot as store_snapshot
+from pub::incan_mir_plan import decode_lowering_event, decode_plan_module
+from pub::incan_platform.error_text import io_result, store_result
+
+const PROJECT: str = "plan_neighbors_probe"
+const EXPECTED: str = "find 2"
+# The model's module: `graph_task_spec` names the model only through its field metadata.
+const MODEL_MODULE: str = (
+    "from std.json import JsonValue\nfrom std.mcp import ToolSpec\n\n"
+    + "pub model GraphTaskArguments:\n    pub task: str\n    pub budget: int\n\n"
+    + "pub def graph_task_spec() -> Result[JsonValue, str]:\n"
+    + '    spec = ToolSpec(\n        name="context_for_task",\n        description="Find context",\n'
+    + "        fields=GraphTaskArguments.__fields__(),\n        read_only=true,\n        open_world=false,\n"
+    + "    )\n    return spec.to_json_value()\n\n"
+    + "pub def enabled(code: int) -> bool:\n    return code == 0 or code == 1\n"
+)
+# The second module constructs the model and reads its fields.
+const READER_MODULE: str = (
+    "from graph_task import GraphTaskArguments, enabled, graph_task_spec\n\n"
+    + "def main() -> Result[None, str]:\n"
+    + '    arguments = GraphTaskArguments(task="find", budget=2)\n'
+    + "    if enabled(arguments.budget - 1):\n        _ = graph_task_spec()?\n"
+    + '        println(f"{arguments.task} {arguments.budget}")\n    return Ok(None)\n'
+)
+
+
+pub def test_a_module_plan_is_the_same_after_an_edit_build_and_a_cold_build() -> Result[None, str]:
+    """
+    Edit the reader, then a sibling in the model's module; after each edit the model's module stores the same plan,
+    and the program is the same executable, as a cold build of the same sources.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = root.joinpath("src")
+    io_result(source.mkdir(true, true))?
+    write(
+        root.joinpath("loaf.toml"),
+        f'[project]\nname = "{PROJECT}"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n',
+    )?
+    main = source.joinpath("main.incn")
+    member = source.joinpath("graph_task.incn")
+    write(main, READER_MODULE)?
+    write(member, MODEL_MODULE)?
+    warm_store = root.joinpath("warm-store")
+    _ = lowering_example_run(binary, main, warm_store, EXPECTED)?
+    write(main, READER_MODULE.replace("budget=2", "budget=1 + 1"))?
+    verify_edit_matches_cold(binary, root, warm_store, "reader")?
+    write(member, MODEL_MODULE.replace("code == 0 or code == 1", "code in [0, 1]"))?
+    verify_edit_matches_cold(binary, root, warm_store, "sibling")?
+    return stop_example_engine(binary, warm_store)
+
+
+def verify_edit_matches_cold(binary: str, root: Path, warm_store: Path, edit: str) -> Result[None, str]:
+    """Build the edited sources in the warm Bakery, then cold in a new one, and compare the model module's plan."""
+    main = root.joinpath("src/main.incn")
+    executable = root.joinpath(f"target/incan/release/bin/{PROJECT}")
+    _ = lowering_example_run(binary, main, warm_store, EXPECTED)?
+    warm_plan = model_module_plan(warm_store)?
+    warm_bytes = read_bytes(executable)?
+    io_result(root.joinpath("target").remove_tree())?
+    cold_store = root.joinpath(f"cold-{edit}-store")
+    cold = lowering_example_run(binary, main, cold_store, EXPECTED)
+    stop_example_engine(binary, cold_store)?
+    _ = cold?
+    cold_plan = model_module_plan(cold_store)?
+    assert len(cold_plan) > 0, f"the cold build after the {edit} edit stored no plan for the model's module"
+    differences = diff(warm_plan, cold_plan)
+    assert warm_plan == cold_plan, f"after the {edit} edit the model module's plan differs:\n{differences}"
+    assert warm_bytes == read_bytes(executable)?, f"after the {edit} edit the edited and cold executables differ"
+    return Ok(None)
+
+
+def model_module_plan(store: Path) -> Result[list[str], str]:
+    """
+    Spell what the model module's current plan records for each body: its names, role, demand, route flags and the
+    declarations and node positions its event binds. Lowering keys and products are left out: they name the producer
+    profile, which names the Bakery's own layouts, and two Bakeries lay out the same dependency under different names.
+    """
+    graph = store_result(store_snapshot(store))?
+    scope = OutputSlots(origin=PROJECT, identity_profile=IDENTITY_PROFILE)
+    mut lines: list[str] = []
+    for record in reusable_family_records(graph, "plan-module", LOWERING_PROFILE, Some(scope))?:
+        if not record.key.identity.endswith("graph_task.incn"):
+            continue
+        plan = decode_plan_module(record.value)?
+        lines.append(f"module {plan.module} {record.key.facet}")
+        for function in plan.functions:
+            event = decode_lowering_event(function.event)?
+            lines.append(f"function {function.identity} {function.symbol} {function.function}")
+            route = f"{event.role} {event.demand} {event.runtime_requirements}"
+            lines.append(f"  event {event.function} {event.module} {route}")
+            lines.append(f"  route reused={event.reused} admitted={event.admitted}")
+            for reference in event.references:
+                lines.append(f"  reference {reference.kind} {reference.index} {reference.name}")
+            for position in event.positions:
+                lines.append(f"  position {position.line} {position.column}")
+    return Ok(lines)
+
+
+def diff(warm: list[str], cold: list[str]) -> str:
+    """Name the lines only one of the two plans holds."""
+    only_warm = [f"warm: {line}" for line in warm if line not in cold]
+    only_cold = [f"cold: {line}" for line in cold if line not in warm]
+    return "\n".join(only_warm + only_cold)

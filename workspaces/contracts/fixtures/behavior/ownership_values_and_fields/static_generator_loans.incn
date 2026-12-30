@@ -1,0 +1,41 @@
+# behavior: Static generator readers lend their sources locally and explicit snapshots remain independent; a reader that lends str items of a list, dictionary or slice passes the native signature check of its borrowed-item helper
+# expect-stdout:
+#   1
+#   3
+#   a
+#   bb
+#   1
+#   1
+#   3
+#   1
+#   2
+
+static ROWS: list[int] = [1]
+static WORDS: list[str] = ["a", "bb"]
+static KEYS: dict[str, int] = {"a": 1}
+
+
+def width(word: str) -> int:
+    """Observe an item through a named Callable."""
+    return len(word)
+
+
+def main() -> None:
+    """Consume lent readers, then change a static independently of its explicit snapshot."""
+    for value in (row for row in ROWS):
+        println(value)
+    lengths = (len(row) for row in WORDS)
+    println(lengths.sum())
+    for word in (row for row in WORDS):
+        println(word)
+    independent = (row for row in ROWS.clone())
+    ROWS.append(2)
+    println(independent.sum())
+    println(WORDS.iter().take(1).map((word) => len(word)).sum())
+    println(WORDS.iter().map(width).sum())
+    keys = (len(key) for key in KEYS)
+    for key_width in keys:
+        println(key_width)
+    tail = (len(row) for row in WORDS[1:])
+    for row_width in tail:
+        println(row_width)

@@ -1,0 +1,12 @@
+"""Read one environment variable in a fixture child without an external host utility."""
+
+from std.environ import args, get_or
+
+
+def main() -> Result[None, str]:
+    """Print the requested variable exactly once, refusing malformed fixture invocations."""
+    arguments = args().map_err((error) => error.message())?[1:]
+    if len(arguments) != 1:
+        return Err("environment fixture needs one variable name")
+    println(get_or(arguments[0], ""))
+    return Ok(None)

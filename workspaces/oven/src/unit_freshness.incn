@@ -1,29 +1,37 @@
 """Identify units by compiled sources, effective invocation facts and recorded linked identities; guard reuse locally."""
 
 from rust::incan_authority::authority import AUTHORITY_CATALOG_SUFFIX
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from rust::std::cell import RefCell
 from rust::std::mem import take
 from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
 from std.fs import Path
+from pub::internal_models.library_fact_archive import (
+    ARCHIVE_RECEIPT_MODEL, MAX_RECEIPT_BYTES, FactSetReceipt, published_archive_codegen_facts,
+)
+from pub::internal_models.native_body_reads import NATIVE_BODY_READS_PROFILE
 from std.hash import sha256
 from std.json import JsonValue
+from pub::internal_models.source_discovery import RustImportRequest
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import encode_graph_row
+from pub::internal_models.unit_document import encode_unit_document
 from codegen import DARWIN_UUID_SALT, SOURCE_PREFIX, TOOLCHAIN_PREFIX, native_arguments, native_executable_arguments
-from files import json_text, read_json
 from json_fields import required_text
+from generated_members import MEMBER_FORMAT, producer_identity
 from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
+from std.vocab._registration import decode_prepared_registration, registration_semantic_bytes
 from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
 from observation import Ledger, ReachRead, load_ledger, observe, trace
 from rust_macro_inputs import declared_macro_inputs
 from rust_freshness import recorded_sources
+from pub::incan_platform.path_components import path_below, place_below
 from pub::incan_platform.trace import Operation
 pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
@@ -34,7 +42,8 @@ from unit import UnitDescription
 from unit_publication import (
     admitted_identity as admitted_payload_identity,
     admitted_registry_identity,
-    published_facts,
+    verified_payload,
+    facts_path,
     published_identity,
     publication,
     record_payload,
@@ -45,24 +54,28 @@ from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
-from rust_library_item_paths import declaration_set, mixed_rust_graph
+from rust_library_item_paths import declaration_set_files, mixed_rust_graph
 from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
-from error_text import json_result
-from target_link import platform_identity
-from target_selection import output_profile, targets_apple
+from target_link import platform_identity, planned_link
+from link_scope import local_link_scope
+from target_selection import compile_only, output_profile, targets_apple
 
 const UNIT_DOMAIN: str = "incan.oven.unit/4"
 const INVOKE: bytes = b"invoke\x00"
 const CODEGEN_DOMAIN: str = "incan.oven.codegen/2"
+# The conservative envelope dimension; normalized library reuse uses the compiler's observed bodies instead.
+pub const NATIVE_BODY_INPUT: str = "native-bodies "
 
 
-pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """The executable DD-0007 artifact set; optional inspection graphs are not native compilation inputs."""
-    linked = native_crate_name(package)
-    compiled = [f"lib{linked}.rlib", f"{artifact_stem(package)}.incnlib", f"{artifact_stem(package)}.incnbody"]
+pub def artifact_files(directory: Path, package: str, native: str) -> Result[list[Path], str]:
+    """
+    The executable DD-0007 artifact set of `package`, compiled as the crate `native`; optional inspection graphs are not
+    native compilation inputs.
+    """
+    compiled = [f"lib{native}.rlib", f"{artifact_stem(package)}.incnlib", f"{artifact_stem(package)}.incnbody"]
     described = [f"{artifact_stem(package)}.native.json"]
     mut artifacts = [directory.joinpath(name) for name in compiled + described]
     # The semantic facts a library's compiler published travel with its manifest when it published them.
@@ -74,9 +87,14 @@ pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]
         artifacts.append(declarations)
     manifest = directory.joinpath(f"{artifact_stem(package)}.incnlib")
     if artifact_available(manifest):
-        declared = manifest_vocabulary(manifest)?
-        if not declared.desugarer.is_null():
-            artifacts.append(directory.joinpath("vocab-worker"))
+        match manifest_vocabulary(manifest):
+            Ok(declared) =>
+                if not declared.desugarer.is_null():
+                    artifacts.append(directory.joinpath("vocab-worker"))
+            Err(reason) =>
+                # Refused receipt forms stay in the roster for republication; other metadata errors still surface.
+                if archive_receipt_current(facts)?:
+                    return Err(reason)
     return Ok(artifacts)
 
 
@@ -85,18 +103,18 @@ pub def artifact_available(path: Path) -> bool:
     return frozen_observation(path).is_some() or path.is_file()
 
 
-pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
+pub def published_artifact_files(directory: Path, package: str, native: str) -> Result[list[Path], str]:
     """Include the checked body archive and authority catalog in a completed producer's output inventory."""
-    mut files = artifact_files(directory, package)?
+    mut files = artifact_files(directory, package, native)?
     published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
     if published.is_file():
         files.append(published)
     authority = directory.joinpath(artifact_stem(package) + str(AUTHORITY_CATALOG_SUFFIX))
     if artifact_available(authority):
         files.append(authority)
-    graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
+    graph = mixed_rust_graph(directory.joinpath(f"lib{native}.rlib"))
     if graph.is_file():
-        files.extend([graph, declaration_set(graph)])
+        files.extend([graph] + declaration_set_files(graph))
     return Ok(files)
 
 
@@ -179,6 +197,8 @@ pub model Key:
     pub parts: list[str]
     # Symbol identity retains the byte-affecting inputs without the selected compiler's producer identity.
     pub codegen: str = ""
+    # The complete pre-envelope identity for validating observed library bodies; never a separate stored form.
+    pub body_base: str = ""
     # Source origins travel with publication but never enter the identity or its changed-input dimensions.
     pub provenance: list[str] = []
     # A refused portable identity permits a local bake, never reusable publication under a fabricated key.
@@ -215,6 +235,8 @@ pub def open_caller_key(base: Key) -> Result[Key, str]:
     mode = "incan.open-native-callables/1"
     mut key = base.clone()
     key.digest = "sha256:" + fingerprint([key.digest, mode])?
+    if key.body_base != "":
+        key.body_base = "sha256:" + fingerprint([key.body_base, mode])?
     key.descriptor = fingerprint([key.descriptor, mode])?
     if key.replay != "":
         key.replay = "sha256:" + fingerprint([key.replay, mode])?
@@ -224,7 +246,7 @@ pub def open_caller_key(base: Key) -> Result[Key, str]:
 
 pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
     """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
-    return fingerprint([json_text(unit.to_json())?])
+    return fingerprint([hexlify(sha256.digest(encode_unit_document(unit.record())?))])
 
 
 pub def unit_key_and_reach(
@@ -268,7 +290,8 @@ def source_ledger(unit: UnitDescription, raw_only: bool = false) -> Ledger:
     for the unit shares its pass, so a source whose stamp cannot be proved is read once per command.
     """
     mut project = load_ledger(
-        unit_ledger(unit.project_root, ledger_name(unit)), raw_only=raw_only or unit.kind not in ["program", "test"],
+        unit_ledger(unit.build_directory(), ledger_name(unit)),
+        raw_only=raw_only or unit.kind not in ["program", "test"],
     )
     project.readings = unit.source_readings
     project.pass_reads = unit.source_pass
@@ -316,6 +339,8 @@ def bind_native_macro_cache_key(unit: UnitDescription, mut key: Key) -> Result[N
         boundary = fingerprint(facts)?
         replay = key.replayed()
         key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+        if key.body_base != "":
+            key.body_base = "sha256:" + fingerprint([key.body_base, boundary])?
         key.replay = "sha256:" + fingerprint([replay, boundary])?
         key.parts.append(f"native-macro-authority {boundary}")
     if relaxed:
@@ -330,14 +355,13 @@ def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph])
     collected = match graph:
         Some(value) => value
         None => return None
-    root = unit.project_root + "/"
     if unit.source not in collected.read:
         return None
     mut modules: list[str] = []
     for path in collected.read:
-        if not path.startswith(root):
-            return None
-        modules.append(path[len(root):])
+        match place_below(path, unit.project_root):
+            Some(place) => modules.append(place)
+            None => return None
     return Some(unique(modules))
 
 
@@ -362,7 +386,7 @@ pub def collected_program_reach(
     return Ok((graph, take(project.reads)))
 
 
-pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[JsonValue]], str]:
+pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[RustImportRequest]], str]:
     """
     The Rust crate requests recorded with the unit's current source graph under the scope `unit_key` reads, when the
     compiler reported them: the requests `--rust-imports` prints for the same files, compiler and description.
@@ -378,10 +402,10 @@ def refuse_stale_standard(unit: UnitDescription, toolchain: Toolchain) -> Result
 
     A relink keeps the Loaves but replaces the compiler, and its new compiler may not read their records.
     """
-    standard = Path(toolchain.driver).parent().parent().joinpath("loaves").0 + "/"
+    standard = Path(toolchain.driver).parent().parent().joinpath("loaves").0
     mut current = ""
     for loaf in unit.loaves:
-        if not loaf.dir.startswith(standard):
+        if not path_below(loaf.dir, standard):
             continue
         if current == "":
             current = compiler_fingerprint(toolchain)?
@@ -712,39 +736,58 @@ pub def unit_key_with(
     """
     # 1. An edit to any authored file the compilation reads changes the key; an untouched file costs no read.
     # A program or test unit's native code reads only positioned code, so comments that move no code are not its inputs.
-    native = unit.kind in ["program", "test"]
+    executable = unit.kind in ["program", "test"]
     project.retain_authored_sources = unit.kind == "library"
-    sources = source_contents(unit, project, graph, native)?
+    sources = source_contents(unit, project, graph, executable)?
     mut vocabulary: list[str] = []
     if let Some(vocab) = unit.vocab:
         vocabulary = ["vocabulary", vocabulary_facts(Path(vocab))?]
     # 2. A rebuilt library or native crate the unit links changes the key of the unit linking it. The selected
     # compiler identity already binds every admitted Rust ABI cache, so repeating those lookups here would reopen
     # frozen installation inputs after admission.
-    artifacts = loaf_identities(unit)? + native_identities(linked_natives(unit))?
+    checking, bodies, linked = loaf_projections(unit, native=true, linking=executable)?
+    native_dependencies = native_identities(linked_natives(unit))?
+    artifacts = checking + linked + native_dependencies
     # 3. The compiler and the unit's description are part of the key beside its two kinds of input.
     mut content_description = ""
     if len(unit.cloves) > 0 or len(unit.vocab_admissions) > 0:
         content_description = description_digest(unit, false)?
-    mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary)?
+    generated = unit.kind == "test"
+    mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary, generated)?
     mut replay = ""
-    if native:
+    if executable:
+        # Source outcomes read checking facts; a closed implementation edit changes linking, not those facts.
         replay = assembled(
             compiler, described, source_contents(unit, project, graph, false)?,
-            artifacts, content_description, vocabulary,
+            checking + native_dependencies, content_description, vocabulary, generated,
         )?.digest
+    # A plan and an executable publish different products but compile the same symbols and checked bodies.
+    if executable and compile_only() and not unit.vocabulary:
+        mut scope: list[str] = []
+        if planned_link()? is None:
+            scope = local_link_scope()?
+        key.digest = "sha256:" + fingerprint([key.digest, "compile-only-link-plan/1"] + scope)?
+        key.parts.append("compile-only-link-plan/1")
     mut descriptor = descriptor_digest(unit)?
-    if let Some(profile) = unit.publication_profile():
-        if unit.kind == "library":
-            # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
-            key.digest = "sha256:" + fingerprint([key.digest, profile])?
-            key.parts.append(f"library-publication {profile}")
-            descriptor = fingerprint([descriptor, profile])?
+    if unit.kind == "library":
+        # Every library publishes receipts, including those without an optional checked-product profile.
+        profile = unit.publication_profile().unwrap_or("")
+        key.digest = "sha256:" + fingerprint([key.digest, profile, ARCHIVE_RECEIPT_MODEL])?
+        key.parts.append(f"library-publication {profile} {ARCHIVE_RECEIPT_MODEL}")
+        descriptor = fingerprint([descriptor, profile, ARCHIVE_RECEIPT_MODEL])?
+    # Every native unit can instantiate a supplier's bodies. Publication facts remain in the certified base.
+    envelope = fingerprint([str(NATIVE_BODY_READS_PROFILE)] + bodies)?
+    key.body_base = key.digest
+    if unit.kind == "library":
+        replay = key.digest
+    key.digest = "sha256:" + fingerprint([key.digest, envelope])?
+    key.parts.append(f"{NATIVE_BODY_INPUT}{envelope}")
     return Ok(
         Key(
             digest=key.digest,
             parts=key.parts,
             codegen=key.codegen,
+            body_base=key.body_base,
             provenance=[unit.project_root, unit.source],
             refusal=unit.mixed_rust_refusal,
             descriptor=descriptor,
@@ -775,7 +818,7 @@ def source_contents(
         entry_digest = project.code_digest(Path(unit.source))?
     else:
         entry_digest = project.digest(Path(unit.source))?
-    mut contents = ["entry", entry_scope(Path(unit.source), root), entry_digest]
+    mut contents = ["entry", entry_scope(source_scope_entry(unit), root), entry_digest]
     match graph:
         Some(collected) =>
             # The collection's own paths are physical; bind them under the physical root.
@@ -807,62 +850,96 @@ def source_contents(
     return Ok(contents)
 
 
+def source_scope_entry(unit: UnitDescription) -> Path:
+    """Keep generated vocabulary adapters in their original logical source scope after output relocation."""
+    if unit.vocabulary:
+        return Path(unit.project_root).joinpath("target/incan/vocabulary").joinpath(Path(unit.source).name())
+    return Path(unit.source)
+
+
 pub def vocabulary_facts(path: Path) -> Result[str, str]:
     """Identify prepared vocabulary semantics and producer identities, excluding worker payload checksums and locations."""
-    prepared = read_json(path)?
-    worker = json_result(prepared.require("worker"))?
-    mut provider = JsonValue.null()
-    if not worker.is_null():
-        provider = JsonValue.object(
-            {"kind": JsonValue.string(required_text(worker, "artifact_kind")?), "unit": JsonValue.string(
-                required_text(worker, "unit_identity")?,
-            ), "abi": json_result(worker.require("abi_version"))?},
-        )
-    facts = JsonValue.object(
-        {"module": JsonValue.string(required_text(prepared, "crate_path")?), "package": JsonValue.string(
-            required_text(prepared, "package_name")?,
-        ), "registration": JsonValue.string(required_text(prepared, "unit_identity")?), "metadata": json_result(
-            prepared.require("metadata"),
-        )?, "worker": provider},
-    )
-    return fingerprint([json_text(facts)?])
+    data = path.read_bytes().map_err((error) => f"cannot {error.message()}")?
+    prepared = decode_prepared_registration(data).map_err((error) => f"invalid vocabulary {path.0}: {error}")?
+    semantic = registration_semantic_bytes(prepared)?
+    return fingerprint([hexlify(sha256.digest(semantic))])
 
 
 pub def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
-    """
-    Canonical Loaf bindings and the identities their consumer is keyed on; absent producer evidence refuses.
+    """Canonical checking facts of the bound Loaves, independent of consumer-compiled bodies."""
+    checking, _bodies, _linked = loaf_projections(unit, native=false)?
+    return Ok(checking)
 
-    A unit is keyed on the semantic facts the Loaf's publication recorded, so a documentation edit in the Loaf leaves
-    it alone (RFC 179); what a program or test links is identified by its content in `native_identities`. A Loaf
-    whose publication recorded no facts keys its consumers on its producer identity.
+
+def loaf_projections(
+    unit: UnitDescription, native: bool = true, linking: bool = true,
+) -> Result[tuple[list[str], list[str], list[str]], str]:
     """
-    mut inputs: list[str] = []
+    Select checking facts, consumer-compiled bodies and linked native bytes once per bound supplier.
+
+    Linked archive digests are non-body inputs: a body-read certificate cannot authorize an executable linked against
+    different native code. Libraries consume bodies without linking supplier code into their archives; their existing
+    native extern inputs still bind the metadata rustc reads. Checking-only requests read neither native projection.
+    """
+    mut checking: list[str] = []
+    mut bodies: list[str] = []
+    mut linked: list[str] = []
     for loaf in unit.loaves:
         path = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
-        mut identity = published_identity(path)?
-        if let Some(facts) = published_facts(path)?:
-            identity = f"facts {facts}"
-        inputs.append(f"{loaf.key}={loaf.name} {identity}")
-    return Ok(sorted(inputs))
+        payload = verified_payload(path)?
+        if payload.refusal != "":
+            return Err(payload.refusal)
+        mut identity = payload.identity.clone()
+        if payload.facts != "":
+            identity = f"facts {payload.facts}"
+        checking.append(f"{loaf.key}={loaf.name} {identity}")
+        if native:
+            if linking:
+                archive = loaf.native_library()
+                linked.append(f"{loaf.key}={loaf.name} native {linked_archive_identity(archive)?}")
+            mut code = payload.payload.clone()
+            match published_archive_codegen_facts(facts_path(path).0, payload.payload):
+                Ok(Some(selected)) => code = selected
+                _ => pass
+            bodies.append(f"{loaf.key}={loaf.name} {code}")
+    return Ok((sorted(checking), sorted(bodies), sorted(linked)))
+
+
+def linked_archive_identity(path: Path) -> Result[str, str]:
+    """
+    Bind an admitted native payload or its explicit absence, without suppressing invalid publication evidence.
+
+    An incomplete dependency must reach the compiler's diagnostic and retry path. Its absence is a different native
+    input from every admitted digest, and the outcome publisher refuses to retain it as a source refusal.
+    """
+    if not artifact_available(path):
+        return Ok("absent")
+    return Ok(verified_payload(path)?.payload)
 
 
 def assembled(
     compiler: str, described: str, sources: list[str], artifacts: list[str],
-    content_description: str, vocabulary: list[str],
+    content_description: str, vocabulary: list[str], generated: bool,
 ) -> Result[Key, str]:
-    """Build separate producer-sensitive reuse and producer-independent codegen identities."""
+    """Bind generated members to their format, preserving input-only codegen and public output identities."""
     codegen_sources = fingerprint(sources)?
     mut authored = codegen_sources.clone()
     if len(vocabulary) > 0:
         # A library publishes its own registration as provenance. Only dependency vocabularies expand its source.
         authored = fingerprint(sources + vocabulary)?
     linked = fingerprint(artifacts)?
-    mut digest = "sha256:" + fingerprint([UNIT_DOMAIN, compiler, described, authored, linked])?
+    dimensions = [UNIT_DOMAIN, compiler, described, authored, linked]
+    identity = match generated:
+        true => producer_identity(dimensions)?
+        false => fingerprint(dimensions)?
+    mut digest = "sha256:" + identity
     mut codegen_description = described.clone()
     if content_description != "":
         codegen_description = content_description
     codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, codegen_description, codegen_sources])?
     mut parts = [f"compiler {compiler}", f"description {described}", f"sources {authored}", f"artifacts {linked}"]
+    if generated:
+        parts.append(f"members {MEMBER_FORMAT}")
     if content_description != "" or len(vocabulary) > 0:
         # Preserve freshness inputs while changing the emitted symbol policy.
         digest = "sha256:" + fingerprint([digest, codegen])?
@@ -873,7 +950,10 @@ def assembled(
 def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], str]:
     """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
     declared = unit.contract_models + unit.c_headers
-    return unit_source_files(unit.source, unit_inventory_root(unit), unit.project_root, declared, project)
+    return unit_source_files(
+        unit.source, unit_inventory_root(unit), unit.project_root, declared, project,
+        entry_neighbors=not unit.vocabulary,
+    )
 
 
 def unit_inventory_root(unit: UnitDescription) -> str:
@@ -910,8 +990,33 @@ pub def staleness(outputs: list[Path], stamp: Path, key: Key) -> Result[str, str
     first = 1 + len(key.parts)
     if len(recorded) != first + len(outputs):
         return Ok("the stored build is incomplete")
-    # 4. Each output is the very file the stamp recorded, so a binary replaced behind its back is not reused.
+    # 4. A stored output contract is evidence only when this compiler can read its receipt.
+    for output in outputs:
+        if output.name().endswith(".incnfacts") and not archive_receipt_current(output)?:
+            return Ok("the stored library receipt is not current")
+    # 5. Each output is the very file the stamp recorded.
     return replaced_output(outputs, recorded, first)
+
+
+pub def archive_receipt_current(path: Path) -> Result[bool, str]:
+    """An absent, older or unknown receipt cannot authorize reuse; its producer must publish again."""
+    if not path.is_file():
+        return Ok(false)
+    reader = match path.open("rb"):
+        Ok(opened) => opened
+        Err(_) => return Ok(false)
+    # The extra byte lets the shared codec reject an oversized publication. Short reads are not end-of-file.
+    mut content: bytes = b""
+    while len(content) <= MAX_RECEIPT_BYTES:
+        chunk = match reader.read_bytes(MAX_RECEIPT_BYTES + 1 - len(content)):
+            Ok(value) => value
+            Err(_) => return Ok(false)
+        if len(chunk) == 0:
+            break
+        content += chunk
+    match FactSetReceipt.decode(content):
+        Ok(_) => return Ok(true)
+        Err(_) => return Ok(false)
 
 
 def replaced_output(outputs: list[Path], recorded: list[str], first: int) -> Result[str, str]:
@@ -924,7 +1029,7 @@ def replaced_output(outputs: list[Path], recorded: list[str], first: int) -> Res
     return Ok("")
 
 
-def changed_kinds(recorded: list[str], parts: list[str]) -> str:
+pub def changed_kinds(recorded: list[str], parts: list[str]) -> str:
     """The kinds of input whose digest differs from the recorded one, as a list in words."""
     mut kinds: list[str] = []
     for part in parts:

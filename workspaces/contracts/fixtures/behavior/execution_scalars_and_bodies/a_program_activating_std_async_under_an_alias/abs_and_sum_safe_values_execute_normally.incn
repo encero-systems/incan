@@ -1,6 +1,11 @@
 # Former case abs_and_sum_safe_values_execute_normally: abs and sum safe values execute normally
 
 """Abs and sum safe values execute normally."""
+
+const INTEGER_TEXT: FrozenStr = "7"
+const REAL_TEXT: FrozenStr = "1.5"
+
+
 def observe(value: int) -> int:
     """Return the fixture expression `abs(value) + sum([1, 2, 3])`."""
     return abs(value) + sum([1, 2, 3])
@@ -8,4 +13,10 @@ def observe(value: int) -> int:
 
 pub def main() -> None:
     """Print the fixture values in the expected order."""
+    assert sum([]) == 0
+    assert sum([true, false]) == 1
+    values = [1u8, 2u8]
+    assert sum(values) == 3u8
+    assert int(INTEGER_TEXT) == 7
+    assert float(REAL_TEXT) == 1.5
     println(observe(-9))

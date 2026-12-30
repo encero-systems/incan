@@ -4,6 +4,7 @@ use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::surface::{dict_methods::DictMethodId, list_methods::ListMethodId, set_methods::SetMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::SymbolOrigin;
 
 use super::retained_results::RetainedResult;
@@ -21,7 +22,8 @@ pub(super) enum BuiltinInput<'a> {
 }
 
 /// Use the selected builtin identity and checked receiver type to recover the destination of a written slot.
-/// The lookup and membership methods observe their inputs even when the argument type matches a stored slot.
+/// The lookup and membership methods, and the key of `pop`, observe their inputs even when the argument type matches a
+/// stored slot.
 pub(super) fn builtin_input(
     method: BuiltinMethodId,
     receiver: Option<&ResolvedType>,
@@ -36,12 +38,16 @@ pub(super) fn builtin_input(
         (BuiltinMethodId::List(ListMethodId::Append) | BuiltinMethodId::Set(SetMethodId::Add), [element], 0) => {
             Some(BuiltinInput::Store(element))
         }
-        (BuiltinMethodId::Dict(DictMethodId::Insert), [_, _], slot) => arguments.get(slot).map(BuiltinInput::Store),
+        (BuiltinMethodId::Dict(DictMethodId::Insert | DictMethodId::SetDefault), [_, _], slot) => {
+            arguments.get(slot).map(BuiltinInput::Store)
+        }
+        // `pop(key, default)` returns `default` itself when no entry holds the key, so the default moves in.
+        (BuiltinMethodId::Dict(DictMethodId::Pop), [_, value], 1) => Some(BuiltinInput::Store(value)),
         (BuiltinMethodId::List(ListMethodId::Extend), [element], 0) => Some(BuiltinInput::Extend(element)),
         (
             BuiltinMethodId::List(ListMethodId::Append | ListMethodId::Extend)
             | BuiltinMethodId::Set(SetMethodId::Add)
-            | BuiltinMethodId::Dict(DictMethodId::Insert),
+            | BuiltinMethodId::Dict(DictMethodId::Insert | DictMethodId::SetDefault),
             _,
             _,
         ) => None,
@@ -122,11 +128,9 @@ impl Builder<'_> {
         if let [node] = frontier
             && self.graph.nodes[*node].span == source.span
             && matches!(
-                self.graph.nodes[*node].event,
-                Event::Access {
-                    access: Access::Move,
-                    ..
-                }
+                &self.graph.nodes[*node].event,
+                Event::Access { place, access: Access::Move, .. }
+                    if !self.graph.captured_input(&place.root)
             )
             && self
                 .checker
@@ -141,6 +145,34 @@ impl Builder<'_> {
     /// Source copyability includes an available Clone contract even when the executable move is cheaper.
     pub(super) fn source_can_copy(&self, ty: &ResolvedType) -> bool {
         self.copy_value(ty) || self.checker.is_clone_type(value_type(ty))
+    }
+
+    /// Whether a stored value is an explicit exclusive borrow itself: a `BorrowedMut[T]` or `Reference[T]` parameter
+    /// or local read whole, not a field or element read through it. Such a parameter is writable and never transfers,
+    /// where a plain `mut` parameter transfers; a local carries its written mode. Only the borrow itself is never
+    /// copied (RFC 164); a writable alias that `mut name = place` declares is read and copied.
+    pub(super) fn stores_exclusive_borrow(&self, mut value: &Spanned<Expr>, path: &Path) -> bool {
+        while let Expr::Paren(inner) = &value.node {
+            value = inner;
+        }
+        let facts = &self.checker.type_info;
+        if let Some(identity) = facts.resolved_identity(value.span)
+            && let Some(mode) = facts.protocols.explicit_local_modes.get(identity)
+            && mode.annotation != identity.declaration_span
+        {
+            return matches!(mode.mode, OwnershipMode::BorrowedMut | OwnershipMode::Reference);
+        }
+        let Root::Binding(identity) = &path.place.root else {
+            return false;
+        };
+        identity.kind == SemanticSourceTargetKind::Parameter
+            && path.place.projection.is_empty()
+            && path.through.is_none()
+            && self
+                .graph
+                .permissions
+                .get(&path.place.root)
+                .is_some_and(|permission| permission.writable && !permission.transferable)
     }
 
     /// Evaluate one argument against its checked storage type. Fresh aggregate values recurse through their
@@ -297,7 +329,14 @@ impl Builder<'_> {
         if self.checker.type_info.selected_index_input_call(value.span).is_some() {
             return self.expression(value, incoming, false);
         }
-        let can_copy = self.source_can_copy(ty);
+        // An exclusive borrow itself never receives an implicit copy (RFC 164): storing it is a transfer, which its
+        // permission refuses. A value read through it is a read of a caller-visible place and is copied.
+        if let Some(path) = self.optional_place(value)?
+            && self.stores_exclusive_borrow(value, &path)
+        {
+            return self.access_place_expression(value, path, incoming, Access::Move);
+        }
+        let can_copy = self.source_can_copy(ty) && !self.captured_owner(value)?;
         let place = self.store_source_place(value, can_copy)?;
         if !can_copy && let Some(place) = place {
             return self.access_place_expression(value, place, incoming, Access::Move);

@@ -22,6 +22,7 @@ impl TypeChecker {
         let previous_module_path = self.current_module_path.clone();
         debug_assert!(self.dependency_import_type_alias_transaction.is_none());
         self.dependency_import_type_alias_transaction = Some(HashMap::new());
+        self.public_library_type_identities.begin_lexical_scope();
         let dependency_module_path = self
             .dependency_module_path_segments
             .get(module_name)
@@ -72,8 +73,10 @@ impl TypeChecker {
         self.infer_hash_key_type_params(&module_ast.declarations, false);
         self.collect_private_layouts(module_name, module_ast);
         self.collect_imported_ownership_headers(module_ast);
+        self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, true);
+        self.record_dependency_method_keys(module_ast, true);
         self.cache_dependency_registry_definitions(module_name, module_ast, true);
         self.cache_dependency_registry_consts(module_ast, false);
         self.cache_dependency_member_symbols(module_name, module_ast, true);
@@ -85,6 +88,7 @@ impl TypeChecker {
             .collect::<HashSet<_>>();
         self.restore_dependency_import_bindings(imported_symbol_bindings, &owned_names);
         self.restore_dependency_type_aliases();
+        self.public_library_type_identities.finish_lexical_scope();
         self.dependency_semantics_pending = true;
         self.surface_context = previous_surface_context;
         self.current_module_function_symbols = previous_module_function_symbols;
@@ -103,6 +107,7 @@ impl TypeChecker {
         let previous_module_path = self.current_module_path.clone();
         debug_assert!(self.dependency_import_type_alias_transaction.is_none());
         self.dependency_import_type_alias_transaction = Some(HashMap::new());
+        self.public_library_type_identities.begin_lexical_scope();
         let dependency_module_path = self
             .dependency_module_path_segments
             .get(module_name)
@@ -148,8 +153,10 @@ impl TypeChecker {
         self.settle_method_scopes(&module_ast.declarations);
         self.infer_hash_key_type_params(&module_ast.declarations, false);
         self.collect_imported_ownership_headers(module_ast);
+        self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, false);
+        self.record_dependency_method_keys(module_ast, false);
         self.cache_dependency_registry_definitions(module_name, module_ast, false);
         self.cache_dependency_registry_consts(module_ast, false);
         self.cache_dependency_member_symbols(module_name, module_ast, false);
@@ -160,6 +167,7 @@ impl TypeChecker {
             .collect::<HashSet<_>>();
         self.restore_dependency_import_bindings(imported_symbol_bindings, &owned_names);
         self.restore_dependency_type_aliases();
+        self.public_library_type_identities.finish_lexical_scope();
         self.dependency_semantics_pending = true;
         self.surface_context = previous_surface_context;
         self.current_module_function_symbols = previous_module_function_symbols;
@@ -229,7 +237,8 @@ impl TypeChecker {
     /// interfaces such as `session -> dataset -> session`. Shells live in the module-keyed import-resolution cache,
     /// never in the consumer's lexical symbol table, so sibling modules may export the same spelling safely. Their
     /// declaration identities are already known from the parsed graph: an early signature must not lose a nominal's
-    /// owner merely because its module's full layout is collected later.
+    /// owner merely because its module's full layout is collected later. Retain source name links alongside those
+    /// shells so signatures can reach a declaration through a facade that has not been collected yet.
     pub(super) fn predeclare_dependency_interfaces(&mut self, dependencies: &[(&str, &Program)], public_only: bool) {
         let previous_module_path = self.current_module_path.clone();
         for (module_name, dep_ast) in dependencies {
@@ -260,6 +269,7 @@ impl TypeChecker {
                     members.entry(symbol.name).or_insert(symbol.kind);
                 }
             }
+            let _ = self.shared_dependency_reexport_links(module_name, dep_ast);
         }
         self.set_current_module_path(previous_module_path);
     }
@@ -469,6 +479,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.clear_source_callable_metadata();
         self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
@@ -584,6 +595,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.clear_source_callable_metadata();
         self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();

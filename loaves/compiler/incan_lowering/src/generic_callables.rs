@@ -82,7 +82,7 @@ fn owned_slots_for_bindings(
                         builder.nominals(),
                         builder.enums(),
                         &builder.unions,
-                        &closed.params[slot].ty,
+                        &crate::type_parameters::owned_callable_argument(&closed.params[slot].ty)?,
                         &builder.intrinsics,
                         "",
                     )?;

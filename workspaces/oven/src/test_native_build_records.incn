@@ -1,0 +1,309 @@
+"""Native build records preserve typed facts and replace earlier storage without admitting its contents."""
+
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from native_record_codec import encode_record
+from files import json_text, parse_json, read_bytes, write
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+from native_receipt_records import NativeUnitReceipt
+from native_plan_records import PLAN_TYPE, SELECTION_TYPE, NativeCallerPlan, WorkerCallerSelection, plan_descriptions
+from native_worker_records import NativeWorkerCompletion
+from native_unit_records import BINDING_TYPE, NativeBinding, binding_descriptions
+from registry_build_records import RegistryBuildInput, retain_registry_inputs
+from registry_units import RegistryUnit, RegistryUnits
+from unit_publication import record_payload, verified_payload
+from json_fields import required_items, required_text, string_value
+from rust_build import BuiltUnit, RustBuild
+from rust_unit_receipts import (
+    publish_receipt, read_receipt, read_receipt_bindings, publish_worker_inputs, read_worker_inputs, receipt_report,
+)
+from rust_worker_reply import RustWorkerReply, publish_worker_reply, read_worker_reply, worker_completion
+
+from pub::internal_models.caller_protocol import (
+    CallerNativeSelection, CallerReferences, CallerInventory, CallerActivationRequest, CallerActivationResult,
+)
+
+from rust::std::env import current_exe
+from rust::incan_std_testing import TestEnv
+from rust_scheduler import RustWorkerProgram
+from caller_record_fixtures import library_surface, standard_surface, library_receipt, standard_receipt
+from caller_receipt_report import caller_receipt_document
+from pub::internal_models.caller_metadata import (
+    CallerEnumVariant, LibraryCallerSurface, StandardCallerSurface, library_caller_shape,
+)
+from pub::internal_models.caller_receipt_models import CallerReceipt
+from error_text import json_result
+from caller_eligibility_report import eligibility_document
+from caller_record_fixtures import caller_eligibility
+
+from build_state import read_build_state
+from publication import publish_binary
+
+
+pub def test_native_receipts_and_worker_completions(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Treat the earlier receipt as absent and replace it with a complete typed native binding.
+    2. Round-trip distinct caller report and worker selections without changing the report's bytes.
+    3. Ignore earlier completion storage and publish a fresh typed success or refusal, rejecting invalid results.
+    """
+    # An ambient engine choice must never replace the production worker implementation.
+    env.set("OVEN_ENGINE_BINARY", "an-older-engine")
+    prove_caller_exchange_models()?
+    prove_caller_metadata_models()?
+    prove_old_caller_metadata_is_absent_and_replaced_once()?
+    temporary = scratch_directory()?
+    root = temporary.path()
+    artifact = root.joinpath("library.rlib")
+    write(artifact, "native library")?
+    unit = BuiltUnit(
+        crate_name="library", artifact=artifact.0, directory=root.0, search=["first", "second"],
+        loaf="sample/library", covered_by="authority", native_crate="native", native_artifact="native.rlib",
+        reused=true,
+    )
+    # 1. No reader of the previous filename or its contents can supply a binding.
+    old = root.joinpath("units.json")
+    path = root.joinpath("units.crumb")
+    write(old, "earlier receipt is never opened")?
+    assert len(read_receipt(path)?) == 0
+    io_result(path.write_bytes(b'{"schema":"incan.rust-units/1","units":[]}'))?
+    assert len(read_receipt(path)?) == 0
+    assert read_receipt_bindings(path)?.is_none(), "an earlier empty roster supplied a current cache hit"
+    publish_receipt(path, {})?
+    assert read_receipt_bindings(path)?.is_some(), "a current empty roster was treated as absent"
+    publish_receipt(path, {"facet": unit})?
+    assert read_bytes(path)?[:4] == b"CRMB"
+    restored = read_receipt(path, true)?
+    assert len(restored) == 1 and restored["facet"].search == unit.search
+    assert restored["facet"].native_artifact == unit.native_artifact
+    assert restored["facet"].loaf == unit.loaf and restored["facet"].covered_by == unit.covered_by
+    assert not restored["facet"].reused, "a build receipt retained a transient reuse flag"
+    assert read_receipt(path)?["library"].artifact == artifact.0
+    current = read_bytes(path)?
+    io_result(path.write_bytes(current[:len(current) - 1]))?
+    assert len(read_receipt(path)?) == 0
+    publish_receipt(path, {"first": unit, "second": unit})?
+    assert read_receipt(path).is_err(), "duplicate native bindings passed content admission"
+    # 2. Selection and report facts have separate types and retain their existing observable projection.
+    plan = NativeCallerPlan(
+        uses={"consumer": {"alias": {"item": "src/lib.rs:3"}}}, libraries={}, standard={},
+        retained={"facet": {"alias": (
+            "sample/library", "library.rlib", "retained for migration and artifact inspection",
+        )}},
+    )
+    expected = json_text(parse_json(
+        '{"uses":{"consumer":{"alias":{"item":"src/lib.rs:3"}}},"libraries":{},"standard":{},'
+        + '"migration_native_bindings":{"facet":{"alias":{"package":"sample/library",'
+        + '"artifact":"library.rlib","status":"retained for migration and artifact inspection"}}}}',
+    )?)?
+    encoded = NativeUnitReceipt.retain({"facet": unit}, Some(plan))?.encode()?
+    decoded = NativeUnitReceipt.decode(encoded)?
+    match decoded.plan:
+        Some(selected) => assert json_text(selected.report()?)? == expected
+        None => return Err("a typed receipt lost its caller report")
+    selection = WorkerCallerSelection(users=plan.uses, providers={"provider": {"item": "site"}})
+    callers = selection.selected()
+    inputs = root.joinpath("worker.inputs.crumb")
+    publish_worker_inputs(inputs, {"facet": unit}, callers)?
+    selected, dependency_receipt = read_worker_inputs(inputs)?
+    dependencies = dependency_receipt.selected(inputs, true)?
+    assert selected.users.equals(callers.users) and selected.providers.equals(callers.providers)
+    assert len(dependencies) == 1 and dependencies["facet"].artifact == artifact.0
+    registry_receipt_round_trip(root, artifact)?
+    # 3. A scheduler always launches the work again when no current completion is present.
+    earlier = root.joinpath("worker.result.json")
+    reply = root.joinpath("worker.result.crumb")
+    write(earlier, "earlier completion is never opened")?
+    assert worker_completion(reply)?.is_none()
+    io_result(reply.write_bytes(b'{"schema":"incan.rust-unit-reply/1","key":"facet","refusal":"old"}'))?
+    assert worker_completion(reply)?.is_none()
+    publish_worker_reply(reply, "facet", Ok(RustWorkerReply(outcome=Ok(unit), output="output", errors="errors")))?
+    completed = read_worker_reply(reply, "facet")?
+    assert completed.output == "output" and completed.errors == "errors"
+    match completed.outcome:
+        Ok(built) => assert built.reused and built.artifact == artifact.0
+        Err(reason) => return Err(reason)
+    assert read_worker_reply(reply, "other").is_err()
+    publish_worker_reply(reply, "facet", Err("complete refusal"))?
+    match read_worker_reply(reply, "facet")?.outcome:
+        Err(reason) => assert reason == "complete refusal"
+        Ok(_) => return Err("a compiler refusal became a native binding")
+    invalid = NativeWorkerCompletion(
+        key="facet", output="", errors="", sdk_diagnostic="", unit=Some(NativeBinding.retain("facet", unit)?),
+        refusal=Some("contradiction"), reused=false,
+    )
+    io_result(reply.write_bytes(invalid.encode()?))?
+    assert read_worker_reply(reply, "facet").is_err()
+    return Ok(None)
+
+
+def registry_receipt_round_trip(root: Path, artifact: Path) -> Result[None, str]:
+    """Retain registry facts, distinguish producer profiles, and miss then replace the earlier typed receipt."""
+    # Registry provenance records the producer profile; debug consumers may also reuse release producers.
+    record_payload(artifact, "sha256:producer")?
+    registry = RegistryBuildInput(
+        loaf="crates-io/serde_json", version="1.0.151", checksum="sha256:source", domain="target",
+        features=["default", "raw_value", "std", "unbounded_depth"], target="aarch64-apple-darwin",
+        profile="debug", entry="sha256:entry", producer="sha256:producer", dependencies=["sha256:dependency"],
+        artifact=artifact.0, payload=verified_payload(artifact)?.payload,
+    )
+    selected = RegistryUnits(units=[RegistryUnit(
+        loaf=registry.loaf, version=registry.version, domain=registry.domain, directory=root.0,
+        features=registry.features, entry=registry.entry, dependencies=registry.dependencies,
+        profile=registry.profile, source_digest=registry.checksum, target=registry.target, artifact=artifact.0,
+    )], search=[])
+    captured = retain_registry_inputs(selected)?
+    assert captured == [registry], "capture changed an already selected producer or its authenticated payload"
+    encoded_registry = NativeUnitReceipt.retain({}, registry_units=captured)?.encode()?
+    decoded_registry = NativeUnitReceipt.decode(encoded_registry)?.registry_units
+    assert decoded_registry == [registry], "the typed receipt lost a selected registry fact"
+    document = receipt_report(NativeUnitReceipt(units=[], registry_units=decoded_registry))?
+    reported = required_items(document, "registry_units")?
+    assert len(reported) == 1
+    for field, expected in [
+        ("loaf", registry.loaf),
+        ("version", registry.version),
+        ("checksum", registry.checksum),
+        ("domain", registry.domain),
+        ("target", registry.target),
+        ("profile", "debug"),
+        ("entry", "sha256:entry"),
+        ("producer", "sha256:producer"),
+        ("artifact", artifact.0),
+        ("payload", registry.payload),
+    ]:
+        assert required_text(reported[0], field)? == expected, field
+    assert [string_value(item)? for item in required_items(reported[0], "features")?] == registry.features
+    assert [string_value(item)? for item in required_items(reported[0], "dependencies")?] == registry.dependencies
+    prior = root.joinpath("prior-units.crumb")
+    descriptions = [model_description(b"nrcpt_\x00", "incan.oven.native-unit-receipt/1", [
+        ModelField(identity=b"plan__", name="plan", storage=f"option<{PLAN_TYPE}>"),
+        ModelField(identity=b"select", name="selection", storage=f"option<{SELECTION_TYPE}>"),
+        ModelField(identity=b"units_", name="units", storage=f"list<{BINDING_TYPE}>"),
+    ])] + binding_descriptions() + plan_descriptions()
+    earlier = encode_record(b"nrcpt_\x00", descriptions, Value.Record([
+        required_value(b"plan__", Value.NoneValue),
+        required_value(b"select", Value.NoneValue),
+        required_value(b"units_", Value.List([])),
+    ]))?
+    io_result(prior.write_bytes(earlier))?
+    assert read_receipt_bindings(prior)?.is_none(), "the earlier typed receipt supplied reusable state"
+    publish_receipt(prior, {}, registry_units=[registry])?
+    assert NativeUnitReceipt.decode(read_bytes(prior)?)?.registry_units == [registry]
+    return Ok(None)
+
+
+def prove_caller_exchange_models() -> Result[None, str]:
+    """Round-trip current caller facts and refuse malformed or mismatched live forms without a legacy decoder."""
+    native = CallerNativeSelection(
+        sysroot="native/sysroot", target="target", externs=[("callee", "callee.rlib")],
+        search=["first", "second"], manifests=["checked.incnlib"],
+    )
+    encoded = native.encode()?
+    selected = CallerNativeSelection.decode(encoded)?
+    assert selected.externs == native.externs and selected.manifests == native.manifests
+    assert selected.encode()? == encoded
+    assert CallerNativeSelection.decode(encoded[:len(encoded) - 1]).is_err()
+    references = CallerReferences(references={
+        "other": {"z": "src/other.rs:2"}, "callee": {"evaluate": "src/main.rs:4", "first": "src/main.rs:1"},
+    })
+    reference_bytes = references.encode()?
+    decoded_references = CallerReferences.decode(reference_bytes)?
+    assert decoded_references.references == references.references
+    assert decoded_references.encode()? == reference_bytes
+    inventory = CallerInventory(names=["duplicate", "evaluate"])
+    assert CallerInventory.decode(inventory.encode()?)?.names == inventory.names
+    request = CallerActivationRequest(names=["duplicate"], receipt="selection.crumb")
+    assert CallerActivationRequest.decode(request.encode()?)?.receipt == request.receipt
+    reply = CallerActivationResult(opened=true, inventory=inventory.names)
+    restored = CallerActivationResult.decode(reply.encode()?)?
+    assert restored.opened and restored.inventory == inventory.names
+    assert CallerActivationResult.decode(request.encode()?).is_err()
+    return Ok(None)
+
+
+def prove_caller_metadata_models() -> Result[None, str]:
+    """Keep rich current metadata typed, refuse damaged replies and select the parent's own worker implementation."""
+    library = library_surface()
+    encoded = library.encode()?
+    assert LibraryCallerSurface.decode(encoded)? == library
+    assert LibraryCallerSurface.decode(encoded[:len(encoded) - 1]).is_err()
+    invalid_variant = CallerEnumVariant(
+        name="ambiguous", fields=[], text_value=Some("text"), integer_value=Some(1),
+    )
+    assert CallerEnumVariant.restore(invalid_variant.value()).is_err()
+    standard = standard_surface()
+    assert StandardCallerSurface.decode(standard.encode()?)? == standard
+    assert LibraryCallerSurface.decode(standard.encode()?).is_err()
+    selected = library_receipt()
+    assert CallerReceipt.decode(selected.encode()?)? == selected
+    installed = standard_receipt()
+    assert CallerReceipt.decode(installed.encode()?)? == installed
+    mut invalid = selected.clone()
+    invalid.standard = installed.standard
+    assert invalid.encode().is_err(), "a receipt selected two metadata alternatives"
+    # The published report still has the original fields, including the complete generic nominal header.
+    report = caller_receipt_document(selected)?
+    assert required_text(report, "callee_unit")? == "callee"
+    assert report.contains_key("exports") and report.contains_key("types") and report.contains_key("source_map")
+    exports = json_result(report.require("exports"))?
+    function = json_result(exports.require("evaluate"))?
+    assert required_text(function, "mode")? == "synchronous"
+    types = json_result(report.require("types"))?
+    box = json_result(types.require("Box"))?
+    parameters = required_items(box, "type_parameters")?
+    assert required_text(parameters[0], "name")? == "T"
+    bounds = required_items(parameters[0], "bounds")?
+    assert required_text(bounds[0], "name")? == "Clone"
+    assert required_text(bounds[0], "source_name")? == "cloning"
+    arguments = required_items(bounds[0], "type_args")?
+    named = json_result(arguments[0].require("Named"))?
+    assert required_text(named, "name")? == "Value"
+    implementations = required_items(bounds[0], "implementation_type_params")?
+    implementation_bounds = required_items(implementations[0], "bounds")?
+    associated = required_items(implementation_bounds[0], "associated_types")?
+    assert required_text(associated[0], "name")? == "Item"
+    eligibility = eligibility_document(caller_eligibility())
+    eligible = json_result(eligibility.require("eligible"))?
+    anchor = json_result(eligible.require("evaluate"))?
+    assert required_text(anchor, "namespace")? == "ordinary_lexical"
+
+    # Both exported functions and nominal facts enter the typed library ABI projection.
+    before = library_caller_shape(library.exports, library.types)?
+    assert library_caller_shape({}, library.types)? != before, "export facts did not enter the ABI shape"
+    assert library_caller_shape(library.exports, {})? != before, "nominal facts did not enter the ABI shape"
+    parent = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    assert RustWorkerProgram.current()?.executable == str(parent)
+    request = RustBuild(project="worker-owner", rustc="unused", registry=RegistryUnits(units=[], search=[]))
+    assert request.selected_worker_program()?.executable == str(parent)
+    mut selected = request.clone()
+    selected.worker_program = Some(RustWorkerProgram(executable="selected-engine"))
+    assert selected.selected_worker_program()?.executable == "selected-engine"
+    assert request.worker_program.is_none(), "selecting an explicit worker changed another build request"
+    return Ok(None)
+
+
+def prove_old_caller_metadata_is_absent_and_replaced_once() -> Result[None, str]:
+    """The former caller JSON file and exact report serialization supply no current private record."""
+    temporary = scratch_directory()?
+    old = temporary.path().joinpath("caller.json")
+    current = temporary.path().joinpath("caller.crumb")
+    mut earlier = library_receipt()
+    earlier.schema = "incan.oven.rust-caller/2"
+    # The earlier writer used this compact public field projection verbatim as its private file.
+    old_bytes = json_text(caller_receipt_document(earlier)?)?.encode()
+    io_result(old.write_bytes(old_bytes))?
+    assert read_build_state(current, (data) => CallerReceipt.decode(data))?.is_none()
+    io_result(current.write_bytes(old_bytes))?
+    assert read_build_state(current, (data) => CallerReceipt.decode(data))?.is_none()
+    mut produced = 0
+    for _index in range(2):
+        if read_build_state(current, (data) => CallerReceipt.decode(data))?.is_none():
+            produced += 1
+            publish_binary(current, library_receipt().encode()?)?
+    assert produced == 1
+    assert CallerReceipt.decode(read_bytes(current)?)? == library_receipt()
+    bytes = read_bytes(current)?
+    assert CallerReceipt.decode(bytes[:len(bytes) - 1]).is_err()
+    return Ok(None)

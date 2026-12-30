@@ -1,75 +1,45 @@
 //! Darwin linker boundary that gives development objects durable, content-derived debug-map paths.
 
-use serde::{Deserialize, Serialize};
+use incan_platform_clock::{settled_change, stamp_clock};
+use internal_models_bindings::FileStatus;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "completed_objects.rs"]
+mod completed_objects;
+#[path = "file_stamps.rs"]
+mod file_stamps;
+#[path = "issued_note.rs"]
+pub(crate) mod issued_note;
+#[path = "whole_file.rs"]
+pub(crate) mod whole_file;
+#[cfg(windows)]
+#[path = "windows_link_command.rs"]
+mod windows_link_command;
+#[cfg(windows)]
+#[path = "windows_link_names.rs"]
+mod windows_link_names;
+#[cfg(windows)]
+#[path = "windows_replace.rs"]
+mod windows_replace;
+
+pub(crate) use completed_objects::{CompletedObject, CompletedObjects, LinkedObject, LinkedObjects, PreviousObject};
+use file_stamps::newest_change;
+pub(crate) use file_stamps::{file_id, file_identity, file_name, file_object, open_unfollowed};
 
 /// Private argument through which the adapter supplies its already validated absolute native store.
 /// A governed link can use only the predecessor objects staged by Oven for this request.
 pub(crate) const ADMITTED_OBJECTS_ARGUMENT: &str = "--incan-admitted-objects=";
-/// The prefix stripped by Darwin ld to point debug maps at Oven's published object names.
-pub(crate) const DEBUG_MAP_PREFIX_ARGUMENT: &str = "--incan-debug-map-prefix=";
 /// The Linux development linker forwards to the selected compiler driver.
 pub(crate) const NATIVE_LINKER_ARGUMENT: &str = "--incan-native-linker=";
 pub(crate) const STORE_ARGUMENT: &str = "--incan-link-input-store=";
 /// The current compiler's optional completed regular-object handoff, owned by its private output lease.
 pub(crate) const COMPLETED_ARGUMENT: &str = "--incan-link-completed-objects=";
 const COMPLETED_LIMIT: u64 = 4 * 1024 * 1024;
-
-/// A regular object assigned by the actual completed backend, with its independent cache-source outcome.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct CompletedObject {
-    pub group: String,
-    pub source: PathBuf,
-    pub source_identity: String,
-    pub cached_source: Option<PathBuf>,
-    pub same_cache_file: bool,
-    pub saved_name: String,
-    pub device: u64,
-    pub inode: u64,
-    pub length: u64,
-    pub modified: (i64, i64),
-}
-
-/// The completed objects and finalized rustc session of this one ordinary link.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct CompletedObjects {
-    pub finalized: PathBuf,
-    pub entries: Vec<CompletedObject>,
-    pub previous: BTreeMap<String, PreviousObject>,
-}
-
-/// A selected earlier product admitted under the holder before rustc opens that generation.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct PreviousObject {
-    pub saved_name: String,
-    pub selected: PathBuf,
-    pub device: u64,
-    pub inode: u64,
-    pub length: u64,
-    pub modified: (i64, i64),
-}
-
-/// The regular object's identity and selected content path returned by the one real successful link.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct LinkedObject {
-    pub completed: CompletedObject,
-    pub selected: PathBuf,
-}
-
-/// The regular inputs resolved by this invocation, returned only after the ordinary link succeeds.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct LinkedObjects {
-    pub finalized: PathBuf,
-    pub entries: Vec<LinkedObject>,
-}
 
 struct CompletedLink {
     note: PathBuf,
@@ -81,41 +51,63 @@ struct CompletedLink {
     linked: Vec<LinkedObject>,
 }
 
-static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 /// The system's `ld` launcher, which finds the selected toolchain's linker on every start.
 const LAUNCHER: &str = "/usr/bin/ld";
+
+/// The arguments of this process as a link reads them. On Windows rustc puts nearly every linker command line in one
+/// `@<file>`, because the system limits its length; those of a development link are read from it.
+pub(crate) fn received(arguments: Vec<String>) -> io::Result<Vec<String>> {
+    #[cfg(windows)]
+    if let [only] = arguments.as_slice()
+        && let Some(listed) = only.strip_prefix('@')
+    {
+        let listed = windows_link_command::read(Path::new(listed))?;
+        if listed.iter().any(|argument| argument.starts_with(STORE_ARGUMENT)) {
+            return Ok(listed);
+        }
+    }
+    Ok(arguments)
+}
 
 /// Replace every direct object or archive input with an immutable content-named copy, then preserve ld's status and
 /// diagnostics. Rust rlibs are archives even when their published Bakery path has no extension. The two halves of a
 /// link, preparing the inputs and running ld, are each an invocation span, so a trace splits the link.
+///
+/// `arguments` are those that [`received`] returned.
 pub(crate) fn run(arguments: &[String]) -> io::Result<i32> {
     let store = link_store(arguments)?;
     let admitted = selected_path(arguments, ADMITTED_OBJECTS_ARGUMENT)?;
-    let debug_prefix = selected_path(arguments, DEBUG_MAP_PREFIX_ARGUMENT)?;
-    let mut completed = CompletedLink::open(arguments);
+    let mut completed = CompletedLink::open(arguments)?;
     let mut rewritten = stable_arguments(&store, admitted, arguments, completed.as_mut())?;
-    if let Some(prefix) = debug_prefix {
-        rewritten.push("-oso_prefix".into());
-        rewritten.push(prefix.display().to_string());
-    }
     let mut link = match selected_path(arguments, NATIVE_LINKER_ARGUMENT)? {
         Some(program) => Command::new(program),
+        None if cfg!(windows) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a Windows link must name its linker with {NATIVE_LINKER_ARGUMENT}"),
+            ));
+        }
         None => {
             let mut darwin = Command::new(linker(arguments, std::env::var_os("TOOLCHAINS").is_some()));
             // The development profile favors faster links over deduplication.
             darwin.arg("-no_deduplicate");
+            // The debug map names each input relative to the store, `link-inputs/sha256/...`, and with no
+            // timestamp: the same bytes in a Bakery at another path, or published at another time, link to the
+            // same executable. Readers of the map prepend the store they read it from.
+            rewritten.push("-oso_prefix".into());
+            rewritten.push(format!("{}/", store.display()));
+            darwin.env("ZERO_AR_DATE", "1");
             darwin
         }
     };
-    if debug_prefix.is_some() {
-        // The published bytes can already exist under the same digest with another filesystem timestamp.
-        // Darwin's OSO entries identify these objects by their content-named path alone.
-        link.env("ZERO_AR_DATE", "1");
-    }
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::run_linker", linker = %Path::new(link.get_program()).display())
             .entered();
-    let status = link.args(rewritten).status()?;
+    #[cfg(windows)]
+    let _passed = windows_link_command::pass(&mut link, &rewritten, &store)?;
+    #[cfg(unix)]
+    link.args(rewritten);
+    let status = link.status()?;
     drop(_invocation);
     if status.success()
         && let Some(completed) = completed
@@ -141,7 +133,6 @@ fn stable_arguments(
         if argument.starts_with(STORE_ARGUMENT)
             || argument.starts_with(COMPLETED_ARGUMENT)
             || argument.starts_with(ADMITTED_OBJECTS_ARGUMENT)
-            || argument.starts_with(DEBUG_MAP_PREFIX_ARGUMENT)
             || argument.starts_with(NATIVE_LINKER_ARGUMENT)
         {
             continue;
@@ -167,47 +158,49 @@ fn stable_arguments(
 }
 
 impl CompletedLink {
-    /// Accept one compiler-owned private note beside the exact output this invocation will link.
-    fn open(arguments: &[String]) -> Option<Self> {
+    /// Accept one compiler-owned private note beside the exact output this invocation will link. A note that is not the
+    /// issued file, or that another user can reach, ends the link with the reason.
+    fn open(arguments: &[String]) -> io::Result<Option<Self>> {
+        let Some((note, issued, directory)) = Self::issued(arguments) else {
+            return Ok(None);
+        };
+        let (receipt, status) = issued_note::open(note, issued, COMPLETED_LIMIT)?;
+        Ok(Self::read(note, &directory, receipt, &status))
+    }
+
+    /// The one note these arguments name beside their one output, the file name it was issued under, and its folder.
+    fn issued(arguments: &[String]) -> Option<(&Path, &str, PathBuf)> {
         let mut notes = arguments
             .iter()
             .filter_map(|value| value.strip_prefix(COMPLETED_ARGUMENT));
-        let mut issued = notes.next()?.splitn(3, ':');
-        let device: u64 = issued.next()?.parse().ok()?;
-        let inode: u64 = issued.next()?.parse().ok()?;
-        let note = Path::new(issued.next()?);
-        let mut outputs = arguments.windows(2).filter(|pair| pair[0] == "-o");
-        let output = Path::new(&outputs.next()?[1]);
+        let named = notes.next()?;
+        let (device, _) = named.split_once(':')?;
+        let (inode, note) = named[device.len() + 1..].split_once(':')?;
+        let note = Path::new(note);
+        let mut outputs = link_outputs(arguments);
+        let output = outputs.next()?;
         let directory = output.parent()?;
         if notes.next().is_some()
             || outputs.next().is_some()
             || !note.is_absolute()
             || note.parent()? != directory
-            || !note.file_name()?.to_str()?.starts_with(".incan-completed-objects-")
-            || !fs::symlink_metadata(note).ok()?.is_file()
+            || !note.file_name()?.to_str()?.starts_with(issued_note::NOTE_PREFIX)
         {
             return None;
         }
+        Some((note, &named[..device.len() + 1 + inode.len()], directory.to_owned()))
+    }
 
-        let mut receipt = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(note)
-            .ok()?;
-        let metadata = receipt.metadata().ok()?;
-        if !metadata.is_file()
-            || metadata.dev() != device
-            || metadata.ino() != inode
-            || metadata.mode() & 0o777 != 0o600
-            || metadata.nlink() != 1
-            || metadata.len() > COMPLETED_LIMIT
-        {
+    /// Read the objects an accepted note names; contents that do not describe this link give none.
+    fn read(note: &Path, directory: &Path, mut receipt: File, status: &FileStatus) -> Option<Self> {
+        let received_identity = file_identity(status);
+        let mut bytes = Vec::new();
+        (&mut receipt).take(COMPLETED_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if u64::try_from(bytes.len()).ok()? > COMPLETED_LIMIT {
             return None;
         }
-        let received_identity = file_identity(&metadata);
-        let completed: CompletedObjects = serde_json::from_reader((&mut receipt).take(COMPLETED_LIMIT)).ok()?;
-        if file_identity(&receipt.metadata().ok()?) != received_identity {
+        let completed = CompletedObjects::decode(bytes).ok()?;
+        if file_identity(&FileStatus::of_file(&receipt).ok()?) != received_identity {
             return None;
         }
         let session_name = completed.finalized.file_name()?.to_str()?;
@@ -259,10 +252,7 @@ impl CompletedLink {
                             .is_some_and(|name| name == completed.saved_name.as_str())
                 })
                 && completed.saved_name == prior.saved_name
-                && completed.device == prior.device
-                && completed.inode == prior.inode
-                && completed.length == prior.length
-                && completed.modified == prior.modified
+                && completed.continues(prior)
                 && verified_content_object(admitted.unwrap_or(store), store, &prior.selected)
         });
         let selected = match previous.filter(|_| current_object(&completed)) {
@@ -281,10 +271,10 @@ impl CompletedLink {
     /// Return the current link's observed selection through the same private file while its compiler owns it.
     fn finish(mut self) {
         let written = (|| -> io::Result<()> {
-            let current = fs::symlink_metadata(&self.note)?;
-            if !current.is_file()
+            let current = FileStatus::of_path(&self.note, false)?;
+            if !current.regular
                 || file_identity(&current) != self.received_identity
-                || file_identity(&self.receipt.metadata()?) != self.received_identity
+                || file_identity(&FileStatus::of_file(&self.receipt)?) != self.received_identity
             {
                 return Ok(());
             }
@@ -295,7 +285,7 @@ impl CompletedLink {
                 finalized: self.finalized,
                 entries: self.linked,
             };
-            serde_json::to_writer(&mut writer, &linked)?;
+            writer.write_all(&linked.encode()?)?;
             writer.flush()
         })();
         let _ = written;
@@ -304,8 +294,8 @@ impl CompletedLink {
 
 /// The current issued argument is still the exact regular file returned by the backend.
 fn current_object(object: &CompletedObject) -> bool {
-    fs::symlink_metadata(&object.source)
-        .is_ok_and(|found| found.is_file() && file_identity(&found) == object.source_identity)
+    FileStatus::of_path(&object.source, false)
+        .is_ok_and(|found| found.regular && file_identity(&found) == object.source_identity)
 }
 
 /// A selected stable object must still authenticate under its exact ordinary content name.
@@ -335,13 +325,13 @@ pub(crate) fn content_object_path(store: &Path, digest: &str) -> Option<PathBuf>
 /// Verify the predecessor's content name against its current sealed object.
 fn verified_content_object(store: &Path, memo: &Path, object: &Path) -> bool {
     content_object_digest(store, object).is_some_and(|digest| {
-        let Ok(before) = fs::symlink_metadata(object) else {
+        let Ok(before) = FileStatus::of_path(object, false) else {
             return false;
         };
-        before.is_file()
-            && before.mode() & 0o222 == 0
+        before.regular
+            && before.readonly
             && identified_digest(memo, object, link_input_digest).is_ok_and(|observed| observed == digest)
-            && fs::symlink_metadata(object).is_ok_and(|after| file_identity(&before) == file_identity(&after))
+            && FileStatus::of_path(object, false).is_ok_and(|after| file_identity(&before) == file_identity(&after))
     })
 }
 
@@ -379,6 +369,19 @@ fn sdk_linker(sdk: &Path) -> Option<PathBuf> {
         above.join("usr/bin/ld")
     };
     linker.is_file().then_some(linker)
+}
+
+/// The outputs a link names: `-o <path>`, and on Windows `/OUT:<path>`.
+fn link_outputs(arguments: &[String]) -> impl Iterator<Item = &Path> {
+    let named = arguments
+        .windows(2)
+        .filter(|pair| pair[0] == "-o")
+        .map(|pair| Path::new(&pair[1]));
+    let windows = arguments
+        .iter()
+        .filter(|_| cfg!(windows))
+        .filter_map(|argument| argument.strip_prefix("/OUT:").map(Path::new));
+    named.chain(windows)
 }
 
 /// Select exactly one absolute store path and reject an invocation that could escape the development store.
@@ -463,7 +466,7 @@ fn stable_input_from(store: &Path, admitted: Option<&Path>, source: &Path, suffi
     let _repair = if damaged {
         #[cfg(test)]
         tests::align_repairers()?;
-        let lease = File::open(&directory)?;
+        let lease = open_shard_lease(&directory)?;
         lease.lock()?;
         damaged = target.is_file();
         if damaged && identified_digest(store, &target, link_input_digest)? == source.digest {
@@ -475,11 +478,10 @@ fn stable_input_from(store: &Path, admitted: Option<&Path>, source: &Path, suffi
         None
     };
 
-    let number = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(".{}.{}.{number}.tmp", source.digest, std::process::id()));
+    let temporary = whole_file::draw_name(&directory, &format!(".{}.", source.digest))?;
     let copied = copy_object(&mut source, &temporary).and_then(|()| {
         if damaged {
-            fs::rename(&temporary, &target)?;
+            replace_read_only(&temporary, &target)?;
             return Ok(true);
         }
         match fs::hard_link(&temporary, &target) {
@@ -504,8 +506,9 @@ fn stable_input_from(store: &Path, admitted: Option<&Path>, source: &Path, suffi
     Ok(target)
 }
 
-/// Every governed ld operand names its published location beneath the debug-map prefix. Exact predecessor bytes
-/// stay in read-only staging, and a private alias supplies those bytes under the same linker spelling.
+/// Every governed ld operand names its published location beneath the debug-map prefix. Exact predecessor bytes stay in
+/// read-only staging; the Platform supplies a private symbolic link, protected hard link or verified copy without
+/// requiring a Windows symbolic-link privilege.
 fn mirror_admitted_object(store: &Path, path: &Path, admitted: Option<&Path>) -> io::Result<PathBuf> {
     let Some(root) = admitted else {
         return Ok(path.to_owned());
@@ -513,16 +516,45 @@ fn mirror_admitted_object(store: &Path, path: &Path, admitted: Option<&Path>) ->
     let digest = content_object_digest(root, path).ok_or_else(published_content_error)?;
     let target = content_object_path(store, digest).ok_or_else(published_content_error)?;
     fs::create_dir_all(target.parent().ok_or_else(published_content_error)?)?;
-    match std::os::unix::fs::symlink(path, &target) {
-        Ok(()) => Ok(target),
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && fs::read_link(&target).is_ok_and(|found| found == path) =>
-        {
-            Ok(target)
-        }
-        Err(error) => Err(error),
+    let source = path.to_str().ok_or_else(published_content_error)?;
+    let name = target.to_str().ok_or_else(published_content_error)?;
+    if incan_platform_clock::name_leads_to(name, source)? {
+        return Ok(target);
     }
+    match fs::symlink_metadata(&target) {
+        // A damaged existing publication is repaired by the ordinary verified publisher, not by changing the
+        // permissions of a name that may still share its payload's identity.
+        Ok(_) => return stable_input_from(store, None, path, "o"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    incan_platform_clock::immutable_file_name(source, name)?;
+    Ok(target)
+}
+
+/// Put a finished file in the place of a damaged one, so that the name always holds one or the other. Both are
+/// read-only, which stops a rename on Windows alone.
+fn replace_read_only(finished: &Path, damaged: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_replace::replace_read_only(finished, damaged)
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(finished, damaged)
+    }
+}
+
+/// Open the lease that repairers of one shard take. Windows locks no folder, so a file inside the shard stands for it.
+fn open_shard_lease(shard: &Path) -> io::Result<File> {
+    if cfg!(windows) {
+        return OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(shard.join(".repair.lock"));
+    }
+    File::open(shard)
 }
 
 /// One authenticated input open through any copy, with its exact current file observation.
@@ -538,14 +570,14 @@ impl<'a> LinkInput<'a> {
     /// Admit this open file by its matching identity record or hash the same descriptor that a copy will read.
     fn admit(store: &Path, path: &'a Path, expected: Option<&str>) -> io::Result<Self> {
         let mut file = File::open(path)?;
-        let metadata = file.metadata()?;
-        let stamp = file_identity(&metadata);
-        let record = identity_record(store, &metadata);
+        let status = FileStatus::of_file(&file)?;
+        let stamp = file_identity(&status);
+        let record = identity_record(store, &status);
         let (digest, recordable) = match recorded_digest(&record, &stamp) {
             Some(digest) => (digest, false),
             None => {
                 // The clock is read before the bytes, so a write it misses carries a newer time than a settled change.
-                let recordable = settled_change(newest_change(&metadata), stamp_clock());
+                let recordable = settled_change(newest_change(&status), stamp_clock());
                 (traced_link_digest(path, || digest_bytes(path, &mut file))?, recordable)
             }
         };
@@ -556,7 +588,7 @@ impl<'a> LinkInput<'a> {
             path,
             file,
             stamp,
-            size: metadata.len(),
+            size: status.size.cast_unsigned(),
             digest,
         };
         input.require_current()?;
@@ -568,23 +600,23 @@ impl<'a> LinkInput<'a> {
 
     /// Reject stale bytes if the open input or the name the caller selected has changed.
     fn require_current(&self) -> io::Result<()> {
-        if file_identity(&self.file.metadata()?) == self.stamp && file_identity(&fs::metadata(self.path)?) == self.stamp
+        if file_identity(&FileStatus::of_file(&self.file)?) == self.stamp
+            && file_identity(&FileStatus::of_path(self.path, true)?) == self.stamp
         {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "stable linker object changed while copying",
-        ))
+        Err(changed_while_copying())
     }
 }
 
 /// Verify the newly published file after the temporary name is gone and admit its settled identity.
 fn verify_published_input(store: &Path, target: &Path, expected: &str) -> io::Result<()> {
-    let before = fs::symlink_metadata(target)?;
-    if before.is_file() && before.mode() & 0o222 == 0 {
+    let before = FileStatus::of_path(target, false)?;
+    if before.regular && before.readonly {
         let observed = LinkInput::admit(store, target, Some(expected))?;
-        if observed.stamp == file_identity(&before) && file_identity(&fs::symlink_metadata(target)?) == observed.stamp {
+        if observed.stamp == file_identity(&before)
+            && file_identity(&FileStatus::of_path(target, false)?) == observed.stamp
+        {
             return Ok(());
         }
     }
@@ -599,16 +631,44 @@ fn published_content_error() -> io::Error {
     )
 }
 
-/// Copy into a new sibling, hand its bytes to the device, and make the completed store input immutable before
-/// publication.
+/// Place the verified input in a new sibling, hand it to the device, and make the completed store input immutable
+/// before publication.
 ///
-/// The copy is flushed with `fsync`, not with the full device flush `File::sync_all` asks of macOS (`F_FULLFSYNC`),
-/// which cost about 5 ms of every edit's link. The full flush is the seal's: the Bakery seals the linked unit with
-/// one full device flush before any view of it exists, and that flush covers every earlier write to the same device,
-/// this copy included. Until that seal nothing names this link's output, and a power loss in between can at worst
-/// leave a content name over wrong bytes, which [`stable_input`] replaces at its next use.
+/// Where the filesystem can clone, the placed file is a clone of the open source descriptor: its own file in the
+/// store, sharing the source's blocks until either changes, with no byte read or written. Elsewhere (another volume,
+/// a filesystem without clones) the bytes are copied. Either way it is the descriptor that was verified that is
+/// placed, never the name again.
+///
+/// The placed file is flushed with `fsync`, not with the full device flush `File::sync_all` asks of macOS
+/// (`F_FULLFSYNC`), which cost about 5 ms of every edit's link. The full flush is the seal's: the Bakery seals the
+/// linked unit with one full device flush before any view of it exists, and that flush covers every earlier write to
+/// the same device, this placement included. Until that seal nothing names this link's output, and a power loss in
+/// between can at worst leave a content name over wrong bytes, which [`stable_input`] replaces at its next use.
 fn copy_object(source: &mut LinkInput<'_>, target: &Path) -> io::Result<()> {
     source.require_current()?;
+    let cloned = clone_object(&source.file, target)?;
+    // The invocation trace keeps a span's fields as created, so the route is known before the span opens.
+    let route = if cloned.is_some() { "clone" } else { "copy" };
+    let _placement = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::place_link_input",
+        route, bytes = source.size)
+    .entered();
+    let output = match cloned {
+        Some(output) => {
+            #[cfg(test)]
+            tests::record_link_clone(source.size);
+            source.require_current()?;
+            if output.metadata()?.len() != source.size {
+                return Err(changed_while_copying());
+            }
+            output
+        }
+        None => copy_bytes(source, target)?,
+    };
+    seal_placed(&output, target)
+}
+
+/// Copy the verified input's bytes into the new file `target`, the route where the filesystem refuses a clone.
+fn copy_bytes(source: &mut LinkInput<'_>, target: &Path) -> io::Result<File> {
     source.file.rewind()?;
     let mut output = OpenOptions::new().write(true).create_new(true).open(target)?;
     let copied = io::copy(&mut source.file, &mut output)?;
@@ -616,18 +676,60 @@ fn copy_object(source: &mut LinkInput<'_>, target: &Path) -> io::Result<()> {
     tests::record_link_copy(copied);
     source.require_current()?;
     if copied != source.size {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "stable linker object changed while copying",
-        ));
+        return Err(changed_while_copying());
     }
-    // SAFETY: `output` is open for the whole call, so its descriptor is valid.
-    if unsafe { libc::fsync(output.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
+    Ok(output)
+}
+
+/// Flush the placed file and make it read-only, whichever route placed it.
+fn seal_placed(output: &File, target: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: `output` is open for the whole call, so its descriptor is valid.
+        if unsafe { libc::fsync(output.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
+    // Windows has one flush, and no clone is placed there: `output` was opened to write, as the flush requires.
+    #[cfg(windows)]
+    output.sync_all()?;
     let mut permissions = output.metadata()?.permissions();
     permissions.set_readonly(true);
     fs::set_permissions(target, permissions)
+}
+
+/// The refusal of an input whose bytes changed while they were placed.
+fn changed_while_copying() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "stable linker object changed while copying")
+}
+
+/// Clone the open `source` to the new name `target` and open the clone; `None` when the filesystem refuses a clone
+/// (another volume, or no clone support), so the caller copies the bytes instead.
+#[cfg(target_os = "macos")]
+fn clone_object(source: &File, target: &Path) -> io::Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stable linker input path holds a NUL byte"))?;
+    // SAFETY: `source` stays open for the whole call, and `name` is a NUL-terminated path that outlives it.
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } != 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EXDEV | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    File::open(target).map(Some)
+}
+
+/// Other hosts copy the bytes; Linux would clone with `ioctl(FICLONE)` from the same descriptor where the
+/// filesystem supports it (Btrfs, XFS).
+#[cfg(not(target_os = "macos"))]
+fn clone_object(_: &File, _: &Path) -> io::Result<Option<File>> {
+    Ok(None)
 }
 
 /// A native input's digest, hashed once per file identity: device, inode, size, and modification and change times.
@@ -641,32 +743,32 @@ pub(crate) fn identified_digest(
     path: &Path,
     hash: fn(&Path) -> io::Result<String>,
 ) -> io::Result<String> {
-    let metadata = fs::metadata(path)?;
-    let before = file_identity(&metadata);
-    let record = identity_record(store, &metadata);
+    let status = FileStatus::of_path(path, true)?;
+    let before = file_identity(&status);
+    let record = identity_record(store, &status);
     if let Some(digest) = recorded_digest(&record, &before) {
         return Ok(digest);
     }
     // The clock is read before the bytes, so a write it misses carries a newer time than a settled change.
-    let recordable = settled_change(newest_change(&metadata), stamp_clock());
+    let recordable = settled_change(newest_change(&status), stamp_clock());
     let digest = hash(path)?;
-    if recordable && file_identity(&fs::metadata(path)?) == before {
+    if recordable && file_identity(&FileStatus::of_path(path, true)?) == before {
         record_identity(&record, &format!("{before} {digest}\n"));
     }
     Ok(digest)
 }
 
 /// Select the existing per-inode receipt location for one observed input.
-fn identity_record(store: &Path, metadata: &fs::Metadata) -> PathBuf {
+fn identity_record(store: &Path, status: &FileStatus) -> PathBuf {
     store
         .join("link-inputs/identities")
-        .join(format!("{}-{}", metadata.dev(), metadata.ino()))
+        .join(format!("{}-{}", status.volume.cast_unsigned(), file_id(status)))
 }
 
 /// Use the same digest memo for a finalized rustc slot after the output holder removes its hard links.
-pub(crate) fn remember_regular_digest(store: &Path, metadata: &fs::Metadata, digest: &str) {
-    if settled_change(newest_change(metadata), stamp_clock()) {
-        RegularDigestMemo::new(store, metadata).remember(digest);
+pub(crate) fn remember_regular_digest(store: &Path, status: &FileStatus, digest: &str) {
+    if settled_change(newest_change(status), stamp_clock()) {
+        RegularDigestMemo::new(store, status).remember(digest);
     }
 }
 
@@ -678,10 +780,10 @@ pub(crate) struct RegularDigestMemo {
 
 impl RegularDigestMemo {
     /// Locate the existing per-inode memo and capture the full file stamp for matching its contents.
-    pub(crate) fn new(store: &Path, metadata: &fs::Metadata) -> Self {
+    pub(crate) fn new(store: &Path, status: &FileStatus) -> Self {
         Self {
-            record: identity_record(store, metadata),
-            stamp: file_identity(metadata),
+            record: identity_record(store, status),
+            stamp: file_identity(status),
         }
     }
 
@@ -691,21 +793,17 @@ impl RegularDigestMemo {
     }
 
     /// Fill a missing memo only once the captured stamp has settled and the same regular slot hashes to the witness.
-    pub(crate) fn settle(&self, path: &Path, metadata: &fs::Metadata, expected: &str) -> bool {
-        if !settled_change(newest_change(metadata), stamp_clock()) {
+    pub(crate) fn settle(&self, path: &Path, status: &FileStatus, expected: &str) -> bool {
+        if !settled_change(newest_change(status), stamp_clock()) {
             return false;
         }
-        let Ok(mut file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        else {
+        let Ok(mut file) = open_unfollowed(OpenOptions::new().read(true), path) else {
             return false;
         };
-        if !file.metadata().is_ok_and(|opened| self.matches(&opened))
+        if !FileStatus::of_file(&file).is_ok_and(|opened| self.matches(&opened))
             || !traced_link_digest(path, || digest_bytes(path, &mut file)).is_ok_and(|digest| digest == expected)
-            || !file.metadata().is_ok_and(|after| self.matches(&after))
-            || !fs::symlink_metadata(path).is_ok_and(|current| self.matches(&current))
+            || !FileStatus::of_file(&file).is_ok_and(|after| self.matches(&after))
+            || !FileStatus::of_path(path, false).is_ok_and(|current| self.matches(&current))
         {
             return false;
         }
@@ -714,8 +812,8 @@ impl RegularDigestMemo {
     }
 
     /// Bind an opened or named regular file to the exact generation captured at lookup.
-    fn matches(&self, metadata: &fs::Metadata) -> bool {
-        metadata.is_file() && file_identity(metadata) == self.stamp
+    fn matches(&self, status: &FileStatus) -> bool {
+        status.regular && file_identity(status) == self.stamp
     }
 
     /// Publish the verified digest under its settled stamp using the ordinary atomic memo write.
@@ -731,53 +829,11 @@ fn recorded_digest(record: &Path, stamp: &str) -> Option<String> {
     (identity == stamp && digest.len() == 64).then(|| digest.to_owned())
 }
 
-/// The identity a file's content is recorded under; a write changes its size, modification time or change time.
-pub(crate) fn file_identity(metadata: &fs::Metadata) -> String {
-    format!(
-        "{} {} {} {}.{} {}.{}",
-        metadata.dev(),
-        metadata.ino(),
-        metadata.len(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec()
-    )
-}
-
-/// The later of a file's modification and status change times, as seconds and nanoseconds.
-fn newest_change(metadata: &fs::Metadata) -> (i64, i64) {
-    (metadata.mtime(), metadata.mtime_nsec()).max((metadata.ctime(), metadata.ctime_nsec()))
-}
-
-/// Whether a file whose last change is `newest` may be recorded by its identity, given `now` read from
-/// [`stamp_clock`] before its bytes: only once the clock has left that change's tick, so any later write carries a
-/// newer change time. Linux stamps file times from a coarse clock that advances once per kernel tick, so a rewrite
-/// within the tick of the last change keeps every time and only the bytes tell it apart. A whole-second time, as a
-/// filesystem without finer times keeps, waits for its second to pass. An unread clock settles nothing.
-fn settled_change(newest: (i64, i64), now: Option<(i64, i64)>) -> bool {
-    now.is_some_and(|now| if newest.1 == 0 { now.0 > newest.0 } else { now > newest })
-}
-
-/// The clock Linux stamps file times from: its coarse realtime clock.
-#[cfg(target_os = "linux")]
-const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME_COARSE;
-/// The clock the kernel stamps file times from: the realtime clock.
-#[cfg(not(target_os = "linux"))]
-const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME;
-
-/// The current time of [`STAMP_CLOCK`] as seconds and nanoseconds, or none when it cannot be read.
-fn stamp_clock() -> Option<(i64, i64)> {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `now` is a valid, writable `timespec` for the whole call.
-    (unsafe { libc::clock_gettime(STAMP_CLOCK, &mut now) } == 0).then_some((now.tv_sec, now.tv_nsec))
-}
-
 /// Wait for the production clock to admit each test input's last change before testing a memo hit.
 #[cfg(test)]
 pub(super) fn settle_test_inputs(paths: &[&Path]) -> io::Result<()> {
     for path in paths {
-        let newest = newest_change(&fs::metadata(path)?);
+        let newest = newest_change(&FileStatus::of_path(path, true)?);
         let mut waited = 0;
         while !settled_change(newest, stamp_clock()) {
             if waited == 2_000 {
@@ -795,14 +851,7 @@ fn record_identity(record: &Path, text: &str) {
     let Some(directory) = record.parent() else {
         return;
     };
-    if fs::create_dir_all(directory).is_err() {
-        return;
-    }
-    let number = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(".{}.{number}.tmp", std::process::id()));
-    if fs::write(&temporary, text).is_err() || fs::rename(&temporary, record).is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
+    let _ = fs::create_dir_all(directory).and_then(|()| whole_file::publish(record, [text.into()]));
 }
 
 /// Hash one link input, as an invocation span a test can count: the linker's every read of an input's bytes.
@@ -839,12 +888,14 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{LAUNCHER, linker, settle_test_inputs, settled_change, stable_input, verified_content_object};
+    use super::{
+        FileStatus, LAUNCHER, LinkInput, copy_bytes, linker, seal_placed, settle_test_inputs, settled_change,
+        stable_input, verified_content_object,
+    };
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs;
     use std::io;
-    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Barrier, mpsc};
     use std::time::Duration;
@@ -858,6 +909,7 @@ pub(super) mod tests {
         temporary_hash: u64,
         final_hash: u64,
         staged: u64,
+        cloned: u64,
     }
 
     impl LinkWork {
@@ -867,17 +919,32 @@ pub(super) mod tests {
             temporary_hash: 0,
             final_hash: 0,
             staged: 0,
+            cloned: 0,
         };
 
         /// Total bytes hashed regardless of where verification happens in the link.
         pub(crate) fn hashed(self) -> u64 {
             self.source_hash + self.temporary_hash + self.final_hash
         }
+
+        /// Total bytes placed in the store, by byte copy or by clone.
+        pub(crate) fn placed(self) -> u64 {
+            self.staged + self.cloned
+        }
     }
 
     thread_local! {
         static LINK_WORK: Cell<LinkWork> = const { Cell::new(LinkWork::ZERO) };
         static REPAIR_RENDEZVOUS: Cell<Option<RepairRendezvous>> = const { Cell::new(None) };
+    }
+
+    /// Record an input placed by clone, which reads and writes no byte.
+    pub(super) fn record_link_clone(bytes: u64) {
+        LINK_WORK.with(|work| {
+            let mut current = work.get();
+            current.cloned += bytes;
+            work.set(current);
+        });
     }
 
     /// Let both test callers observe the damaged target before either can claim its repair.
@@ -982,6 +1049,21 @@ pub(super) mod tests {
         fs::remove_dir_all(root)
     }
 
+    /// A link publishes its input although stopped links with the same process id left their temporary files.
+    #[test]
+    fn a_leftover_temporary_file_stops_no_link() -> io::Result<()> {
+        let root = scratch("leftover")?;
+        let (store, object) = (root.join("store"), root.join("unit.o"));
+        fs::write(&object, b"object bytes")?;
+        let digest = super::file_digest(&object)?;
+        let shard = store.join("link-inputs/sha256").join(&digest[..2]);
+        fs::create_dir_all(&shard)?;
+        let left = format!(".{digest}.{}", std::process::id());
+        (0..256).try_for_each(|number| fs::write(shard.join(format!("{left}.{number}.tmp")), ""))?;
+        assert_eq!(fs::read(stable_input(&store, &object, "o")?)?, b"object bytes");
+        fs::remove_dir_all(root)
+    }
+
     /// Reuse a published target without repeated payload work and replace it whole when its settled bytes drift.
     #[test]
     fn a_damaged_content_name_is_replaced_whole() -> io::Result<()> {
@@ -1006,11 +1088,14 @@ pub(super) mod tests {
         assert_eq!(fs::read(&published)?, bytes);
 
         // The old witness stays on disk while the same inode's contents change under its original size and mtime.
-        let original = fs::metadata(&published)?;
-        let stale = damage_without_mtime_change(&published, &original)?;
-        assert_eq!(stale.ino(), original.ino());
-        assert_eq!(stale.len(), original.len());
-        assert_eq!(stale.modified()?, original.modified()?);
+        let original = FileStatus::of_path(&published, true)?;
+        let stale = damage_without_mtime_change(&published)?;
+        assert!(stale.same_file(&original));
+        assert_eq!(stale.size, original.size);
+        assert_eq!(
+            (stale.modified_seconds, stale.modified_nanos),
+            (original.modified_seconds, original.modified_nanos)
+        );
         assert!(!verified_content_object(&store, &store, &published));
         let refusal = take_link_work();
         assert_eq!(refusal.final_hash, length);
@@ -1019,7 +1104,7 @@ pub(super) mod tests {
         let repaired = stable_input(&store, &object, "o")?;
         let _ = take_link_work();
         assert_eq!(repaired, published);
-        assert_ne!(fs::metadata(&repaired)?.ino(), stale.ino());
+        assert!(!FileStatus::of_path(&repaired, true)?.same_file(&stale));
         assert_eq!(fs::read(&repaired)?, bytes);
         settle_test_inputs(&[&repaired])?;
         assert!(verified_content_object(&store, &store, &repaired));
@@ -1033,8 +1118,8 @@ pub(super) mod tests {
         assert!(
             publication.hashed() + reuse.hashed() <= length * 2
                 && publication.read + reuse.read <= length * 3
-                && publication.staged + reuse.staged == length
-                && first_settled.staged == 0
+                && publication.placed() + reuse.placed() == length
+                && first_settled.placed() == 0
                 && first_settled.hashed() <= length * 2
                 && reuse == LinkWork::ZERO
                 && repaired_reuse == LinkWork::ZERO
@@ -1042,6 +1127,90 @@ pub(super) mod tests {
             "link work persisted across publication and reuse: {publication:?}, first settled use {first_settled:?}, {reuse:?}, repair reuse {repaired_reuse:?}, concurrent repair staging {repair_staged}"
         );
         Ok(())
+    }
+
+    /// Windows gives a staged object a second name in the store, and a wrong object already there is replaced whole
+    /// without a change to the staged one.
+    #[cfg(windows)]
+    #[test]
+    fn a_staged_object_gets_a_second_name_in_the_store() -> io::Result<()> {
+        let root = scratch("staged")?;
+        let (staging, store, object) = (root.join("staging"), root.join("store"), root.join("unit.o"));
+        fs::write(&object, b"object bytes")?;
+        let staged = stable_input(&staging, &object, "o")?;
+        let mirrored = super::mirror_admitted_object(&store, &staged, Some(&staging))?;
+        let original = FileStatus::of_path(&staged, true)?;
+        assert!(mirrored.starts_with(&store) && FileStatus::of_path(&mirrored, true)?.same_file(&original));
+        assert_eq!(
+            super::mirror_admitted_object(&store, &staged, Some(&staging))?,
+            mirrored
+        );
+
+        incan_platform_clock::remove_file_name(mirrored.to_str().ok_or_else(super::published_content_error)?)?;
+        fs::write(&mirrored, b"Object bytes")?;
+        assert_eq!(
+            super::mirror_admitted_object(&store, &staged, Some(&staging))?,
+            mirrored
+        );
+        assert_eq!(fs::read(&mirrored)?, b"object bytes");
+        assert!(FileStatus::of_path(&staged, true)?.readonly);
+        fs::remove_dir_all(root)
+    }
+
+    /// On one volume a link input is placed by clone: no byte is copied, and the placed file is its own read-only file
+    /// with the source's bytes, which outlive the source while the source keeps its own permissions.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_input_on_the_same_volume_is_placed_by_clone() -> io::Result<()> {
+        let root = scratch("clone")?;
+        let store = root.join("store");
+        let object = root.join("unit.o");
+        let bytes = b"cloned object bytes";
+        fs::write(&object, bytes)?;
+        let source_mode = fs::metadata(&object)?.permissions();
+        let _ = take_link_work();
+        let placed = stable_input(&store, &object, "o")?;
+        let work = take_link_work();
+        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        assert_eq!(
+            (work.cloned, work.staged),
+            (length, 0),
+            "the input was not placed by clone: {work:?}"
+        );
+        assert_eq!(fs::read(&placed)?, bytes);
+        assert!(fs::metadata(&placed)?.permissions().readonly());
+        assert_eq!(fs::metadata(&object)?.permissions(), source_mode);
+        assert!(!FileStatus::of_path(&placed, true)?.same_file(&FileStatus::of_path(&object, true)?));
+        fs::remove_file(&object)?;
+        assert_eq!(fs::read(&placed)?, bytes);
+        fs::remove_dir_all(root)
+    }
+
+    /// Where the filesystem refuses a clone, the verified bytes are copied into a read-only file of their own.
+    #[test]
+    fn the_copy_route_places_the_same_bytes_in_a_read_only_file() -> io::Result<()> {
+        let root = scratch("copy-route")?;
+        let store = root.join("store");
+        let object = root.join("unit.o");
+        let target = root.join("placed.o");
+        let bytes = b"copied object bytes";
+        fs::write(&object, bytes)?;
+        fs::create_dir_all(&store)?;
+        let mut source = LinkInput::admit(&store, &object, None)?;
+        let _ = take_link_work();
+        let output = copy_bytes(&mut source, &target)?;
+        seal_placed(&output, &target)?;
+        let work = take_link_work();
+        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        assert_eq!(
+            (work.cloned, work.staged),
+            (0, length),
+            "the input was not placed by copy: {work:?}"
+        );
+        assert_eq!(fs::read(&target)?, bytes);
+        assert!(fs::metadata(&target)?.permissions().readonly());
+        assert!(!FileStatus::of_path(&target, true)?.same_file(&FileStatus::of_path(&object, true)?));
+        fs::remove_dir_all(root)
     }
 
     /// A change settles only once the file clock has left its tick; a whole-second time once its second has passed.
@@ -1055,7 +1224,8 @@ pub(super) mod tests {
     }
 
     /// Change bytes in place while preserving the input's length, modification time and read-only mode.
-    fn damage_without_mtime_change(path: &Path, original: &fs::Metadata) -> io::Result<fs::Metadata> {
+    fn damage_without_mtime_change(path: &Path) -> io::Result<FileStatus> {
+        let original = fs::metadata(path)?;
         let mut permissions = original.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
@@ -1066,7 +1236,7 @@ pub(super) mod tests {
             .open(path)?
             .set_times(fs::FileTimes::new().set_modified(original.modified()?))?;
         fs::set_permissions(path, original.permissions())?;
-        fs::metadata(path)
+        FileStatus::of_path(path, true)
     }
 
     /// Race two ordinary claimants to the same content while each owns its own staging work.
@@ -1095,8 +1265,7 @@ pub(super) mod tests {
 
     /// Overlapping repairs return the same verified target and stage a single replacement in total.
     fn verify_concurrent_repair(store: &Path, source: &Path, target: &Path, bytes: &[u8]) -> io::Result<u64> {
-        let original = fs::metadata(target)?;
-        let stale = damage_without_mtime_change(target, &original)?;
+        let stale = damage_without_mtime_change(target)?;
         let claim = |rendezvous| -> io::Result<(PathBuf, LinkWork)> {
             REPAIR_RENDEZVOUS.with(|pending| pending.set(Some(rendezvous)));
             let _ = take_link_work();
@@ -1117,9 +1286,9 @@ pub(super) mod tests {
         })?;
         assert_eq!(first, target);
         assert_eq!(second, target);
-        assert_ne!(fs::metadata(target)?.ino(), stale.ino());
+        assert!(!FileStatus::of_path(target, true)?.same_file(&stale));
         assert_eq!(fs::read(target)?, bytes);
         assert!(verified_content_object(store, store, target));
-        Ok(first_work.staged + second_work.staged)
+        Ok(first_work.placed() + second_work.placed())
     }
 }

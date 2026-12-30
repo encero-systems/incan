@@ -3,6 +3,8 @@ Checked-source selection contracts: a selection resolves each native path it com
 is read for its vocabulary once per generation.
 """
 
+from pub::incan_platform.names import immutable_file_name
+
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.json import JsonValue
@@ -44,7 +46,9 @@ pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Resu
             )},
         )
         write(directory.joinpath(f"{artifact_stem(name)}.native.json"), json_text(closure)?)?
-        loaves.append(UnitLoaf(key=name, name=name, dir=directory.0, standard=name != scoped))
+        loaves.append(UnitLoaf(
+            key=name, name=name, native_crate=native_crate_name(name), dir=directory.0, standard=name != scoped,
+        ))
     mut unit = setup.unit.clone()
     unit.loaves = loaves
     facade = scoped_dir.joinpath(f"lib{scoped_crate}.rlib")
@@ -126,6 +130,27 @@ pub def test_checked_context_keeps_features_while_lowering_keys_the_checked_body
     return Ok(None)
 
 
+pub def test_a_copied_project_keeps_its_checked_context() -> Result[None, str]:
+    """A project copied to another folder selects the same checked, lowering and Rust-fact contexts (RFC 124)."""
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    mut unit = setup.unit.clone()
+    unit.loaves = []
+    first = retain_callable_products(unit, setup.toolchain)?
+    copied = scratch.path().joinpath("elsewhere").joinpath("project")
+    io_result(copied.parent().mkdir(true, true))?
+    _ = io_result(Path(unit.project_root).copy(copied, false, true))?
+    unit.project_root = copied.0
+    unit.source = copied.joinpath("src").joinpath("main.incn").0
+    unit.source_root = copied.joinpath("src").0
+    second = retain_callable_products(unit, setup.toolchain)?
+    assert first.checked_context is not None
+    assert second.checked_context == first.checked_context
+    assert second.lowering_context == first.lowering_context
+    assert second.rust_facts_context == first.rust_facts_context
+    return Ok(None)
+
+
 pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[None, str]:
     """
     A plan product stores a Loaf's Rust-facet function by the native path its crate links it at, and is restored only
@@ -144,7 +169,7 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     )
     write(directory.joinpath("facet.native.json"), json_text(closure)?)?
     mut unit = setup.unit.clone()
-    unit.loaves = [UnitLoaf(key="facet", name="facet", dir=directory.0, standard=false)]
+    unit.loaves = [UnitLoaf(key="facet", name="facet", native_crate="facet", dir=directory.0, standard=false)]
     initial = retain_callable_products(unit, setup.toolchain)?
     publish_facet(manifest, abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?
     resigned = retain_callable_products(unit, setup.toolchain)?
@@ -155,6 +180,36 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     assert removed.lowering_context != resigned.lowering_context, "a removed Rust-facet function kept the lowering context"
     assert resigned.rust_facts_context != initial.rust_facts_context, "the checker kept a changed Rust ABI"
     assert removed.rust_facts_context != resigned.rust_facts_context, "the checker kept a removed Rust function"
+    return Ok(None)
+
+
+pub def test_a_changed_loaf_body_file_changes_the_lowering_context() -> Result[None, str]:
+    """
+    A consumer lowers the instances of a Loaf's generic declarations from the bodies the Loaf ships, which its semantic
+    facts leave out, so the selected bodies file alone must change the lowering context: an edited generic body retires
+    each product of a dependent unit, and the same bodies keep them.
+    """
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    directory = scratch.path().joinpath("loaves").joinpath("generic")
+    manifest = directory.joinpath("generic.incnlib")
+    publish_manifest(manifest, "generic", "generic")?
+    bodies = directory.joinpath("generic.incnbody")
+    write(bodies, "generic bodies")?
+    closure = JsonValue.object(
+        {"externs": JsonValue.array([]), "macro_externs": JsonValue.array([]), "search": JsonValue.array([])},
+    )
+    write(directory.joinpath("generic.native.json"), json_text(closure)?)?
+    mut unit = setup.unit.clone()
+    unit.loaves = [UnitLoaf(key="generic", name="generic", native_crate="generic", dir=directory.0, standard=false)]
+    initial = retain_callable_products(unit, setup.toolchain)?
+    again = retain_callable_products(unit, setup.toolchain)?
+    write(bodies, "edited generic bodies")?
+    wait_past_tick(bodies)?
+    edited = retain_callable_products(unit, setup.toolchain)?
+    assert initial.lowering_context is not None, "the selection named no lowering context"
+    assert again.lowering_context == initial.lowering_context, "the same bodies changed the lowering context"
+    assert edited.lowering_context != initial.lowering_context, "an edited bodies file kept the lowering context"
     return Ok(None)
 
 
@@ -182,11 +237,12 @@ pub def test_own_rust_facet_reuses_the_checked_context_across_archive_publicatio
     for generation in ["before", "after"]:
         path = scratch.path().joinpath(generation).joinpath("payload")
         write(path, generation)?
+        io_result(path.chmod(true))?
         record_payload(path, generation)?
         view = scratch.path().joinpath(generation).joinpath("search")
         io_result(view.mkdir(true, true))?
         alias = view.joinpath("libprovider_native.rlib")
-        io_result(alias.symlink_to(path))?
+        immutable_file_name(path.0, alias.0)?
         record_payload(alias, generation)?
         unit.externs = [NativeCrate(name="provider_native", path=alias.0)]
         unit.search = sorted([view.0, shared.0])

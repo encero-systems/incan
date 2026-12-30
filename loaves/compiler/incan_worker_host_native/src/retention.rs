@@ -344,10 +344,12 @@ impl Retention {
 
 impl Drop for Retention {
     /// Withdraw this exact charge and unique control directory while the owner lock still belongs to this process.
+    ///
+    /// Both go under the home's lock, under which others read the registrations: Windows refuses to open what is just
+    /// being removed. Without that lock, after its time limit, only the directory goes.
     fn drop(&mut self) {
-        if self.charged_rank.get().is_some()
-            && let Ok(_pool) = lock(&self.root.join(POOL_LOCK))
-        {
+        let pool = lock(&self.root.join(POOL_LOCK));
+        if pool.is_ok() && self.charged_rank.get().is_some() {
             let _ = self.return_charge();
         }
         let _ = fs::remove_dir_all(&self.directory);
@@ -629,6 +631,26 @@ mod tests {
         Ok(())
     }
 
+    /// Leaving a registration waits for the home's lock, so nobody who reads the registrations under that lock meets a
+    /// folder that is being removed.
+    #[test]
+    fn a_registration_is_removed_under_the_home_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("incan-retention-leaving-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let scratch = Scratch(root);
+        let leaving = worker(&scratch.0, "leaving")?;
+        let directory = leaving.directory.clone();
+        let home = super::lock(&leaving.root.join(super::POOL_LOCK))?;
+        let left = std::thread::spawn(move || drop(leaving));
+        std::thread::sleep(Duration::from_millis(100));
+        let kept = directory.join(super::OWNER_LOCK).exists();
+        drop(home);
+        left.join().map_err(|_| "leaving panicked")?;
+        assert!(kept, "the registration went while another held the home's lock");
+        assert!(!directory.exists());
+        Ok(())
+    }
+
     #[test]
     /// Startup stays pending until an active caller releases its previous charge. An eviction also leaves that
     /// caller able to return the charge while the victim still holds its own lifetime lock.
@@ -651,7 +673,13 @@ mod tests {
             }
             let withdrew = idle.withdrawing();
             let home_lock = super::lock_file(&busy.root.join(super::POOL_LOCK))?;
-            let lock_free = super::try_lock(&home_lock)?;
+            // The mark is visible a moment before its writer has reported it and released the lock.
+            let mut lock_free = super::try_lock(&home_lock)?;
+            let released = Instant::now() + Duration::from_millis(100);
+            while !lock_free && Instant::now() < released {
+                std::thread::sleep(Duration::from_millis(1));
+                lock_free = super::try_lock(&home_lock)?;
+            }
             drop(home_lock);
             drop(idle);
             // The one remaining charge is protected by a caller. Readiness must not be announced yet.

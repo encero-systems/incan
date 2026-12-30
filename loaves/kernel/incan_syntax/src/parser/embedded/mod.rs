@@ -121,7 +121,11 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let nodes = parse_embedded_fragment_body(submode, raw, body_start)?;
+        let mut nodes = parse_embedded_fragment_body(submode, raw, body_start)?;
+        // The nodes and the text are values of the program, so a CRLF line break in them is one `\n`, as in a string.
+        if raw.contains("\r\n") {
+            nodes.iter_mut().for_each(read_crlf_as_lf);
+        }
         self.pos = dedent_idx;
         self.claimed_embedded_fragment_spans.push(fragment_span);
 
@@ -132,7 +136,7 @@ impl<'a> Parser<'a> {
             },
             submode,
             nodes,
-            source_text: raw.to_string(),
+            source_text: raw.replace("\r\n", "\n"),
             layout_sensitive,
         };
         let embedded_expr = Spanned::new(Expr::Embedded(Box::new(fragment)), fragment_span);
@@ -175,6 +179,39 @@ impl<'a> Parser<'a> {
                 Some(_) => idx += 1,
             }
         }
+    }
+}
+
+/// Spell every CRLF line break in the text `node` holds as LF. Spans stay offsets into the source as it is.
+fn read_crlf_as_lf(node: &mut Spanned<EmbeddedNode>) {
+    let spell = |text: &mut String| {
+        if text.contains("\r\n") {
+            *text = text.replace("\r\n", "\n");
+        }
+    };
+    match &mut node.node {
+        EmbeddedNode::Text(text) | EmbeddedNode::Comment(text) => spell(text),
+        EmbeddedNode::Regex { pattern, .. } => spell(pattern),
+        EmbeddedNode::Value(
+            EmbeddedValue::StringLit(text) | EmbeddedValue::Selector(text) | EmbeddedValue::CustomPropertyRef(text),
+        ) => spell(text),
+        EmbeddedNode::Element(element) => {
+            element
+                .attrs
+                .iter_mut()
+                .filter_map(|attribute| attribute.value.as_mut())
+                .for_each(read_crlf_as_lf);
+            element.children.iter_mut().for_each(read_crlf_as_lf);
+        }
+        EmbeddedNode::StyleRule(rule) => {
+            rule.selectors
+                .iter_mut()
+                .chain(&mut rule.declarations)
+                .for_each(read_crlf_as_lf);
+        }
+        EmbeddedNode::Declaration(declaration) => declaration.value.iter_mut().for_each(read_crlf_as_lf),
+        // These hold no line break: names, numbers and colors, or an expression with its own reading of strings.
+        EmbeddedNode::Hole(_) | EmbeddedNode::EntityRef(_) | EmbeddedNode::TypeShape(_) | EmbeddedNode::Value(_) => {}
     }
 }
 
@@ -226,11 +263,10 @@ fn find_swallowed_top_level_declaration(raw: &str, body_start: usize) -> Option<
 
 /// Parse one expression hole's contents as ordinary Incan, re-entering the main expression grammar.
 ///
-/// This mirrors the existing f-string interpolation precedent (`Parser::parse_fstring_expr` in `expr.rs`): lex and
-/// parse `text` with a fresh, independent [`Parser`], then rebase the resulting spans into outer-source
-/// coordinates. Unlike the f-string helper, real lex/parse errors are propagated rather than silently falling back
-/// to `Expr::Ident` — an embedded expression hole must genuinely fail to compile when its contents are broken,
-/// since RFC 081 requires holes to flow through real typecheck/lowering like any other Incan expression.
+/// Like an f-string interpolation (`Parser::parse_fstring_expr`), it lexes and parses `text` with a fresh,
+/// independent [`Parser`], then rebases the resulting spans into outer-source coordinates. Lex and parse errors are
+/// propagated: an embedded expression hole must fail to compile when its contents are broken, since RFC 081 requires
+/// holes to flow through real typecheck/lowering like any other Incan expression.
 ///
 /// ## Errors
 /// Returns a [`CompileError`] if `text` does not lex or parse as a complete Incan expression.

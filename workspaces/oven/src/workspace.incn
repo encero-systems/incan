@@ -11,18 +11,22 @@ removes members from that set.
 
 from std import toml
 from std.fs import Path
+from project_files import MANIFEST_NAME, discover_project_file, project_file
 from std.fs.glob import matches
+from pub::incan_platform.path_components import path_within
 from std.json import JsonValue
 from std.toml import TomlValue
+from workspace_version import FilesystemVersions, VersionDocument, VersionLookup
 from cli_help import render
 from files import read
-from intake import read_project, source_root_of
+from intake import ManifestReader, read_project, source_root_of
 from lock_format import LOCK_NAME, read_lock
 from manifest_tables import validate_workspace
 from workspace_shared import member_tables, shared_tables, unused_shared
 from rust::std::env import current_exe
-from rust::std::os::unix::process import CommandExt
-from rust::std::process import Command
+from pub::incan_platform.children import finish_member_receipts, hand_on_receipt_run, select_receipt_members
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 from error_text import intake_result, json_result, toml_result
 from exit_status import waited_status
 
@@ -30,9 +34,9 @@ pub const INSPECT_USAGE: str = "oven workspace inspect [--format text|json] [--w
 # 0.5.1's workspace capability report: capabilities still apply per member.
 const CAPABILITY_STATUS: str = "member_local_only"
 const CAPABILITY_REASON: str = "workspace capability application remains unavailable until scoped mutation planning and policy evaluation are implemented"
-# The workspace table's keys.
+# The workspace keys that select member directories.
 pub const WORKSPACE_KEYS: FrozenList[str] = ["members", "default-members", "exclude"]
-# `run` and `version` act on one project; a selection of several members is refused, as in 0.5.1.
+# A member-local operation such as `run` or `version --member` requires one project.
 pub const ONE_MEMBER: str = "requires exactly one workspace member; select one with --member NAME_OR_PATH"
 
 
@@ -123,7 +127,7 @@ pub model Workspace:
         working = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
         mut current = ""
         for member in self.members:
-            inside = working.0 == member.root.0 or working.0.startswith(member.root.0 + "/")
+            inside = path_within(working.0, member.root.0)
             if not member.is_root_member and inside and len(member.relative) > len(current):
                 current = member.relative
         if current != "":
@@ -147,14 +151,15 @@ pub model Workspace:
                 found.append(path.0)
         return found
 
-    def lock_report(self, lock: Path) -> JsonValue:
+    def lock_report(self, lock: Path) -> Result[JsonValue, str]:
         """
         The canonical lock as 0.5.1 reported it: its path, whether it is a file, the stale member-local locks, and its
         `state`: `missing`, `invalid` with the reader's `error`, or `present` with the lock's graph identity as its
         `fingerprint`.
         """
         mut state: Dict[str, JsonValue] = {"status": JsonValue.string("missing")}
-        if lock.exists():
+        present = discover_project_file(lock)?
+        if present:
             match read_lock(lock):
                 Ok(found) =>
                     state["status"] = JsonValue.string("present")
@@ -164,19 +169,23 @@ pub model Workspace:
                     state["error"] = JsonValue.string(reason)
         mut report: Dict[str, JsonValue] = {}
         report["canonical_path"] = JsonValue.string(lock.0)
-        report["exists"] = JsonValue.bool(lock.is_file())
+        report["exists"] = JsonValue.bool(present)
         report["state"] = JsonValue.object(state)
         report["stale_member_local_locks"] = JsonValue.array([JsonValue.string(path) for path in self.stale_locks()])
-        return JsonValue.object(report)
+        return Ok(JsonValue.object(report))
 
     pub def inspection_document(self, origin: ScopeOrigin, members: list[Member], lock: Path) -> Result[str, str]:
         """The versioned JSON form of `oven workspace inspect`."""
         mut declared: list[JsonValue] = []
+        reader = ManifestReader()
         for member in self.members:
             # Each member's effective dependencies and workspace environment fragments, in 0.5.1's shape, read from a
             # manifest intake admits, as every project command admits it.
-            read_project(member.root).map_err((refusal) => f"workspace member {member.name}: {refusal.message()}")?
+            project = read_project(member.root, reader)
+                .map_err((refusal) => f"workspace member {member.name}: {refusal.message()}")?
             mut entry = member_tables(self.root, member.root)?
+            entry["version"] = JsonValue.string(project.intent.version)
+            entry["version_manifest_path"] = JsonValue.string(project.version_manifest_path)
             entry["name"] = JsonValue.string(member.name)
             entry["path"] = JsonValue.string(member.relative)
             entry["root"] = JsonValue.string(member.root.0)
@@ -195,7 +204,7 @@ pub model Workspace:
             "selected_scope": JsonValue.object(
                 {"origin": JsonValue.string(origin.value()), "members": JsonValue.array(scope)},
             ),
-            "lock": self.lock_report(lock),
+            "lock": self.lock_report(lock)?,
         }
         fields["capabilities"] = JsonValue.object(
             {"status": JsonValue.string(CAPABILITY_STATUS), "reason": JsonValue.string(CAPABILITY_REASON)},
@@ -245,16 +254,26 @@ pub def parse_selection(arguments: list[str]) -> Result[Selection, str]:
 
 pub def find_workspace(start: Path) -> Result[Workspace, str]:
     """The nearest workspace root at or above `start`, read with its members."""
+    return find_workspace_with(start, FilesystemVersions())
+
+
+pub def find_workspace_with[Lookup with VersionLookup](
+    start: Path, lookup: Lookup,
+) -> Result[Workspace, str]:
+    """Discover a workspace through the caller's existing parsed-manifest context instead of rereading its members."""
     mut directory = start.absolute().map_err((error) => f"cannot {error.message()}")?
     if start.0 == ".":
         directory = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
     while true:
-        manifest = directory.joinpath("loaf.toml")
-        if manifest.is_file():
-            document = toml.parse(read(manifest)?).map_err((error) => f"{manifest.0}: {error.message()}")?
+        if not lookup.permits_directory(directory):
+            break
+        manifest = directory.joinpath(MANIFEST_NAME)
+        if discover_project_file(manifest)?:
+            source = lookup.version_document(directory).map_err((error) => error.message())?
+            document = source.parsed
             declares = "workspace" in document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
             if declares:
-                return read_workspace(directory, manifest, document)
+                return read_workspace_with(directory, manifest, source, lookup)
         parent = directory.parent()
         if parent.0 == directory.0 or parent.0 == "":
             break
@@ -262,13 +281,24 @@ pub def find_workspace(start: Path) -> Result[Workspace, str]:
     return Err(f"no loaf.toml with a [workspace] table at or above {start.0}")
 
 
-def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Workspace, str]:
+def read_workspace(root: Path, manifest: Path, document: VersionDocument) -> Result[Workspace, str]:
+    """Read workspace membership with ordinary filesystem lookup for unqualified CLI scope selection."""
+    return read_workspace_with(root, manifest, document, FilesystemVersions())
+
+
+
+
+def read_workspace_with[Lookup with VersionLookup](
+    root: Path, manifest: Path, source: VersionDocument, lookup: Lookup,
+) -> Result[Workspace, str]:
     """
     A workspace root's members: the root project when it has one, then each declared member directory. The
     `[workspace]` table is validated as intake validates it.
     """
+    document = source.parsed
     root_table = document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
-    validate_workspace(root_table, manifest.0).map_err((refusal) => f"invalid workspace: {refusal.message()}")?
+    validate_workspace(root_table, manifest.0)
+        .map_err((refusal) => f"invalid workspace: {refusal.message()}")?
     listed = strings(document, "workspace.members", manifest)?
     mut members: list[Member] = []
     if let Some(name) = toml_result(document.get_optional[str]("project.name"))?:
@@ -289,14 +319,12 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
     for relative in directories:
         if is_excluded(relative, excluded):
             continue
-        member_manifest = root.joinpath(relative).joinpath("loaf.toml")
-        if not member_manifest.is_file():
+        member_manifest = root.joinpath(relative).joinpath(MANIFEST_NAME)
+        if not discover_project_file(member_manifest)?:
             return Err(f"{manifest.0}: workspace member `{relative}` has no loaf.toml")
-        member_document = toml
-            .parse(read(member_manifest)?)
-            .map_err((error) => f"{member_manifest.0}: {error.message()}")?
+        member_document = lookup.version_document(root.joinpath(relative)).map_err((error) => error.message())?
         mut name = ""
-        match toml_result(member_document.get_optional[str]("project.name"))?:
+        match toml_result(member_document.parsed.get_optional[str]("project.name"))?:
             Some(declared) => name = declared
             None => return Err(f"{member_manifest.0}: a workspace member needs [project] name")
         members.append(Member(name=name, relative=relative, root=root.joinpath(relative)))
@@ -349,7 +377,11 @@ def matched_members(root: Path, pattern: str) -> Result[list[str], str]:
                 if not child.startswith("."):
                     next.append(joined(prefix, child))
         found = next
-    return Ok([relative for relative in found if root.joinpath(relative).joinpath("loaf.toml").is_file()])
+    mut members: list[str] = []
+    for relative in found:
+        if project_file(root.joinpath(relative).joinpath(MANIFEST_NAME))?:
+            members.append(relative)
+    return Ok(members)
 
 
 def joined(prefix: str, name: str) -> str:
@@ -412,15 +444,18 @@ def root_origin() -> Result[Option[ScopeOrigin], str]:
     manifest does not parse, which the command itself then reports.
     """
     working = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
-    manifest = working.joinpath("loaf.toml")
-    if not manifest.is_file():
+    manifest = working.joinpath(MANIFEST_NAME)
+    if not project_file(manifest)?:
         return Ok(None)
-    match toml.parse(read(manifest)?):
+    source = read(manifest)?
+    match toml.parse(source):
         Err(_) => return Ok(None)
         Ok(document) =>
             if "workspace" not in toml_result(document.as_table())?:
                 return Ok(None)
-            origin, _members = read_workspace(working, manifest, document)?.implicit_scope()?
+            declared = VersionDocument(parsed=document)
+            workspace = read_workspace(working, manifest, declared)?
+            origin, _members = workspace.implicit_scope()?
             return Ok(Some(origin))
 
 
@@ -499,7 +534,9 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
     Run `command` once for each selected member, in declaration order, and return the first failing status.
 
     Each member runs as its own invocation of this program under the same surface name, with the member's path in
-    place of the selection flags, so every member gets exactly the command a single project gets.
+    place of the selection flags, so every member gets exactly the command a single project gets. In a reported run
+    each member's Oven sends the evidence of the programs it launches on this one's pipe, one member at a time, and a
+    selected member that is never started makes the report incomplete.
     """
     workspace = find_workspace(Path("."))?
     _origin, members = workspace.select_members(selection)?
@@ -508,6 +545,9 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
     if command == "run" and len(members) != 1:
         return Err(ONE_MEMBER)
     executable = current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?
+    program = match executable.to_str():
+        Some(text) => str(text)
+        None => return Err("the running Oven's path is not UTF-8 text")
     mut own: list[str] = []
     mut passed: list[str] = []
     mut after = false
@@ -517,16 +557,21 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
             passed.append(argument)
         else:
             own.append(argument)
+    select_receipt_members([member.name for member in members]).map_err(
+        (error) => f"cannot name the selected members in the run's evidence: {error}",
+    )?
     mut status: i32 = 0
     for member in members:
         operand = member_operand(command, member)?
         println(f"workspace member {member.name}: {member.relative}")
-        mut child = Command.new(executable.as_os_str())
-        _ = child.arg0(surface)
+        # Each member runs as this program under the surface's name: on Windows, the file of that name beside it.
+        mut child = named_program(program, host_program(surface))
         for argument in [command] + own + [operand] + passed:
             child.arg(argument)
-        outcome = child.status().map_err((error) => f"cannot run {command} for member {member.name}: {error}")?
-        code = waited_status(outcome, command, f"workspace member {member.name}")
+        hand_on_receipt_run(child, member.name).map_err((error) => f"cannot hand on the run's evidence pipe: {error}")?
+        outcome = child.status().map_err((error) => f"cannot run {command} for member {member.name}: {error}")
+        finish_member_receipts(member.name)
+        code = waited_status(outcome?, command, f"workspace member {member.name}")
         if code != 0 and status == 0:
             status = code
     return Ok(status)

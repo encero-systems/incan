@@ -1,8 +1,10 @@
-# behavior: dictionary insertion and replacement retain mutable callback storage
+# behavior: dictionary insertion retains mutable callback storage and writes through exclusively borrowed dictionaries
 # expect-stdout:
 #   3
 #   6
 #   9
+
+"""Keep mutable callback storage and exclusive collection slots connected to their caller."""
 
 from std.traits.callable import Callable
 
@@ -29,9 +31,33 @@ def triple(amount: int) -> int:
     return amount * 3
 
 
+def fill(mut values: BorrowedMut[dict[str, int]]) -> None:
+    """Insert through the caller's exclusive dictionary access."""
+    values["key"] = 1
+
+
+def replace(mut values: BorrowedMut[dict[str, int]]) -> None:
+    """Replace an existing entry through the same exclusive dictionary access."""
+    values["key"] = 2
+
+
+def replace_first(mut values: BorrowedMut[list[int]]) -> None:
+    """Write the caller's list slot through its explicit exclusive input."""
+    values[0] = 3
+
+
 def main() -> None:
+    """Exercise callback storage, dictionary insertion and replacement, and an exclusive list slot."""
     mut bus = Bus(handlers={1: triple})
     bus.add_counter(0)
     println(bus.publish(0, 3))
     println(bus.publish(0, 3))
     println(bus.publish(1, 3))
+    mut values: dict[str, int] = {}
+    fill(values)
+    assert values["key"] == 1
+    replace(values)
+    assert values["key"] == 2
+    mut items = [0]
+    replace_first(items)
+    assert items[0] == 3

@@ -1,16 +1,23 @@
-# behavior: Mixed indices and field projections lend the selected entry, including through a returned view (#4149).
+# behavior: Mixed stored paths and returned views retain entries; reference-valued matches retain owners (#4149).
 # expect-stdout:
 #   one
 
+"""Read retained collection entries and explicit match-result owners without hidden copies."""
+
 model Entry:
+    """The label read through a retained element loan."""
+
     label: str
 
 
 class Catalog:
+    """Own the entries and count their visits."""
+
     pub rows: Dict[str, list[Entry]]
     pub visited: int = 0
 
     pub def view(self) -> Borrowed[Dict[str, list[Entry]]] from self.rows:
+        """Lend the rows while retaining this catalog as their source."""
         return self.rows
 
     pub def count_rows(mut self) -> None:
@@ -25,9 +32,12 @@ class Catalog:
 
 
 class Lookup:
+    """Count key evaluations so nested indexing proves single evaluation."""
+
     pub calls: int
 
     pub def key(mut self) -> str:
+        """Return the lookup key and record its evaluation."""
         self.calls += 1
         return "key"
 
@@ -47,10 +57,31 @@ def inspect_view(catalog: Borrowed[Catalog]) -> None:
     println(returned.label)
 
 
+def inspect_match(previous: Borrowed[Option[Catalog]]) -> None:
+    """Retain the reference selected by a match over a borrowed optional owner."""
+    let selected: Borrowed[Catalog] = match previous:
+        Some(found) => found
+        None => return
+    assert selected.rows["key"][0].label == "one"
+
+
+def inspect_owned_match(catalog: Borrowed[Catalog], present: bool) -> None:
+    """Bind a computed owner before borrowing it; the clone is the explicit owned branch result."""
+    selected = match present:
+        true => catalog.rows.clone()
+        false => {"key": [Entry(label="other")]}
+    let borrowed: Borrowed[Dict[str, list[Entry]]] = selected
+    assert len(borrowed["key"]) == 1
+
+
 def main() -> None:
-    """Exercise nested lookup both directly and through a returned view."""
+    """Check nested entry loans, returned views and reference-valued match selection."""
     mut catalog = Catalog(rows={"key": [Entry(label="one")]})
     inspect_fields(catalog)
     inspect_view(catalog)
     catalog.count_rows()
     assert catalog.visited == 1
+    previous = Some(catalog)
+    inspect_match(previous)
+    inspect_owned_match(catalog, true)
+    inspect_owned_match(catalog, false)

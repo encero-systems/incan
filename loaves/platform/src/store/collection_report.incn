@@ -1,0 +1,65 @@
+"""Collection outcomes and the physical storage that retained roots still hold."""
+
+pub model Reclaimed:
+    """
+    Removed immutable files and logical lengths, with payload counts and bytes reported separately. Retired claim
+    files are counted apart: they are lock names, not layouts.
+    """
+
+    pub files: int = 0
+    pub claims: int = 0
+    pub bytes: int = 0
+    pub payloads: int = 0
+    pub payload_bytes: int = 0
+    pub revisions: list[ReclaimedRevision] = []
+    pub holders: list[HistoryHolder] = []
+    pub mark_peak_bytes: int = 0
+    # This generation was proved to need no repack; deferred or unproven censuses remain false.
+    pub census_clean: bool = false
+    # The retained segment files' bytes, and the bytes of the frames the marked indexes select in them.
+    pub segment_bytes: int = 0
+    pub live_segment_bytes: int = 0
+    # Known dead frame bytes left in retained segments; shared leaves can make this a lower bound.
+    pub deferred_segment_bytes: int = 0
+    # The frames this collection's repack moved out of mostly dead segments, and the segments it wrote them to.
+    pub relocated_frames: int = 0
+    pub relocated_segments: int = 0
+    pub relocated_segment_bytes: int = 0
+
+    pub def include_payloads(mut self, removed: Borrowed[Reclaimed]) -> None:
+        """Include a payload sweep in both the total and its separate payload category."""
+        self.files += removed.files
+        self.bytes += removed.bytes
+        self.payloads += removed.files
+        self.payload_bytes += removed.bytes
+
+
+pub model StoredPayload:
+    """One physical payload and the record or preparation that keeps it, if one exists."""
+
+    pub digest: str
+    pub file: str
+    pub bytes: int
+    pub reference: str
+
+
+pub model HistoryHolder:
+    """An active snapshot lease protecting a logically released revision."""
+
+    pub view: str
+    pub revision: int
+    pub lease: str
+
+
+pub model ReclaimedRevision:
+    """A managed revision whose last unprotected manifest layout was swept."""
+
+    pub view: str
+    pub revision: int
+
+
+pub model HistoryFootprint:
+    """Physical layout bytes held exclusively by historical snapshots."""
+
+    pub bytes: int
+    pub holders: list[HistoryHolder]

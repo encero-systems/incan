@@ -1,0 +1,345 @@
+"""Compare one real closure producer across local export and pinned or unpinned toolchain installation (#3536)."""
+
+from rust::incan_std_testing import TestEnv
+from rust::std::process import Command
+from std.fs import Path
+from std.json import JsonValue
+from std.testing import fixture
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import lease
+from pub::incan_platform.toolchain_location import active_generation
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from pub::incan_registry_contract import (
+    ClosureExtern, ClosureResult, ClosureUnit, INSTALLED_REGISTRY, InstalledUnit, RecordCodec,
+)
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.registry_request import RegistryRequest
+from closure_fixture import ADOPTER, archived, installed_oven
+from compiler_record_admission import (
+    CompilerRecordPin, compiler_record_limits, compiler_record_profile, convert, shipped_pin,
+)
+from compiler_record_sources import shipped_manifests
+from files import json_text, read, read_bytes, read_json, write
+from error_text import json_result
+from home import TOOLCHAIN
+from installed_registry_fixtures import write_registry
+from installed_registry_record import read_installed_registry
+from json_fields import required_text
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
+from observation import file_digest
+from payload_types import PayloadAdmission
+from rust_graph_paths import artifact_graph, declaration_set_files
+from rust_registry import read_registry_units
+from rust_target import decoded, host_triple
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from sealed_set import SetSpec, admit_with_spec, mapped_value, verify
+from test_closure_registry_fixture import ClosureRegistry
+from target_selection import host_program
+from toolchain import Toolchain, load_toolchain, located, rust_compiler, toolchain_directory
+from toolchain_archive import archive, pack_staged, sealed_records
+from unit_publication import (
+    admit_payload, import_payload, import_publication, record_path, source_provenance, verified_payload,
+)
+
+const PACKAGE: str = "crates-io/tiny-a"
+const VERSION: str = "1.0.0"
+const PROFILE: str = "release"
+
+
+@fixture(autouse=true)
+def resident_scratch() -> None:
+    """Keep build children and their files owned by this test through every failure path."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
+
+
+pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Compile one signed local source archive through the real compile-closure writer once.
+    2. Stage that exact entry with genuine installed support and export the complete local compiler set.
+    3. Install a pinned bundle and the same registry closure without a compiler pin in separate fresh homes.
+    4. Compare every admitted compiler record and the original producer's payloads, facts and receipts.
+
+    Both archive routes call the real toolchain installer, including runtime qualification. Rust declarations carry
+    the compiler's ordinary library fact set; no authored Incan body or replacement producer is manufactured.
+    The installed support closure is the same input to all three exports, so full-set equality has matched inputs.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    mut selected = load_toolchain()?
+    launcher = installed_oven()?.parent().joinpath(host_program("incan"))
+    installed = io_result(toolchain_directory()?.resolve())?
+    # 1. The signed index and source archive are local; no registry request leaves this fixture.
+    env.set("INCAN_BAKERY", root.joinpath("original-bakery").0)
+    original = bake_original(root, selected)?
+    include_original_registry(original, selected)?
+    # 2. One real stage supplies all three complete compiler-set views, without signature re-encoding.
+    transports = prepare_transports(root, original, selected, installed)?
+    expected = store_result(verify(
+        transports.local.joinpath(transports.pin.root), transports.pin.digest, compiler_record_profile(),
+        compiler_record_limits(),
+    ))?
+    assert len(expected.records) > 0, "the real producer exported no compiler records"
+    assert len([row for row in expected.records if original.unit.entry.replace(":", "-") in row.key]) > 0
+    local_home = root.joinpath("local-home")
+    env.set("INCAN_HOME", local_home.0)
+    env.set("INCAN_BAKERY", local_home.joinpath("bakery").0)
+    compare_records(local_home.joinpath("bakery"), transports.local, transports.pin, expected)?
+    original.compare(transports.stage)?
+    # 3. The pinned and unpinned archives must both reach the installer's completed generation selector.
+    mut installations: Dict[str, InstalledRoute] = {}
+    for route, packed in [("bundle", transports.pinned), ("registry", transports.unpinned)]:
+        carrier = root.joinpath(route + "-home")
+        received = install_archive(packed, carrier, launcher, selected.sysroot)?
+        env.set("INCAN_HOME", carrier.0)
+        env.set("INCAN_BAKERY", carrier.joinpath("bakery").0)
+        assert received.pin.digest == transports.pin.digest, f"{route}: installation changed the compiler set"
+        # 4. No Bakery, admission cache or producer rewrite is shared between the three admissions.
+        compare_records(carrier.joinpath("bakery"), received.directory, received.pin, expected)?
+        original.compare(received.directory)?
+        assert carrier.joinpath("cache/unit-admissions").is_dir(), f"{route}: no local producer admission"
+        installations[route] = received
+    library = installations["registry"].directory.joinpath("registry").joinpath(original.unit.artifact)
+    io_result(library.chmod(false))?
+    write(library, "other bytes")?
+    assert import_payload(library, original.unit.entry, original.unit.payload_digest[7:]).is_err()
+    println(f"local, bundle and registry: {len(expected.records)} records, compiler set {transports.pin.digest}")
+    println(f"native producer: {original.unit.entry}, payload: {original.unit.payload_digest}")
+    println(f"compiler producer: {expected.producer}, receipt: {expected.receipt}")
+    return Ok(None)
+
+
+model ArtifactProof:
+    """An original writer product's registry-relative location and independently verified producer evidence."""
+
+    relative: str
+    proof: PayloadAdmission
+
+    def compare(self, installation: Path) -> Result[None, str]:
+        """Admit transported bytes under the exact original producer, allowing only portable publication coordinates."""
+        artifact = installation.joinpath("registry").joinpath(self.relative)
+        portable = read_json(record_path(artifact))?
+        assert required_text(portable, "provenance")? == record_path(artifact).name()
+        assert source_provenance(portable)? == ["."]
+        assert required_text(portable, "observation")? == ""
+        import_publication(artifact)?
+        received = verified_payload(artifact)?
+        assert received.identity == self.proof.identity, "admission changed the original artifact producer"
+        assert received.payload == self.proof.payload, "admission changed the original payload digest"
+        assert file_digest(artifact)? == self.proof.payload, "transport changed the original product bytes"
+        assert received.facts == self.proof.facts and received.refusal == self.proof.refusal
+        assert received.provenance == ["."] and received.observation != ""
+        return Ok(None)
+
+
+model OriginalBake:
+    """One actual compile-closure result, its native entry, every original compiler companion and typed receipt."""
+
+    directory: Path
+    closure: ClosureResult
+    unit: ClosureUnit
+    products: list[ArtifactProof]
+    facts: FactSetReceipt
+
+    def compare(self, installation: Path) -> Result[None, str]:
+        """Require exact native selection, compiler companion payloads and all independent library fact digests."""
+        record = installation.joinpath("registry").joinpath(INSTALLED_REGISTRY)
+        registry = read_installed_registry(record)?
+        selected = [unit for unit in registry.closure.units if unit.entry == self.unit.entry]
+        assert len(selected) == 1, "the registry selected another original producer"
+        named = [fact.publisher for fact in registry.facts if fact.entry == self.unit.entry]
+        assert named == [ADOPTER], "transport lost the publisher a revocation is judged by"
+        assert selected[0].loaf == self.unit.loaf and selected[0].version == self.unit.version
+        attested = [item for item in registry.closure.externs if item.unit == self.unit.entry]
+        assert len(attested) == 1 and attested[0].payload_digest == self.unit.payload_digest
+        for product in self.products:
+            product.compare(installation)?
+        library = installation.joinpath("registry").joinpath(self.unit.artifact)
+        companions = declaration_set_files(artifact_graph(library, self.unit.name))
+        records, facts, manifest = companions[0], companions[1], companions[2]
+        receipt = FactSetReceipt.decode(read_bytes(facts)?)?
+        assert receipt.manifest_digest == self.facts.manifest_digest
+        assert receipt.manifest_digest == file_digest(manifest)?
+        assert receipt.record_set_payload == self.facts.record_set_payload
+        assert receipt.record_set_payload == file_digest(records)?
+        assert receipt.record_content == self.facts.record_content, "admission changed library record content"
+        assert receipt.semantic_facts == self.facts.semantic_facts, "admission changed library semantic facts"
+        assert receipt.codegen_facts == self.facts.codegen_facts, "admission changed library executable facts"
+        return Ok(None)
+
+
+def bake_original(root: Path, toolchain: Toolchain) -> Result[OriginalBake, str]:
+    """
+    1. Issue the existing source fixture and a single-unit lock through a local signed registry.
+    2. Run the installed compile-closure writer once.
+    3. Capture its original product proofs before rebinding their copied file generations by admission.
+    """
+    # 1. The source fixture already supplies the Rust library; this test authors no new native implementation.
+    source = io_result(Path("tests/fixtures/compile-closure/tiny-a").resolve())?
+    sources = root.joinpath("sources")
+    registry = ClosureRegistry.create(root)?
+    checksum = archived(source, sources)?
+    registry.publish("tiny-a", VERSION, read(source.joinpath("loaf.toml"))?, checksum)?
+    target = host_triple(rust_compiler(toolchain))?
+    edge = LockDependency(key="tiny", loaf=PACKAGE, version=VERSION, entry="sha256:tiny-a")
+    mut lock = OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version=TOOLCHAIN, identity="fixture"),
+        loaves=[
+            LockLoaf(name="app", version="1.0.0", origin="root", dependencies=[edge]),
+            registry.entry("tiny-a", checksum, target, ["wide"], []),
+        ],
+    )
+    lock.graph = graph_identity(lock)?
+    lockfile = root.joinpath("original.oven.lock")
+    write_lock(lockfile, lock)?
+    # 2. This is the ordinary installed producer, with no synthetic compiler callback.
+    result = root.joinpath("original")
+    status, stdout, stderr = registry.produce(root, [lockfile], sources, result)?
+    assert status == 0i32, f"original compile-closure exited {status}: {stdout}{stderr}"
+    closure = RecordCodec.one[ClosureResult](read_bytes(result.joinpath("closure.comic"))?)?
+    assert len(closure.units) == 1 and len(closure.externs) == 1 and len(closure.refused) == 0
+    unit = closure.units[0]
+    assert unit.loaf == PACKAGE and unit.version == VERSION and unit.profile == PROFILE
+    # 3. Every fact-set member must still name the same producer as the native library.
+    library = result.joinpath(unit.artifact)
+    graph = artifact_graph(library, unit.name)
+    mut products: list[ArtifactProof] = []
+    for path in [library, graph] + declaration_set_files(graph):
+        proof = verified_payload(path)?
+        assert proof.identity == unit.entry, "the writer replaced the compiler product's producer"
+        assert file_digest(path)? == proof.payload, "the writer changed a compiler product"
+        relative = Path(unit.artifact).parent().joinpath(path.name()).0
+        products.append(ArtifactProof(relative=relative, proof=proof))
+        # Re-admission verifies a copied generation; it preserves identity rather than assigning a registry one.
+        admit_payload(path)?
+        assert verified_payload(path)?.identity == proof.identity
+    facts = FactSetReceipt.decode(read_bytes(declaration_set_files(graph)[1])?)?
+    return Ok(OriginalBake(directory=result, closure=closure, unit=unit, products=products, facts=facts))
+
+
+def include_original_registry(original: OriginalBake, mut toolchain: Toolchain) -> Result[None, str]:
+    """
+    1. Preserve the installed support closure, resolving its locators from its original registry root.
+    2. Append the actual writer's unit and extern without changing its producer or payload evidence.
+    3. Declare the fixture's exact offered request so the ordinary packer retains that entry.
+    """
+    # 1. Only transport coordinates change; every installed producer fact stays the same.
+    source = Path(toolchain.registry_units)
+    mut declared = read_installed_registry(source)?
+    completed = read_registry_units(source, use_project_lock=false)?
+    for index in range(len(declared.closure.units)):
+        mut unit = declared.closure.units[index].clone()
+        unit.artifact = completed.units[index].artifact
+        declared.closure.units[index] = unit
+        mut fact = declared.facts[index].clone()
+        if fact.source != "":
+            fact.source = located(source.parent(), fact.source)
+        declared.facts[index] = fact
+    declared.closure.externs = [
+        ClosureExtern(unit=item.unit, path=located(source.parent(), item.path), payload_digest=item.payload_digest)
+        for item in declared.closure.externs
+    ]
+    # 2. The real closure supplies all compiler and payload facts of the fixture entry.
+    declared.closure.units.extend(original.closure.units)
+    declared.closure.externs.extend(original.closure.externs)
+    # Its registry issued it, so the row names the publisher that registry's index records.
+    declared.facts.append(InstalledUnit(
+        entry=original.unit.entry, modes=None, source="", recorded=true, publisher=ADOPTER, adopted_archives=[],
+    ))
+    # 3. Supply is explicit, like the surrounding installed registry's existing requests.
+    mut offers = match declared.offers:
+        Some(found) => found
+        None => return Err("the installed support registry declares no supply")
+    offers.append(RegistryOffer(
+        request=RegistryRequest(loaf=PACKAGE, requirement=VERSION, features=["wide"]),
+        version=VERSION, defines_default=false,
+    ))
+    declared.offers = Some(offers)
+    toolchain.registry_units = write_registry(original.directory, declared)?.0
+    return Ok(None)
+
+
+model RouteTransports:
+    """The same complete producer stage, local sealed transport and two installer archives differing only by a pin."""
+
+    stage: Path
+    local: Path
+    pin: CompilerRecordPin
+    pinned: Path
+    unpinned: Path
+
+
+def prepare_transports(
+    root: Path, original: OriginalBake, toolchain: Toolchain, installed: Path,
+) -> Result[RouteTransports, str]:
+    """Use the real packer and its sealing step, comparing both with the independent local export."""
+    stage = root.joinpath("stage")
+    unpinned = root.joinpath("registry-without-pin.tar")
+    pack_staged(toolchain, installed, stage, unpinned, "")?
+    assert shipped_pin(read_json(stage.joinpath("toolchain.json"))?)? is None
+    original.compare(stage)?
+    manifests = root.joinpath("shipped-manifests")
+    shipped_manifests(stage, manifests)?
+    local = root.joinpath("local-export")
+    pin = convert(toolchain.driver, manifests, local)?
+    # Exercise the exact sealing step the packer uses, not a copied set with a hand-made pin.
+    sealed = sealed_records(toolchain.driver, stage, root.joinpath("bundle-manifests"))?
+    assert sealed.digest == pin.digest, "the packer sealing step changed the local compiler record set"
+    document = stage.joinpath("toolchain.json")
+    mut fields = json_result(read_json(document)?.expect_object())?
+    fields["compiler_records"] = sealed.to_json()
+    write(document, json_text(JsonValue.object(fields))?)?
+    pinned = root.joinpath("bundle-with-pin.tar")
+    archive(stage, pinned)?
+    return Ok(RouteTransports(stage=stage, local=local, pin=pin, pinned=pinned, unpinned=unpinned))
+
+
+model InstalledRoute:
+    """The generation the real installer selected and the compiler-record pin it published there."""
+
+    directory: Path
+    pin: CompilerRecordPin
+
+
+def install_archive(archive: Path, carrier: Path, launcher: Path, sysroot: str) -> Result[InstalledRoute, str]:
+    """Run the actual installer, including qualification, in a fresh home with its own Bakery and admission cache."""
+    assert not carrier.exists(), "a route reused an admission home"
+    mut command = Command.new(launcher.0)
+    # surfaces.owner_of reserves toolchain for incan; the sibling oven name refuses before installation dispatch.
+    command.args(["toolchain", "install", archive.0])
+    command.env("INCAN_HOME", carrier.0).env("INCAN_BAKERY", carrier.joinpath("bakery").0)
+    command.env("INCAN_SYSROOT", sysroot).env("OVEN_ENGINE_BINARY", launcher.0).env("OVEN_OWNER", "off")
+    command.env_remove("INCAN_STDLIB").env_remove("INCAN_SOURCE_ROOT").env_remove("RUSTC_BOOTSTRAP")
+    output = command.output().map_err((error) => str(error))?
+    assert output.status.success(), f"{archive.name()}: {decoded(output.stdout)}\n{decoded(output.stderr)}"
+    generation = match active_generation(carrier.0)?:
+        Some(selected) => selected
+        None => return Err("the installer returned without selecting a complete generation")
+    directory = carrier.joinpath(generation)
+    pin = match shipped_pin(read_json(directory.joinpath("toolchain.json"))?)?:
+        Some(selected) => selected
+        None => return Err("the installer returned without publishing its compiler-record pin")
+    return Ok(InstalledRoute(directory=directory, pin=pin))
+
+
+def compare_records(store: Path, installation: Path, pin: CompilerRecordPin, expected: SetSpec) -> Result[None, str]:
+    """Require exact profile, producer, receipt, dependencies and complete membership in each isolated store."""
+    view, received = store_result(admit_with_spec(
+        store, installation.joinpath(pin.root), pin.digest, compiler_record_profile(), compiler_record_limits(),
+    ))?
+    held = store_result(lease(view))?
+    assert received.profile.identity == expected.profile.identity
+    assert received.profile.schema == expected.profile.schema and received.profile.codec == expected.profile.codec
+    assert received.origin == expected.origin and received.producer == expected.producer
+    assert received.receipt == expected.receipt, "compiler producer receipt changed"
+    assert received.namespaces == expected.namespaces and received.dependencies == expected.dependencies
+    assert len(received.records) == len(expected.records), "admission changed compiler membership"
+    for index, member in enumerate(received.records):
+        before = expected.records[index]
+        assert member.key == before.key and member.revision == before.revision, member.key
+        assert member.payloads == before.payloads and member.references == before.references, member.key
+        assert len(member.external) == 0 and len(before.external) == 0, "compiler export must be self-contained"
+        value = store_result(mapped_value(view, received, member, member.revision))?
+        assert value.len() > 0, member.key
+    return Ok(None)

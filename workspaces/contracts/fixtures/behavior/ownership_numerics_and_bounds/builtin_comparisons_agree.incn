@@ -1,8 +1,12 @@
-# behavior: Builtin comparisons agree directly and through type parameters; empty operands retain context (#3980, #4151).
+# behavior: Builtin comparisons include unit call results and generic calls; empty operands retain context (#3980, #4151).
 # expect-stdout:
 #   true
 #   true
 #   comparisons passed
+
+"""Compare builtin values directly, through generic calls and through retained unit reads."""
+
+from std.testing import assert_eq
 
 const RAW: FrozenBytes = b"a"
 const OTHER: FrozenBytes = b"b"
@@ -356,6 +360,7 @@ def compare_set() -> None:
 
 
 def compare_dict() -> None:
+    """Keep empty dictionary operands typed on either side of equality."""
     a: dict[int, str] = {1: "a"}
     b: dict[int, str] = {2: "b"}
     direct_eq = (a == a and not (a == b), a != b and not (a != a))
@@ -364,6 +369,9 @@ def compare_dict() -> None:
     assert equality_bound(a, b) == direct_eq
     assert a != {} and {} != a
     assert not (a == ({})) and not (({}) == a)
+    values: dict[str, int] = {"present": 1}
+    assert values != {}
+    assert {} != values
 
 
 def compare_frozen_list() -> None:
@@ -393,9 +401,80 @@ def compare_frozen_dict() -> None:
     assert equality_bound(a, b) == direct_eq
 
 
+const EMPTY_BYTES: FrozenBytes = b""
+const EMPTY_INTS: FrozenList[int] = []
+
+
+def compare_frozen_empty() -> None:
+    """Frozen emptiness observes length without materializing mutable collections."""
+    assert EMPTY_BYTES.is_empty() and EMPTY_INTS.is_empty()
+    assert not RAW.is_empty() and not FIRST_LIST.is_empty()
+    assert not FIRST_SET.is_empty() and not FIRST_DICT.is_empty()
+
+
+def observe_empty_collections() -> None:
+    """Read exact empty layouts, including nested holes and a later refined local."""
+    assert len([]) == 0 and len({}) == 0
+    assert len([*[]]) == 0 and len([*[*[]]]) == 0
+    assert str({**{}}) == "{}" and str({**{**{}}}) == "{}"
+    assert len(list()) == 0 and len(dict()) == 0 and len(set()) == 0
+    assert str([]) == "[]" and str({}) == "{}"
+    assert str([[]]) == "[[]]" and str([None]) == "[None]"
+    assert str({"x": []}) == '{"x": []}'
+    assert f"{[]}" == "[]"
+    mut values = []
+    assert str(values) == "[]"
+    values.append(2)
+    assert values == [2]
+
+
+def nothing() -> None:
+    """Produce the unit value as a call result."""
+    pass
+
+
+def observed(mut events: BorrowedMut[list[int]], marker: int) -> None:
+    """Record comparison operand evaluation in written order."""
+    events.append(marker)
+
+
+def same(left: Borrowed[None], right: Borrowed[None]) -> bool:
+    """Compare values reached through shared unit parameters."""
+    return left == right
+
+
+def view(value: Borrowed[None]) -> Borrowed[None] from value:
+    """Keep the caller as the explicit source of a returned unit view."""
+    return value
+
+
+def compare_unit() -> None:
+    """Check every admitted unit comparison, retained reads and operand effects."""
+    value = nothing()
+    assert value == value
+    assert not (value != nothing())
+    assert not (value < value)
+    assert value <= value
+    assert not (value > value)
+    assert value >= value
+    assert value is value
+    assert not (value is not value)
+    items: list[None] = [nothing()]
+    assert items[0] == value
+    alias = view(value)
+    assert alias == alias
+    assert same(value, value)
+    assert_eq(nothing(), nothing())
+    mut events: list[int] = []
+    assert observed(events, 1) == observed(events, 2)
+    assert events == [1, 2]
+
+
 def main() -> None:
+    """Print comparison controls, check each builtin family and report success."""
     println(RAW == RAW)
     println(false < true)
+    compare_unit()
     compare_bool()
     compare_str()
     compare_bytes()
@@ -425,4 +504,6 @@ def main() -> None:
     compare_frozen_list()
     compare_frozen_set()
     compare_frozen_dict()
+    compare_frozen_empty()
+    observe_empty_collections()
     println("comparisons passed")

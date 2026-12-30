@@ -1,0 +1,16 @@
+# behavior: buffered owned output is released before an integer entry exits nonzero
+# expect-exit: 3
+# expect-stdout:
+#   buffered output
+# expect-stderr:
+
+"""The entry must release its owned writer before process exit."""
+
+from rust::std::io import BufWriter, Write, stdout
+
+
+def main() -> int:
+    """Leave flushing to the owned buffer drop."""
+    mut writer = BufWriter.new(stdout())
+    _ = writer.write_all(b"buffered output\n")
+    return 3

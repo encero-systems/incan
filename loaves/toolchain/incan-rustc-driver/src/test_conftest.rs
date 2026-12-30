@@ -30,6 +30,12 @@ pub(crate) fn fixture_source(directory: &Path) -> PathBuf {
     directory.join("conftest.incn")
 }
 
+/// The one spelling of a test module or conftest: resolved, and without the verbatim prefix that a resolved Windows
+/// path carries. Checking looks for a module's generated source under it, and the project root is spelled so too.
+pub(crate) fn resolved_source(file: &Path) -> Result<PathBuf, String> {
+    incan_loaf_names::physical(file).map_err(|error| format!("cannot resolve {}: {error}", file.display()))
+}
+
 /// One `conftest.incn` a test file receives fixtures from, and the fixtures it declares.
 pub(crate) struct Conftest {
     pub(crate) path: PathBuf,
@@ -86,9 +92,7 @@ impl ConftestCensus {
         if !path.is_file() {
             return Ok(None);
         }
-        let path = path
-            .canonicalize()
-            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
+        let path = resolved_source(&path)?;
         let authored = match self.sources.get(&path) {
             Some(source) => Arc::clone(source),
             None => {
@@ -185,7 +189,7 @@ pub(crate) fn appended(
 mod tests {
     use super::{Arc, CollectionEvalContext, CompilationSession, ConftestCensus};
     use crate::test_unit::TestDraft;
-    use incan_driver::unit::{UNIT_DESCRIPTION_SCHEMA, UnitDescription};
+    use incan_driver::unit::UnitDescription;
     use std::fs;
 
     /// One draft keeps its test and conftest observations while later reads see their edits.
@@ -199,24 +203,17 @@ mod tests {
         let first = tests.join("test_first.incn");
         let second = tests.join("test_second.incn");
         fs::write(&first, "def test_first() -> None:\n    pass\n")?;
-        let unit: UnitDescription = serde_json::from_value(serde_json::json!({
-            "schema": UNIT_DESCRIPTION_SCHEMA,
-            "source": first,
-            "project_root": project.path(),
-            "source_root": tests,
-            "package": "fixture_census",
-            "version": "0.1.0",
-            "profile": "debug",
-            "declared_features": [],
-            "active_features": [],
-            "loaves": [],
-            "rust_crates": [],
-            "contract_models": [],
-            "c_headers": [],
-            "externs": [],
-            "search": [],
-            "rust_abi": [],
-        }))?;
+        let record = internal_models_native::UnitRecord {
+            kind: "program".into(),
+            source: first.to_string_lossy().into_owned(),
+            project_root: project.path().to_string_lossy().into_owned(),
+            source_root: tests.to_string_lossy().into_owned(),
+            package: "fixture_census".into(),
+            version: "0.1.0".into(),
+            profile: "debug".into(),
+            ..Default::default()
+        };
+        let unit = UnitDescription::from_record(record, &project.path().join("main.unit"))?;
         let session = CompilationSession::for_formatting(&unit)?;
         let context = CollectionEvalContext::default();
         let mut census = ConftestCensus::default();
@@ -235,6 +232,41 @@ mod tests {
             return Err("the staged draft must retain the original test".into());
         };
         assert_eq!(test.name, "test_first");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::{fixture_directories, fixture_source, resolved_source};
+    use std::fs;
+
+    /// A module, its conftest and the project root share one spelling, whatever spelling asks for them, so a generated
+    /// source is found under the entry's path and reports name the module below its project.
+    #[test]
+    fn a_test_source_is_spelled_as_its_project_is() -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let tests = project.path().join("tests");
+        fs::create_dir(&tests)?;
+        for name in ["test_a.incn", "conftest.incn"] {
+            fs::write(tests.join(name), "")?;
+        }
+        let root = incan_loaf_names::physical(project.path())?;
+        let module = resolved_source(&tests.join("../tests/test_a.incn"))?;
+        assert_eq!(module, root.join("tests").join("test_a.incn"));
+        assert_eq!(resolved_source(&tests.canonicalize()?.join("test_a.incn"))?, module);
+        assert_eq!(
+            crate::test_batch::reported_name(&module, project.path()),
+            "tests/test_a.incn"
+        );
+        let beside = crate::test_batch::reported_name(&module, &tests.join("absent"));
+        assert_eq!(beside, incan_loaf_names::portable(&module));
+        #[cfg(windows)]
+        assert!(!beside.contains('\\'));
+        for conftest in fixture_directories(&module).map(fixture_source) {
+            assert_eq!(resolved_source(&conftest)?, conftest);
+        }
+        assert!(resolved_source(&tests.join("absent.incn")).is_err_and(|why| why.contains("absent.incn")));
         Ok(())
     }
 }

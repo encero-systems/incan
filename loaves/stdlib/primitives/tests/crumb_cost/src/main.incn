@@ -1,0 +1,314 @@
+"""Pin typed Crumb read charges through an ordinary consumer project."""
+
+from std.primitives.crumb import Budget, CrumbError, CrumbFailure, EncodedCrumb
+from std.primitives.crumb.typed_value import encode_bytes, decode, descriptions
+from std.primitives.crumb.descriptions import Description, DescriptionMode, admit
+from std.primitives.crumb.registrations import KindRegistry, KindRegistration
+from std.primitives.crumb.types import NominalKind
+from std.primitives.crumb.text_tokens import tokenize, TextTokenKind
+from std.primitives.crumb.text_types import TextError, TextFailure
+from std.primitives.crumb.typed_rows import TypedRowReader
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.encoding_errors import BinaryError
+from std.primitives.crumb.description_dictionary import Dictionary
+from std.primitives.crumb.typed_schema import RowCompatibility, model_key
+from std.primitives.crumb.typed_cells import TypedCellSource
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from std.primitives.views import MappedFile
+from std.primitives.hex import hexlify
+from std.primitives.reflection import Reconstruct, Walk, FieldInfo, ShapeInfo, Source
+
+
+
+pub enum ChargeStatus(str):
+    """A repeated value enum whose descriptor is shared by the batch."""
+    Ready = "ready"
+    Done = "done"
+
+pub enum ChargePayload:
+    """Payload alternatives share one written enum description."""
+    Text(str)
+    Number(int)
+    Empty
+
+pub model ChargeBlob:
+    """A byte-dominated record exposes charges for retained framing ranges."""
+    pub data: bytes
+
+pub model ChargeSmall:
+    """The small fields must reuse model compatibility instead of rebuilding it."""
+    pub text: str
+    pub number: int
+    pub optional: Option[int]
+    pub status: ChargeStatus
+
+pub model ChargeBatch:
+    """A homogeneous list shares nested model and enum plans."""
+    pub items: list[ChargeSmall]
+
+pub model ChargeVariants:
+    """Repeated payload variants share the selected alternative's field plan."""
+    pub items: list[ChargePayload]
+
+
+def charge_budget() -> Result[Budget, str]:
+    """Use an independent, inspectable allowance for one charge assertion."""
+    return crumb_result(Budget.create(bytes=1073741824, elements=1073741824, depth=64))
+
+
+def test_typed_charge_shapes() -> Result[None, str]:
+    """Pin read-plus-decode charges for bytes, small records and payload variants."""
+    blob = crumb_result(encode_bytes(ChargeBlob(data=[7u8 for _ in range(1048576)]), charge_budget()?))?
+    mut bytes_budget = charge_budget()?
+    retained = crumb_result(EncodedCrumb.read(blob, bytes_budget))?
+    restored = crumb_result(decode[ChargeBlob](retained, bytes_budget))?
+    assert len(restored.data) == 1048576
+    bytes_left, elements_left = bytes_budget.codec_allowance()
+    println(f"blob charge={1073741824-bytes_left},{1073741824-elements_left}")
+    blob_fits = (1073741824 - bytes_left, 1073741824 - elements_left) == (2110114, 998)
+
+    records = ChargeBatch(items=[
+        ChargeSmall(text="cell", number=7, optional=None, status=ChargeStatus.Ready) for _ in range(1000)
+    ])
+    models_raw = crumb_result(encode_bytes(records, charge_budget()?))?
+    mut models_budget = charge_budget()?
+    models_retained = crumb_result(EncodedCrumb.read(models_raw, models_budget))?
+    models_restored = crumb_result(decode[ChargeBatch](models_retained, models_budget))?
+    assert len(models_restored.items) == 1000
+    models_bytes, models_elements = models_budget.codec_allowance()
+    println(f"models charge={1073741824-models_bytes},{1073741824-models_elements}")
+    models_fit = (1073741824 - models_bytes, 1073741824 - models_elements) == (341112, 77888)
+
+    mut payloads: list[ChargePayload] = []
+    for _ in range(1000):
+        payloads.append(ChargePayload.Text("cell"))
+        payloads.append(ChargePayload.Number(7))
+        payloads.append(ChargePayload.Empty)
+    variants = ChargeVariants(items=payloads)
+    variants_raw = crumb_result(encode_bytes(variants, charge_budget()?))?
+    mut variants_budget = charge_budget()?
+    variants_retained = crumb_result(EncodedCrumb.read(variants_raw, variants_budget))?
+    variants_restored = crumb_result(decode[ChargeVariants](variants_retained, variants_budget))?
+    assert len(variants_restored.items) == 3000
+    variant_bytes, variant_elements = variants_budget.codec_allowance()
+    println(f"variants charge={1073741824-variant_bytes},{1073741824-variant_elements}")
+    variants_fit = (1073741824 - variant_bytes, 1073741824 - variant_elements) == (420219, 91924)
+    assert blob_fits and models_fit and variants_fit, (
+        f"exact charge pins: blob={blob_fits}, models={models_fit}, variants={variants_fit}"
+    )
+    return Ok(None)
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the CrumbError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def main() -> Result[None, str]:
+    """Exercise exact charge pins, requested fields and repeated description admission through public entry points."""
+    println("typed Crumb admission checks")
+    check_repeated_descriptions()?
+    check_token_spans()?
+    check_requested_field_allowance()?
+    return test_typed_charge_shapes()
+
+
+pub model RequestedRecord:
+    """A checked public projection can add a default field to an older empty record."""
+
+    hidden: int = 0
+    pub items: list[int] = []
+
+
+def check_requested_field_allowance() -> Result[None, str]:
+    """A public projection preserves private slot gaps, and absent fields still consume warm output work."""
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    complete = ShapeInfo.of[RequestedRecord]()
+    visible = RequestedRecord().__fields__()
+    shape = ShapeInfo(
+        name=complete.name, identity=complete.identity, selector=complete.selector, spelling=complete.spelling,
+        renamed_from=complete.renamed_from, renamed_from_lifecycle=complete.renamed_from_lifecycle,
+        fields=visible, variants=complete.variants,
+    )
+    assert len(shape.fields) == 1
+    assert shape.fields[0].position == 1
+    key = crumb_result(model_key(shape, budget))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    written = crumb_result(admit(Description(metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Record")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+        MetadataEntry(key="path", value=Metadata.Text("Record")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="fields", value=Metadata.List([])),
+    ]), mode=DescriptionMode.Inline), registry, budget))?
+    dictionary = Dictionary(entries=[written], slots={hexlify(key): 0})
+    owner = MappedFile.owned(b"\x01\x00")?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("missing empty record cell")
+    shared = RowCompatibility.create()
+    mut warm = TypedCellSource.create_root(written, view, 0, dictionary, budget, Some(shared))
+    crumb_result(warm.begin_model(shape))?
+    assert warm.takes_default(shape.fields[0])
+    assert not warm.takes_default(different_identity(shape.fields[0]))
+    mut limited = crumb_result(Budget.create(bytes=4096, elements=1, depth=64))?
+    mut source = TypedCellSource.create_root(written, view, 0, dictionary, limited, Some(shared))
+    match source.begin_model(shape):
+        Ok(_) => return Err("a warm plan bypassed the requested output field allowance")
+        Err(error) =>
+            assert error.kind == CrumbFailure.Limit
+            assert error.detail == "elements"
+    return Ok(None)
+
+
+const DIFFERENT_ID: FrozenBytes = b"other!"
+
+
+def different_identity(info: FieldInfo) -> FieldInfo:
+    """Change only identity so a matching position cannot authorize another field's default policy."""
+    return FieldInfo(
+        name=info.name, identity=DIFFERENT_ID, canonical=info.canonical, renamed_from=info.renamed_from,
+        renamed_from_lifecycle=info.renamed_from_lifecycle, position=info.position,
+        default_is_empty=info.default_is_empty, stored_type=info.stored_type, alias=info.alias,
+        description=info.description, wire_name=info.wire_name, type_name=info.type_name,
+        has_default=info.has_default, extra=info.extra,
+    )
+
+
+def repeated_reader(
+    data: bytes, mut work: Budget, shared: RowCompatibility, supplied: list[Description] = [],
+    registrations: list[KindRegistration] = [],
+) -> Result[TypedRowReader, str]:
+    """Admit an independent envelope under the same reader owner and fresh per-document allowance."""
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("missing repeated row view")
+    registry = crumb_result(KindRegistry.create(registrations, work))?
+    return crumb_result(TypedRowReader.create(view, supplied, registry, false, work, shared))
+
+
+def check_repeated_descriptions() -> Result[None, str]:
+    """Equal descriptions share admission while changed row values are reconstructed from the current input."""
+    shared = RowCompatibility.create()
+    first = crumb_result(encode_bytes(
+        ChargeSmall(text="first", number=7, optional=None, status=ChargeStatus.Ready), charge_budget()?,
+    ))?
+    second = crumb_result(encode_bytes(
+        ChargeSmall(text="second", number=8, optional=Some(9), status=ChargeStatus.Done), charge_budget()?,
+    ))?
+    mut cold_work = charge_budget()?
+    cold = repeated_reader(first, cold_work, shared)?
+    cold_bytes, cold_elements = cold_work.codec_allowance()
+    mut warm_work = charge_budget()?
+    warm = repeated_reader(second, warm_work, shared)?
+    warm_bytes, warm_elements = warm_work.codec_allowance()
+    println(f"description cold={1073741824-cold_bytes},{1073741824-cold_elements}")
+    println(f"description warm={1073741824-warm_bytes},{1073741824-warm_elements}")
+    assert 1073741824 - warm_bytes < (1073741824 - cold_bytes) // 2
+    assert 1073741824 - warm_elements < (1073741824 - cold_elements) // 2
+    assert cold.len() == 1 and warm.len() == 1
+    mut source = crumb_result(warm.source(0, ShapeInfo.of[ChargeSmall]()))?
+    restored = crumb_result(ChargeSmall.__reconstruct__[CrumbError, TypedCellSource](source))?
+    assert restored.text == "second" and restored.number == 8
+    assert restored.optional == Some(9) and restored.status == ChargeStatus.Done
+    check_description_limits(first, shared)?
+    return check_description_context(first, shared)
+
+
+def check_description_limits(data: bytes, shared: RowCompatibility) -> Result[None, str]:
+    """Warm admissions still reject changed descriptions, truncated rows and smaller resource allowances."""
+    assert repeated_reader(data[:len(data) - 1], charge_budget()?, shared).is_err()
+    assert repeated_reader(changed_description(data)?, charge_budget()?, shared).is_err()
+    mut shallow = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=0))?
+    assert repeated_reader(data, shallow, shared).is_err()
+    mut tiny = crumb_result(Budget.create(bytes=16, elements=1048576, depth=64))?
+    assert repeated_reader(data, tiny, shared).is_err()
+    # Failed attempts preserve only valid prefix evidence, never authority over a later row's framing.
+    assert repeated_reader(data, charge_budget()?, shared)?.len() == 1
+    return Ok(None)
+
+
+def changed_description(data: bytes) -> Result[bytes, str]:
+    """Forge the first dictionary mode in a copied fixture, preserving the envelope lengths and all row bytes."""
+    mut work = charge_budget()?
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("missing forged description view")
+    mut cursor = binary_result(EncodingCursor.create(view))?
+    _ = binary_result(cursor.take(4, work))?
+    _ = binary_result(cursor.length(work))?
+    _ = binary_result(cursor.length(work))?
+    _ = binary_result(cursor.byte(work))?
+    payload = binary_result(cursor.frame(work))?
+    mut body = binary_result(EncodingCursor.create(payload, cursor.absolute() - payload.len()))?
+    assert binary_result(body.length(work))? > 0
+    # This independent copy is the deliberately invalid input; the saved valid bytes stay unchanged.
+    at = body.absolute()
+    return Ok(data[:at] + b"\xff" + data[at + 1:])
+
+
+def check_description_context(data: bytes, shared: RowCompatibility) -> Result[None, str]:
+    """Supplied descriptions and kind shapes are admission inputs; equivalent fresh registries may share evidence."""
+    supplied = crumb_result(descriptions(ShapeInfo.of[ChargeSmall](), charge_budget()?))?
+    mut supplied_work = charge_budget()?
+    _ = repeated_reader(data, supplied_work, shared, supplied)?
+    supplied_left = supplied_work.codec_allowance()[1]
+    mut same_work = charge_budget()?
+    _ = repeated_reader(data, same_work, shared, supplied)?
+    same_left = same_work.codec_allowance()[1]
+    assert 1073741824 - same_left < (1073741824 - supplied_left) // 2
+    mut limited_elements = crumb_result(Budget.create(bytes=1048576, elements=8, depth=64))?
+    assert repeated_reader(data, limited_elements, shared, supplied).is_err()
+    large = [Description(metadata=Metadata.Binary([1u8 for _ in range(65536)]), mode=DescriptionMode.Inline)]
+    _ = repeated_reader(data, charge_budget()?, shared, large)?
+    mut limited_bytes = crumb_result(Budget.create(bytes=2048, elements=1048576, depth=64))?
+    assert repeated_reader(data, limited_bytes, shared, large).is_err()
+
+    kinds = [KindRegistration(kind="Extra", shape=NominalKind.Record, property_order=None, property_groups=[])]
+    mut kind_work = charge_budget()?
+    _ = repeated_reader(data, kind_work, shared, [], kinds)?
+    kind_left = kind_work.codec_allowance()[1]
+    mut same_kind_work = charge_budget()?
+    _ = repeated_reader(data, same_kind_work, shared, [], kinds)?
+    same_kind_left = same_kind_work.codec_allowance()[1]
+    assert 1073741824 - same_kind_left < (1073741824 - kind_left) // 2
+    other = [KindRegistration(kind="Extra", shape=NominalKind.Enum, property_order=None, property_groups=[])]
+    mut changed_work = charge_budget()?
+    _ = repeated_reader(data, changed_work, shared, [], other)?
+    assert 1073741824 - changed_work.codec_allowance()[1] > 1073741824 - same_kind_left
+    return Ok(None)
+
+
+def binary_result[T](result: Result[T, BinaryError]) -> Result[T, str]:
+    """Expose the exact binary refusal when constructing an intentionally malformed fixture."""
+    return result.map_err((error) => error.message())
+
+
+def check_token_spans() -> Result[None, str]:
+    """Keep token grammar and Unicode positions while lookahead compares borrowed spans and charges owned copies."""
+    source = "# comment\né = list<string> << (7, -inf, nan, \"é\\n\\u{1f642}\")"
+    mut tokens = text_result(tokenize(source, charge_budget()?))?
+    name = text_result(tokens.take())?
+    assert name.position.line == 2 and name.position.column == 1
+    assert text_result(tokens.text(name))? == "é"
+    for spelling in ["=", "list", "<", "string", ">", "<<", "(", "7", ",", "-inf", ",", "nan", ","]:
+        assert text_result(tokens.accepts(spelling))?
+    text = text_result(tokens.take())?
+    assert text_result(tokens.text(text))? == "é\n🙂"
+    assert text_result(tokens.accepts(")"))?
+    assert text_result(tokens.peek())?.kind == TextTokenKind.End
+    for invalid in ["\"\\u{0001}\"", "\"\\u{1234567}\"", "\"\\u{d800}\"", "\"\\u{ABC}\""]:
+        mut rejected = text_result(tokenize(invalid, charge_budget()?))?
+        match rejected.take():
+            Ok(_) => return Err("an invalid Unicode escape was admitted")
+            Err(error) => assert error.kind == TextFailure.InvalidEscape
+    return Ok(None)
+
+
+def text_result[T](result: Result[T, TextError]) -> Result[T, str]:
+    """Expose the text error without repeating error conversion in grammar assertions."""
+    return result.map_err((error) => error.message())

@@ -29,23 +29,6 @@ impl ClosureConstructor {
         Self::new(&name, item, &[], signature, false, span, false, false, exclusive)
     }
 
-    /// Check the exact zero-capture adapter owned by a lifted evaluator before forwarding its product.
-    pub(crate) fn is_named_item(owner: &str, function: &Function) -> bool {
-        let [first, _] = function.blocks.as_slice() else {
-            return false;
-        };
-        let TerminatorKind::Call(callback, arguments, ..) = &first.terminator.kind else {
-            return false;
-        };
-        let CalleeKind::ClosureBody(item, 0) = &callback.kind else {
-            return false;
-        };
-        let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
-        function.parameters.is_empty()
-            && arguments.is_empty()
-            && function.name == named_item_constructor_name(owner, item, exclusive)
-    }
-
     /// Select the call-only lending object before the constructor's native declaration is issued.
     pub(crate) fn retain_lending_result(&mut self, signature: &[PlanType]) {
         self.object_type = PlanType::LendingClosure(signature.to_vec());
@@ -53,18 +36,22 @@ impl ClosureConstructor {
 
     /// Keep a Rust-retained owner separate from a call-scoped loan, including a callback with no auto traits.
     pub(crate) fn retain_native_result(&mut self, send: bool, sync: bool) {
-        if let PlanType::Closure(signature) = &self.object_type {
-            self.object_type = PlanType::NativeClosure(signature.clone(), send, sync);
-        }
+        let held = std::mem::replace(&mut self.object_type, PlanType::Unit);
+        self.object_type = match held {
+            PlanType::Closure(signature) => PlanType::NativeClosure(signature, send, sync),
+            PlanType::ClosureOnce(signature) => PlanType::NativeClosureOnce(signature, send, sync),
+            held => held,
+        };
     }
 
-    /// Hold the environment without the auto traits a stored view requires, because a captured value has none. A
-    /// consumed environment promises none to begin with.
+    /// Hold a reusable environment without a stored view's auto traits. Consuming storage keeps its separate invocation
+    /// contract and checked native obligations.
     pub(crate) fn keep_in_thread(&mut self) {
-        self.object_type = match &self.object_type {
-            PlanType::Closure(signature) => PlanType::BorrowingClosure(signature.clone()),
-            PlanType::ExclusiveClosure(signature) => PlanType::LendingClosure(signature.clone()),
-            held => held.clone(),
+        let held = std::mem::replace(&mut self.object_type, PlanType::Unit);
+        self.object_type = match held {
+            PlanType::Closure(signature) => PlanType::BorrowingClosure(signature),
+            PlanType::ExclusiveClosure(signature) => PlanType::LendingClosure(signature),
+            held => held,
         };
     }
 
@@ -83,20 +70,34 @@ impl ClosureConstructor {
     ) -> Self {
         let signature = signature.to_vec();
         let count = plan_index(captures.len());
-        let mut object_type = PlanType::Closure(signature.clone());
-        let mut kind = CalleeKind::ClosureBody(lifted.to_owned(), count);
-        if native_send || native_sync {
-            object_type = PlanType::NativeClosure(signature.clone(), native_send, native_sync);
-        }
-        if lending || captures.iter().any(exclusive_capture) {
-            object_type = PlanType::ExclusiveClosure(signature.clone());
+
+        // ---- Environment storage ----
+        let object_type = if consumes_environment {
+            if captures.iter().any(borrowed_capture) {
+                PlanType::BorrowingClosureOnce(signature)
+            } else if native_send || native_sync {
+                PlanType::NativeClosureOnce(signature, native_send, native_sync)
+            } else {
+                PlanType::ClosureOnce(signature)
+            }
+        } else if lending || captures.iter().any(exclusive_capture) {
+            PlanType::ExclusiveClosure(signature)
         } else if captures.iter().any(borrowed_capture) {
-            object_type = PlanType::BorrowingClosure(signature.clone());
-        }
-        if consumes_environment {
-            object_type = PlanType::ClosureOnce(signature);
-            kind = CalleeKind::ClosureBodyOnce(lifted.to_owned(), count);
-        }
+            PlanType::BorrowingClosure(signature)
+        } else if native_send || native_sync {
+            PlanType::NativeClosure(signature, native_send, native_sync)
+        } else {
+            PlanType::Closure(signature)
+        };
+
+        // ---- Evaluator invocation ----
+        let kind = if consumes_environment {
+            CalleeKind::ClosureBodyOnce(lifted.to_owned(), count)
+        } else {
+            CalleeKind::ClosureBody(lifted.to_owned(), count)
+        };
+
+        // ---- Capture parameters ----
         let parameters = captures
             .iter()
             .enumerate()

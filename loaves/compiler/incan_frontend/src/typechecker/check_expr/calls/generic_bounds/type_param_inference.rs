@@ -242,7 +242,8 @@ impl TypeChecker {
     /// `helpers`, against the caller's `Box[int]`) share that structure even when their names differ.
     /// Native re-exports compare by their shared identity; a source collection expands only when the native template
     /// needs its metadata-defaulted owner slots. Whole type parameters still bind the source argument unchanged, and
-    /// a provisional unresolved seed can be closed by later structural evidence. An erased callable view and its
+    /// a provisional unresolved seed can be closed by later structural evidence. Compatible arguments fill its open
+    /// container slots while preserving every concrete checked leaf. An erased callable view and its
     /// supplier bind through the same keyword and positional slots used to check their compatibility.
     pub(in crate::typechecker) fn infer_type_param_bindings(
         &self,
@@ -273,6 +274,8 @@ impl TypeChecker {
                             *existing = actual.clone();
                         } else if !self.types_compatible(actual, existing) {
                             *existing = ResolvedType::Unknown;
+                        } else if existing.has_inference_hole() {
+                            crate::typechecker::check_expr::fill_open_result_parts(existing, actual, true);
                         }
                     })
                     .or_insert_with(|| actual.clone());
@@ -539,6 +542,24 @@ impl TypeChecker {
                                 )
                             });
                         let error = self.explain_comparison_bound(error, actual_ty, &bound.name);
+                        let error = match bound.type_args.as_slice() {
+                            [signature] if self.is_callable_bound(bound) => {
+                                // The argument bound to the type parameter: the one of its type, or else the one
+                                // closure whose inferred shape it took.
+                                let closures = arguments
+                                    .iter()
+                                    .filter(|(value, _)| matches!(value.node, crate::ast::Expr::Closure(..)))
+                                    .collect::<Vec<_>>();
+                                let value = arguments
+                                    .iter()
+                                    .find(|(_, argument_ty)| *argument_ty == actual_ty)
+                                    .or_else(|| (closures.len() == 1).then(|| closures[0]))
+                                    .map(|(value, _)| *value);
+                                let promised = substitute_resolved_type(signature, bindings);
+                                self.explain_callable_default(error, &promised, actual_ty, value)
+                            }
+                            _ => error,
+                        };
                         self.errors
                             .push(self.explain_stored_protocol_bound(error, actual_ty, bound));
                     }

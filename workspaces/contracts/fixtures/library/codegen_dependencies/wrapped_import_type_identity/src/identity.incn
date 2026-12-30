@@ -1,0 +1,34 @@
+"""Exercise local imports alongside another module's same-named dependency imports."""
+
+from channel import Channel, Envelope, Choice, Measure, Describe, Frame, Count, LIMIT, value
+from reader import read
+
+
+pub def check_collisions() -> None:
+    """
+    1. Check every local declaration kind through its own import.
+    2. Read a local frame while another module reads the provider's envelope.
+    """
+    # 1. Keep nominal, trait, alias, function and constant bindings local.
+    count: Count = value()
+    assert count == LIMIT
+    assert Measure(count).size() == 1
+    assert frame_size(Frame()) == 1
+    match Choice.Local(count):
+        Choice.Local(size) => assert size == 1
+
+    # 2. The consumer's model and the provider's enum each retain their own payload.
+    mut channel = Channel(count=0)
+    match channel.receive():
+        Ok(frame) => println(f"{command(frame)} {read()}")
+        Err(reason) => println(reason)
+
+
+def command(frame: Envelope) -> int:
+    """Read the local frame rather than the provider's envelope."""
+    return frame.size
+
+
+def frame_size[T with Describe](frame: T) -> int:
+    """Use the local trait's size contract."""
+    return frame.size()

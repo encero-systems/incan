@@ -133,6 +133,7 @@ impl CheckedIngress {
             span: span.clone(),
         };
         let runtime = ExternalFunction {
+            loan_contract: Default::default(),
             path: "incan_native_runtime::checked_json_result".to_owned(),
             type_arguments: vec![owner, PlanType::ValidationError],
             parameters: vec![hook_result],

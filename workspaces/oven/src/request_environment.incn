@@ -1,11 +1,15 @@
 """Select invocation environment for the lifetime of a settlement."""
 
+from pub::incan_platform.host_conventions import compiler_environment_names
 from pub::incan_platform.error_text import io_result
 from rust::std::env import VarError, temp_dir, var as env_var, var_os, vars_os
 from rust::std::ffi import OsString
-from rust::std::os::unix::ffi import OsStringExt
+from rust::incan_std_primitives import (
+    environment_bytes_named, environment_bytes_text, os_string_bytes, os_string_from_bytes, validate_os_bytes,
+)
 from rust::std::process import Command
 from std.fs import Path
+from pub::incan_platform.resident_processes import OWNER_SCOPE
 from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 
 # The request's scratch directory selection, separate from the resident's own storage.
@@ -26,21 +30,58 @@ const OVEN_INPUTS: FrozenList[str] = [
     STEP_SCRATCH, TEST_EXECUTION_ROOT, TEST_DEPENDENCY_VIEW_PROJECT,
     "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
     "INCAN_JOBS", "INCAN_STDLIB",
-    "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
+    "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST", "INCAN_NO_LINK",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
     "COMPILER_PATH", "LIBRARY_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS",
-    "INCAN_C_ABI_CLANG", "INCAN_C_COMPILER", "INCAN_RUST_INCREMENTAL", "INCAN_RUST_SCHEDULER", "OVEN_BODY_REFUSALS",
+    "INCAN_C_ABI_CLANG", "INCAN_C_COMPILER", "INCAN_DEBUG_INFO", "INCAN_RUST_INCREMENTAL", "INCAN_RUST_SCHEDULER",
+    "OVEN_BODY_REFUSALS",
     "OVEN_ENGINE_BINARY", "INCAN_OVEN_LINK_OWNERS", "INCAN_OVEN_LINK_OWNER_SUBSTITUTE", "INCAN_VOCAB_POLICY",
     "INCAN_HOME", "INCAN_BAKERY", "RUSTUP_HOME",
 ]
 
 
 pub model EnvironmentEntry:
-    """A Unix environment entry, preserving bytes rustc may receive outside Unicode."""
+    """
+    An environment entry as its host's bytes, preserving what rustc may receive outside Unicode: the bytes themselves
+    on Unix, UTF-16 units on Windows, as the standard primitives' `os_string_bytes` gives them.
+    """
 
     pub name: bytes
     pub value: bytes
+
+    pub def of(name: Borrowed[OsString], value: Borrowed[OsString]) -> EnvironmentEntry:
+        """The entry of one variable of this process."""
+        return EnvironmentEntry(name=os_string_bytes(name.as_os_str()), value=os_string_bytes(value.as_os_str()))
+
+    pub def text(name: str, value: str) -> EnvironmentEntry:
+        """The entry of a variable named and valued by text."""
+        return EnvironmentEntry.of(OsString.from(name), OsString.from(value))
+
+    pub def received(name: bytes, value: bytes) -> Result[EnvironmentEntry, str]:
+        """
+        An entry another process sent, refused with the variable's name when its bytes are no text of this host: on
+        Windows an odd count of bytes. A refused entry refuses the request; it is never left out.
+        """
+        entry = EnvironmentEntry(name=name, value=value)
+        if let Err(error) = validate_os_bytes(entry.name):
+            return Err(f"an environment variable's name cannot be read: {error}")
+        if let Err(error) = validate_os_bytes(entry.value):
+            found = entry.os_name()?
+            return Err(f"environment variable {found.to_string_lossy()} cannot be read: {error}")
+        return Ok(entry)
+
+    pub def os_name(self) -> Result[OsString, str]:
+        """The entry's name as this host spells it."""
+        return os_string_from_bytes(self.name.clone()).map_err((error) => f"{error}")
+
+    pub def os_value(self) -> Result[OsString, str]:
+        """The entry's value as this host spells it."""
+        return os_string_from_bytes(self.value.clone()).map_err((error) => f"{error}")
+
+    pub def named(self, name: str) -> bool:
+        """Whether this entry is the variable `name`, as this host compares names: on Windows without case."""
+        return environment_bytes_named(self.name, name)
 
 
 model RequestEnvironment:
@@ -65,19 +106,22 @@ model RequestEnvironment:
         if let Some(entries) = context:
             command.env_clear()
             # The first matching entry is what getenv observes. Command replaces a previous entry for the same key.
+            # Every entry was checked when it was received, so each one reads.
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
-                command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
+                if let Ok(name) = entry.os_name():
+                    if let Ok(value) = entry.os_value():
+                        command.env(name, value)
 
     def apply_search_path(self, mut command: BorrowedMut[Command]) -> None:
         """Restore the selected executable search path, preserving unset and non-Unicode values."""
         let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
         if let Some(entries) = context:
             name = str(EXECUTABLE_SEARCH_PATH)
-            key = name.encode("utf-8")
             for entry in entries:
-                if entry.name == key:
-                    command.env(name, OsString.from_vec(entry.value))
+                if entry.named(name):
+                    if let Ok(value) = entry.os_value():
+                        command.env(name, value)
                     return
             command.env_remove(name)
 
@@ -85,10 +129,9 @@ model RequestEnvironment:
         """Read one name from this invocation, distinguishing unset, empty and invalid Unicode."""
         let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
         if let Some(entries) = context:
-            key = name.encode("utf-8")
             for entry in entries:
-                if entry.name == key:
-                    return entry.value.decode("utf-8", "strict").map((value) => Some(value)).map_err(
+                if entry.named(name):
+                    return environment_bytes_text(entry.value).map((value) => Some(str(value))).map_err(
                         (_) => "Rust environment dependency is not Unicode",
                     )
             return Ok(None)
@@ -103,7 +146,7 @@ static REQUEST: RequestEnvironment = RequestEnvironment()
 pub def caller_environment() -> list[EnvironmentEntry]:
     """Supply the invocation environment even when the next compiler discovers a new name."""
     return [
-        EnvironmentEntry(name=name.into_vec(), value=value.into_vec())
+        EnvironmentEntry.of(name, value)
         for name, value in vars_os()
     ]
 
@@ -111,11 +154,14 @@ pub def caller_environment() -> list[EnvironmentEntry]:
 pub def oven_environment() -> list[EnvironmentEntry]:
     """Capture the small Oven selection with Submit, without an extra exchange on an Incan-only edit."""
     mut entries: list[EnvironmentEntry] = []
+    mut selected = compiler_environment_names()
     for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS, GIT_CONFIG_INPUTS]:
-        for selected in names:
-            name = str(selected)
-            if let Some(value) = var_os(name):
-                entries.append(EnvironmentEntry(name=name.encode(), value=value.into_vec()))
+        selected.extend([str(name) for name in names])
+    for name in selected:
+        if let Some(value) = var_os(name):
+            entries.append(EnvironmentEntry.of(OsString.from(name), value))
+    if let Some(scope) = var_os(str(OWNER_SCOPE)):
+        entries.append(EnvironmentEntry.of(OsString.from(str(OWNER_SCOPE)), scope))
     return entries
 
 

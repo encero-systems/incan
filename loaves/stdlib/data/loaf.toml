@@ -29,3 +29,7 @@ toml = { loaf = "crates-io/toml", version = "0.9", features = [], default-featur
 toml_edit = { loaf = "crates-io/toml_edit", version = "0.25", features = ["parse", "serde"], default-features = true }
 xxhash_rust = { loaf = "crates-io/xxhash-rust", version = "0.8", features = ["xxh3", "xxh32", "xxh64"], default-features = true }
 incan_std_primitives = { loaf = "std/primitives", path = "../primitives", version = "0.5.0" }
+
+# The search-count tests count comparisons through a key part that only they use.
+[envs.test.dependencies]
+data_test_counted_key = { loaf = "data-test-counted-key", path = "tests/support/counted_key" }

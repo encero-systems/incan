@@ -1,8 +1,8 @@
 """Format-1 oven.lock contracts for serialization, identity and tamper refusal."""
 
 from rust::std::fs import OpenOptions, metadata
-from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
+from rust::incan_std_testing import TestEnv
 from rust::incan_loaf_names import artifact_stem
 from std.environ import get_or
 from std.fs import Path
@@ -19,11 +19,11 @@ from dependency_plans import (
     short_name_matches,
 )
 from features import FeatureRequest
-from files import make_directory, parse_json, read, write
+from files import make_directory, read, write
 from home import home, standard_artifact_dir
 from intake import ManifestReader
+from pub::internal_models.unit_document import read_unit_document_text
 from interop_lock import interop_difference, locked_interop
-from json_fields import required_items, required_text
 from loaf_local_graph import LocalFacet
 from lock_format import (
     LockDependency,
@@ -55,9 +55,12 @@ from rust_activation import DependencyDomain
 from rust_registry import read_registry_units, resolve_registry
 from rust_target import decoded
 from scratch import scratch_directory
+from static_archive_fixtures import StaticArchiveFixture
 from toolchain import load_toolchain
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 
 def example_lock() -> Result[OvenLock, str]:
@@ -370,26 +373,14 @@ pub def test_a_settled_lock_is_not_resolved_again_until_its_inputs_change() -> R
     return Ok(None)
 
 
-pub def test_a_changed_static_archive_is_refused_by_a_locked_build() -> Result[None, str]:
-    """A lock records a declared static archive's bytes, and locked mode refuses another generation."""
+pub def test_a_changed_static_archive_is_refused_by_a_locked_build(mut env: TestEnv) -> Result[None, str]:
+    """An ordinary run links an archive's current symbol; a lock refuses replacement bytes until it is reconciled."""
     scratch = scratch_directory()?
-    root = scratch.path().joinpath("app")
-    make_directory(root.joinpath("src"))?
-    manifest = f"[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[interop.c]\n\n[[interop.c.targets]]\ntarget = \"{target_triple()}\"\n\n[[interop.c.targets.artifacts]]\nname = \"bridge\"\nkind = \"static\"\npath = \"libbridge.a\"\n"
-    write(root.joinpath("loaf.toml"), manifest)?
-    write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
-    archive = root.joinpath("libbridge.a")
-    write(archive, "first archive generation")?
-    _ = lock_project(LockCommand(path=root.0))?
-    write(archive, "second archive generation")?
-    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
-        Ok(_) => return Err("locked mode accepted a changed static archive")
-        Err(message) =>
-            assert "would change at static artifact" in message
-            assert "bridge" in message
-            assert target_triple() in message
-            assert "oven lock" in message
-    return Ok(None)
+    env.set("INCAN_C_COMPILER", "host")
+    fixture = StaticArchiveFixture.create(scratch.path())?
+    result = fixture.verify_replacement()
+    fixture.stop()?
+    return result
 
 
 pub def test_a_selected_clove_compile_predicate_is_locked() -> Result[None, str]:
@@ -575,8 +566,8 @@ def verify_installed_standard_registry_lock() -> Result[None, str]:
     write(project.joinpath("loaf.toml"), manifest + script + dependency)?
     binary = get_or("OVEN_ENGINE_BINARY", home()?.joinpath("bin/incan").0)
     description = standard_source_command(binary, root, ["describe-unit", source.0, "--profile", "release"])?
-    externs = required_items(parse_json(description)?, "externs")?
-    bound = [required_text(item, "path")? for item in externs if required_text(item, "name")? == alias]
+    externs = read_unit_document_text(description)?.externs
+    bound = [item.path for item in externs if item.name == alias]
     assert bound == [artifact], f"installed registry artifact {artifact}, selected {bound}"
 
     _ = standard_source_command(binary, root, ["lock", project.0])?
@@ -588,8 +579,8 @@ def verify_installed_standard_registry_lock() -> Result[None, str]:
 
 def standard_source_command(binary: str, root: Path, arguments: list[str]) -> Result[str, str]:
     """Run the Oven command with the fixture's standard-library root and the selected toolchain."""
-    mut command = Command.new(binary)
-    command.arg0("oven").args(arguments).env("INCAN_STDLIB", root.0).stdin(Stdio.null())
+    mut command = named_program(binary, host_program("oven"))
+    command.args(arguments).env("INCAN_STDLIB", root.0).stdin(Stdio.null())
     output = command.output().map_err((error) => error.to_string())?
     assert output.status.success(), decoded(output.stderr)
     return Ok(decoded(output.stdout))

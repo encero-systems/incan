@@ -1,0 +1,46 @@
+"""Write release-test producer records with the registry contract's typed COMIC writer."""
+
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_registry_contract import (
+    ClosureCompiler, ClosureDependency, ClosureExtern, ClosureResult, ClosureUnit, NativeOwner,
+    RecordCodec,
+)
+from check_support import io_result, json_result, required_items, required_text
+from release_helpers import optional_string
+from release_support import digest
+
+
+pub def write_publisher(
+    root: Path, units: list[JsonValue], profile: str, target: str, lock: str,
+    owners: Dict[str, list[NativeOwner]] = {},
+) -> Result[None, str]:
+    """Use shared models to encode the existing native fixture's units and their exact payload digests."""
+    mut rows: list[ClosureUnit] = []
+    mut externs: list[ClosureExtern] = []
+    for unit in units:
+        entry = required_text(unit, "entry")?
+        artifact = required_text(unit, "artifact")?
+        payload = "sha256:" + digest(root.joinpath(artifact))?
+        revision = optional_string(unit, "revision")?
+        issued_revision = match revision == "":
+            true => 0
+            false => int(revision)
+        rows.append(ClosureUnit(
+            entry=entry, unit=entry, payload_digest=payload,
+            loaf=required_text(unit, "loaf")?, version=required_text(unit, "version")?,
+            registry=required_text(unit, "registry")?, revision=issued_revision,
+            checksum=required_text(unit, "checksum")?, domain=required_text(unit, "domain")?, kind="rlib",
+            profile=profile, target=target, name=optional_string(unit, "name")?,
+            crate_hash=optional_string(unit, "crate_hash")?, artifact=artifact, refusal=None,
+            features=[json_result(item.expect_str())? for item in required_items(unit, "features")?],
+            dependencies=[ClosureDependency(entry=required_text(edge, "entry")?)
+                for edge in required_items(unit, "dependencies")?],
+            native_owners=owners.get(entry),
+        ))
+        externs.append(ClosureExtern(unit=entry, path=artifact, payload_digest=payload))
+    result = ClosureResult(
+        profile=profile, toolchain=ClosureCompiler(compiler="fixture", rustc="fixture", target=target),
+        locks=[lock], units=rows, externs=externs, refused=[], release_roots=None,
+    )
+    return io_result(root.joinpath("closure.comic").write_bytes(RecordCodec.comic([result])?))

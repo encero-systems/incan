@@ -9,7 +9,7 @@ use super::metadata_for;
 #[test]
 fn checked_api_materializes_public_namespace_members_and_children_issue948() -> Result<(), String> {
     let mut index = metadata_for("pub def build() -> int:\n  return 1\n").map_err(|errors| format!("{errors:?}"))?;
-    index.module_path = vec!["main".to_string()];
+    index.module_path = vec!["lib".to_string()];
     let mut root_only = CheckedApiMetadataPackage {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
         package: None,
@@ -21,6 +21,10 @@ fn checked_api_materializes_public_namespace_members_and_children_issue948() -> 
     assert!(root_only.public_namespaces.is_empty());
     assert!(checked_api_public_module_paths(&root_only).is_empty());
     assert!(checked_api_public_namespace(&root_only, &["build".to_string()]).is_none());
+    // `main` is an ordinary module beside the root, so it is a public namespace of its own.
+    let mut entry = root_only.clone();
+    entry.modules[0].module_path = vec!["main".to_string()];
+    assert_eq!(checked_api_public_module_paths(&entry), vec![vec!["main".to_string()]]);
     index.module_path = vec!["hyperquant".to_string(), "index".to_string()];
     let mut package = CheckedApiMetadataPackage {
         schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,

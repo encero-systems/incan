@@ -1,24 +1,27 @@
 """Resolve the registry dependencies of standalone source before checking its Rust items."""
 
+from rust::incan_semantics_core::generated_names import component
 from std.fs import Path
 from view_lock import read_view_locks
-from std.json import JsonValue
-from files import make_directory, parse_json, read_bytes, read_json
+from pub::internal_models.source_discovery import RustImportRequest, decode_rust_import_requests
+from files import make_directory, read_bytes
 from driver_command import driver_command
 from compiler_worker import captured_resident, show_compiler_warnings
 from home import standard_intents
-from json_fields import array, field, required_items, required_text, strings
 from loaf_local_graph import unique
 from observation import trace
 from publication import publish_binary
-from source_graph_records import decode_imports, encode_imports
+from source_graph_records import IMPORTS_SCHEMA, decode_imports, encode_imports
+from build_state import decoded_build_state
 from rust_registry import read_registry_units
+from registry_profile_bakes import realize_profiles
+from provider_body_work import ProviderBodyWork
 from registry_units import RegistrySelection
 from rust_target import decoded
 from registry_units import RegistryDemand, RegistryUnits
 from registry_binding import PublishedRegistryBindings, RegistryBindings
 from native_closure_input import native_bindings
-from native_references import closure_reference, native_anchors
+from native_references import NativeAnchors, closure_reference, native_anchors
 from toolchain import NativeCrate, Toolchain
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
 from unit import UnitDescription
@@ -26,14 +29,22 @@ from unit_freshness import fingerprint, graph_imports, unit_key
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 
-const IMPORTS_SCHEMA: str = "incan.oven.rust-imports/1"
-
 
 pub def standalone_crates(
     described: UnitDescription,
     toolchain: Toolchain,
     asked: Option[UnitDescription] = None,
 ) -> Result[list[NativeCrate], str]:
+    """The exact registry artifacts a standalone unit's Rust imports bind (see `standalone_selection`)."""
+    return Ok(standalone_selection(described, toolchain, asked)?.0)
+
+
+pub def standalone_selection(
+    described: UnitDescription,
+    toolchain: Toolchain,
+    asked: Option[UnitDescription] = None,
+    work: Option[ProviderBodyWork] = None,
+) -> Result[tuple[list[NativeCrate], RegistryUnits], str]:
     """
     Resolve standalone Rust imports that need compiled registry units. The linked description already binds the
     installation's own support crates. The toolchain's search index covers the registry's transitive dependencies.
@@ -42,7 +53,7 @@ pub def standalone_crates(
        description it will key the unit by, else of `described`.
     2. Merge each crate's version and feature requests, using standard package defaults or the installed binding
        when the source has no version requirement.
-    3. Bind one exact registry artifact per crate.
+    3. Bind one exact registry artifact per crate, and keep the selected graph those artifacts link.
     """
     # 1. Parsing, including local module discovery, belongs to the compiler.
     mut parsed = described.clone()
@@ -52,25 +63,32 @@ pub def standalone_crates(
     # 2. A crate has one version requirement and the union of its requested features.
     selections = merged_requests(requests, toolchain.externs)?
     if len(selections) == 0:
-        return Ok([])
+        return Ok(([], RegistryUnits(units=[], search=[])))
     # 3. The ordinary registry resolver selects exact artifacts and refuses missing or ambiguous units.
-    available = bind_published(
-        read_registry_units(Path(toolchain.registry_units), described.project_root, described.manifests)?,
-        described,
+    roots = [name for name in selections.keys()]
+    available = bind_linked_support(
+        bind_published(
+            read_registry_units(Path(toolchain.registry_units), described.project_root, described.manifests)?,
+            described,
+            toolchain,
+            roots,
+        )?,
         toolchain,
-        [name for name in selections.keys()],
+        [request.crate_name for request in requests],
+        roots,
     )?
-    registry = available.select(
+    planned = available.select(
         [RegistryDemand(selection=selections[name], domain="target") for name in sorted(
             [name for name in selections.keys()],
         )],
         described.profile,
     )?
+    registry = realize_profiles(planned, described.profile, work, described.unattended, described.project_root)?
     mut externs: list[NativeCrate] = []
     for name in sorted([name for name in selections.keys()]):
         artifact = registry.artifact_for(selections[name], "target")?
         externs.append(NativeCrate(name=name, path=artifact))
-    return Ok(externs)
+    return Ok((externs, registry))
 
 
 pub def bind_published(
@@ -110,6 +128,46 @@ pub def bind_published(
     return Ok(bound)
 
 
+pub def bind_linked_support(
+    registry: RegistryUnits,
+    toolchain: Toolchain,
+    imported: list[str],
+    roots: list[str],
+) -> Result[RegistryUnits, str]:
+    """
+    Pin each requested root that an imported crate of the native support generation links to the entry that build
+    recorded: the unit links that build, and one native crate has one build in a closure. Another compiled entry of
+    the same crate in the registry never makes the selection ambiguous.
+    """
+    mut bound = registry.clone()
+    mut bindings = RegistryBindings.index(bound.units, toolchain.native_closures)
+    anchors = native_anchors()?
+    for native in toolchain.externs:
+        closure = Path(native.path).parent().joinpath("native.json")
+        if native.name not in imported or not closure.is_file():
+            continue
+        paths = closure_roots(closure, toolchain, roots, anchors)?
+        match bindings.bound_entries(bound.units, paths)?:
+            PublishedRegistryBindings.Current(entries) =>
+                for entry in entries:
+                    if ("target", entry) not in bound.anchors:
+                        bound.anchors.append(("target", entry))
+            PublishedRegistryBindings.Stale(receipt) =>
+                return Err(f"{closure.0}: registry store receipt is missing: {receipt}")
+    return Ok(bound)
+
+
+def closure_roots(
+    closure: Path, toolchain: Toolchain, roots: list[str], anchors: NativeAnchors,
+) -> Result[list[str], str]:
+    """The artifact paths `closure` records for the requested `roots`."""
+    mut paths: list[str] = []
+    for name, artifact in native_bindings(closure, toolchain.native_closures)?:
+        if name in roots:
+            paths.append(closure_reference(closure.parent(), artifact, anchors)?)
+    return Ok(unique(paths))
+
+
 pub def published_bindings(
     unit: UnitDescription,
     toolchain: Toolchain,
@@ -128,16 +186,13 @@ pub def published_bindings(
         if closure.0 in seen or not closure.is_file():
             continue
         seen.add(closure.0)
-        mut paths: list[str] = []
-        for name, artifact in native_bindings(closure, toolchain.native_closures)?:
-            if name in roots:
-                paths.append(closure_reference(closure.parent(), artifact, anchors)?)
+        paths = closure_roots(closure, toolchain, roots, anchors)?
         if len(paths) > 0:
-            records.append((closure, unique(paths)))
+            records.append((closure, paths))
     return Ok(records)
 
 
-def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[JsonValue], str]:
+def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[RustImportRequest], str]:
     """
     Read parser-owned import records without checking items that still need their dependency artifacts.
 
@@ -150,8 +205,8 @@ def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[
     2. Otherwise ask the compiler for the records of the description it reads.
     3. Retain them only while the unit's inputs are still those the compiler read.
     """
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
-    retained = directory.joinpath(f"{unit.package}.imports.crumb")
+    directory = unit.build_directory().joinpath("units")
+    retained = directory.joinpath(component(unit.package) + ".imports.crumb")
     # 1. A unit whose identity is refused is never answered from a record.
     identity = imports_identity(unit, toolchain)?
     if identity != "":
@@ -164,10 +219,10 @@ def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[
             return Ok(records)
     # 2. The compiler parses the source graph the description names.
     make_directory(directory)?
-    path = descriptor_path(directory, f"{unit.package}.imports", toolchain.typed_unit_descriptions())
-    publish_unit_document(path, unit, toolchain.typed_unit_descriptions())?
+    path = descriptor_path(directory, f"{unit.package}.imports")
+    publish_unit_document(path, unit, Some(toolchain))?
     output = rust_import_records(toolchain, path)?
-    records = array(parse_json(decoded(output))?, []).map_err((_) => "invalid Rust import records")?
+    records = decode_rust_import_requests(output)?.requests
     # 3. An edit made while the compiler read the sources is read again next time. A record that cannot be written
     #    only costs the next command the same parse.
     if identity != "" and imports_identity(unit, toolchain)? == identity:
@@ -203,51 +258,40 @@ def imports_identity(unit: UnitDescription, toolchain: Toolchain) -> Result[str,
     return fingerprint([IMPORTS_SCHEMA, key.digest, key.descriptor])
 
 
-def retained_imports(path: Path, identity: str) -> Option[list[JsonValue]]:
+def retained_imports(path: Path, identity: str) -> Option[list[RustImportRequest]]:
     """The records retained for exactly `identity`; a missing, other or malformed record is a miss."""
-    match retained_records(path, identity):
-        Ok(found) => return found
-        Err(_) => return None
+    return decoded_build_state(retained_records(path, identity)).unwrap_or(None)
 
 
-def retained_records(path: Path, identity: str) -> Result[Option[list[JsonValue]], str]:
+def retained_records(path: Path, identity: str) -> Result[Option[list[RustImportRequest]], str]:
     """Read a record and admit it only for the same schema and identity."""
     if path.is_file():
         return decode_imports(read_bytes(path)?, identity)
-    legacy = path.parent().joinpath(path.stem() + ".json")
-    if not legacy.is_file():
-        return Ok(None)
-    document = read_json(legacy)?
-    if required_text(document, "schema")? != IMPORTS_SCHEMA or required_text(document, "identity")? != identity:
-        return Ok(None)
-    return Ok(Some(required_items(document, "records")?))
+    return Ok(None)
 
 
-def retain_imports(path: Path, identity: str, records: list[JsonValue]) -> Result[None, str]:
+def retain_imports(path: Path, identity: str, records: list[RustImportRequest]) -> Result[None, str]:
     """Publish one complete record atomically; a racing command publishes the same records of the same identity."""
     return publish_binary(path, encode_imports(identity, records)?)
 
 
 def merged_requests(
-    requests: list[JsonValue], installed: list[NativeCrate],
+    requests: list[RustImportRequest], installed: list[NativeCrate],
 ) -> Result[dict[str, RegistrySelection], str]:
     """Merge registry requests. A version or feature request can select a registry binding over an installed alias."""
     mut versions: dict[str, str] = {}
     mut features: dict[str, list[str]] = {}
     for request in requests:
-        name = required_text(request, "crate")?
+        name = request.crate_name
         if name in ["std", "core", "alloc"]:
             continue
-        selected = import_features(request)?
+        selected = request.features
         if name not in features:
             features[name] = []
         features[name] = unique(features[name] + selected)
-        version = field(request, "version", []).map_err((_) => "missing Rust import version")?
-        if version.is_null():
-            continue
-        requirement = match version.as_str():
-            Some(text) => text
-            None => return Err(f"invalid Rust import version for {name}")
+        requirement = match request.version:
+            None => continue
+            Some(value) => value
 
         if name in versions and versions[name] != requirement:
             return Err(f"Rust crate `{name}` has conflicting inline versions: {versions[name]} and {requirement}")
@@ -269,12 +313,6 @@ def merged_requests(
         if len(features[name]) > 0 or name not in [native.name for native in installed]:
             return Err(f"unknown Rust crate `{name}`: no version specified; add @ \"VERSION\" to its import")
     return Ok(selections)
-
-
-def import_features(request: JsonValue) -> Result[list[str], str]:
-    """Read the compiler's feature list, preserving a malformed-record refusal."""
-    value = field(request, "features", []).map_err((_) => "missing Rust import features")?
-    return strings(value, []).map_err((_) => "invalid Rust import features")
 
 
 def known_registry_request(name: str) -> Result[Option[RegistrySelection], str]:

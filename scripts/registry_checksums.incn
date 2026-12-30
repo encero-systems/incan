@@ -10,9 +10,14 @@ from std.json import JsonValue
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RegistryOffer
 from registry_declarations import declarations
 from registry_supply import declared_offers, offer_coverage, require_compiled_offers
+from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION
+from installed_registry_files import own_receipt, own_selection, typed_facts, write_registry
 from release_support import write_json
 from check_support import io_result, json_result, make_directory, required_items
 from release_git import command_text, require_commit
+from release_paths import is_absolute_path, placed_path
+from registry_rows import JSON_HANDOFF_SEED, require_registry_rows, row_revision, place_seed_registry
+from release_helpers import host_target
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
 const REGISTRY_ENTRIES: str = "entries"
@@ -57,8 +62,9 @@ pub def prepare_seed_registry(
     Give the candidate a private copy of the seed's registry closure with the demands it can already satisfy.
 
     1. Validate the complete selected seed closure against the seed's own pins before writing the candidate registry.
-    2. Link the admitted compiled entries and producer records beside the new closure.
-    3. Write that closure and make its manifest path relative. The seed's own closure is never written.
+    2. Link the admitted compiled entries and producer records beside the new closure, and record the inherited
+       producer choices there for the readers of either form.
+    3. Write that closure and make its manifest path relative. The seed's own registry is never written.
     """
     # 1. Resolve and check the admitted source before creating the candidate's registry.
     manifest = toolchain.joinpath("toolchain.json")
@@ -66,10 +72,14 @@ pub def prepare_seed_registry(
     seed_closure = optional_text(document, "registry_units")?
     if seed_closure == "":
         return Err("candidate toolchain has no seed registry closure")
-    if not seed_closure.startswith("/"):
+    if not is_absolute_path(seed_closure):
         return Err(f"the candidate manifest names its seed registry closure by a relative path: {seed_closure}")
     source = Path(seed_closure)
-    closure = checksummed_closure(read_json(source)?, pins)?
+    mut inherited = read_json(source)?
+    if optional_text(document, "name")? == JSON_HANDOFF_SEED:
+        _ = place_seed_registry(inherited, source.0, host_target()?)?
+    require_registry_rows(inherited, source.0)?
+    closure = checksummed_closure(inherited, pins)?
     supplied, _ = offer_coverage(offers, closure, target)?
     admitted = offered_document(closure, supplied)?
     mut fields = json_result(document.expect_object())?
@@ -81,21 +91,36 @@ pub def prepare_seed_registry(
     make_directory(registry)?
     link_seed_entries(source, registry)?
     for child in siblings:
-        if child.name() not in [source.name(), REGISTRY_ENTRIES]:
+        # A home that already ran on its own copy of this seed's registry holds some of these.
+        if registry.joinpath(child.name()).exists():
+            continue
+        if child.name() not in [source.name(), REGISTRY_ENTRIES, INSTALLED_REGISTRY, INSTALLED_SELECTION]:
             io_result(registry.joinpath(child.name()).symlink_to(child))?
+    lock = optional_text(document, "registry_lock")?
+    if lock != "":
+        selection = own_selection(placed_path(toolchain, lock), registry)?
+        fields["registry_lock"] = JsonValue.string(selection.0)
 
     # 3. Publish the checked closure before naming it from the candidate manifest.
-    write_json(registry.joinpath("closure.json"), admitted)?
+    write_registry(registry.joinpath("closure.json"), admitted, typed_facts(source)?)?
     write_json(manifest, JsonValue.object(fields))?
     return Ok(admitted)
 
 
-pub def link_seed_entries(closure: Path, registry: Path) -> Result[None, str]:
-    """Expose the seed's compiled entries beside the candidate's own receipt, even before the receipt is written."""
+pub def link_seed_entries(closure: Path, registry: Path, receipt: bool = false, seed: bool = false) -> Result[None, str]:
+    """
+    Expose the seed's compiled entries beside the candidate's own receipt, even before the receipt is written.
+
+    A private provider home writes no receipt of its own: it builds against the seed's entries alone, so with `receipt`
+    it holds a copy of the seed's in both forms. A library built there names its registry entries by this home's path,
+    and a later build in the same home authenticates them against that receipt instead of setting the library aside.
+    """
     entries = closure.parent().joinpath(REGISTRY_ENTRIES)
     if not entries.is_dir():
         return Ok(None)
     make_directory(registry)?
+    if receipt and closure.is_file():
+        own_receipt(closure, registry, seed=seed)?
     link = registry.joinpath(REGISTRY_ENTRIES)
     if link.is_symlink() and io_result(link.resolve())?.0 == io_result(entries.resolve())?.0:
         return Ok(None)
@@ -183,15 +208,13 @@ pub def checksummed_closure(closure: JsonValue, pins: JsonValue) -> Result[JsonV
 def unit_source_checksum(item: JsonValue, pins: JsonValue, loaf: str, version: str, upstream: str) -> Result[str, str]:
     """Return the digest belonging to the unit's admitted source domain."""
     issuer = optional_text(item, "registry")?
-    revision = optional_text(item, "revision")?
+    revision = row_revision(item)?
     recorded = optional_text(item, "checksum")?
     if issuer == "" and revision == "":
         if recorded != "" and recorded != upstream:
             return Err(f"the registry unit of {loaf} {version} records {recorded}; {REGISTRY_CHECKSUMS} pins {upstream}")
         return Ok(upstream)
 
-    if issuer == "":
-        return Err(f"the registry unit of {loaf} {version} records a revision without a registry")
     if not is_issued_revision(revision):
         return Err(f"the registry unit of {loaf} {version} needs a decimal-string revision")
     archive = pinned_source_archive(pins, loaf, version)?

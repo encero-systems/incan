@@ -14,7 +14,7 @@ The comparison reads the same evidence the guard does: the producer's recorded s
 from std.fs import Path
 from pub::incan_platform.native_source_evidence import SOURCE_PROOFS, recorded_sources_part
 from files import make_directory, read
-from home_paths import installed_native_state, release_directory
+from home_paths import installed_native_state, release_directory, written_home
 from loaf_local_graph import LocalFacet
 from observation import load_ledger
 from rust_build import RustBuild, native_artifacts, selected_toolchain
@@ -102,6 +102,7 @@ pub def built_from(project: Path, directory: Path, library: str) -> Result[bool,
         Ok(mut selected) =>
             # The guard reads the same ledger next, so digests taken here are not taken twice.
             state = installed_native_state(directory)?
+            _ = written_home()?
             make_directory(state)?
             reading = state.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
             mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)

@@ -5,7 +5,7 @@
 //! or concurrently replaced product is an ordinary miss.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use incan_driver::session::{CallableBodySource, CompilationSession};
@@ -87,10 +87,10 @@ impl CallableProducts {
     /// Install the private scalar source when Oven supplied its authenticated compilation context.
     pub(super) fn prepare(unit: &UnitDescription, session: &mut CompilationSession) -> Self {
         let directory = product_directory(unit);
-        let checked_rust = unit.kind == UnitKind::Library && unit.graph_rust_records.is_some();
+        let checked_rust = unit.kind == UnitKind::Library && unit.graph_rust_demand.is_some();
         let project_root = directory
             .as_ref()
-            .and_then(|_| unit.project_root.canonicalize().ok())
+            .and_then(|_| incan_loaf_names::physical(&unit.project_root).ok())
             .unwrap_or_else(|| unit.project_root.clone());
         if let Some(directory) = &directory {
             session.set_callable_body_source(std::sync::Arc::new(StoredCallableBodies {
@@ -186,26 +186,9 @@ pub(super) fn native_directory(unit: &UnitDescription) -> Option<String> {
 }
 
 /// Bind the kernel owner frame to its project-relative source identity across relocations.
+/// Explicit source roots may be siblings of the project, so their identity is kept relative to this unit as well.
 fn project_source(project: &Path, module: &ParsedModule) -> Option<String> {
-    if let Ok(relative) = module.file_path.strip_prefix(project) {
-        return relative.to_str().map(str::to_owned);
-    }
-    // Explicit source roots may be siblings of the project. Preserve their identity relative to this unit as well.
-    let mut root = project.components().peekable();
-    let mut file = module.file_path.components().peekable();
-    if root.peek() != file.peek() {
-        return None;
-    }
-    while root.peek().is_some() && root.peek() == file.peek() {
-        root.next();
-        file.next();
-    }
-    let mut path = PathBuf::new();
-    for _ in root {
-        path.push("..");
-    }
-    path.extend(file);
-    path.to_str().map(str::to_owned)
+    crate::frontend::source_keys::relative_key(project, &module.file_path)
 }
 
 /// Distinguish source modules through their complete producer path, without parsing any generated carrier name.
@@ -229,16 +212,7 @@ fn publish(
     let bytes = super::callable_crumb::encode(&products, module, source)?;
     drop(products);
     std::fs::create_dir_all(path.parent().ok_or("callable products have no owning directory")?)?;
-    let temporary = path.with_extension(format!("{}.pending", std::process::id()));
-    let mut output = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
-    output.write_all(&bytes)?;
-    output.flush()?;
-    drop(output);
-    std::fs::rename(temporary, path)?;
+    crate::adapter::stable_link::whole_file::publish(path, [bytes])?;
     Ok(())
 }
 

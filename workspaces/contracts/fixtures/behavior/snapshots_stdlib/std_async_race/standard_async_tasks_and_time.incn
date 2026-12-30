@@ -28,6 +28,15 @@ def launch() -> JoinHandle[int]:
 
 
 pub async def main() -> None:
+    """Exercise public waits, task completion and durable timeout handles."""
+    # A ready task wins even at an elapsed deadline; zero and negative waits remain valid public calls.
+    await sleep(0.0)
+    await sleep_ms(-1)
+    await sleep_ms(3)
+    seconds_ready = await timeout(0.0, quiet())
+    assert seconds_ready.is_ok()
+    millis_ready = await timeout_ms(0, quiet())
+    assert millis_ready.is_ok()
     println("async main running")
     match await spawn(quiet()):
         Ok(_) => None

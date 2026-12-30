@@ -1,0 +1,19 @@
+"""Declared placement facts beside unchanged published function bytes in one staged products file."""
+
+from native_handoff_models import NativeAttributeRecord
+
+
+pub enum StagedFramePlacement:
+    """The current unit's source placement without opening the published function it places."""
+
+    Nodes(list[tuple[int, int]], str, int)
+    Moved(str, int)
+    Kept
+
+
+pub model StagedRetainedFrame:
+    """Current placement, admitted nominal bindings and declaration overrides for one retained publication."""
+
+    pub placement: StagedFramePlacement
+    pub references: list[tuple[str, int, str]]
+    pub declared: Option[tuple[bool, list[NativeAttributeRecord]]]

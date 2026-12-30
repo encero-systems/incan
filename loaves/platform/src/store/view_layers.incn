@@ -120,13 +120,19 @@ pub def revision(view: Snapshot) -> str:
 
 pub def visible_location(view: Snapshot, key: str) -> Result[Option[Location], StoreError]:
     """Select the local frame (including a tombstone), or look up the key in the base."""
+    location, _ = binding_location(view, key)?
+    return Ok(location)
+
+
+pub def binding_location(view: Snapshot, key: str) -> Result[tuple[Option[Location], bool], StoreError]:
+    """Select a visible frame and whether it is inherited, so an explicit equal write can own its local binding."""
     local = find(view.root, view.index, key).map_err(index_failure)?
     if local is not None:
-        return Ok(local)
+        return Ok((local, false))
     parent = inherited_index(view)
     if parent == "":
-        return Ok(None)
-    return find(view.root, parent, key).map_err(index_failure)
+        return Ok((None, false))
+    return Ok((find(view.root, parent, key).map_err(index_failure)?, true))
 
 
 pub def visible_value_length(view: Snapshot, key: str) -> Result[Option[int], StoreError]:
@@ -213,13 +219,19 @@ pub def visible_entries_for_prefixes(view: Snapshot, prefixes: list[str]) -> Res
 
 pub def visible_entries_for_keys(view: Snapshot, keys: list[str]) -> Result[list[Entry], StoreError]:
     """Batch exact lookups, asking the base only for keys without a local frame."""
+    local, inherited = binding_entries_for_keys(view, keys)?
+    return Ok(local + inherited)
+
+
+pub def binding_entries_for_keys(view: Snapshot, keys: list[str]) -> Result[tuple[list[Entry], list[Entry]], StoreError]:
+    """Share one lookup per index while preserving each binding's origin for publication ownership."""
     local = entries_for_keys(view.root, view.index, keys).map_err(index_failure)?
     parent = inherited_index(view)
     if parent == "":
-        return Ok(local)
+        return Ok((local, []))
     found = set([entry.key for entry in local])
     missing = [key for key in keys if key not in found]
-    return Ok(local + entries_for_keys(view.root, parent, missing).map_err(index_failure)?)
+    return Ok((local, entries_for_keys(view.root, parent, missing).map_err(index_failure)?))
 
 
 def overlay_entries(local: list[Entry], base: list[Entry]) -> list[Entry]:

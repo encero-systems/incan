@@ -11,8 +11,8 @@
 //! generic `Surface` AST nodes tagged with [`SurfaceFeatureKey`] without knowing *which* stdlib features are enabled,
 //! while the stdlib pack crate implements the feature logic without importing the parser.
 //!
-//! RFC 104 authority decisions and operation receipts also live here, so compiler and runtime consumers exchange one
-//! validated canonical contract rather than reconstructing authority or receipt facts at their boundary.
+//! RFC 104 authority decisions and operation receipts are re-exported here, so compiler and runtime consumers exchange
+//! one validated canonical contract rather than reconstructing authority or receipt facts at their boundary.
 //!
 //! ## Extension model
 //!
@@ -37,7 +37,10 @@ mod body_ir_identity;
 pub mod emitted_symbol;
 pub mod executable_representation;
 mod facts;
+pub mod generated_names;
 mod hir;
+/// Calls from hand-written Rust into Incan-lowered functions, whatever passing form the compiler chose.
+pub mod lowered_calls;
 pub mod namespace;
 /// Source-file position maps shared by checked publication and native compilation.
 pub mod native_positions;
@@ -66,7 +69,8 @@ pub use facts::{
     SymbolNamespace, SymbolOrigin, canonical_module_identity, module_identity_for_path, package_module_identity,
 };
 pub use hir::{
-    DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, SemanticModuleSnapshot,
+    DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, PACKAGE_PATH_ROW,
+    SemanticModuleSnapshot,
 };
 pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,

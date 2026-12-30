@@ -1,0 +1,37 @@
+n_01406a8e702f00.PublisherAction = Enum { Add, Remove }
+
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_40a09c0924e000.TrustedPublisherEvent = Record {
+    header: n_d8a94c170c0000.EventHeader
+    ref: string
+    issuer: string
+    provider: string
+    action: n_01406a8e702f00.PublisherAction
+    workflow: string
+    repository: string
+}
+
+n_a3787830cca400.RecordedUnder = Enum { IncanPub, LoavesPub }
+
+n_d8a94c170c0000.EventHeader = Record {
+    actor: string
+    subject: n_0bfb15de872000.Subject
+    at: string
+    recorded_under: n_a3787830cca400.RecordedUnder
+}
+
+n_40a09c0924e000.TrustedPublisherEvent << (
+    header=(
+        actor="fixture",
+        subject=(version="fixture", scope="fixture", name="fixture"),
+        at="fixture",
+        recorded_under=IncanPub,
+    ),
+    ref="fixture",
+    issuer="fixture",
+    provider="fixture",
+    action=Add,
+    workflow="fixture",
+    repository="fixture",
+)

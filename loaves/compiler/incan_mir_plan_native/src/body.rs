@@ -279,6 +279,10 @@ pub enum CalleeKind {
     ShapeMetadata(String, i64, crate::shape_metadata::SharedShape),
     /// Invoke a call-only lending environment through its native FnMut receiver.
     CallLendingClosure(Vec<PlanType>),
+    /// Consume a call-scoped FnOnce object whose environment retains capture loans.
+    CallBorrowingClosureOnce(Vec<PlanType>),
+    /// Move the native FnOnce box with its exact auto traits and one packed input tuple.
+    CallNativeClosureOnce(Vec<PlanType>, bool, bool),
 }
 
 /// One target-verified C function with its exact symbol, explicit library, and native signature.

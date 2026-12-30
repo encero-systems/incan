@@ -1,0 +1,149 @@
+"""
+The versions a lock records that a signed registry event has withdrawn since (RFC 125).
+
+A lock is not moved off a withdrawn version silently: the version is refused with its reason, also when the installed
+closure no longer offers it. Only an explicit update or change of version mode releases it.
+"""
+
+from dependency_plans import RegistryDependency
+from lock_format import LockLoaf, OvenLock
+from observation import now_seconds
+from registry_revocation_selection import without_revoked
+from registry_units import RegistryUnit, RegistryUnits, recorded_refusal
+from semver_req import parse_requirement, parse_version, requirement_matches
+
+# The name `oven update` without a NAME moves, so that every withdrawn registry version is selected again.
+pub const EVERY_REGISTRY_LOAF: str = "*"
+
+
+pub def registry_key(loaf: str) -> str:
+    """The key `oven update NAME` moves for a registry Loaf, beside the Git revisions and local Loaves it moves."""
+    return f"registry {loaf}"
+
+
+pub def pin_key(loaf: str, version: str, entry: str) -> str:
+    """One lock entry's key: a compiled unit's exact entry, else its Loaf and version."""
+    if entry != "":
+        return entry
+    return f"{loaf}@{version}"
+
+
+pub def released_pins(lock: Borrowed[OvenLock], moving: Borrowed[list[str]]) -> set[str]:
+    """
+    The keys of the entries an update moves: those `moving` names, and every entry they reach, since a compiled unit
+    is only replaced together with the units it links.
+    """
+    mut released: set[str] = set()
+    mut edges: Dict[str, list[str]] = {}
+    mut pending: list[str] = []
+    every = registry_key(EVERY_REGISTRY_LOAF) in moving
+    for loaf in lock.loaves:
+        key = pin_key(loaf.name, loaf.version, loaf.entry)
+        links = [pin_key(edge.loaf, edge.version, edge.entry) for edge in loaf.dependencies]
+        edges[key] = edges.get(key).unwrap_or([]) + links
+        if every or registry_key(loaf.name) in moving:
+            pending.append(key)
+    while len(pending) > 0:
+        key = pending.pop()
+        if key in released:
+            continue
+        released.add(key)
+        pending.extend(edges.get(key).unwrap_or([]))
+    return released
+
+
+pub def withdrawn_entries(
+    lock: Borrowed[OvenLock], registry: Borrowed[RegistryUnits],
+) -> Result[Dict[str, str], str]:
+    """
+    The refusal of each registry entry that is revoked or links a revoked one, by `pin_key`.
+
+    The installed closure's units already carry theirs. When the lock records an entry the closure does not have, such
+    as every one selected as a source, all of its entries are judged from what the lock itself records of them.
+    """
+    mut units = registry.units.clone()
+    installed = set([unit.entry for unit in units])
+    recorded = registry_entries(lock)
+    if len([entry for entry in recorded if entry.entry not in installed]) > 0:
+        entries = recorded_units(recorded, units)
+        units = units + without_revoked(RegistryUnits(units=entries, search=[]), registry, now_seconds())?.units
+    mut withdrawn: Dict[str, str] = {}
+    for unit in units:
+        if unit.revoked:
+            withdrawn[unit.entry] = unit.refusal
+    return Ok(withdrawn)
+
+
+pub def registry_entries(lock: Borrowed[OvenLock]) -> list[LockLoaf]:
+    """The lock's entries that a registry issued, as a source or compiled into the toolchain."""
+    return [entry for entry in lock.loaves if entry.origin in ["registry", "toolchain"]]
+
+
+pub def recorded_units(
+    recorded: Borrowed[list[LockLoaf]], installed: Borrowed[list[RegistryUnit]],
+) -> list[RegistryUnit]:
+    """
+    One unit for each recorded entry, in their order, with every fact a revocation is matched by. A lock names no
+    publisher or adopted archive, so an entry takes those the installation records for the same archive, and the
+    publisher of its version when the installation holds only another revision of it.
+    """
+    mut origins: Dict[str, RegistryUnit] = {}
+    for unit in installed:
+        if unit.publisher != "" or len(unit.adopted_archives) > 0:
+            version = version_key(unit.registry, unit.loaf, unit.version)
+            if unit.publisher != "":
+                origins[version] = unit
+            origins[f"{version} {unit.source_digest}"] = unit
+    return [
+        RegistryUnit(
+            loaf=entry.name, version=entry.version, domain="target", directory="", registry=entry.registry,
+            entry=pin_key(entry.name, entry.version, entry.entry), source_digest=entry.checksum,
+            publisher=recorded_publisher(origins, entry), adopted_archives=recorded_adoptions(origins, entry),
+            dependencies=[pin_key(edge.loaf, edge.version, edge.entry) for edge in entry.dependencies],
+        ) for entry in recorded
+    ]
+
+
+def version_key(registry: str, loaf: str, version: str) -> str:
+    """One version of a Loaf in one registry; none of the three holds a space."""
+    return f"{registry} {loaf} {version}"
+
+
+def recorded_publisher(origins: Borrowed[Dict[str, RegistryUnit]], entry: Borrowed[LockLoaf]) -> str:
+    """The publisher of an entry's own archive, since revisions of one version may differ in it, else its version's."""
+    version = version_key(entry.registry, entry.name, entry.version)
+    for key in [f"{version} {entry.checksum}", version]:
+        if let Some(unit) = origins.get(key):
+            return unit.publisher
+    return ""
+
+
+def recorded_adoptions(origins: Borrowed[Dict[str, RegistryUnit]], entry: Borrowed[LockLoaf]) -> list[str]:
+    """The registry archives adopted from exactly the archive the entry records."""
+    if let Some(unit) = origins.get(f"{version_key(entry.registry, entry.name, entry.version)} {entry.checksum}"):
+        return unit.adopted_archives
+    return []
+
+
+pub def refuse_withdrawn_pins(
+    lock: Borrowed[OvenLock], registry: Borrowed[RegistryUnits], requests: list[RegistryDependency], moving: list[str],
+) -> Result[None, str]:
+    """
+    Refuse a withdrawn version the lock records for one of `requests`, before a lock from another place replaces it.
+    An entry that links the withdrawn one is withdrawn with it, so the project's own requirements find every one.
+    """
+    withdrawn = withdrawn_entries(lock, registry)?
+    if len(withdrawn) == 0:
+        return Ok(None)
+    released = released_pins(lock, moving)
+    for entry in lock.loaves:
+        key = pin_key(entry.name, entry.version, entry.entry)
+        if key in released:
+            continue
+        if let Some(refusal) = withdrawn.get(key):
+            for request in requests:
+                if request.loaf == entry.name and requirement_matches(
+                    parse_requirement(request.requirement)?, parse_version(entry.version)?,
+                ):
+                    return Err(recorded_refusal(refusal))
+    return Ok(None)

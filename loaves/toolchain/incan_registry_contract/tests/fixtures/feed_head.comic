@@ -1,0 +1,38 @@
+n_2be4e2f66acb00.SegmentSummary = Record { digest: string, count: i64, head: string, first_sequence: i64 }
+
+n_640a5658816400.Checkpoint = Record { length: i64, signature: string, key: string, timestamp: i64, head: string }
+
+n_d081b5f3714f00.FeedHead = Record {
+    segments: list<n_2be4e2f66acb00.SegmentSummary>
+    checkpoint: n_640a5658816400.Checkpoint? = None
+    transition: n_d51fcc20192a00.Transition? = None
+    registry: string
+}
+
+n_d51fcc20192a00.Transition = Record {
+    signature: string? = None
+    key: string
+    previous_length: i64
+    previous_timestamp: i64
+    previous_feed: string
+    previous_head: string
+}
+
+n_d081b5f3714f00.FeedHead << [
+    (
+        [(digest="digest", count=1, head="head", first_sequence=1)],
+        (1, "checkpoint", "online", 8, "head"),
+        registry="registry",
+    ),
+    (
+        [(digest="digest", count=1, head="head", first_sequence=1)],
+        (1, "checkpoint", "online", 8, "head"),
+        ("signature", "online", 1, 7, "audit/v1.json", "prior"),
+        "registry",
+    ),
+    (
+        [(digest="digest", count=1, head="head", first_sequence=1)],
+        transition=(key="online", previous_length=1, previous_timestamp=7, previous_feed="audit/v1.json", previous_head="prior"),
+        registry="registry",
+    ),
+]

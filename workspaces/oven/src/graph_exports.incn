@@ -5,9 +5,11 @@ that reads the export. A binding is complete once its marker exists, so a reader
 query.
 """
 
+from pub::incan_platform.names import immutable_file_name, name_leads_to, remove_file_name
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.path_components import is_portable_relative_path
 from pub::incan_platform.store import Snapshot, commit_pinned
 from bakery import bakery, claim, fact_member, find, payload_current, prepare_seal, seal, staging
 from bakery_records import Fact
@@ -205,14 +207,15 @@ def bound(store: Path, fact: Fact) -> Result[Path, str]:
     if marker.is_file():
         return Ok(directory)
     for file in fact.files:
-        if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):
+        if not is_portable_relative_path(file.path):
             return Err("graph export member is not a relative filename")
         target = directory.joinpath(file.path)
         make_directory(target.parent())?
-        if target.is_symlink():
-            target.unlink().map_err((error) => f"cannot {error.message()}")?
         source = payload_path(store, file.digest)
-        target.symlink_to(source).map_err((error) => f"cannot {error.message()}")?
+        if not name_leads_to(target.0, source.0)?:
+            if target.is_file() or target.is_symlink():
+                remove_file_name(target.0)?
+            immutable_file_name(source.0, target.0)?
         if target.name().endswith(".incnlib"):
             stamp = observe(source)?.stamp
             if not payload_current(store, file):

@@ -1,0 +1,390 @@
+"""Translate the private typed registration into the compiler's existing native vocabulary DTOs."""
+
+from rust::std::primitive import u16, u32
+from rust::incan_vocab import (
+    ClauseBodyKind as NativeClauseBodyKind,
+    ClauseCardinality as NativeClauseCardinality,
+    ClausePlacement as NativeClausePlacement,
+    ClauseSurface as NativeClauseSurface,
+    DeclarationBodyKind as NativeDeclarationBodyKind,
+    DeclarationHeadKind as NativeDeclarationHeadKind,
+    DeclarationSurface as NativeDeclarationSurface,
+    DesugarTarget as NativeDesugarTarget,
+    DesugarerArtifactKind as NativeDesugarerArtifactKind,
+    DesugarerMetadata as NativeDesugarerMetadata,
+    DslSurface as NativeDslSurface,
+    EmbeddedFragmentDescriptor as NativeEmbeddedFragmentDescriptor,
+    EmbeddedFragmentFormatHint as NativeEmbeddedFragmentFormatHint,
+    EmbeddedFragmentSubmode as NativeEmbeddedFragmentSubmode,
+    ExpressionItemModifierKind as NativeExpressionItemModifierKind,
+    ExpressionItemModifierSurface as NativeExpressionItemModifierSurface,
+    FieldExport as NativeFieldExport,
+    FunctionExport as NativeFunctionExport,
+    KeywordActivation as NativeKeywordActivation,
+    KeywordPlacement as NativeKeywordPlacement,
+    KeywordRegistration as NativeKeywordRegistration,
+    KeywordSpec as NativeKeywordSpec,
+    KeywordSurfaceKind as NativeKeywordSurfaceKind,
+    LibraryManifest as NativeLibraryManifest,
+    ManifestFormatVersion as NativeManifestFormatVersion,
+    ModuleExport as NativeModuleExport,
+    ScopedSurfaceChainMode as NativeScopedSurfaceChainMode,
+    ScopedSurfaceDescriptor as NativeScopedSurfaceDescriptor,
+    ScopedSurfaceEligibility as NativeScopedSurfaceEligibility,
+    ScopedSurfaceFamily as NativeScopedSurfaceFamily,
+    ScopedSurfaceFormatHint as NativeScopedSurfaceFormatHint,
+    ScopedSurfaceMisuseScope as NativeScopedSurfaceMisuseScope,
+    ScopedSurfacePosition as NativeScopedSurfacePosition,
+    ScopedSurfaceReceiver as NativeScopedSurfaceReceiver,
+    ScopedSurfaceSyntax as NativeScopedSurfaceSyntax,
+    TypeExport as NativeTypeExport,
+    TypeExportKind as NativeTypeExportKind,
+    TypeRef as NativeTypeRef,
+    VocabMetadata as NativeVocabMetadata,
+)
+from std.primitives.vocab import (
+    ClausePlacement, ClauseSurface, DeclarationSurface, DslSurface, EmbeddedFragmentDescriptor,
+    FieldExport, FunctionExport, KeywordActivation, KeywordPlacement, KeywordRegistration, KeywordSpec,
+    LibraryManifest, ModuleExport, ScopedSurfaceDescriptor, ScopedSurfaceEligibility, ScopedSurfaceReceiver,
+    ScopedSurfaceSyntax, TypeExport, TypeRef,
+    KeywordSurfaceKind,
+    DeclarationHeadKind,
+    DeclarationBodyKind,
+    DesugarTarget,
+    ClauseBodyKind,
+    ExpressionItemModifierKind,
+    ClauseCardinality,
+    ScopedSurfaceFamily,
+    EmbeddedFragmentSubmode,
+    TypeExportKind,
+)
+from std.vocab._registration import VocabularyRegistrationResult
+
+
+pub def native_registration_metadata(value: VocabularyRegistrationResult) -> Result[NativeVocabMetadata, str]:
+    """
+    Adapt descriptors to the existing checked vocabulary contract without a generic value tree.
+
+    1. Convert every declared descriptor through its typed native counterpart.
+    2. Carry the requested worker ABI independently of the prepared worker's authority.
+    """
+    # 1. The native DTOs retain their existing field widths and enum validation.
+    keywords = [native_keyword_registration(item)? for item in value.keyword_registrations]
+    surfaces = [native_surface(item)? for item in value.dsl_surfaces]
+    manifest = native_manifest(value.library_manifest)?
+    # 2. This only describes a worker; Oven supplies the verified artifact in the prepared record.
+    mut desugarer: Option[NativeDesugarerMetadata] = None
+    if let Some(abi) = value.desugarer_abi:
+        desugarer = Some(NativeDesugarerMetadata(
+            artifact_kind=NativeDesugarerArtifactKind.NativeWorker, abi_version=native_version(abi)?,
+        ))
+    return Ok(NativeVocabMetadata(
+        metadata_version=native_version(value.metadata_version)?, keyword_registrations=keywords,
+        dsl_surfaces=surfaces, library_manifest=manifest, desugarer=desugarer,
+    ))
+
+
+pub def native_version(value: int) -> Result[u32, str]:
+    """Keep the existing unsigned schema and ABI width; negative or overflowing values remain refusals."""
+    match value.try_resize[u32]():
+        Some(number) => return Ok(number)
+        None => return Err("vocabulary version must be an unsigned 32-bit integer")
+
+
+def native_activation(value: KeywordActivation) -> NativeKeywordActivation:
+    """Move the closed activation alternative into the existing keyword DTO."""
+    match value:
+        KeywordActivation.Always => return NativeKeywordActivation.Always
+        KeywordActivation.OnImport(namespace) => return NativeKeywordActivation.on_import(namespace)
+
+
+def native_placement(value: KeywordPlacement) -> NativeKeywordPlacement:
+    """Preserve top-level versus the exact permitted parent list."""
+    match value:
+        KeywordPlacement.TopLevel => return NativeKeywordPlacement.TopLevel
+        KeywordPlacement.InBlock(parents) => return NativeKeywordPlacement.InBlock(parents)
+
+
+def native_keyword_registration(value: KeywordRegistration) -> Result[NativeKeywordRegistration, str]:
+    """Convert one keyword group without deriving its surface groups a second time."""
+    return Ok(NativeKeywordRegistration(
+        activation=native_activation(value.activation), keywords=[native_keyword(item)? for item in value.keywords],
+        valid_decorators=value.valid_decorators,
+    ))
+
+
+def native_keyword(value: KeywordSpec) -> Result[NativeKeywordSpec, str]:
+    """Preserve the keyword's surface, compound spelling and permitted placement."""
+    return Ok(NativeKeywordSpec(
+        name=value.name, surface_kind=native_keyword_kind(value.surface_kind),
+        compound_tokens=value.compound_tokens, placement=native_placement(value.placement),
+    ))
+
+
+def native_surface(value: DslSurface) -> Result[NativeDslSurface, str]:
+    """Convert the authored surface categories; unsupported authored categories remain absent."""
+    return Ok(NativeDslSurface(
+        activation=native_activation(value.activation),
+        declarations=[native_declaration(item)? for item in value.declarations],
+        embedded_fragments=[native_fragment(item)? for item in value.embedded_fragments],
+        scoped_surfaces=[native_scoped(item)? for item in value.scoped_surfaces], scoped_symbols=[],
+    ))
+
+
+def native_declaration(value: DeclarationSurface) -> Result[NativeDeclarationSurface, str]:
+    """Preserve recursive declaration grammar using the existing native descriptor enums."""
+    return Ok(NativeDeclarationSurface(
+        keyword=value.keyword, compound_tokens=value.compound_tokens, placement=native_placement(value.placement),
+        head_kind=native_head_kind(value.head_kind),
+        body_kind=native_body_kind(value.body_kind),
+        desugars_to=native_target(value.desugars_to),
+        clauses=[native_clause(item)? for item in value.clauses],
+        declarations=[native_declaration(item)? for item in value.declarations],
+    ))
+
+
+def native_clause(value: ClauseSurface) -> Result[NativeClauseSurface, str]:
+    """Preserve clause cardinality, placement and explicitly authored trailing modifiers."""
+    modifiers = [NativeExpressionItemModifierSurface(
+        keyword=item.keyword, kind=native_modifier_kind(item.kind),
+    ) for item in value.expression_item_modifiers]
+    return Ok(NativeClauseSurface(
+        keyword=value.keyword, compound_tokens=value.compound_tokens,
+        body_kind=native_clause_kind(value.body_kind),
+        expression_item_modifiers=modifiers,
+        cardinality=native_cardinality(value.cardinality),
+        placement=native_clause_placement(value.placement),
+    ))
+
+
+def native_clause_placement(value: ClausePlacement) -> NativeClausePlacement:
+    """Keep relative clause ordering as a closed alternative."""
+    match value:
+        ClausePlacement.Anywhere => return NativeClausePlacement.Anywhere
+        ClausePlacement.Before(other) => return NativeClausePlacement.Before(other)
+        ClausePlacement.After(other) => return NativeClausePlacement.After(other)
+
+
+def native_eligibility(value: ScopedSurfaceEligibility) -> Result[NativeScopedSurfaceEligibility, str]:
+    """Admit the existing position vocabulary and retain every optional scope selector."""
+    return Ok(NativeScopedSurfaceEligibility(
+        declaration=value.declaration, clause=value.clause, call=value.call,
+        position=native_position(value.position)?,
+    ))
+
+
+def native_scoped(value: ScopedSurfaceDescriptor) -> Result[NativeScopedSurfaceDescriptor, str]:
+    """Preserve positive eligibility, receiver policy and formatting without adding misuse authority."""
+    mut chain = NativeScopedSurfaceChainMode.None
+    if value.pairwise:
+        chain = NativeScopedSurfaceChainMode.Pairwise
+    return Ok(NativeScopedSurfaceDescriptor(
+        key=value.key, family=native_family(value.family),
+        syntax=native_scoped_syntax(value.syntax)?,
+        eligible_in=[native_eligibility(item)? for item in value.eligible_in],
+        misuse_scope=NativeScopedSurfaceMisuseScope.None, receiver=native_receiver(value.receiver), diagnostics=[],
+        format_hint=NativeScopedSurfaceFormatHint(chain_mode=chain),
+    ))
+
+
+def native_scoped_syntax(value: ScopedSurfaceSyntax) -> Result[NativeScopedSurfaceSyntax, str]:
+    """Check the native segment widths before constructing a leading-dot path descriptor."""
+    match value:
+        ScopedSurfaceSyntax.Glyph(spelling) => return Ok(NativeScopedSurfaceSyntax.Glyph(spelling=spelling))
+        ScopedSurfaceSyntax.LeadingDotPath(minimum, maximum) =>
+            mut limit: Option[u16] = None
+            if let Some(number) = maximum:
+                limit = Some(native_segment_count(number)?)
+            return Ok(NativeScopedSurfaceSyntax.LeadingDotPath(
+                min_segments=native_segment_count(minimum)?, max_segments=limit,
+            ))
+
+
+def native_segment_count(value: int) -> Result[u16, str]:
+    """Keep the segment-count width the public metadata reader already requires."""
+    match value.try_resize[u16]():
+        Some(number) => return Ok(number)
+        None => return Err("vocabulary path segment count must be an unsigned 16-bit integer")
+
+
+def native_receiver(value: Option[ScopedSurfaceReceiver]) -> Option[NativeScopedSurfaceReceiver]:
+    """Keep absent and all authored receiver alternatives distinct."""
+    if let Some(receiver) = value:
+        match receiver:
+            ScopedSurfaceReceiver.OwningDeclaration => return Some(NativeScopedSurfaceReceiver.OwningDeclaration)
+            ScopedSurfaceReceiver.Clause(clause) => return Some(NativeScopedSurfaceReceiver.clause(clause))
+            ScopedSurfaceReceiver.Custom(key) => return Some(NativeScopedSurfaceReceiver.custom(key))
+    return None
+
+
+def native_fragment(value: EmbeddedFragmentDescriptor) -> Result[NativeEmbeddedFragmentDescriptor, str]:
+    """Retain embedded syntax, positive positions and layout policy with the same disabled misuse diagnostics."""
+    return Ok(NativeEmbeddedFragmentDescriptor(
+        key=value.key, submode=native_submode(value.submode),
+        artifact_key=value.artifact_key, eligible_in=[native_eligibility(item)? for item in value.eligible_in],
+        misuse_scope=NativeScopedSurfaceMisuseScope.None, diagnostics=[],
+        format_hint=NativeEmbeddedFragmentFormatHint(layout_sensitive=value.layout_sensitive),
+    ))
+
+
+def native_manifest(value: LibraryManifest) -> Result[NativeLibraryManifest, str]:
+    """Move provider export metadata into its existing version-one manifest."""
+    return Ok(NativeLibraryManifest(
+        format_version=NativeManifestFormatVersion.V1, modules=[native_module(item)? for item in value.modules],
+    ))
+
+
+def native_module(value: ModuleExport) -> Result[NativeModuleExport, str]:
+    """Convert each provider export once in its declared module."""
+    return Ok(NativeModuleExport(
+        path=value.path, functions=[native_function(item)? for item in value.functions],
+        types=[native_type(item)? for item in value.types],
+    ))
+
+
+def native_function(value: FunctionExport) -> Result[NativeFunctionExport, str]:
+    """Preserve parameter order, optional return type and asynchronous calling convention."""
+    mut returned: Option[NativeTypeRef] = None
+    if let Some(reference) = value.return_type:
+        returned = Some(native_type_ref(reference)?)
+    return Ok(NativeFunctionExport(
+        name=value.name, params=[(name, native_type_ref(reference)?) for name, reference in value.params],
+        return_type=returned, is_async=value.is_async,
+    ))
+
+
+def native_type(value: TypeExport) -> Result[NativeTypeExport, str]:
+    """Keep the provider type's kind, generic parameters, fields and methods."""
+    return Ok(NativeTypeExport(
+        name=value.name, kind=native_type_kind(value.kind), type_params=value.type_params,
+        fields=[native_field(item)? for item in value.fields],
+        methods=[native_function(item)? for item in value.methods],
+    ))
+
+
+def native_field(value: FieldExport) -> Result[NativeFieldExport, str]:
+    """Retain the field's declared type and default availability."""
+    return Ok(NativeFieldExport(
+        name=value.name, field_type=native_type_ref(value.field_type)?, has_default=value.has_default,
+    ))
+
+
+def native_type_ref(value: TypeRef) -> Result[NativeTypeRef, str]:
+    """Translate provider types using the first optional inner type, as the public metadata API does."""
+    match value:
+        TypeRef.Named(name) => return Ok(NativeTypeRef.Named(name))
+        TypeRef.Generic(name, arguments) =>
+            return Ok(NativeTypeRef.Generic(name, [native_type_ref(item)? for item in arguments]))
+        TypeRef.Optional(inner) =>
+            if len(inner) == 0:
+                return Err("a vocabulary optional type requires an inner type")
+            return Ok(NativeTypeRef.Optional(native_type_ref(inner[0])?))
+        TypeRef.Union(members) => return Ok(NativeTypeRef.Union([native_type_ref(item)? for item in members]))
+
+
+def native_keyword_kind(value: KeywordSurfaceKind) -> NativeKeywordSurfaceKind:
+    """Preserve the KeywordSurfaceKind alternative across the public-descriptor boundary."""
+    match value:
+        KeywordSurfaceKind.FunctionDecl => return NativeKeywordSurfaceKind.FunctionDecl
+        KeywordSurfaceKind.TypeDecl => return NativeKeywordSurfaceKind.TypeDecl
+        KeywordSurfaceKind.ConditionalChain => return NativeKeywordSurfaceKind.ConditionalChain
+        KeywordSurfaceKind.ForLoop => return NativeKeywordSurfaceKind.ForLoop
+        KeywordSurfaceKind.WhileLoop => return NativeKeywordSurfaceKind.WhileLoop
+        KeywordSurfaceKind.MatchBlock => return NativeKeywordSurfaceKind.MatchBlock
+        KeywordSurfaceKind.TryBlock => return NativeKeywordSurfaceKind.TryBlock
+        KeywordSurfaceKind.ImportStatement => return NativeKeywordSurfaceKind.ImportStatement
+        KeywordSurfaceKind.ControlFlow => return NativeKeywordSurfaceKind.ControlFlow
+        KeywordSurfaceKind.BindingDecl => return NativeKeywordSurfaceKind.BindingDecl
+        KeywordSurfaceKind.BlockDeclaration => return NativeKeywordSurfaceKind.BlockDeclaration
+        KeywordSurfaceKind.BlockContextKeyword => return NativeKeywordSurfaceKind.BlockContextKeyword
+        KeywordSurfaceKind.SubBlock => return NativeKeywordSurfaceKind.SubBlock
+
+
+def native_head_kind(value: DeclarationHeadKind) -> NativeDeclarationHeadKind:
+    """Preserve the DeclarationHeadKind alternative across the public-descriptor boundary."""
+    match value:
+        DeclarationHeadKind.NoHead => return NativeDeclarationHeadKind.None
+        DeclarationHeadKind.HeaderArguments => return NativeDeclarationHeadKind.HeaderArguments
+        DeclarationHeadKind.Signature => return NativeDeclarationHeadKind.Signature
+        DeclarationHeadKind.Mixed => return NativeDeclarationHeadKind.Mixed
+
+
+def native_body_kind(value: DeclarationBodyKind) -> NativeDeclarationBodyKind:
+    """Preserve the DeclarationBodyKind alternative across the public-descriptor boundary."""
+    match value:
+        DeclarationBodyKind.Clauses => return NativeDeclarationBodyKind.Clauses
+        DeclarationBodyKind.Statements => return NativeDeclarationBodyKind.Statements
+        DeclarationBodyKind.Mixed => return NativeDeclarationBodyKind.Mixed
+
+
+def native_target(value: DesugarTarget) -> NativeDesugarTarget:
+    """Preserve the DesugarTarget alternative across the public-descriptor boundary."""
+    match value:
+        DesugarTarget.Declarations => return NativeDesugarTarget.Declarations
+        DesugarTarget.Statements => return NativeDesugarTarget.Statements
+        DesugarTarget.Expression => return NativeDesugarTarget.Expression
+
+
+def native_clause_kind(value: ClauseBodyKind) -> NativeClauseBodyKind:
+    """Preserve the ClauseBodyKind alternative across the public-descriptor boundary."""
+    match value:
+        ClauseBodyKind.Expression => return NativeClauseBodyKind.Expression
+        ClauseBodyKind.ExpressionList => return NativeClauseBodyKind.ExpressionList
+        ClauseBodyKind.Type => return NativeClauseBodyKind.Type
+        ClauseBodyKind.FieldSet => return NativeClauseBodyKind.FieldSet
+        ClauseBodyKind.NestedItems => return NativeClauseBodyKind.NestedItems
+
+
+def native_modifier_kind(value: ExpressionItemModifierKind) -> NativeExpressionItemModifierKind:
+    """Preserve the ExpressionItemModifierKind alternative across the public-descriptor boundary."""
+    match value:
+        ExpressionItemModifierKind.Alias => return NativeExpressionItemModifierKind.Alias
+        ExpressionItemModifierKind.Expression => return NativeExpressionItemModifierKind.Expression
+
+
+def native_cardinality(value: ClauseCardinality) -> NativeClauseCardinality:
+    """Preserve the ClauseCardinality alternative across the public-descriptor boundary."""
+    match value:
+        ClauseCardinality.Required => return NativeClauseCardinality.Required
+        ClauseCardinality.Optional => return NativeClauseCardinality.Optional
+        ClauseCardinality.Repeating => return NativeClauseCardinality.Repeating
+
+
+def native_family(value: ScopedSurfaceFamily) -> NativeScopedSurfaceFamily:
+    """Preserve the ScopedSurfaceFamily alternative across the public-descriptor boundary."""
+    match value:
+        ScopedSurfaceFamily.OperatorLike => return NativeScopedSurfaceFamily.OperatorLike
+        ScopedSurfaceFamily.BindingLike => return NativeScopedSurfaceFamily.BindingLike
+        ScopedSurfaceFamily.ExpressionForm => return NativeScopedSurfaceFamily.ExpressionForm
+
+
+def native_submode(value: EmbeddedFragmentSubmode) -> NativeEmbeddedFragmentSubmode:
+    """Preserve the EmbeddedFragmentSubmode alternative across the public-descriptor boundary."""
+    match value:
+        EmbeddedFragmentSubmode.Markup => return NativeEmbeddedFragmentSubmode.Markup
+        EmbeddedFragmentSubmode.Style => return NativeEmbeddedFragmentSubmode.Style
+        EmbeddedFragmentSubmode.RawText => return NativeEmbeddedFragmentSubmode.RawText
+        EmbeddedFragmentSubmode.RegexTemplate => return NativeEmbeddedFragmentSubmode.RegexTemplate
+        EmbeddedFragmentSubmode.SelectorDeclarationValue =>
+            return NativeEmbeddedFragmentSubmode.SelectorDeclarationValue
+        EmbeddedFragmentSubmode.TypePosition => return NativeEmbeddedFragmentSubmode.TypePosition
+
+
+def native_type_kind(value: TypeExportKind) -> NativeTypeExportKind:
+    """Preserve the TypeExportKind alternative across the public-descriptor boundary."""
+    match value:
+        TypeExportKind.Model => return NativeTypeExportKind.Model
+        TypeExportKind.Class => return NativeTypeExportKind.Class
+        TypeExportKind.Enum => return NativeTypeExportKind.Enum
+        TypeExportKind.Trait => return NativeTypeExportKind.Trait
+        TypeExportKind.Newtype => return NativeTypeExportKind.Newtype
+
+
+def native_position(value: str) -> Result[NativeScopedSurfacePosition, str]:
+    """Admit exactly the position spellings the existing public metadata reader accepts."""
+    match value:
+        "DeclarationHead" => return Ok(NativeScopedSurfacePosition.DeclarationHead)
+        "DeclarationBody" => return Ok(NativeScopedSurfacePosition.DeclarationBody)
+        "ClauseBody" => return Ok(NativeScopedSurfacePosition.ClauseBody)
+        "CallArgument" => return Ok(NativeScopedSurfacePosition.CallArgument)
+        _ => return Err(f"unknown vocabulary scoped surface position: {value}")

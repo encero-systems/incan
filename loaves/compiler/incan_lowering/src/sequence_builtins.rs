@@ -96,7 +96,7 @@ pub fn source_operand_type(
     }
 }
 
-/// Classify homogeneous list sorting and integer summation without projecting an indexed input as storage.
+/// Classify homogeneous list sorting without projecting an indexed input as storage.
 pub fn lower_sequence_builtin(
     builder: &mut Builder,
     builtin: BuiltinFnId,
@@ -145,10 +145,6 @@ pub(crate) fn sequence_builtin_declaration(
     let borrowed = PlanType::ListRef(leaf.clone(), depth);
     let result = PlanType::List(leaf.clone(), depth);
     let (path, return_type) = match (builtin, &leaf, depth) {
-        (BuiltinFnId::Sum, ListLeaf::Bool, 1) => ("incan_native_runtime::sum_bool", PlanType::Int),
-        (BuiltinFnId::Sum, ListLeaf::Int, 1) => ("incan_native_runtime::sum_int", PlanType::Int),
-        (BuiltinFnId::Sum, _, 1) => return Err("unsupported Body IR builtin Sum element".into()),
-        (BuiltinFnId::Sum, _, _) => return Err("unsupported Body IR nested sequence builtin".into()),
         (BuiltinFnId::Sorted, ListLeaf::Float, 1) => ("incan_native_runtime::sorted_float", result),
         (BuiltinFnId::Sorted, _, _) => {
             return Ok(list_declaration(
@@ -162,6 +158,7 @@ pub(crate) fn sequence_builtin_declaration(
         _ => return Err("unsupported Body IR sequence builtin".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: Vec::new(),
         parameters: vec![borrowed],
@@ -193,6 +190,7 @@ fn extrema_declaration(
         "minimum"
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}_{suffix}"),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ListRef(leaf, depth)],
@@ -557,6 +555,7 @@ impl TextJoinInput {
             Self::List => (PlanType::ListRef(ListLeaf::Str, 1), Vec::new()),
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.path().into(),
             parameters: vec![PlanType::StringRef, input],
             return_type: PlanType::String,

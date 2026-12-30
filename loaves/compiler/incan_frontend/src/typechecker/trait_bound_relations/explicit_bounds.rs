@@ -3,8 +3,8 @@
 use super::{
     CallableMarkerOwner, CollectionTypeId, DeriveId, DeriveSupport, GenericBoundTarget, HashMap, OwnershipMode,
     Receiver, ResolvedType, SymbolKind, TraitId, Type, TypeBoundInfo, TypeChecker, TypeParam, builtin_traits,
-    callables, canonical_module_identity, collection_type_id, derives, errors, is_rust_callable_capability_bound,
-    is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib, substitute_resolved_type,
+    callables, collection_type_id, derives, errors, is_rust_callable_capability_bound, is_rust_capability_bound,
+    is_rust_future_capability_bound, resolve_type, stdlib, substitute_resolved_type,
 };
 use crate::typechecker::hash_key_inference::inferred_operator;
 use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
@@ -189,6 +189,9 @@ impl TypeChecker {
     /// An open caller parameter must carry an inferred requirement in its checking frame. A concrete argument to
     /// a `Clone` or `Debug` operation uses the same conformance relation whether the requirement was written or
     /// inferred. The inferred hash-key requirement keeps the derive check's treatment of unknown metadata (#1758).
+    /// Source trait bounds retain their declaring identity even without type arguments. Implicit derives and Rust
+    /// capabilities keep their existing registry-owned relations. Trait values supply their own and inherited
+    /// instantiations, including traits without type parameters.
     pub fn type_satisfies_explicit_bound_info(
         &self,
         ty: &ResolvedType,
@@ -261,27 +264,36 @@ impl TypeChecker {
         {
             return satisfies;
         }
+
+        // ---- Bounds without type arguments ----
         if bound.type_args.is_empty() {
             if self.type_is_declared_type_bound(ty, bound) {
                 return true;
             }
-            if let Some(published) = self.published_nominal_bound_name(bound) {
-                // This identity already proves a source trait. Do not require its canonical provider path to be a
-                // visible consumer binding before comparing the nominal's checked adoptions.
-                return self.type_satisfies_nominal_trait_bound(ty, &published);
+            let implicit_derive = builtin_traits::from_str(Self::type_bound_source_name(bound)).is_some_and(|id| {
+                self.bound_is_builtin_trait(bound, id) && derives::from_str(builtin_traits::as_str(id)).is_some()
+            });
+            if bound.module_path.is_none() || implicit_derive || is_rust_capability_bound(&bound.name) {
+                return self.type_satisfies_explicit_bound(ty, &bound.name);
             }
-            return self.type_satisfies_explicit_bound(ty, &bound.name);
         }
         if is_rust_capability_bound(&bound.name) {
             return true;
         }
-        if let ResolvedType::Generic(name, arguments) = ty
+
+        // ---- Nominal trait applications ----
+        let trait_application = match ty {
+            ResolvedType::Named(name) => Some((name, &[][..])),
+            ResolvedType::Generic(name, arguments) => Some((name, arguments.as_slice())),
+            _ => None,
+        };
+        if let Some((name, arguments)) = trait_application
             && self.lookup_semantic_trait_info(name).is_some()
         {
             let supplied = TypeBoundInfo {
                 name: name.clone(),
                 source_name: self.trait_bound_source_name(name),
-                type_args: arguments.clone(),
+                type_args: arguments.to_vec(),
                 module_path: self.trait_bound_module_path(name),
                 implementation_type_params: Vec::new(),
                 inferred: false,
@@ -464,32 +476,6 @@ impl TypeChecker {
         info.methods
             .values()
             .any(|method| method.receiver == Some(Receiver::Mutable))
-    }
-
-    /// Keep a published trait bound in its declaring module rather than resolving its bare name in the
-    /// consumer. Registry-owned builtin and Rust capability bounds retain their existing semantic relations.
-    /// An admitted visible alias keeps its spelling when it names the same declaration; its public projection may
-    /// be usable even when the declaration's canonical source module is private.
-    pub(super) fn published_nominal_bound_name(&self, bound: &TypeBoundInfo) -> Option<String> {
-        if is_rust_capability_bound(&bound.name)
-            || builtin_traits::from_str(Self::type_bound_source_name(bound))
-                .is_some_and(|id| self.bound_is_builtin_trait(bound, id))
-        {
-            return None;
-        }
-        let module_path = bound.module_path.as_deref()?;
-        let identity = self.package_trait_declaration(module_path, Self::type_bound_source_name(bound))?;
-        let visible = self
-            .resolve_bound_trait_path(&bound.name)
-            .and_then(|(path, name)| self.package_trait_declaration(&path, &name));
-        if visible.as_ref() == Some(&identity) {
-            return None;
-        }
-        Some(format!(
-            "{}::{}",
-            canonical_module_identity(&identity)?,
-            identity.declaration_name
-        ))
     }
 
     /// Match an ordinary checked function type against the canonical callable contract.

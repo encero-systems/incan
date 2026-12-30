@@ -1,0 +1,240 @@
+"""Record rustc's final linker invocation in Incan while its temporary object inputs still exist."""
+
+from rust::std::fs import copy, remove_dir_all
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.environ import get_optional
+from std.encoding.hex import hexlify
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from link_policy import (
+    PLAN_ARGUMENT, PLAN_INPUTS_SUFFIX, PLAN_OUTPUT_ARGUMENT, RECORDED_LINKER_ARGUMENT,
+    RECORDED_LINK_MARKER, TARGET_HOST_LINK_ARGUMENT, LINK_ENVIRONMENT_NAMES,
+)
+
+const LISTING: str = ".arguments"
+const LONG_PATH_RESOURCE: str = "long-paths.res"
+const LONG_PATH_MANIFEST: str = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    + '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\r\n'
+    + '  <application xmlns="urn:schemas-microsoft-com:asm.v3">\r\n'
+    + '    <windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings">\r\n'
+    + '      <ws2:longPathAware>true</ws2:longPathAware>\r\n'
+    + '    </windowsSettings>\r\n'
+    + '  </application>\r\n'
+    + '</assembly>\r\n'
+)
+
+
+pub def requested(arguments: list[str]) -> Result[Option[list[str]], str]:
+    """Recognize the private linker entry, expanding rustc's response file before looking for its mode argument."""
+    # Public run arguments after `--` belong to the user's program, even when they spell our private flag.
+    if "--" in arguments:
+        return Ok(None)
+    possible = (
+        PLAN_ARGUMENT in arguments or (len(arguments) == 1 and arguments[0].startswith("@"))
+        or arguments[:2] == ["-flavor", "link"]
+    )
+    if not possible:
+        return Ok(None)
+    expanded = expand_arguments(arguments)?
+    if PLAN_ARGUMENT in expanded:
+        return Ok(Some(expanded))
+    return Ok(None)
+
+
+pub def record(arguments: list[str], target_host: bool) -> Result[Path, str]:
+    """
+    1. Locate the output and allocate its adjacent retained-input directory.
+    2. Copy each distinct input once and record every operand in its original order.
+    3. Add the Windows target-host contract's resource and publish the intermediate listing for Oven to finalize.
+    This entry runs no linker. Local library-search paths remain literal arguments; the target-host plan reader
+    applies its existing closed SDK contract when it consumes the same listing.
+    """
+    native_output = linked_output(arguments)?
+    mut output = native_output.clone()
+    for argument in arguments:
+        if argument.startswith(PLAN_OUTPUT_ARGUMENT):
+            output = Path(argument[len(PLAN_OUTPUT_ARGUMENT):])
+    directory = Path(output.0 + PLAN_INPUTS_SUFFIX)
+    # 1. Only this compiler invocation owns the private staged output and its adjacent directory.
+    if directory.exists():
+        remove_dir_all(directory.0).map_err((error) => f"cannot replace {directory.0}: {error}")?
+    io_result(directory.mkdir(true, true))?
+    mut recording = Recording.new(directory, output, target_host)
+    # 2. The recorder owns the copies only until the unit's publication takes them.
+    recording.collect(arguments)?
+    # 3. Complete the selected resource contract before handing the listing back to Oven.
+    retained = recording.publish()?
+    # The native compiler can move this opaque marker through its normal output transaction. Oven replaces it
+    # with the completed plan; the retained inputs already occupy the controller's publication slot.
+    io_result(native_output.write_bytes(RECORDED_LINK_MARKER))?
+    return Ok(retained)
+
+
+class Recording:
+    """Own one invocation's input-name assignments and ordered listing until publication."""
+
+    directory: Path
+    output: Path
+    target_host: bool
+    names: Dict[str, str] = {}
+    entries: list[str] = []
+    library: bool = false
+    linker: str = ""
+
+    @staticmethod
+    pub def new(directory: Path, output: Path, target_host: bool) -> Recording:
+        """Own the staged output and retained-input namespace of one link."""
+        return Recording(directory=directory, output=output, target_host=target_host)
+
+    pub def collect(mut self, arguments: list[str]) -> Result[None, str]:
+        """Retain options and repeated operands in order, consuming the output option together with its value."""
+        mut index = 0
+        while index < len(arguments):
+            argument = arguments[index]
+            index += 1
+            if argument.upper() == "/DLL":
+                self.library = true
+            if argument in [PLAN_ARGUMENT, TARGET_HOST_LINK_ARGUMENT]:
+                continue
+            if argument.startswith(PLAN_OUTPUT_ARGUMENT):
+                continue
+            if argument.startswith(RECORDED_LINKER_ARGUMENT):
+                self.linker = argument[len(RECORDED_LINKER_ARGUMENT):]
+                continue
+            if argument == "-o":
+                index += 1
+                self.entries.append(f"output\t{self.output.name()}")
+                continue
+            if argument.upper().startswith("/OUT:"):
+                self.entries.append(f"output\t{self.output.name()}")
+                continue
+            if "\t" in argument or "\n" in argument or "\r" in argument:
+                return Err("a link argument contains a tab or newline, which the link listing cannot represent")
+            path = Path(argument)
+            if path.is_file():
+                name = self.retain(path)?
+                self.entries.append("input\t" + name)
+            else:
+                self.entries.append("argument\t" + argument)
+        return Ok(None)
+
+    pub def publish(mut self) -> Result[Path, str]:
+        """Finish the selected resource contract and publish the ordered listing, without creating an executable."""
+        if self.target_host and not self.library:
+            io_result(self.directory.joinpath(LONG_PATH_RESOURCE).write_bytes(long_path_resource()?))?
+            self.entries.append(f"input\t{LONG_PATH_RESOURCE}")
+        mut listing = ""
+        if not self.target_host:
+            if self.linker != "":
+                listing = f"linker\t{self.linker}\n"
+            listing += "environment-complete\t\n"
+            for name in LINK_ENVIRONMENT_NAMES:
+                if let Some(value) = get_optional(name):
+                    encoded = hexlify(f"{name}={value}".encode("utf-8"))
+                    listing += f"environment\t{encoded}\n"
+        listing += "\n".join(self.entries) + "\n"
+        io_result(self.directory.joinpath(LISTING).write_text(listing, "utf-8", "strict", None))?
+        return Ok(self.directory)
+
+    def retain(mut self, source: Path) -> Result[str, str]:
+        """Copy a distinct file once, disambiguating equal basenames while preserving repeated references."""
+        if source.0 in self.names:
+            return Ok(self.names[source.0])
+        mut name = source.name()
+        if name == "" or name.startswith("."):
+            return Err(f"link input {source.0} has no admissible plain name")
+        mut occurrence = len(self.names)
+        while self.directory.joinpath(name).exists() or (self.target_host and name == LONG_PATH_RESOURCE):
+            name = f"{occurrence}-{source.name()}"
+            occurrence += 1
+        destination = self.directory.joinpath(name)
+        copy(source.0, destination.0).map_err((error) => f"cannot retain link input {source.0}: {error}")?
+        self.names[source.0] = name
+        return Ok(name)
+
+
+def linked_output(arguments: list[str]) -> Result[Path, str]:
+    """Find the single output in rustc's C-driver, direct-linker or MSVC spelling before making any copies."""
+    mut output: Option[Path] = None
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        mut found: Option[Path] = None
+        if argument == "-o":
+            if index == len(arguments):
+                return Err("the link's -o option has no output path")
+            found = Some(Path(arguments[index]))
+            index += 1
+        elif argument.upper().startswith("/OUT:"):
+            found = Some(Path(argument[5:]))
+        if let Some(path) = found:
+            if output.is_some():
+                return Err("the link names more than one output")
+            output = Some(path)
+    match output:
+        Some(path) => return Ok(path)
+        None => return Err("the link names no output (-o or /OUT:)")
+
+
+def expand_arguments(arguments: list[str]) -> Result[list[str], str]:
+    """Expand response-file operands, leaving Darwin's install-name and runpath variables as literal arguments."""
+    mut result: list[str] = []
+    for argument in arguments:
+        if argument.startswith("@") and argument[1:].split("/")[0] not in ["rpath", "loader_path", "executable_path"]:
+            result += response_arguments(io_result(Path(argument[1:]).read_bytes())?)?
+        else:
+            result.append(argument)
+    return Ok(result)
+
+
+pub def response_arguments(content: bytes) -> Result[list[str], str]:
+    """Decode rustc's UTF-8 or BOM-marked UTF-16LE response file, one escaped argument per nonempty line."""
+    mut text = ""
+    if content[:2] == b"\xff\xfe":
+        if len(content) % 2 != 0:
+            return Err("the link's UTF-16 response file has an incomplete code unit")
+        reader = BytesIO(content[2:])
+        mut units: list[u16] = []
+        for _index in range((len(content) - 2) // 2):
+            word: u16 = io_result(reader.read(Endian.Little))?
+            units.append(word)
+        text = str(RustString.from_utf16_lossy(units))
+    else:
+        text = content.decode("utf-8", "strict").map_err((error) => f"link response file: {error}")?
+    mut arguments: list[str] = []
+    for line in text.split("\n"):
+        mut value = line.clone()
+        if value.endswith("\r"):
+            value = value[:len(value) - 1]
+        if value == "":
+            continue
+        if value.startswith('"') and value.endswith('"'):
+            arguments.append(value[1:len(value) - 1].replace('\\"', '"'))
+        else:
+            arguments.append(unescaped(value))
+    return Ok(arguments)
+
+
+def unescaped(value: str) -> str:
+    """Decode bare-response escapes without unescaping a literal backslash twice before a space."""
+    # Escaped backslashes separate the spans in which a backslash can still escape a space.
+    return "\\".join([part.replace("\\ ", " ") for part in value.split("\\\\")])
+
+
+def long_path_resource() -> Result[bytes, str]:
+    """Encode the existing Windows target-host plan's long-path manifest as its two aligned resource records."""
+    manifest = LONG_PATH_MANIFEST.encode("utf-8")
+    buffer = BytesIO(b"")
+    for size, kind, name, flags, language in [(0, 0, 0, 0, 0), (len(manifest), 24, 1, 48, 1033)]:
+        for word in [size, 32, 65535 + kind * 65536, 65535 + name * 65536, 0, flags + language * 65536, 0, 0]:
+            bounded: Option[u32] = word.try_resize()
+            match bounded:
+                Some(value) => _ = io_result(buffer.write(value, Endian.Little))?
+                None => return Err("the long-path resource exceeds a 32-bit field")
+    _ = io_result(buffer.write_bytes(manifest))?
+    while buffer.tell() % 4 != 0:
+        _ = io_result(buffer.write_bytes(b"\x00"))?
+    return Ok(buffer.getvalue())

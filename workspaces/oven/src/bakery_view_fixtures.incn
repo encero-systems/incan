@@ -1,0 +1,20 @@
+"""Current typed Bakery selectors that retain a legacy library layout in test scratch."""
+
+from std.fs import Path
+from bakery_records import Fact, encode_fact, layout_directory
+from bakery_views import LayoutScheme, ViewSelection, write_view
+from files import make_directory
+
+
+pub def legacy_library_view(store: Path, fact: Fact, directory: Path) -> Result[Path, str]:
+    """Publish a current selector for a legacy layout and return the directory the Bakery names for that layout."""
+    layout = LayoutScheme.Legacy.layout(fact)?
+    selection = ViewSelection(
+        identity=fact.identity,
+        layout=layout,
+        snapshot=encode_fact(fact, "library bindings")?,
+        scheme=LayoutScheme.Legacy,
+    )
+    make_directory(directory)?
+    write_view(directory, selection)?
+    return Ok(layout_directory(store, layout))

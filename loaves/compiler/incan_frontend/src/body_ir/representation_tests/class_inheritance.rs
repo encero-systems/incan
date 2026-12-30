@@ -43,7 +43,8 @@ class Child extends Parent with Score:
     Ok(())
 }
 
-/// The forward parent's field retains its original identity and its getter occupies a dispatch slot.
+/// The forward parent's field retains its identity and getter slot; a borrowed getter and its caller retain admitted
+/// profiles.
 #[test]
 fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::error::Error>> {
     let source = crate::read_workspace_fixture(
@@ -86,6 +87,25 @@ fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::
                 .get(span)
                 .is_some_and(|context| context.owner.declaration_name == "Parent")
     }));
+
+    let source = crate::read_workspace_fixture(
+        "workspaces/contracts/fixtures/behavior/ownership_values_and_fields/property_result_borrows_its_field.incn",
+    )?;
+    let (_, _, module) = super::seed::checked_callable_seed(&source)?;
+    let getter = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "nominals_view")
+        .ok_or("missing borrowed getter")?;
+    let caller = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "main")
+        .ok_or("missing getter caller")?;
+    assert!(getter.returned_view.is_some());
+    assert_eq!(getter.first_representation_gap(), None);
+    assert_eq!(caller.first_representation_gap(), None);
+    assert_eq!(caller.input_call_profile_gap(getter), None);
     Ok(())
 }
 

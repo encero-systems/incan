@@ -40,7 +40,10 @@ pub model RegistryDependency:
 
 
 model Raise:
-    """One requirement's planned raise: its new text, or why it stays; both empty when it is already current."""
+    """
+    One requirement's planned raise: its new text, and why it stays or is not raised further; both empty when it is
+    already current.
+    """
 
     requirement: str = ""
     reason: str = ""
@@ -68,7 +71,11 @@ pub def plan_add(
     mut requirement = version.clone()
     if requirement == "":
         match newest_published(units, loaf, "")?:
-            None => return Err(f"{loaf} is not published in the toolchain's registry")
+            None =>
+                refused = refused_version(units, loaf, "")?
+                if refused != "":
+                    return Err(refused)
+                return Err(f"{loaf} is not published in the toolchain's registry")
             Some(newest) => requirement = version_text(newest)
     else:
         _ = parse_requirement(requirement).map_err((reason) => f"`--version {requirement}`: {reason}")?
@@ -110,12 +117,14 @@ pub def plan_update(name: str, text: str, manifest: str, units: list[RegistryUni
     mut report: list[str] = []
     for dependency in selected:
         planned = raised(dependency, units)?
-        if planned.reason != "":
+        if planned.reason != "" and planned.requirement == "":
             report.append(f"{dependency.loaf} {dependency.requirement}: kept, {planned.reason}")
         elif planned.requirement != "":
             changed = replaced_requirement(changed, manifest, dependency, planned.requirement)?
             read_back(changed, manifest, dependency.key, dependency.loaf, planned.requirement)?
             report.append(f"{dependency.loaf} {dependency.requirement} → {planned.requirement}")
+            if planned.reason != "":
+                report.append(f"{dependency.loaf} {planned.requirement}: not raised further, {planned.reason}")
     if len(report) == 0:
         report.append("nothing to raise")
     return Ok(ManifestChange(text=changed, report=report))
@@ -192,6 +201,31 @@ pub def newest_published(units: list[RegistryUnit], loaf: str, requirement: str)
     return Ok(Some(newest[0]))
 
 
+def refused_version(units: list[RegistryUnit], loaf: str, requirement: str) -> Result[str, str]:
+    """Why a version of `loaf` that `requirement` admits is refused, any version when it is empty; else empty."""
+    for unit in units:
+        if unit.loaf != loaf or unit.refusal == "":
+            continue
+        if requirement == "" or requirement_matches(parse_requirement(requirement)?, parse_version(unit.version)?):
+            return Ok(unit.refusal)
+    return Ok("")
+
+
+def refused_newer(units: list[RegistryUnit], dependency: RegistryDependency, newest: Version) -> Result[str, str]:
+    """Why the newest version `dependency` admits above `newest` is refused; empty when there is none above it."""
+    wanted = parse_requirement(dependency.requirement)?
+    mut above = newest.clone()
+    mut refusal = ""
+    for unit in units:
+        if unit.loaf != dependency.loaf or unit.refusal == "":
+            continue
+        version = parse_version(unit.version)?
+        if requirement_matches(wanted, version) and compare_versions(version, above) > 0:
+            above = version
+            refusal = unit.refusal
+    return Ok(refusal)
+
+
 pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryDependency], str]:
     """The `[dependencies]` entries that name a Loaf with a version requirement and no path, by key."""
     mut found: list[RegistryDependency] = []
@@ -205,6 +239,19 @@ pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryD
             .as_str()
             .map_err((_) => f"{manifest}: `dependencies.{key}.version` must be a string")?
         found.append(RegistryDependency(key=key, loaf=loaf, requirement=requirement))
+    return Ok(found)
+
+
+pub def unconditional_dependencies(text: str, manifest: str) -> Result[list[RegistryDependency], str]:
+    """The registry dependencies of `[dependencies]` that every feature and target selects."""
+    entries = dependency_tables(text, manifest)?
+    mut found: list[RegistryDependency] = []
+    for dependency in registry_dependencies(text, manifest)?:
+        optional = match entries[dependency.key].get("optional"):
+            Some(value) => value.as_bool().unwrap_or(false)
+            None => false
+        if not optional and "target" not in entries[dependency.key]:
+            found.append(dependency)
     return Ok(found)
 
 
@@ -253,7 +300,13 @@ def read_back(text: str, manifest: str, key: str, loaf: str, requirement: str) -
 
 
 def inserted(text: str, line: str) -> str:
-    """`text` with `line` after the last entry of its `[dependencies]` table, or with that table appended."""
+    """
+    `text` with `line` after the last entry of its `[dependencies]` table, or with that table appended. Every line
+    written ends as the file's lines end: with `\\r\\n` in a file that uses it, else with `\\n`.
+    """
+    mut ending = "\n"
+    if "\r\n" in text:
+        ending = "\r\n"
     lines = text.split("\n")
     mut header = -1
     for index in range(len(lines)):
@@ -263,10 +316,10 @@ def inserted(text: str, line: str) -> str:
     if header < 0:
         mut appended = text.clone()
         if appended != "" and not appended.endswith("\n"):
-            appended += "\n"
+            appended += ending
         if appended != "":
-            appended += "\n"
-        return appended + DEPENDENCIES + "\n" + line + "\n"
+            appended += ending
+        return appended + DEPENDENCIES + ending + line + ending
     mut last = header.clone()
     mut index = header + 1
     while index < len(lines) and not lines[index].strip().startswith("["):
@@ -274,7 +327,8 @@ def inserted(text: str, line: str) -> str:
             last = index
         index += 1
     mut changed = lines[:last + 1]
-    changed.append(line)
+    # Split at `\n`, each line of a `\r\n` file keeps its `\r`, so the new one gets one too.
+    changed.append(line + ending[:len(ending) - 1])
     return "\n".join(changed + lines[last + 1:])
 
 
@@ -308,10 +362,15 @@ def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[
     if len(comparator.prerelease) > 0:
         return Ok(Raise(reason="its bound names a pre-release"))
     match newest_published(units, dependency.loaf, dependency.requirement)?:
-        None => return Ok(Raise(reason="no published version satisfies it"))
+        None =>
+            refused = refused_version(units, dependency.loaf, dependency.requirement)?
+            if refused != "":
+                return Ok(Raise(reason=refused))
+            return Ok(Raise(reason="no published version satisfies it"))
         Some(newest) =>
+            declined = refused_newer(units, dependency, newest)?
             if compare_versions(newest, named_version(comparator)) <= 0:
-                return Ok(Raise())
+                return Ok(Raise(reason=declined))
             target = Comparator(
                 operator=comparator.operator,
                 parts=[newest.major, newest.minor, newest.patch],
@@ -321,7 +380,7 @@ def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[
                 return Ok(Raise(reason=f"raising it to {version_text(newest)} would lower its upper bound"))
             mut members = dependency.requirement.split(",")
             members[bounds[0]] = respelled(members[bounds[0]], version_text(newest))
-            return Ok(Raise(requirement=",".join(members)))
+            return Ok(Raise(requirement=",".join(members), reason=declined))
 
 
 def upper_prefix(comparator: Comparator) -> list[str]:

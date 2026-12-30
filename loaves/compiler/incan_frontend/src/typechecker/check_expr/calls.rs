@@ -31,8 +31,10 @@ use std::collections::{HashMap, HashSet};
 use super::TypeChecker;
 
 mod args;
+pub(in crate::typechecker) use args::CallParameterSlots;
 mod body_ir_factories;
 mod body_ir_generics;
+mod builtin_numeric;
 mod builtins;
 mod c_abi_constructors;
 mod c_raw_calls;
@@ -51,6 +53,7 @@ mod rust_predicate_inference;
 mod task_arguments;
 mod type_constructors;
 
+pub(in crate::typechecker) use generic_bounds::binding_requires_context;
 pub(in crate::typechecker::check_expr) use generic_bounds::first_open_type_param;
 
 /// Source-facing and canonical identity for one constructor reached through a public package namespace.
@@ -58,6 +61,18 @@ pub(super) struct PublicModuleConstructorContext<'a> {
     pub display_name: &'a str,
     pub canonical_name: &'a str,
     pub type_info: &'a TypeInfo,
+}
+
+/// Reuse a selected call's written arguments and metadata-owned specialization at the native boundary.
+/// A native variant supplies owner bindings and its already checked payloads; ordinary functions leave those empty.
+/// Written arguments remain separate because their arity and source diagnostics are checked against the function.
+pub(in crate::typechecker) struct RustFunctionCallInputs<'a> {
+    /// Type arguments authored at the function call site.
+    pub(in crate::typechecker) written_type_arguments: &'a [Spanned<Type>],
+    /// Arguments proved by the enclosing native owner's metadata, keyed by its declared binder names.
+    pub(in crate::typechecker) owner_type_arguments: HashMap<String, ResolvedType>,
+    /// Payload expression types checked against that selected owner, or None for ordinary argument intake.
+    pub(in crate::typechecker) argument_types: Option<&'a [ResolvedType]>,
 }
 
 /// Borrow the written call and its destination while the checker selects a declaration and checks arguments.

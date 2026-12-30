@@ -1,0 +1,90 @@
+"""Target component replacement and failure cleanup, without a real toolchain or downloaded components."""
+
+from rust::std::fs import metadata
+from rust::std::process import Command
+from rust::incan_std_primitives::ownership import refuse_writes
+from rust::std::path import Path as RustPath
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from check_support import io_result, make_directory, read, write
+from target_support import SupportRequest, describe, discard_staging, later_context, merge_component
+
+
+def test_components_replace_sealed_names_and_a_failed_description_removes_its_staging() -> Result[None, str]:
+    """
+    A component replaces a sealed file by name and preserves unrelated members. A failed description discards its
+    cloned staging tree, leaves no support record and leaves the original sysroot's sealed files unchanged.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    incoming = root.joinpath("incoming")
+    placed = root.joinpath("placed")
+    make_directory(incoming.joinpath("lib"))?
+    make_directory(placed.joinpath("lib"))?
+    write(incoming.joinpath("lib/replaced"), "new")?
+    write(placed.joinpath("lib/replaced"), "old")?
+    write(placed.joinpath("lib/kept"), "kept")?
+    refuse_writes(RustPath.new(placed.joinpath("lib/replaced").0), true).map_err((error) => f"{error}")?
+    refuse_writes(RustPath.new(placed.joinpath("lib").0), true).map_err((error) => f"{error}")?
+    merge_component(incoming, placed)?
+    assert read(placed.joinpath("lib/replaced"))? == "new"
+    assert read(placed.joinpath("lib/kept"))? == "kept"
+
+    source = root.joinpath("source")
+    home = root.joinpath("home")
+    release = home.joinpath("toolchains/.generation-fixture")
+    distribution = root.joinpath("distribution")
+    triple = "x86_64-pc-windows-msvc"
+    make_directory(home.joinpath("bin"))?
+    io_result(home.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-fixture/bin/incan")))?
+    context = later_context(["registry", source.0, home.0, triple, "builder", "helper", root.joinpath("out").0], "/owner")?
+    assert context.link_owner == "/owner"
+    assert context.toolchain_directory().0 == release.joinpath("targets").joinpath(triple).0
+    assert context.with_repo(root).toolchain_directory().0 == context.toolchain_directory().0
+    make_directory(source.joinpath("scripts/target_facts"))?
+    facts = """[target]
+triple = "TRIPLE"
+final_link = "target-host"
+c_runtime = "static"
+components = ["rust-std"]
+[link]
+linker = "rust-lld.exe"
+linker_sha256 = "unused"
+minimum_sdk = "unused"
+minimum_build_tools = "unused"
+system_libraries = []
+"""
+    write(source.joinpath("scripts/target_facts").joinpath(f"{triple}.toml"), facts.replace("TRIPLE", triple))?
+    make_directory(distribution)?
+    component = f"rust-std-1.0-{triple}"
+    payload = root.joinpath(component).joinpath("rust-std/lib/rustlib").joinpath(triple).joinpath("lib")
+    make_directory(payload)?
+    write(payload.joinpath("library.rlib"), "replacement")?
+    archive = distribution.joinpath(f"{component}.tar.xz")
+    status = Command.new("tar").args(["-cJf", archive.0, "-C", root.0, component]).status()
+        .map_err((error) => f"cannot archive fixture: {error}")?
+    assert status.success()
+    digest = hexlify(sha256.digest(io_result(archive.read_bytes())?))
+    rustlib = release.joinpath("sysroot/lib/rustlib")
+    make_directory(rustlib.joinpath(triple).joinpath("lib"))?
+    original = rustlib.joinpath(triple).joinpath("lib/library.rlib")
+    write(original, "original")?
+    refuse_writes(RustPath.new(original.0), true).map_err((error) => f"{error}")?
+    refuse_writes(RustPath.new(original.parent().0), true).map_err((error) => f"{error}")?
+    manifest = f'[pkg.rust-std]\nversion = "1.0"\n[pkg.rust-std.target.{triple}]\nxz_hash = "{digest}"\n'
+    write(rustlib.joinpath("multirust-channel-manifest.toml"), manifest)?
+    # The failure occurs after components are replaced, before a support record can be published.
+    write(release.joinpath("toolchain.json"), "not a description")?
+    result = describe(SupportRequest(source=source, release=release, target=triple, distribution=distribution))
+    match result:
+        Ok(_) => assert false, "an invalid release description was accepted"
+        Err(error) => assert release.joinpath("toolchain.json").0 in error, error
+    assert not release.joinpath("targets").joinpath(f".{triple}.staging").exists()
+    assert not release.joinpath("targets").joinpath(triple).exists()
+    assert read(original)? == "original"
+    assert metadata(original.0).map_err((error) => f"{error}")?.permissions().readonly()
+    discard_staging(placed)?
+    discard_staging(release)?
+    return Ok(None)

@@ -1,0 +1,225 @@
+"""Published Incan source served by a signed loopback registry to a consumer with its own empty Bakery."""
+
+from rust::std::process import Command, Output
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.audit_feed import RevocationKind
+from pub::incan_registry_contract.statement import StatementKind
+from pub::incan_registry_contract.registry_models import IndexDependency
+from closure_fixture import installed_oven
+from closure_sources import LockedSource
+from files import make_directory, read_bytes, write
+from lock_format import lock_path
+from observation import now_seconds
+from project_lock import LockCommand, lock_project
+from source_loaf import create_source_loaf
+from target_source_lock import TargetSources, lock_target_sources
+from test_authored_index_fixture import AuthoredRegistry, authored_record
+from test_registry_server_fixtures import RegistryServer
+from test_registry_feed_fixtures import sign_file
+from test_revoked_unit_reuse import own_home
+
+pub const VERSION: str = "0.1.0"
+pub const BASE: str = "incan/source-base"
+pub const MIDDLE: str = "incan/source-middle"
+pub const UNUSED: str = "incan/source-unused"
+pub const ENVIRONMENT: str = "incan/source-environment"
+pub const PUBLISHER: str = "https://github.com/incan/source/.github/workflows/publish.yml@refs/tags/v0.1.0"
+
+
+pub class SourceRegistry:
+    """The signed source mirror, loopback transport and operator home of one consumer test."""
+
+    pub root: Path
+    pub registry: AuthoredRegistry
+    pub server: RegistryServer
+    pub home: Path
+    pub oven: str
+
+    @staticmethod
+    pub def create(root: Path, signed: Option[AuthoredRegistry] = None) -> Result[SourceRegistry, str]:
+        """
+        1. Create a test registry and an HTTPS server bound to the loopback address.
+        2. Register its root and server certificate in a fixture home sharing only installed bin and toolchains.
+        """
+        # 1. No public endpoint serves this registry.
+        registry = match signed:
+            Some(existing) => existing
+            None => AuthoredRegistry.create(root.joinpath("mirror"))?
+        server = RegistryServer.start(root.joinpath("server"))?
+        selected = own_home(root.joinpath("home"))?
+        # 2. Operator authority stays outside every consuming project.
+        write(selected.joinpath("config.toml"), (
+            '[registries.fixture]\nkind = "loaf"\ntrust = "require-signature"\n'
+            + f'id = "{registry.issuer()}"\nroot-keys = ["{registry.feed.encoded_root()?}"]\n'
+            + f'endpoints = ["{server.base}"]\ncertificates = "{server.certificate.0}"\n'
+        ))?
+        fixture = SourceRegistry(root=root, registry=registry, server=server, home=selected, oven=installed_oven()?.0)
+        fixture.serve_feed()?
+        return Ok(fixture)
+
+    pub def serve_feed(self) -> Result[None, str]:
+        """Serve the registry's current signed checkpoint and segment."""
+        return self.server.serve(self.registry.root, ["audit/v2/head.comic", "audit/v2/segments/000001.comic"])
+
+    pub def publish(
+        self, name: str, dependency: Option[LockedSource] = None, clove: bool = false, environment: bool = false,
+    ) -> Result[LockedSource, str]:
+        """
+        Write a selected source Loaf and serve its signed manifest, index row and content-addressed archive.
+        A dependent fixture's own lock names the base by registry identity, never by a local path.
+        """
+        author = self.root.joinpath("authors").joinpath(name)
+        make_directory(author.joinpath("src"))?
+        mut manifest = f'[project]\nname = "{name}"\nversion = "{VERSION}"\nlicense = "MIT"\n'
+        mut body = 'pub def value() -> int:\n    """The published value."""\n    return 21\n'
+        mut facets = ["incan"]
+        mut dependencies: list[IndexDependency] = []
+        if let Some(base) = dependency:
+            manifest += f'\n[dependencies]\nbase = {{ loaf = "{base.loaf}", version = "{base.version}" }}\n'
+            body = ('from pub::base import value as base_value\n\n\npub def value() -> int:\n'
+                + '    """Twice the value of the published dependency."""\n    return base_value() * 2\n')
+            dependencies.append(IndexDependency(
+                name="base", loaf=base.loaf, req=base.version, features=[], default_features=true, optional=false,
+                target=None,
+            ))
+        if clove:
+            assert dependency is None, "the fixture's Clove is the transitive leaf"
+            manifest += ('\n[c]\nlibrary = "counter"\npublic-headers = ["include/counter.h"]\n'
+                + 'include = ["include"]\n\n[[c.compile]]\nsources = ["csrc/counter.c"]\n')
+            body = clove_facade()
+            make_directory(author.joinpath("include"))?
+            make_directory(author.joinpath("csrc"))?
+            write(author.joinpath("include/counter.h"), "int counter_next(int value);\n")?
+            write(author.joinpath("csrc/counter.c"), (
+                '#include "counter.h"\n\nint counter_next(int value) {\n    return value + 1;\n}\n'
+            ))?
+            facets.append("c")
+        if environment:
+            assert dependency is None and not clove, "the environment source is an independent Rust leaf"
+            manifest += '\n[rust]\nname = "source_environment"\ntype = "lib"\nedition = "2024"\n'
+            body = ('from rust::source_environment import value as native_value\n\n\npub def value() -> int:\n'
+                + '    """The value selected by the native compile-time environment."""\n    return native_value()\n')
+            write(author.joinpath("src/lib.rs"), (
+                'pub fn value() -> i64 {\n'
+                + '    if option_env!("REGSOURCE_READING") == Some("two") { 22 } else { 21 }\n}\n'
+            ))?
+            facets.append("rust")
+        write(author.joinpath("loaf.toml"), manifest)?
+        write(author.joinpath("src/lib.incn"), body)?
+        write(author.joinpath("LICENSE"), "MIT fixture license\n")?
+        write(author.joinpath("README.md"), f"# {name}\n")?
+        match dependency:
+            Some(base) =>
+                plan = TargetSources(index=self.registry.index()?, candidates=[base], released=false)
+                _ = lock_target_sources(LockCommand(path=author.0), plan)?
+            None => _ = lock_project(LockCommand(path=author.0))?
+        packed = self.root.joinpath(f"archives/{name}.tar")
+        source = create_source_loaf(author, lock_path(author), packed, false)?
+        blob = self.archive(source.digest)
+        make_directory(blob.parent())?
+        io_result(blob.write_bytes(read_bytes(packed)?))?
+        _ = self.registry.publish_manifest(name, VERSION, source.manifest)?
+        mut record = authored_record(name, VERSION, source.digest, facets, PUBLISHER)
+        record.deps = dependencies
+        self.registry.publish_line(record)?
+        pinned = LockedSource(
+            loaf=name, version=VERSION, issuer=self.registry.issuer(), revision=0, checksum=source.digest,
+        )
+        self.serve_source(pinned)?
+        return Ok(pinned)
+
+    pub def serve_source(self, source: LockedSource) -> Result[None, str]:
+        """Serve exactly the manifest, signed row and archive of a source the mirror already holds."""
+        name = source.loaf
+        version = source.version
+        return self.server.serve(self.registry.root, [
+            f"index/{name}", f"index/{name}.statement", f"{name}/{version}/loaf.toml",
+            f"{name}/{version}/loaf.toml.statement", f"blobs/sha256/{source.checksum[7:]}.tar",
+        ])
+
+    pub def archive(self, digest: str) -> Path:
+        """The mirror's exact content-addressed source archive path."""
+        return self.registry.root.joinpath(f"blobs/sha256/{digest[7:]}.tar")
+
+    pub def revoke(mut self, kind: RevocationKind, target: str, packages: list[str]) -> Result[None, str]:
+        """Append a revocation to the observed feed, then serve current signed package pages under that feed."""
+        sequence = len(self.registry.feed.events) + 1
+        event = self.registry.feed.revocation(sequence, kind, target)?
+        self.registry.feed.events.append(event)
+        _ = self.registry.feed.publish(self.registry.feed.events, now_seconds())?
+        self.serve_feed()?
+        for package in packages:
+            relative = f"index/{package}"
+            sign_file(self.registry.feed, self.registry.root, relative, StatementKind.Index, sequence)?
+            self.server.serve(self.registry.root, [relative, relative + ".statement"])?
+        return Ok(None)
+
+    pub def consumer(self, name: str, dependency: str, expected: int) -> Result[Path, str]:
+        """A project that declares the dependency by name and observes its exported value in main and a test."""
+        project = self.root.joinpath(name)
+        make_directory(project.joinpath("src"))?
+        make_directory(project.joinpath("tests"))?
+        write(project.joinpath("loaf.toml"), (
+            f'[project]\nname = "{name}"\nversion = "{VERSION}"\n\n'
+            + f'[dependencies]\nvalue = {{ loaf = "{dependency}", version = "{VERSION}" }}\n'
+        ))?
+        write(project.joinpath("src/main.incn"), (
+            'from pub::value import value\n\n\ndef main() -> None:\n'
+            + '    """Print the published value."""\n    println(value())\n'
+        ))?
+        write(project.joinpath("tests/test_value.incn"), (
+            'from pub::value import value\n\n\npub def test_value() -> None:\n'
+            + f'    """Observe the published value through the test command."""\n    assert value() == {expected}\n'
+        ))?
+        return Ok(project)
+
+    pub def invoke(
+        self, project: Path, arguments: list[str], bakery: Option[Path] = None, trace: Option[Path] = None,
+        settings: Dict[str, str] = {},
+    ) -> Result[Output, str]:
+        """Run the actual installed Oven with this test's registration and a selected isolated Bakery."""
+        store = bakery.unwrap_or(self.home.joinpath("bakery"))
+        mut command = Command.new(self.oven)
+        command.args(arguments).current_dir(project.0)
+            .env("INCAN_HOME", self.home.0).env("INCAN_BAKERY", store.0).env("OVEN_OWNER", "off")
+        if let Some(directory) = trace:
+            make_directory(directory)?
+            command.env("INCAN_ENGINE_TRACE", directory.0)
+        for name in settings:
+            command.env(name, settings[name])
+        return command.output().map_err((error) => str(error))
+
+
+def clove_facade() -> str:
+    """Use the existing Clove fixture's checked binding shape to expose a C-computed value as an Incan integer."""
+    return (
+        'from std.interop import c\n\n\nbinding Counter:\n    header = "include/counter.h"\n'
+        + '    link = c.loaf_library("counter")\n\n    symbol next(value: c.i32) -> c.i32:\n'
+        + '        native = "counter_next"\n\n\npub def value() -> int:\n'
+        + '    """The published value computed by the C facet."""\n    unsafe:\n'
+        + '        return int(Counter.next(20))\n'
+    )
+
+
+pub def output_text(output: bytes) -> Result[str, str]:
+    """Decode the command's exact UTF-8 output without replacement characters."""
+    return output.decode("utf-8", "strict").map_err((error) => str(error))
+
+
+pub def succeeded(output: Output) -> Result[str, str]:
+    """Require a successful command and return its stdout, including stderr in a failure's evidence."""
+    stdout = output_text(output.stdout)?
+    stderr = output_text(output.stderr)?
+    assert output.status.success(), f"status={output.status.code()} stdout={stdout} stderr={stderr}"
+    return Ok(stdout)
+
+
+pub def refused(output: Output, expected: list[str]) -> Result[None, str]:
+    """Require a command refusal naming every part of the locked source identity and remedy."""
+    stdout = output_text(output.stdout)?
+    stderr = output_text(output.stderr)?
+    assert not output.status.success(), f"unexpected success: {stdout}"
+    for part in expected:
+        assert part in stderr, f"missing `{part}`: {stderr}"
+    return Ok(None)

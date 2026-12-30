@@ -1,0 +1,135 @@
+"""Merge the current indexes' existing key orders without materializing selection runs on disk."""
+
+from rust::std::collections import BTreeMap
+from rust::std::mem import drop
+from loaf.store.collection_names import CollectionNames
+from loaf.store.collection_verified import VerifiedPages
+from loaf.store.files import StoreError, failure, index_failure
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import Entry, Location, page_working_bytes
+from loaf.store.path import StorePath as Path
+from loaf.store.relocated_frames import frame_key
+from loaf.store.work_budget import WorkBudget
+
+# The census encodes levels 0..63 as 1..64; one phase bit reuses that same membership.
+pub const STREAMED: int = 64
+const BRANCH: int = 0
+const FRAME: int = 1
+# An underfilled root node exists before per-row reservations can amortize the map allocation.
+const FRONTIER_ROOT_BYTES: int = 4096
+
+
+pub def selection_key(key: str, location: Location) -> str:
+    """Preserve full owner order, including embedded NULs, then distinguish its original authenticated extents."""
+    return key.replace("\u{0}", "\u{0}\u{1}") + "\u{0}\u{0}" + original_extent(location)
+
+
+def original_extent(location: Location) -> str:
+    """Identify the complete original extent and digest kind within this one store's collection."""
+    return f"{frame_key(location)}:{location.tombstone}:{location.inline_value}"
+
+
+pub class RelocationSelections:
+    """
+    A charged minimum frontier of logical-key lower bounds. Branches precede frames at the same key; exact extent
+    suffixes order distinct revisions and coalesce shared selections. Each row has one ordered-map slot, so no scan
+    grows with the number of roots selecting an owner. The existing census membership prevents repeated page decoding.
+
+    At most FANOUT rows per level per root and one decoded page are retained. The caller lends its mutable census
+    counter to each step, never a copy of its pending scalar. No selection is spilled or externally sorted.
+    """
+
+    root: Path
+    work: WorkBudget
+    pages: VerifiedPages
+    planned: CollectionNames
+    frontier: BTreeMap[tuple[str, int, str], Option[Entry]] = BTreeMap.new()
+    held: int = 0
+
+    @staticmethod
+    pub def open(
+        root: Path, roots: list[str], work: WorkBudget, pages: VerifiedPages, planned: CollectionNames,
+    ) -> Result[Self, StoreError]:
+        """Seed each changed root before traversal; the empty lower bound precedes every logical key."""
+        work.reserve(FRONTIER_ROOT_BYTES, "relocation frontier root")?
+        mut stream = RelocationSelections(
+            root=root, work=work, pages=pages, planned=planned, held=FRONTIER_ROOT_BYTES,
+        )
+        for reference in roots:
+            if reference != "":
+                stream.append(Entry(key="", location=None, child=reference))?
+        return Ok(stream)
+
+    pub def next(mut self, mut seen: CollectionNames) -> Result[Option[Entry], StoreError]:
+        """
+        1. Expand the least pending branches before their first possible frames.
+        2. Transfer the least full-key/extent selection into the caller's bounded payload batch.
+        """
+        while let Some((order, pending)) = self.frontier.pop_first():
+            charge = frontier_bytes(order, pending)
+            if let Some(entry) = pending:
+                # 2. Only this owned row leaves the frontier; all other revisions remain ordered.
+                self.work.release(charge)?
+                self.held -= charge
+                return Ok(Some(entry))
+            # 1. Keep the consumed branch charged until its names are dropped, including on refusal.
+            result = self.expand(order[2], seen)
+            drop(order)
+            self.work.release(charge)?
+            self.held -= charge
+            result?
+        return Ok(None)
+
+    def expand(mut self, reference: str, mut seen: CollectionNames) -> Result[None, StoreError]:
+        """Decode each planned page once, reusing the census row's scalar for its phase update."""
+        level = seen.counter(reference)?
+        if level == 0:
+            return Err(failure(StoreFailure.Integrity, reference, "relocation reached a page outside its census"))
+        if level > STREAMED:
+            return Ok(None)
+        charge = page_working_bytes(self.root, reference).map_err(index_failure)?
+        self.work.reserve(charge, reference)?
+        result = self.expand_reserved(reference)
+        self.work.release(charge)?
+        result?
+        return seen.increment(reference, STREAMED)
+
+    def expand_reserved(mut self, reference: str) -> Result[None, StoreError]:
+        """Borrow the census's checked page owner, retaining only its next frontier after the decode ends."""
+        page = self.pages.read(self.root, reference, self.pages.observed_stamp(self.root, reference)?, self.work)?
+        for entry in page.entries:
+            self.append(entry)?
+        return Ok(None)
+
+    def append(mut self, entry: Entry) -> Result[None, StoreError]:
+        """Retain one ordered row per exact selection, excluding unrelated unchanged branches."""
+        if let Some(location) = entry.location:
+            return self.queue((entry.key, FRAME, original_extent(location)), Some(entry))
+        if self.planned.bound(entry.child)? is not None:
+            return Ok(None)
+        return self.queue((entry.key, BRANCH, entry.child), None)
+
+    def queue(mut self, order: tuple[str, int, str], pending: Option[Entry]) -> Result[None, StoreError]:
+        """Share duplicate admission and its reservation without constructing an unused branch key for a frame."""
+        if self.frontier.contains_key(order):
+            return Ok(None)
+        charge = frontier_bytes(order, pending)
+        self.work.reserve(charge, "relocation selection frontier")?
+        _ = self.frontier.insert(order, pending)
+        self.held += charge
+        return Ok(None)
+
+    pub def close(mut self) -> Result[None, StoreError]:
+        """Drop remaining frontier owners before returning their exact charged capacity."""
+        self.frontier = BTreeMap.new()
+        charge = self.held.clone()
+        self.held = 0
+        return self.work.release(charge)
+
+
+def frontier_bytes(order: tuple[str, int, str], pending: Option[Entry]) -> int:
+    """Charge map/row slots, ASCII physical identities and both Unicode key owners without sorting scratch."""
+    mut charge = 512 + 8 * len(order[0]) + 2 * len(order[2])
+    if let Some(entry) = pending:
+        charge += 512 + 8 * len(entry.key)
+    return charge

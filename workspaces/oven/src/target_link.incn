@@ -5,16 +5,29 @@ A target other than the host links against the platform files its support compon
 the published glibc sysroot. The link runs the managed Clang the support component carries for this build host, with
 that Clang's own `ld.lld`: one Clang release on every host, so only the platform files differ by target. A target
 whose final link needs platform files or a linker this host does not hold is refused before anything runs; its
-libraries and Loaf units still compile.
+libraries and Loaf units still compile with `build --no-link`. Every compile-only build records each omitted final
+link as a plan with its inputs. A target-host link keeps the support's typed platform contract; a link available here
+keeps its ordinary linker and argument order.
 """
 
 from std.fs import Path
+from rust::std::path import Path as RustPath
 from std.json import JsonValue
 from files import read_json
-from home_paths import toolchain_directory
+from core_process import issuing_oven
+from installed_registry_record import read_installed_registry, registry_record_path
+from home_paths import release_directory, toolchain_directory
 from toolchain_types import NativeCrate
 from unit_publication import import_payload
-from target_selection import build_host, cross_target, toolchain_host
+from rust_fact_values import fact_digest
+from target_selection import (
+    COMPILE_ONLY_OPTION, build_host, compile_only, cross_target, toolchain_host, toolchain_linker, selected_target,
+)
+from pub::incan_platform.target_support import FinalLink, TargetSupportRecord
+from pub::incan_platform.target_names import DYNAMIC_LIBRARY_SUFFIXES, is_any_dynamic_library
+
+pub from link_policy import PLAN_ARGUMENT
+from link_policy import RECORDED_LINKER_ARGUMENT, TARGET_HOST_LINK_ARGUMENT
 
 
 pub model TargetPlatform:
@@ -56,53 +69,192 @@ pub def platform_identity() -> Result[str, str]:
 
 
 pub model CrossLink:
-    """The rustc options of one cross build's final link and the tools it runs, which the link's identity binds."""
+    """
+    The rustc options of one final link and the tools it runs, which the link's identity binds. A recorded link
+    (`recorded`) runs the plan recorder in place of a linker: rustc goes through its whole link step and links nothing.
+    """
 
     pub arguments: list[str]
     pub tools: list[Path]
     pub platform: str
+    pub recorded: bool = false
+    # The ordinary linker whose invocation the plan retains; empty for an ordinary link.
+    pub linker: str = ""
+    pub recorder: str = ""
+    pub stable_linker: str = ""
 
 
 pub def cross_link() -> Result[Option[CrossLink], str]:
     """
-    The final link of a cross build; none for a host build.
-
-    1. Only a Linux GNU target has platform files Incan publishes; an Apple or Windows target needs a licensed SDK.
-    2. The target's support component must name its sysroot and the managed Clang that links for it here.
-    3. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
+    1. Read the selected target's support once; the host needs no component record.
+    2. Own that selection while choosing its ordinary or recorded final link.
     """
-    target = cross_target()
-    if target == "":
+    # 1. Both final-link variants inspect one admitted support value.
+    selection = LinkSelection.current()?
+    # 2. The returned command owns its metadata after this selection is released.
+    if compile_only():
+        return Ok(Some(selection.recorded()?))
+    return selection.ordinary()
+
+
+class LinkSelection:
+    """Own one target's support record while both final-link variants borrow that same selection."""
+
+    target: str
+    record: Option[TargetSupportRecord]
+
+    @staticmethod
+    pub def current() -> Result[LinkSelection, str]:
+        """Own the current target and its support with one component read and a private constructor."""
+        target = cross_target()
+        mut record: Option[TargetSupportRecord] = None
+        if target != "":
+            record = TargetSupportRecord.read(toolchain_directory()?)?
+        return Ok(LinkSelection(target=target, record=record))
+
+    pub def ordinary(self) -> Result[Option[CrossLink], str]:
+        """
+        Use the selection's already read support record for an ordinary link, without reopening that component.
+
+        1. The host uses its ordinary linker selection.
+        2. A target whose support record says the target host links is refused, naming `--no-link`.
+        3. A target whose support record says it links here (a Linux GNU target) uses its support
+           component's sysroot and the managed Clang that links for it here. A support without a record is
+           refused like any other target whose link needs a licensed SDK.
+        4. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
+        """
+        target = self.target
+        let record: Borrowed[Option[TargetSupportRecord]] = self.record
+        target_host = match record:
+            Some(found) => found.final_link == FinalLink.TargetHost
+            None => false
+        if target == "":
+            return Ok(None)
+        # 2. The target host links from the plan a compile-only build records.
+        if target_host:
+            return Err(
+                refused_link(target, "the target host, which links from the plan this host records")
+                + f"\n  libraries and Loaf units can still be built: build --target {target} {COMPILE_ONLY_OPTION}",
+            )
+        # 3. Licensed platform files are used where they are licensed and never distributed.
+        linked_here = match record:
+            Some(found) => found.final_link == FinalLink.Here
+            None => false
+        if not linked_here:
+            return Err(refused_link(
+                target, "the SDK and runtime libraries of that platform, which are licensed per host",
+            ))
+        # The sysroot and the linker are part of the target's support, never discovered on the host.
+        platform = match target_platform()?:
+            Some(selected) => selected
+            None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
+        if platform.linker == "" or not Path(platform.linker).is_file():
+            return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
+        # 4. Clang finds the `ld.lld` installed beside it.
+        driver = Path(platform.linker)
+        lld = driver.parent().joinpath("ld.lld")
+        if not lld.is_file():
+            return Err(refused_link(target, f"the managed Clang's ld.lld, which is missing from {lld.0}"))
+        return Ok(Some(CrossLink(
+            arguments=[
+                "-C", f"linker={driver.0}",
+                "-C", f"link-arg=--target={target}",
+                "-C", f"link-arg=--sysroot={platform.sysroot.0}",
+                "-C", "link-arg=-fuse-ld=lld",
+            ],
+            tools=[driver, lld],
+            platform=platform.identity,
+        )))
+
+    pub def recorded(self) -> Result[CrossLink, str]:
+        """
+        1. Select the issuing Oven's recorder and the installed development companion.
+        2. Retain the ordinary invocation's platform arguments and linker flavor from this same selection.
+        3. Carry the target-host resource policy without reopening the support record.
+        """
+        target = self.target
+        let record: Borrowed[Option[TargetSupportRecord]] = self.record
+        # 1. The recorder itself is an already linked host tool.
+        release = release_directory()?
+        document = read_json(release.joinpath("toolchain.json"))?
+        driver = required_text(document, "driver", selected_target())?
+        stable = link_companion(located(release, driver))
+        companion = Path(issuing_oven()?)
+        if not companion.is_file():
+            return Err(f"cannot record the final link: the issuing Oven {companion.0} is missing")
+        # 2. Replace the selected final linker after keeping its ordinary invocation.
+        mut arguments: list[str] = []
+        mut tools = [companion]
+        mut platform = ""
+        mut linker = "cc"
+        mut available_here = target == ""
+        mut target_host = false
+        if let Some(support) = record:
+            available_here = support.final_link == FinalLink.Here
+            target_host = support.final_link == FinalLink.TargetHost
+            if target_host:
+                # The command owns this small linker name after the borrowed support record is released.
+                linker = support.linker.clone()
+        if available_here:
+            if let Some(selected) = self.ordinary()?:
+                arguments = selected.arguments
+                tools += selected.tools
+                platform = selected.platform
+            else:
+                sysroot = located(release, required_text(document, "sysroot", selected_target())?)
+                if let Some(selected) = toolchain_linker(sysroot.0, selected_target())?:
+                    arguments = ["-C", f"linker={selected}", "-C", "linker-flavor=msvc-lld"]
+                    tools.append(Path(selected))
+        for index in range(0, len(arguments), 2):
+            if arguments[index + 1].startswith("linker="):
+                linker = arguments[index + 1][len("linker="):]
+                arguments[index + 1] = f"linker={companion.0}"
+        if f"linker={companion.0}" not in arguments:
+            arguments += ["-C", f"linker={companion.0}"]
+        arguments += ["-C", f"link-arg={PLAN_ARGUMENT}", "-C", f"link-arg={RECORDED_LINKER_ARGUMENT}{linker}"]
+        # 3. The restricted worker receives this policy as an explicit private flag.
+        if target_host:
+            arguments += ["-C", f"link-arg={TARGET_HOST_LINK_ARGUMENT}"]
+        return Ok(CrossLink(
+            arguments=arguments, tools=tools, platform=platform, recorded=true, linker=linker, recorder=companion.0,
+            stable_linker=stable.0,
+        ))
+
+pub def planned_link() -> Result[Option[TargetSupportRecord], str]:
+    """The support record of the target whose final links this build records as plans (`--no-link`), if it does."""
+    if not compile_only() or cross_target() == "":
         return Ok(None)
-    # 1. Licensed platform files are used where they are licensed and never distributed.
-    if not target.endswith("-unknown-linux-gnu"):
-        return Err(refused_link(target, "the SDK and runtime libraries of that platform, which are licensed per host"))
-    # 2. The sysroot and the linker are part of the target's support, never discovered on the host.
-    platform = match target_platform()?:
-        Some(selected) => selected
-        None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
-    if platform.linker == "" or not Path(platform.linker).is_file():
-        return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
-    # 3. Clang finds the `ld.lld` installed beside it.
-    driver = Path(platform.linker)
-    lld = driver.parent().joinpath("ld.lld")
-    if not lld.is_file():
-        return Err(refused_link(target, f"the managed Clang's ld.lld, which is missing from {lld.0}"))
-    return Ok(Some(CrossLink(
-        arguments=[
-            "-C", f"linker={driver.0}",
-            "-C", f"link-arg=--target={target}",
-            "-C", f"link-arg=--sysroot={platform.sysroot.0}",
-            "-C", "link-arg=-fuse-ld=lld",
-        ],
-        tools=[driver, lld],
-        platform=platform.identity,
-    )))
+    match TargetSupportRecord.read(toolchain_directory()?)?:
+        Some(record) =>
+            if record.final_link == FinalLink.TargetHost:
+                return Ok(Some(record))
+            return Ok(None)
+        None => return Ok(None)
+
+
+pub def target_code_options(host_domain: bool) -> Result[list[str], str]:
+    """
+    The rustc options a unit compiles with for the selected target beyond `--target`: those its support record names
+    (`TargetSupportRecord.code_options`). A host-domain unit and a host build carry none.
+    """
+    if host_domain or cross_target() == "" or cross_target() == build_host():
+        return Ok([])
+    match TargetSupportRecord.read(toolchain_directory()?)?:
+        Some(record) => return Ok(record.code_options())
+        None => return Ok([])
+
+
+pub def link_companion(driver: Path) -> Path:
+    """The link companion beside a compiler driver: `incan-link-<suffix>` for `incan-rustc-driver-<suffix>`."""
+    return driver.parent().joinpath(driver.name().replace("incan-rustc-driver", "incan-link"))
 
 
 pub def located(directory: Path, text: str) -> Path:
-    """A support component's path: absolute as written, else relative to the component's directory."""
-    if text.startswith("/"):
+    """
+    A support component's path: absolute as written (in this host's spelling: a drive or share on Windows, a leading
+    `/` elsewhere), else relative to the component's directory.
+    """
+    if RustPath.new(text).is_absolute():
         return Path(text)
     return directory.joinpath(text)
 
@@ -130,6 +282,8 @@ pub model ShippedHostUnit:
     pub artifact: str
     # The closure entry that produced the artifact: the identity a unit linking it records.
     pub entry: str
+    # The producer's canonical sha256: digest, required even without an accompanying publication.
+    pub payload_digest: str
 
 
 pub def shipped_host_units() -> Result[list[ShippedHostUnit], str]:
@@ -143,33 +297,61 @@ pub def shipped_host_units() -> Result[list[ShippedHostUnit], str]:
     directory = toolchain_directory()?
     document = read_json(directory.joinpath("toolchain.json"))?
     mut units: list[ShippedHostUnit] = []
-    for field in ["host_units", "local_host_units"]:
-        if let Some(value) = document.get(field):
-            text = value.expect_str().map_err((error) => f"{field}: {error.message()}")?
-            listing = located(directory, text)
-            for row in read_json(listing)?.require("units").and_then((found) => found.expect_array()).map_err(
-                (error) => f"{listing.0}: {error.message()}",
-            )?:
-                units.append(shipped_unit(row, listing)?)
+    if let Some(listing) = host_unit_closure(document, directory)?:
+        for unit in read_installed_registry(listing)?.closure.units:
+            units.append(ShippedHostUnit(
+                crate_name=listed_crate(unit.name), loaf=unit.loaf, version=unit.version,
+                features=sorted(unit.features), artifact=located(listing.parent(), unit.artifact).0, entry=unit.entry,
+                payload_digest=unit.payload_digest,
+            ))
+    if let Some(value) = document.get("local_host_units"):
+        text = value.expect_str().map_err((error) => f"local_host_units: {error.message()}")?
+        listing = located(directory, text)
+        for row in read_json(listing)?.require("units").and_then((found) => found.expect_array()).map_err(
+            (error) => f"{listing.0}: {error.message()}",
+        )?:
+            units.append(shipped_unit(row, listing)?)
     return Ok(units)
 
 
+def host_unit_closure(document: JsonValue, directory: Path) -> Result[Option[Path], str]:
+    """The typed record of the registry closure a target support names in `host_units`, or none when it names none."""
+    match document.get("host_units"):
+        None => return Ok(None)
+        Some(value) =>
+            text = value.expect_str().map_err((error) => f"host_units: {error.message()}")?
+            return Ok(Some(Path(registry_record_path(located(directory, text).0))))
+
+
+def listed_crate(qualified: str) -> str:
+    """The crate of a listing's qualified name, without the context a build appends to it."""
+    if "-" in qualified:
+        return "-".join(qualified.split("-")[:-1])
+    return qualified
+
+
 def shipped_unit(row: JsonValue, listing: Path) -> Result[ShippedHostUnit, str]:
-    """One host unit of a listing; its crate is its qualified name without the context."""
+    """Read a local host unit's producer and canonical payload digest; its publication may be absent."""
+    entry = listed_text(row, "entry", listing)?
+    digest = listed_text(row, "payload_digest", listing).map_err(
+        (reason) => f"INCAN-REGISTRY-PAYLOAD: {reason}; host unit {entry}: "
+            + "rebuild the target support with recorded payload digests",
+    )?
+    if not fact_digest(digest):
+        return Err(
+            f"INCAN-REGISTRY-PAYLOAD: {listing.0}: host unit {entry} has invalid payload_digest `{digest}`; "
+            + "rebuild the target support with recorded payload digests",
+        )
     mut features: list[str] = []
     for feature in row.require("features").and_then((found) => found.expect_array()).map_err(
         (error) => f"{listing.0}: {error.message()}",
     )?:
         features.append(feature.expect_str().map_err((error) => f"{listing.0}: {error.message()}")?)
-    qualified = listed_text(row, "name", listing)?
-    mut crate_name = qualified.clone()
-    if "-" in qualified:
-        crate_name = "-".join(qualified.split("-")[:-1])
     return Ok(ShippedHostUnit(
-        crate_name=crate_name, loaf=listed_text(row, "loaf", listing)?,
+        crate_name=listed_crate(listed_text(row, "name", listing)?), loaf=listed_text(row, "loaf", listing)?,
         version=listed_text(row, "version", listing)?, features=sorted(features),
         artifact=located(listing.parent(), listed_text(row, "artifact", listing)?).0,
-        entry=listed_text(row, "entry", listing)?,
+        entry=entry, payload_digest=digest,
     ))
 
 
@@ -189,11 +371,7 @@ pub def foreign_host_units() -> Result[Option[Path], str]:
     if toolchain_host() == build_host() or cross_target() == "":
         return Ok(None)
     directory = toolchain_directory()?
-    match read_json(directory.joinpath("toolchain.json"))?.get("host_units"):
-        None => return Ok(None)
-        Some(value) =>
-            text = value.expect_str().map_err((error) => f"host_units: {error.message()}")?
-            return Ok(Some(located(directory, text)))
+    return host_unit_closure(read_json(directory.joinpath("toolchain.json"))?, directory)
 
 
 pub def with_shipped_externs(externs: list[NativeCrate]) -> Result[list[NativeCrate], str]:
@@ -209,11 +387,11 @@ pub def with_shipped_externs(externs: list[NativeCrate]) -> Result[list[NativeCr
     mut result: list[NativeCrate] = []
     for native in externs:
         result.append(native)
-        if not native.path.endswith(".dylib") and not native.path.endswith(".so"):
+        if not is_any_dynamic_library(native.path):
             continue
         for unit in shipped:
             if unit.crate_name == native.name and unit.artifact not in bound:
-                import_payload(Path(unit.artifact), unit.entry)?
+                import_payload(Path(unit.artifact), unit.entry, unit.payload_digest[7:])?
                 result.append(NativeCrate(name=native.name, path=unit.artifact))
                 break
     return Ok(result)
@@ -225,10 +403,9 @@ pub def dual_macro_builds(left: str, right: str) -> bool:
     platforms, as a cross unit names the build that runs here and the build its target records. Builds for two targets
     of one platform are not told apart this way.
     """
-    extensions = [".dylib", ".so", ".dll"]
     mut found: list[str] = []
     for path in [left, right]:
-        for extension in extensions:
+        for extension in DYNAMIC_LIBRARY_SUFFIXES:
             if path.endswith(extension):
                 found.append(extension)
     return len(found) == 2 and found[0] != found[1]

@@ -1,6 +1,7 @@
 //! Resolution of source type annotations and rendering of checked types as Rust arguments.
 
 use crate::ast::Spanned;
+use incan_semantics_core::RuntimeCarrier;
 
 use super::{
     CallableParam, CollectionTypeId, ResolvedType, RustImportBindingKind, RustItemInfo, SemanticSourceTargetKind,
@@ -154,7 +155,9 @@ where
         Type::Function(params, ret) => resolve_function_annotation(params, &ret.node, &resolve, &value_slot),
         Type::AsyncFunction(_) => ResolvedType::Unknown,
         Type::SignatureParameter(parameter) => resolve(&parameter.ty.node),
-        Type::Ref(inner) => ResolvedType::Ref(Box::new(resolve(&inner.node))),
+        // A shared borrow of a Callable lends a held Callable, the value slot that stores it, never a function pointer
+        // of its own; a borrow of anything else borrows its type.
+        Type::Ref(inner) => ResolvedType::Ref(Box::new(value_slot(&inner.node, resolve(&inner.node), false))),
         // The parser produces the marker only inside a callable type's parameters, handled above; anywhere else it
         // names its type.
         Type::MutParam(inner) => resolve(&inner.node),
@@ -293,6 +296,10 @@ where
     if let Some(id) = collections::from_str(name) {
         return ResolvedType::builtin_generic(id, resolved_args);
     }
+    if numerics::decimal_constructor_from_str(name).is_some() {
+        let canonical = numerics::decimal_constructor_info_for(numerics::DecimalTypeConstructorId::Decimal).canonical;
+        return ResolvedType::Generic(canonical.to_owned(), resolved_args);
+    }
     if name == UNION_TYPE_NAME {
         return union_ty(resolved_args);
     }
@@ -429,6 +436,10 @@ fn render_rust_arg<'a>(
         ResolvedType::Trait(identity) => identity.declaration_name.clone(),
         ResolvedType::TypeVar(name) => name.clone(),
         ResolvedType::Generic(name, args) => {
+            // Precision and scale constrain source values; Rust sees their one registered decimal carrier.
+            if numerics::decimal_constructor_from_str(name).is_some() {
+                return RuntimeCarrier::Decimal.path().to_owned();
+            }
             if collections::from_str(name.as_str()) == Some(CollectionTypeId::Tuple) {
                 return render_rust_tuple(args, nested);
             }

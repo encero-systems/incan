@@ -2,10 +2,12 @@
 
 use incan_semantics_core::CanonicalSymbolId;
 
+use super::super::carrier_projection::is_payload_projection;
 use super::super::{BodyBuilder, ast, bir, hir_span};
 use crate::typechecker::CheckedInputSource;
 
-/// Record one checked physical projection in the source proof's field and element representation.
+/// Record one checked physical projection in the source proof's field and element representation. Typed carrier payload
+/// steps preserve the source owner and add no source coordinate; the executable alias keeps those steps.
 fn extend_alias_source(
     projection: &bir::PlaceElem,
     fields: &mut Vec<CanonicalSymbolId>,
@@ -13,6 +15,7 @@ fn extend_alias_source(
 ) -> Result<(), &'static str> {
     let position = fields.len() + elements.len();
     match projection {
+        projection if is_payload_projection(projection) => {}
         bir::PlaceElem::Field {
             canonical: Some(identity),
             structural: false,
@@ -87,12 +90,10 @@ impl BodyBuilder<'_, '_> {
                 })())
             }
             ast::Expr::Paren(inner) => self.input_alias_source(inner),
+            ast::Expr::Field(..) if self.type_info.computed_property_access(expression.span).is_some() => None,
             ast::Expr::Field(base, member) => {
                 let source = self.input_alias_source(base)?;
                 Some((|| {
-                    if self.type_info.computed_property_access(expression.span).is_some() {
-                        return Err("local alias property needs its selected callable access");
-                    }
                     let CheckedInputSource::Place {
                         root,
                         mut fields,

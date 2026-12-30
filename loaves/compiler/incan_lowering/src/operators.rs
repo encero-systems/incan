@@ -166,7 +166,7 @@ pub fn scalar_operator_operand(
     // A pattern binding of a lent scalar carrier holds a loan of the stored value; the operator reads the scalar.
     if let PlanType::ScalarRef(referent) = &ty
         && let [scalar] = referent.as_slice()
-        && (numeric_carrier(scalar) || *scalar == PlanType::Bool)
+        && (numeric_carrier(scalar) || matches!(scalar, PlanType::Bool | PlanType::Unit))
     {
         let reference = temporary(builder, ty.clone(), span);
         builder.emit(plan_assign(reference.clone(), RvalueKind::Use(operand), span));
@@ -529,7 +529,7 @@ fn frozen_byte_comparison(
     Ok(read_place(output, false, span))
 }
 
-/// A native scalar binary operation over two operands of one numeric, boolean or decimal type.
+/// Lower a homogeneous scalar operation. Unit comparisons evaluate both inputs before yielding their singleton result.
 fn native_binary(
     builder: &mut Builder,
     operator: BinOp,
@@ -551,6 +551,15 @@ fn native_binary(
     }
     if left_type != right_type {
         return Err("unsupported Body IR mixed numeric arithmetic without retained coercion".into());
+    }
+    if left_type == PlanType::Unit
+        && matches!(
+            operator,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Is | BinOp::IsNot
+        )
+    {
+        let equal = matches!(operator, BinOp::Eq | BinOp::Le | BinOp::Ge | BinOp::Is);
+        return Ok(RvalueKind::Use(literal(Constant::Bool(equal), span)));
     }
     if operator == BinOp::Is || operator == BinOp::IsNot {
         if left_type != PlanType::Bool {
@@ -663,6 +672,15 @@ fn external_enum_comparison_kind(
         if intrinsic.carrier != Carrier::Declared && (equality || is_ordering(operator)) {
             return Ok(Some(true));
         }
+        // Two union values are equal when they hold the same member with equal values: the carrier's derived
+        // equality, which it has only when every member compares. A Loaf's alias uses its owner's equality, which
+        // the checker admitted for every member and rustc verifies.
+        if equality {
+            if intrinsic.library_item.is_empty() && !has_derive(&intrinsic.derives, DeriveId::PartialEq) {
+                return Err("union comparison requires equality of every member".into());
+            }
+            return Ok(Some(true));
+        }
         return Ok(None);
     };
     if native_enum_declaration(declaration) {
@@ -715,6 +733,7 @@ pub(crate) fn enum_comparison_declaration(
     };
     Ok(Some((
         ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: vec![ty.clone(), ty.clone()],
             parameters: vec![reference.clone(), reference],
@@ -973,6 +992,9 @@ fn collection_comparison(
     if left_type == PlanType::FrozenBytes && right_type == PlanType::FrozenBytes {
         return frozen_byte_comparison(builder, operator, left, right, span).map(Some);
     }
+    if crate::bytes_plan::mixed_bytes(&left_type, &right_type) {
+        return crate::bytes_plan::mixed_bytes_comparison(builder, operator, [left, right], span).map(Some);
+    }
     let left_shape = equality_shape(&left_type);
     let right_shape = equality_shape(&right_type);
     let (Some(first), Some(second)) = (left_shape, right_shape) else {
@@ -1084,6 +1106,7 @@ pub(crate) fn tuple_comparison_declaration(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: ordering_path(operator).into(),
         type_arguments: vec![owned.clone(), owned],
         parameters: vec![reference.clone(), reference],
@@ -1150,6 +1173,7 @@ fn newtype_equality(
         newtype_comparison_operand(builder, right, &ty, &reference, span)?,
     ];
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::cmp::PartialEq::eq".to_owned(),
         type_arguments: vec![ty.clone(), ty],
         parameters: vec![reference.clone(), reference],

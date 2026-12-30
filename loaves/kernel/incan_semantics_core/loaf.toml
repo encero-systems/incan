@@ -14,7 +14,7 @@ description = "Shared surface-semantics contracts and registry interfaces for th
 license = "Apache-2.0"
 name = "incan_semantics_core"
 private = true
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 
 [rust]
 edition = "2024"

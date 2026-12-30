@@ -1,0 +1,374 @@
+"""Derive one compiler record's Crumb allowances while its existing projection visits each value once."""
+
+from std.primitives.crumb import Budget
+
+const MAX_RECORD_BYTES: int = 67108864
+const MIN_HASH_BYTES: int = 67108864
+const MIN_WIRE_BYTES: int = 268435456
+const MIN_ELEMENTS: int = 4194304
+const RECORD_DEPTH: int = 128
+const MAX_COUNTER: int = 9223372036854775807
+
+
+pub class CompilerRecordWork:
+    """
+    Scalar metrics for one projected subtree; no value, payload, child list or traversal is retained.
+
+    Kinds use the existing row value codes: 0 none, 1 some, 2 boolean, 3/4 integer, 5 float, 7 text,
+    8 binary, 10 list, 11 tuple, 13 map, 14 record and 15 enum. Children must be finished before
+    joining their parent. A finished metric is immutable and may be borrowed by several consumers.
+    """
+
+    kind: int
+    count: int = 0
+    measured_extent: int = 32
+    descendant_copies: int = 0
+    hash_octets: int = 128
+    hash_work: int = 64
+    compare_core: int = 0
+    compare_work: int = 2
+    optional_prefix: int = 0
+    largest_entry: int = 0
+    largest_key: int = 0
+    closed: bool = false
+
+    @staticmethod
+    pub def leaf(kind: int, size: int) -> Result[Self, str]:
+        """
+        Measure a scalar once; size is its exact UTF-8 or binary byte length, otherwise zero.
+
+        UTF-8 bytes bound character counts in Crumb's text comparison and validation. The 64 element
+        units cover validation/emission and the largest native 128-bit integer framing charge (60).
+        """
+        if not scalar_kind(kind) or size < 0 or size > MAX_RECORD_BYTES:
+            return Err("invalid compiler record scalar extent; report this compiler record and phase")
+        if kind != 7 and kind != 8 and size != 0:
+            return Err("compiler record scalar length requires text or binary")
+        mut work = CompilerRecordWork(kind=kind)
+        work.measured_extent = add(work.measured_extent, size)?
+        work.hash_octets = add(work.hash_octets, multiply(size, 9)?)?
+        if kind == 7 or kind == 8:
+            work.compare_core = size
+        if kind == 0:
+            work.hash_work = add(work.hash_work, 1)?
+        work.finish()?
+        return Ok(work)
+
+    @staticmethod
+    pub def container(kind: int) -> Result[Self, str]:
+        """Start one optional, sequence, map, record or enum before its children are projected."""
+        if not container_kind(kind):
+            return Err("invalid compiler record container kind")
+        return Ok(CompilerRecordWork(kind=kind))
+
+    pub def child(mut self, child: Borrowed[CompilerRecordWork]) -> Result[None, str]:
+        """Add a finished optional or sequence child without retaining or copying its payload."""
+        self.require_open()?
+        if self.kind != 1 and self.kind != 10 and self.kind != 11:
+            return Err("compiler record child requires an optional or sequence")
+        self.include(child)?
+        if self.kind == 1:
+            self.optional_prefix = add(child.optional_prefix, 1)?
+            self.compare_core = child.compare_core
+        else:
+            self.compare_core = add(self.compare_core, child.compare_work)?
+        self.count = add(self.count, 1)?
+        return Ok(None)
+
+    pub def field(mut self, child: Borrowed[CompilerRecordWork]) -> Result[None, str]:
+        """
+        Add a finished field to a record or enum, including its identity and inventory work.
+
+        Each comparison visits the field inventory once and compares at most six identity bytes.
+        Four units per operand cover its inventory unit and half of that six-byte comparison.
+        """
+        self.require_open()?
+        if self.kind != 14 and self.kind != 15:
+            return Err("compiler record field requires a record or enum")
+        self.include(child)?
+        self.measured_extent = add(self.measured_extent, 32)?
+        self.hash_octets = add(self.hash_octets, 128)?
+        self.hash_work = add(self.hash_work, 64)?
+        self.compare_core = add(self.compare_core, add(child.compare_work, 4)?)?
+        self.count = add(self.count, 1)?
+        return Ok(None)
+
+    pub def entry(
+        mut self,
+        key: Borrowed[CompilerRecordWork],
+        value: Borrowed[CompilerRecordWork],
+    ) -> Result[None, str]:
+        """Add a finished map pair and retain only the largest pair/key comparison potentials."""
+        self.require_open()?
+        if self.kind != 13:
+            return Err("compiler record entry requires a map")
+        self.include(key)?
+        self.include(value)?
+        pair = add(key.compare_work, value.compare_work)?
+        self.compare_core = add(self.compare_core, pair)?
+        self.largest_entry = max([self.largest_entry, pair])
+        self.largest_key = max([self.largest_key, key.compare_work])
+        self.count = add(self.count, 1)?
+        return Ok(None)
+
+    pub def finish(mut self) -> Result[None, str]:
+        """
+        Complete this node's bounds after its existing conversion has visited its children.
+
+        1. Include optional, enum and map work that depends on the completed child inventory.
+        2. Bound comparison work, then freeze this metric. Repeated finish calls do nothing.
+        """
+        if self.closed:
+            return Ok(None)
+        # 1. Every shape rule reads scalar metrics already collected by the normal projection.
+        if self.kind == 1:
+            if self.count != 1:
+                return Err("compiler record optional needs exactly one child")
+            self.hash_work = add(self.hash_work, add(self.optional_prefix, 1)?)?
+        elif self.kind == 15:
+            self.compare_core = add(self.compare_core, 3)?
+        elif self.kind == 13:
+            self.finish_map()?
+        if self.kind == 14:
+            self.reserve_extensions()?
+        # 2. Comparisons consume only scalar potential; root consumers select their own allowance.
+        self.compare_work = add(self.compare_core, optional_comparison(self.optional_prefix)?)?
+        self.closed = true
+        return Ok(None)
+
+    pub def hash_budget(self) -> Result[Budget, str]:
+        """Give this finished record its own complete validation/hash allowance; capture remains disabled."""
+        self.require_finished()?
+        return budget(self.hash_bytes(), self.hash_elements())
+
+    pub def wire_budget(self) -> Result[Budget, str]:
+        """
+        Give one native write its measured extent plus the copies made at every ancestor.
+
+        The native row writer charges indexed cells twice, then their append and finish once each.
+        Enum wrapping adds two more copies; option wrapping adds two instead of an indexed table.
+        Eight times each child's extent bounds these at-most-six descendant copies with framing
+        slack. The original flat allowance covers local slots, leaf encoding and dictionary work.
+        Encoded output remains capped at 64 MiB independently of this cumulative work allowance.
+        """
+        self.require_finished()?
+        return budget(codec_bytes(self.measured_extent, self.descendant_copies)?, codec_elements(self.measured_extent)?)
+
+    pub def extent(self) -> int:
+        """Return payload bytes plus the existing native-record policy's 32-byte structural slot estimates."""
+        return self.measured_extent
+
+    pub def hash_bytes(self) -> int:
+        """Return cumulative byte work for hashing, retaining the original 64 MiB minimum."""
+        return max([MIN_HASH_BYTES, self.hash_octets])
+
+    pub def hash_elements(self) -> int:
+        """Return this value's validation, framing and ordering work, retaining the original minimum."""
+        return max([MIN_ELEMENTS, self.hash_work])
+
+    def include(mut self, child: Borrowed[CompilerRecordWork]) -> Result[None, str]:
+        """
+        Transfer only a finished child's scalar totals into its parent; no payload is retained.
+
+        Descendant copy work composes as C(parent)=sum(C(child)+8*extent(child)). Extent includes
+        32-byte structural slots as well as payload bytes, so each ancestor reserves its copies of
+        the child's encoded framing too. This uses the existing child visit, without another walk.
+        """
+        child.require_finished()?
+        self.measured_extent = add(self.measured_extent, child.measured_extent)?
+        child_copies = add(child.descendant_copies, multiply(child.measured_extent, 8)?)?
+        self.descendant_copies = add(self.descendant_copies, child_copies)?
+        self.hash_octets = add(self.hash_octets, child.hash_octets)?
+        self.hash_work = add(self.hash_work, child.hash_work)?
+        return Ok(None)
+
+    def finish_map(mut self) -> Result[None, str]:
+        """Bound both ordering passes, duplicate admission and comparisons of arbitrarily nested map keys."""
+        order = map_order(self.count, self.largest_entry)?
+        duplicate = multiply(multiply(max([0, self.count - 1]), 2)?, self.largest_key)?
+        work = add(multiply(order, 2)?, duplicate)?
+        self.compare_core = add(self.compare_core, order)?
+        self.hash_work = add(self.hash_work, work)?
+        # A comparison potential covers its float normalization, field keys and ordering scratch at 32 bytes/unit.
+        self.hash_octets = add(self.hash_octets, multiply(work, 32)?)?
+        return Ok(None)
+
+    def reserve_extensions(mut self) -> Result[None, str]:
+        """
+        Cover the existing completion pass's two possible synthesized empty-list fields on a record.
+
+        namespace_rows/extensions.rs supplies only result_dependency and read_decorators. Reserving
+        both on every record covers later completion without another traversal or retaining values.
+        Each empty field contributes its field and list node, and six comparison-potential units.
+        """
+        self.measured_extent = add(self.measured_extent, 128)?
+        self.hash_octets = add(self.hash_octets, 512)?
+        self.hash_work = add(self.hash_work, 256)?
+        self.compare_core = add(self.compare_core, 12)?
+        return Ok(None)
+
+    def require_open(self) -> Result[None, str]:
+        """Reject modifying a metric after consumers may have used its completed allowance."""
+        if self.closed:
+            return Err("compiler record work is already finished")
+        return Ok(None)
+
+    def require_finished(self) -> Result[None, str]:
+        """Reject consuming a metric before all of its children and shape rules are accounted for."""
+        if not self.closed:
+            return Err("compiler record work is unfinished")
+        return Ok(None)
+
+
+pub def record_work_leaf(kind: int, size: int) -> Result[CompilerRecordWork, str]:
+    """Expose the scalar policy constructor to the existing native compiler call boundary."""
+    return CompilerRecordWork.leaf(kind, size)
+
+
+pub def record_work_container(kind: int) -> Result[CompilerRecordWork, str]:
+    """Expose the container policy constructor without depending on lowered source-method symbols."""
+    return CompilerRecordWork.container(kind)
+
+
+pub def record_work_child(mut work: CompilerRecordWork, child: Borrowed[CompilerRecordWork]) -> Result[None, str]:
+    """Transfer one child's scalar totals through the native compiler's mutable metric loan."""
+    return work.child(child)
+
+
+pub def record_work_field(mut work: CompilerRecordWork, child: Borrowed[CompilerRecordWork]) -> Result[None, str]:
+    """Transfer one field's scalar totals through the native compiler's mutable metric loan."""
+    return work.field(child)
+
+
+pub def record_work_entry(
+    mut work: CompilerRecordWork,
+    key: Borrowed[CompilerRecordWork],
+    value: Borrowed[CompilerRecordWork],
+) -> Result[None, str]:
+    """Transfer one map pair's scalar totals without copying or retaining either child metric."""
+    return work.entry(key, value)
+
+
+pub def record_work_finish(mut work: CompilerRecordWork) -> Result[None, str]:
+    """Finish the native projection's current metric using its existing mutable loan."""
+    return work.finish()
+
+
+pub def record_work_hash_budget(work: Borrowed[CompilerRecordWork]) -> Result[Budget, str]:
+    """Construct the hash allowance from a borrowed completed root metric."""
+    return work.hash_budget()
+
+
+pub def record_work_wire_budget(work: Borrowed[CompilerRecordWork]) -> Result[Budget, str]:
+    """Construct the native writer allowance from a borrowed completed root metric."""
+    return work.wire_budget()
+
+
+pub def encoded_record_budget(length: int) -> Result[Budget, str]:
+    """
+    Admit one encoded compiler record from its actual byte length, without writer copy work.
+
+    `internal_models/native_record_budget.incn::pass_allowance` bounds indexed cell work at sixteen
+    elements and sixty-four byte-work units per extent byte, with fixed dictionary overhead. Native
+    readers retain nested frame slices through semantic_row_cursor.Span.take instead of copying
+    whole descendant frames at each ancestor. They therefore need no descendant-copy term. This
+    changes neither the encoded 64 MiB boundary nor depth 128, and records have independent budgets.
+    """
+    if length < 0 or length > MAX_RECORD_BYTES:
+        return Err("compiler record exceeds 67108864 encoded bytes; report this compiler record and phase")
+    return budget(codec_bytes(length)?, codec_elements(length)?)
+
+
+pub def record_work_refusal(
+    record: str,
+    phase: str,
+    reason: str,
+    allowance: Budget,
+    total_bytes: int,
+    total_elements: int,
+) -> str:
+    """Locate a refusal and name the consumed/allowed counters; a refused bulk charge is not counted as spent."""
+    bytes_left, elements_left = allowance.codec_allowance()
+    bytes_used = max([0, total_bytes - bytes_left])
+    elements_used = max([0, total_elements - elements_left])
+    remedy = refusal_remedy(reason)
+    return (f"INCAN-I0114: {record}: {phase}: {reason}; byte work {bytes_used}/{total_bytes}, " + f"element work {elements_used}/{total_elements}; {remedy}")
+
+
+def scalar_kind(kind: int) -> bool:
+    """Accept only scalar kinds the native namespace projection can produce."""
+    return kind == 0 or kind == 2 or kind == 3 or kind == 4 or kind == 5 or kind == 7 or kind == 8
+
+
+def container_kind(kind: int) -> bool:
+    """Accept the native namespace projection's optional, sequence, map and nominal shapes."""
+    return kind == 1 or kind == 10 or kind == 11 or kind == 13 or kind == 14 or kind == 15
+
+
+def refusal_remedy(reason: str) -> str:
+    """Distinguish the existing recursive-depth boundary from an efficiency-accounting refusal."""
+    if "depth" in reason:
+        return "reduce the record nesting or report this compiler record and phase"
+    return "report this compiler record and phase"
+
+
+def optional_comparison(depth: int) -> Result[int, str]:
+    """
+    Allocate q(d)=d²+4d+2 to one optional operand, including its unwrapped value's comparison entry.
+
+    Comparing chains a and b spends at most (a+b)²/2+7(a+b)/2+3 before their unwrapped contents.
+    Since ab <= (a²+b²)/2, q(a)+q(b) covers that work. Subtree comparison potential is additive
+    after the chains unwrap, so nested options never require a second sizing walk.
+    """
+    return add(add(multiply(depth, depth)?, multiply(depth, 4)?)?, 2)
+
+
+def map_order(count: int, largest_pair: int) -> Result[int, str]:
+    """
+    Bound one `ordering.order_entries` call, including an unsuccessful sorted-input check.
+
+    At l=ceil(log2(n)) merge levels, at most n*l output slots and n*l comparisons are processed.
+    The initial inventory costs n and the sorted check costs at most n-1 comparisons. Comparing
+    entries spends at most the sum of their key/value potentials, bounded by twice largest_pair.
+    """
+    mut levels = 0
+    # The countdown owns one scalar copy; the original count still sizes the complete ordering pass.
+    mut remaining = count.clone()
+    while remaining > 1:
+        remaining = remaining // 2 + remaining % 2
+        levels += 1
+    merge = multiply(count, levels)?
+    comparisons = add(max([0, count - 1]), merge)?
+    return add(add(count, merge)?, multiply(multiply(comparisons, 2)?, largest_pair)?)
+
+
+def codec_bytes(extent: int, descendant_copies: int = 0) -> Result[int, str]:
+    """Add measured ancestor copies to pass_allowance's flat work before applying its original minimum."""
+    flat = add(multiply(extent, 64)?, 1048576)?
+    return Ok(max([MIN_WIRE_BYTES, add(flat, descendant_copies)?]))
+
+
+def codec_elements(extent: int) -> Result[int, str]:
+    """Reuse native_record_budget.pass_allowance's sixteen-fold indexed work and fixed metadata overhead."""
+    return Ok(max([MIN_ELEMENTS, add(multiply(extent, 16)?, 65536)?]))
+
+
+def budget(octets: int, elements: int) -> Result[Budget, str]:
+    """Construct an independent request budget at the existing compiler record depth boundary."""
+    return Budget.create(octets, elements, RECORD_DEPTH).map_err((error) => error.message())
+
+
+def add(left: int, right: int) -> Result[int, str]:
+    """Add nonnegative work only after proving the signed counter can represent the result."""
+    if left < 0 or right < 0 or left > MAX_COUNTER - right:
+        return Err("compiler record work exceeds its counter range; report this compiler record and phase")
+    return Ok(left + right)
+
+
+def multiply(left: int, right: int) -> Result[int, str]:
+    """Multiply nonnegative work without overflow or silently wrapping an allowance."""
+    if left < 0 or right < 0:
+        return Err("negative compiler record work")
+    if left != 0 and right > MAX_COUNTER // left:
+        return Err("compiler record work exceeds its counter range; report this compiler record and phase")
+    return Ok(left * right)

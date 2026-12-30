@@ -24,7 +24,7 @@ const PATH: &[u8] = b"path__";
 const PROOF: &[u8] = b"proof_";
 const SLOTS: &[u8] = b"slots_";
 
-static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
+pub(crate) static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     let shape = shapes::LAYOUT;
     let method = library_native_function::CALLABLE_LAYOUT;
     let size = fields::SIZE;
@@ -106,7 +106,7 @@ pub fn encode(signature: NominalSignature<'_>) -> Result<Vec<u8>, String> {
 }
 
 /// Project the native type fields without repeating source alias substitution or implementation bytes.
-fn type_info(info: &RustTypeInfo, alias: bool) -> Value {
+pub(crate) fn type_info(info: &RustTypeInfo, alias: bool) -> Value {
     Value::Tuple(vec![
         Value::Boolean(info.has_lifetime_params),
         fields::size(info.native_sized.as_ref()),
@@ -167,9 +167,6 @@ fn structural(proof: StructuralSignature<'_>) -> Result<Value, String> {
 
 /// Recover the same semantic signature used by predecessor consumers, independently of the physical cell.
 pub fn read_metadata(bytes: Vec<u8>, kind: LibraryDeclarationKind) -> Result<Metadata, String> {
-    if !bytes.starts_with(b"CRMB\x01") {
-        return crate::library_fact_values::read_embedded(bytes);
-    }
     let values = decode_graph_row(&bytes, SELECTOR, &DESCRIPTION, 5)?;
     let Ok([digest, ty, path, proof, slots]) =
         <[Value; 5]>::try_from(values.into_iter().map(|field| field.value).collect::<Vec<_>>())
@@ -202,7 +199,7 @@ pub fn read_metadata(bytes: Vec<u8>, kind: LibraryDeclarationKind) -> Result<Met
 }
 
 /// Restore a checked type without reopening any referenced implementation or alias target.
-fn read_type_info(value: Value) -> Result<RustTypeInfo, String> {
+pub(crate) fn read_type_info(value: Value) -> Result<RustTypeInfo, String> {
     let [
         Value::Boolean(has_lifetime_params),
         native_sized,

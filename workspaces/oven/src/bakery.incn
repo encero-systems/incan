@@ -19,14 +19,16 @@ Explicit collection reclaims superseded layouts and unreachable payloads under l
 the store has no size ceiling.
 """
 
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.names import immutable_file_name, name_leads_to
 from rust::std::fs import metadata
-from rust::std::os::unix::fs import MetadataExt, PermissionsExt
 from rust::std::process import id
 from store_selection_records import encode_binding, read_binding
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.hash import file_digest
 from graph_read_demands import note_graph_demand
+from git_store import GitStore
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from files import make_directory, read_json
@@ -60,7 +62,7 @@ from pub::incan_platform.store.backing import disk_generation_stamp
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.store.payloads import PayloadGeneration, PayloadInput
 from pub::incan_platform.store.repair import quarantine_record
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path, names_no_entry
 from store_path_conversion import (
     claim as claim_key,
     payload_intact,
@@ -73,6 +75,9 @@ from store_path_conversion import (
 )
 from unit import UnitDescription
 from unit_freshness import Key
+from program_files import program_name, unix_metadata_mode
+from generated_members import rejected_members
+from pub::internal_models.native_link_records import OBJECT_WITNESS_SUFFIX
 from bakery_records import (
     Fact,
     FactFile,
@@ -83,6 +88,8 @@ from bakery_records import (
     encode_fact,
     encode_unit_variants,
     executable_member,
+    is_earlier_form,
+    is_earlier_link_form,
     layout_claim,
     layout_directory,
     macro_invocation_receipt,
@@ -90,6 +97,7 @@ from bakery_records import (
     record_key,
     staging_root,
     store_failure,
+    stored_unit_variants,
 )
 from bakery_roots import collect, preview_collection
 from rust_macro_files import macro_receipt_name
@@ -97,9 +105,9 @@ from view_lock import read_view_lock, read_view_locks
 pub from view_directory import view_directory
 from view_directory import admit_view, admit_views, clone, is_record, view_file
 pub from bakery_views import forget_view
-from bakery_views import ViewSelection, layout_identity, read_view, write_view
+from bakery_views import LayoutScheme, ViewSelection, layout_identity, read_view, write_view
 
-const VERIFY: int = -2
+pub const VERIFY: int = -2
 const RECORD_SUFFIX: str = ".oven-unit"
 # Where the digest and the replacement file sit in `oven bakery repair-payload SHA256 FILE`.
 const REPAIR_DIGEST_ARGUMENT: int = 1
@@ -174,6 +182,27 @@ pub def find_launch_executable_payload(store: Path, identity: str, name: str, di
     return executable_payload_for(store, identity, name, digest, ExecutablePayloadDemand.Launch(name))
 
 
+pub def find_earlier_executable_payload(
+    store: Path, identity: str, name: str, digest: str,
+) -> Result[Option[Fact], str]:
+    """
+    Find an executable baked with a compiler receipt in its earlier form. Only the release step that retains the
+    evidence of a build its base toolchain made asks for one; every build finds no such unit.
+    """
+    value = match unit_row(store, identity)?:
+        Some(found) => found
+        None => return Ok(None)
+    for variant in stored_unit_variants(value)?:
+        if (
+            variant.fact.identity == identity and is_earlier_form(variant.fact)
+            and not is_earlier_link_form(variant.fact)
+        ):
+            if let Some(file) = executable_member(variant.fact):
+                if file.path == name and file.digest == digest:
+                    return Ok(Some(checked_fact(store, variant.fact)?))
+    return Ok(None)
+
+
 def executable_payload_for(
     store: Path, identity: str, name: str, digest: str, demand: ExecutablePayloadDemand,
 ) -> Result[Option[Fact], str]:
@@ -215,13 +244,20 @@ def find_pinned_executable(
 
 def read_unit(store: Path, identity: str) -> Result[list[UnitVariant], str]:
     """Read the unit and every alternative from one current Store snapshot."""
+    match unit_row(store, identity)?:
+        Some(value) => return checked_rows(identity, value)
+        None => return Ok([])
+
+
+def unit_row(store: Path, identity: str) -> Result[Option[bytes], str]:
+    """The stored row of a unit in the current Store snapshot."""
     view = snapshot(store).map_err(store_failure)?
     key = record_key(identity)
     note_graph_demand("baked-unit", view, key)
     match store_lookup(view, key).map_err(store_failure)?:
-        Lookup.Found(value) => return checked_rows(identity, owned(value))
-        Lookup.Deleted => return Ok([])
-        Lookup.Absent => return Ok([])
+        Lookup.Found(value) => return Ok(Some(owned(value)))
+        Lookup.Deleted => return Ok(None)
+        Lookup.Absent => return Ok(None)
 
 
 def checked_rows(identity: str, value: bytes) -> Result[list[UnitVariant], str]:
@@ -257,7 +293,7 @@ def launch_predecessor(fact: Borrowed[Fact], name: str) -> Option[str]:
     """Find the one optional predecessor member in the selected executable’s layout."""
     if names_no_entry(name) or Path(name).name() != name or "\\" in name:
         return None
-    relative = name + ".native-objects.json"
+    relative = name + OBJECT_WITNESS_SUFFIX
     mut found = false
     for file in fact.files:
         if file.path != relative:
@@ -284,7 +320,8 @@ pub def payload_current(store: Path, file: FactFile) -> bool:
     if not observed.is_file() or observed.size != file.size:
         return false
     stamp = observed.stamp()
-    settled = observed.settled_for_capture(0)
+    # A time that reads as unknown (0) is no settled generation, whatever its age seems to be.
+    settled = observed.advances() and observed.settled_for_capture(0)
     receipt = verified_receipt(store, file.digest)
     if settled:
         if verified.get(file.digest, "") == stamp:
@@ -345,7 +382,7 @@ pub def staging(store: Path, identity: str, estimate: int = 0, claimed: str = ""
     last baked under its name. Without one, admission still refuses a store that is already inside its reserve. A
     write that does not fit stops here with a decision-required outcome, before anything is staged.
     """
-    name = f"{identity}.{id()}"
+    name = component(f"{identity}.{id()}")
     directory = staging_root(store).joinpath(name)
     if directory.is_dir():
         directory.remove_tree().map_err((error) => f"{directory.0}: {error.message()}")?
@@ -389,6 +426,8 @@ def prior_fact(store: Path, identity: str) -> Result[Option[Fact], str]:
         None => return Ok(None)
         Some(value) =>
             variants = checked_rows(identity, value)?
+            if len(variants) == 0:
+                return Ok(None)
             mut largest = variants[0].fact.clone()
             for variant in variants[1:]:
                 if fact_bytes(variant.fact) > fact_bytes(largest):
@@ -500,7 +539,7 @@ def staged_payload(path: Path) -> Result[PayloadInput, str]:
             if found.is_file() and found.advances() and found.changed_ns % nanos != 0 and found.settled_for_capture(0):
                 if let Ok(proof) = packing_payload(path, found.stamp()):
                     stamp = disk_generation_stamp(
-                        found.device, found.inode, found.size, found.mode,
+                        found.device, found.inode, found.inode_high, found.size, found.mode,
                         found.modified_ns // nanos, found.modified_ns % nanos,
                         found.changed_ns // nanos, found.changed_ns % nanos,
                     )
@@ -522,7 +561,12 @@ def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
 def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: bool) -> Result[bytes, str]:
     """Retain distinct executable payloads and their invocation receipts in one atomic unit row."""
     encoded = encode_fact(fact, provenance)?
-    mut previous = rows_before_seal(current, fact.identity, repairing)?
+    # A producer may have matched a row whose required member was absent. Its completed bake replaces that row;
+    # intact executable alternatives still follow the ordinary variant and receipt checks below.
+    mut previous = [
+        variant for variant in rows_before_seal(current, fact.identity, repairing)?
+        if not rejected_members(variant.fact)
+    ]
     executable = match executable_member(fact):
         Some(file) => file
         None =>
@@ -600,7 +644,9 @@ def staged_file(staged: Path, relative: str) -> Result[FactFile, str]:
     """Describe one staged file before it moves into the store, which names its content."""
     path = staged.joinpath(relative)
     info = metadata(path.0).map_err((error) => f"{path.0}: {error}")?
-    program = int(info.permissions().mode()) // 64 % 2 == 1
+    program = match unix_metadata_mode(info):
+        Some(mode) => mode // 64 % 2 == 1
+        None => program_name(path.name())
     return Ok(FactFile(path=relative, digest="", size=int(info.len()), program=program))
 
 
@@ -770,30 +816,37 @@ pub def selected_view(directory: Path) -> Result[Option[ViewSelection], str]:
 pub def bind_library_fact(store: Path, fact: Fact) -> Result[Path, str]:
     """Bind the exact fact a producer selected, independently of any later project view."""
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
-    return bind_library(canonical, fact, layout_identity(fact, false)?, false)
+    return bind_library(canonical, fact, layout_identity(fact)?, LayoutScheme.Current)
 
 
 pub def bind_selected_library(store: Path, marker: ViewSelection, fact: Fact) -> Result[Path, str]:
-    """Bind a verified library fact to the immutable artifact layout selected by its marker."""
+    """
+    Bind a verified library fact to the immutable artifact layout selected by its marker. A legacy layout stays
+    selected; a layout of the retired scheme was verified under that scheme and is bound to its content's layout.
+    """
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
-    layout, legacy = match marker.recorded_layout():
-        None => (layout_identity(fact, false)?, false)
-        Some(recorded) => (recorded, marker.legacy)
-    return bind_library(canonical, fact, layout, legacy)
+    if marker.recorded_layout() is not None:
+        match marker.scheme:
+            LayoutScheme.Legacy => return bind_library(canonical, fact, marker.layout, LayoutScheme.Legacy)
+            _ => pass
+    return bind_library(canonical, fact, layout_identity(fact)?, LayoutScheme.Current)
 
 
 pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact], str]:
     """
     Verify a frozen layout's exact payload snapshot or find a project's current unit in the selected Bakery.
-    An absent project unit is a publication miss. Damaged facts and payloads are integrity errors.
+    An absent project unit is a publication miss, and so is a layout of a unit in an earlier form. Damaged facts and
+    payloads are integrity errors.
     """
     if marker.recorded_layout() is not None:
         match decode_fact(marker.snapshot):
             Err(reason) => return Err(f"invalid library layout fact {marker.layout}: {reason}")
             Ok(fact) =>
+                if is_earlier_form(fact):
+                    return Ok(None)
                 if (
                     marker.identity != fact.identity
-                    or marker.layout != layout_identity(fact, marker.legacy)?
+                    or marker.layout != marker.scheme.layout(fact)?
                 ):
                     return Err("library layout names another payload set")
                 for file in fact.files:
@@ -803,13 +856,13 @@ pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact],
     return find(store, marker.identity)
 
 
-def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> Result[Path, str]:
+def bind_library(store: Path, fact: Fact, layout: str, scheme: LayoutScheme) -> Result[Path, str]:
     """Complete immutable filename bindings under a claim before returning the library to any consumer."""
     held = claim(store, layout_claim(layout))?
     selected = layout_directory(store, layout)
     make_directory(selected)?
     for file in fact.files:
-        if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):
+        if not is_portable_relative_path(file.path):
             return Err("library member is not a relative filename")
         source = payload_path(store, file.digest)
         target = selected.joinpath(file.path)
@@ -822,6 +875,8 @@ def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> 
             if target.is_symlink():
                 target.unlink().map_err((error) => f"cannot {error.message()}")?
             view_file(store, file, target)?
+        elif name_leads_to(target.0, source.0)?:
+            pass
         elif target.is_symlink():
             match target.resolve():
                 Ok(resolved) =>
@@ -845,15 +900,16 @@ def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> 
         else:
             link_payload(store, source, target)?
     if read_view(selected)? is None:
-        write_view(selected, ViewSelection(identity=fact.identity, layout=layout, snapshot=encode_fact(fact, "library bindings")?, legacy=legacy))?
+        snapshot = encode_fact(fact, "library bindings")?
+        write_view(selected, ViewSelection(identity=fact.identity, layout=layout, snapshot=snapshot, scheme=scheme))?
     admit_views(fact.files, selected, "")?
     return Ok(selected)
 
 
 def link_payload(store: Path, source: Path, target: Path) -> Result[None, str]:
     """
-    Bind `target` to the payload `source` by a link relative to the bakery, so the binding names the same payload
-    wherever the bakery is.
+    Bind `target` to sealed payload `source`, preserving the relative Unix link text. The Platform uses a protected
+    second file name or checked copy where a symbolic link needs a privilege, so a moved bakery keeps its payloads.
     """
     prefix = store.0 + "/"
     if not source.0.startswith(prefix) or not target.0.startswith(prefix):
@@ -861,23 +917,7 @@ def link_payload(store: Path, source: Path, target: Path) -> Result[None, str]:
     mut text = source.0[len(prefix):]
     for _ in range(len(target.0[len(prefix):].split("/")) - 1):
         text = "../" + text
-    return target.symlink_to(Path(text)).map_err((error) => f"cannot {error.message()}")
-
-
-pub def rebind_refreshed_file(store: Path, target: Path) -> Result[bool, str]:
-    """
-    Bind a file that a producer rewrote inside a bound library to its sealed payload, so the library holds payload
-    links only, and say whether it did. A file that is already a link, or is absent, is left as it is.
-    """
-    if target.is_symlink() or not target.is_file():
-        return Ok(false)
-    digest = hexlify(file_digest(target, "sha256").map_err((error) => f"cannot hash file {error.message()}")?)
-    source = payload_path(store, digest)
-    if not source.is_file():
-        return Err(f"{target.0}: refreshed file has no sealed payload")
-    target.unlink().map_err((error) => f"cannot {error.message()}")?
-    link_payload(store, source, target)?
-    return Ok(true)
+    return immutable_file_name(text, target.0)
 
 
 pub def forget_verified() -> None:
@@ -895,9 +935,9 @@ pub def verification_entries() -> int:
 
 pub def verify_all(store: Path) -> Result[list[str], str]:
     """
-    Read every byte of every unit's payloads and compare them with their digests; return what was damaged.
+    Read every unit payload and placed Git/local source tree against its recorded digest; return damage rows.
 
-    Verification only reports. A damaged payload remains untouched until explicit verified re-admission.
+    Verification only reports. Damaged payloads and placed sources remain untouched until explicit recovery.
     """
     current = snapshot(store).map_err(store_failure)?
     mut damaged: list[str] = []
@@ -916,6 +956,7 @@ pub def verify_all(store: Path) -> Result[list[str], str]:
             Ok(found) =>
                 if let Some(value) = found:
                     damaged.extend(verify_record(store, key, value))
+    damaged.extend(GitStore.verify_bakery(store))
     return Ok(damaged)
 
 def verify_record(store: Path, key: str, value: bytes) -> list[str]:
@@ -970,7 +1011,7 @@ pub def parse_bakery(arguments: list[str]) -> Result[int, str]:
 
 pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, str]:
     """
-    Verify every unit's bytes, or collect the bakery, keeping what the `installed` libraries need, and say what was
+    Verify unit payloads and placed source bytes, or collect what the `installed` libraries no longer need; say what was
     found or done.
     """
     store = bakery()?
@@ -987,21 +1028,43 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
     trace(f"bakery: manifest cache kept {retained_manifests} paths, retired {retired_files} files")
     if retire_export_views()?:
         trace("bakery: removed the retired export views under cache/codegraph-exports")
-    println(
+    mut summary = (
         f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, "
-        + f"cleared {collected.staging_cleared} staging directories ({collected.staging_bytes} bytes), "
-        + f"reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
-        + f"({collected.bytes_reclaimed} bytes)",
+        + f"cleared {collected.staging_cleared} staging directories ({collected.staging_bytes} bytes)"
     )
+    # A collection that found nothing to reclaim says nothing about reclaiming.
+    if collected.layouts_removed > 0 or collected.payloads_removed > 0 or collected.bytes_reclaimed > 0:
+        summary += (
+            f", reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
+            + f"({collected.bytes_reclaimed} bytes)"
+        )
+    if collected.claims_retired > 0:
+        summary += f", retired {collected.claims_retired} ended claims"
+    println(summary)
+    retained = collected.staging_retained
+    live_staging = len([entry for entry in retained if entry.live])
+    ambiguous_staging = len(retained) - live_staging
+    retained_bytes = sum([entry.bytes for entry in retained])
+    println(
+        f"kept {len(retained)} staging directories ({retained_bytes} bytes): "
+        + f"{live_staging} live, {ambiguous_staging} ambiguous",
+    )
+    for entry in retained:
+        println(f"kept staging {entry.path.0} ({entry.bytes} bytes): {entry.reason}")
     inputs = collected.link_inputs
     println(
         f"superseded {collected.tests_superseded} test slots, segments held {collected.segment_bytes} bytes "
         + f"({collected.live_segment_bytes} live), compacted {collected.compacted_frames} frames into "
         + f"{collected.compacted_segments} segments ({collected.compacted_segment_bytes} bytes), "
+        + f"at least {collected.deferred_segment_bytes} unselected segment bytes reclaimable later, "
         + f"kept {inputs.kept} link inputs and removed {inputs.removed} ({inputs.bytes} bytes)",
     )
     if inputs.deferred != "":
         println(f"kept every link input: {inputs.deferred}")
+    scopes = collected.keyed_scopes
+    println(f"kept {scopes.kept} keyed test scope values and removed {scopes.removed}")
+    if scopes.deferred != "":
+        println(f"kept every keyed test scope value: {scopes.deferred}")
     return Ok(0)
 
 

@@ -1,0 +1,490 @@
+"""Complete current native invocation facts; layout alternatives come from the shared receipt model.
+
+Every field is a checked native fact. These models retain unit-local nominal indices and authored source positions,
+including coroutine, macro attribute and open generic fields refused by the reusable scalar product codec.
+"""
+
+from native_receipt_types import (
+    NativeReceiptType, NativeReceiptListLeaf, NativeReceiptTupleElement,
+)
+
+pub model NativeFunction:
+    """A checked function's parameters, local slots, control flow and source placement for one native request."""
+
+    pub name: str
+    pub parameters: list[NativeParameter]
+    pub return_type: NativeReceiptType
+    pub locals: list[NativeLocal]
+    pub blocks: list[NativeBasicBlock]
+    pub span: NativeSourceSpan
+    pub is_async: bool
+    pub future_callee: Option[NativeCallee]
+    pub attributes: list[NativeAttributeRecord]
+    pub signature_lifetimes: list[list[str]]
+    pub generic_loans: list[NativeGenericLoan]
+    pub retained_result_source: int
+    pub open_parameters: list[NativeOpenParameter]
+    pub open_owner: Option[NativeOpenOwner]
+
+
+pub model NativeParameter:
+    """One named parameter with its selected carrier and authored diagnostic position."""
+
+    pub name: str
+    pub ty: NativeReceiptType
+    pub span: NativeSourceSpan
+
+
+pub model NativeLocal:
+    """A local slot and its checked carrier, retaining the source position used for native diagnostics."""
+
+    pub ty: NativeReceiptType
+    pub span: NativeSourceSpan
+
+
+pub model NativeBasicBlock:
+    """An ordered statement sequence and its single control-flow exit, including cleanup ownership."""
+
+    pub statements: list[NativeStatement]
+    pub terminator: NativeTerminator
+    pub cleanup: bool
+    pub span: NativeSourceSpan
+
+
+pub model NativeStatement:
+    """One checked statement and the authored position attached to its native operation."""
+
+    pub kind: NativeStatementKind
+    pub span: NativeSourceSpan
+
+
+pub enum NativeStatementKind:
+    """The closed assignment and local-storage lifetime operations inside a native block."""
+
+    Assign(NativePlace, NativeRvalue)
+    StorageLive(int)
+    StorageDead(int)
+
+
+pub model NativePlace:
+    """A local slot, its exact field or dereference selection, and the diagnostic position of that access."""
+
+    pub local: int
+    pub projection: NativeProjection
+    pub span: NativeSourceSpan
+
+
+pub enum NativeProjection:
+    """The closed local, field, variant and dereference selections; nested fields preserve their access order."""
+
+    Whole
+    NumericValue(NativeReceiptType)
+    Value
+    Overflow
+    VariantField(int, int, NativeReceiptType)
+    Field(int, NativeReceiptType)
+    Deref(NativeReceiptType)
+    DerefField(int, NativeReceiptType)
+    Fields(list[NativeFieldProjection])
+    DerefFields(list[NativeFieldProjection])
+
+
+pub model NativeFieldProjection:
+    """One field or dereference step with its slot, selected carrier, enum-variant marker and dereference count."""
+
+    pub slot: int
+    pub ty: NativeReceiptType
+    pub variant: int
+    pub dereferences: int
+
+
+pub model NativeRvalue:
+    """A checked value-producing operation and the source position used when it reaches native code."""
+
+    pub kind: NativeRvalueKind
+    pub span: NativeSourceSpan
+
+
+pub enum NativeRvalueKind:
+    """The closed native value operations, with operands and result carriers retained as typed children."""
+
+    Use(NativeOperand)
+    NativeAlias(NativeOperand, NativeReceiptType, NativeReceiptType)
+    UnitFunction(str)
+    FrozenText(NativeOperand)
+    FrozenBytes(list[int])
+    FrozenCollection(NativeReceiptType, list[NativeFrozenValue])
+    Binary(NativeBinaryOp, NativeOperand, NativeOperand)
+    Unary(NativeUnaryOp, NativeOperand)
+    NumericCast(NativeOperand, NativeReceiptType, NativeReceiptType)
+    IntToFloat(NativeOperand)
+    FloatToInt(NativeOperand)
+    BoolToInt(NativeOperand)
+    Array(list[NativeOperand])
+    Enum(int, int, list[NativeOperand])
+    Discriminant(NativePlace)
+    TagToInt(NativeOperand)
+    Model(int, list[NativeOperand])
+    Tuple(list[NativeOperand])
+    Range(list[NativeOperand])
+    Borrow(NativePlace)
+    MutBorrow(NativePlace)
+    UnsizeSlice(NativeOperand)
+    UnsizeTraitObject(NativeOperand, NativeReceiptType, NativeReceiptType)
+    FunctionItem(NativeCallee)
+    ReifyFunction(NativeOperand)
+    FunctionAddress(NativeOperand)
+    ClosureObject(NativePlace)
+    IsVariant(NativePlace, int)
+    RawAddressOf(NativePlace, bool)
+    PointerCast(NativeOperand, NativeReceiptType)
+    PointerOffset(NativeOperand, NativeOperand)
+    PointerAddress(NativeOperand)
+    OpenModel(str, list[NativeOperand])
+
+
+pub model NativeOperand:
+    """One copied, moved or literal input at its authored source position."""
+
+    pub kind: NativeOperandKind
+    pub span: NativeSourceSpan
+
+
+pub enum NativeOperandKind:
+    """The closed ownership choice between reading a place, moving it and using a literal value."""
+
+    Copy(NativePlace)
+    Move(NativePlace)
+    Literal(NativeConstant)
+
+
+pub enum NativeConstant:
+    """A checked literal or named native constant, retaining explicit numeric and type-token carriers."""
+
+    Numeric(str, NativeReceiptType)
+    RustItem(str, NativeReceiptType)
+    Int(int)
+    Float(float)
+    Bool(bool)
+    Unit
+    TypeToken(list[NativeReceiptType])
+    Text(str)
+
+
+pub enum NativeFrozenValue:
+    """An immutable scalar, byte sequence or recursively typed collection embedded in a native value."""
+
+    Scalar(NativeConstant)
+    Bytes(list[int])
+    Collection(NativeReceiptType, list[NativeFrozenValue])
+
+
+pub enum NativeBinaryOp:
+    """The checked arithmetic, comparison and bitwise operations shared by native values and overflow checks."""
+
+    Add
+    Subtract
+    Multiply
+    Divide
+    Equal
+    NotEqual
+    Less
+    LessEqual
+    Greater
+    GreaterEqual
+    BitAnd
+    BitOr
+    BitXor
+    ShiftLeft
+    ShiftRight
+
+
+pub enum NativeUnaryOp:
+    """The checked logical, numeric and bitwise unary operations."""
+
+    Not
+    Negate
+    Invert
+
+
+pub model NativeCallee:
+    """One selected call target and the authored position of its invocation."""
+
+    pub kind: NativeCalleeKind
+    pub span: NativeSourceSpan
+
+
+pub enum NativeCalleeKind:
+    """The closed direct, generic, callable, runtime and foreign targets a native invocation may select."""
+
+    Planned(str)
+    External(str)
+    CloneEnum(int, str)
+    CloneModel(int, str)
+    Instantiated(str, list[NativeReceiptType])
+    FutureMethod(str, list[NativeReceiptType])
+    SpawnGenerator(str, NativeReceiptListLeaf, int)
+    YieldGenerator(NativeReceiptListLeaf, int)
+    CollectGenerator(NativeReceiptListLeaf, int)
+    Value(NativeOperand)
+    ClosureBody(str, int)
+    SharedCallableBody(list[NativeReceiptType])
+    FieldMetadata(int, int)
+    ClosureBodyOnce(str, int)
+    CallClosure(list[NativeReceiptType])
+    CallClosureOnce(list[NativeReceiptType])
+    CallBorrowingClosure(list[NativeReceiptType])
+    CallExclusiveClosure(list[NativeReceiptType])
+    StaticLoad(int)
+    StaticStore(int)
+    StaticForce(int)
+    ModuleInitialized(int)
+    ModuleComplete(int)
+    StaticMethod(int, str)
+    CloneClosure(list[NativeReceiptType])
+    FormatValue(NativeReceiptType, bool)
+    InstallPanicHook(list[NativeReceiptType])
+    Foreign(NativeForeignFunction)
+    LinkedStaticMethod(str, str)
+    ShapeMetadata(str, int, NativeStoredShape)
+    CallLendingClosure(list[NativeReceiptType])
+    CallBorrowingClosureOnce(list[NativeReceiptType])
+    CallNativeClosureOnce(list[NativeReceiptType], bool, bool)
+
+
+pub model NativeForeignFunction:
+    """A checked foreign symbol, its library configuration and exact parameter and result carriers."""
+
+    pub name: str
+    pub symbol: str
+    pub library: str
+    pub parameters: list[NativeReceiptType]
+    pub return_type: NativeReceiptType
+    pub clove: str
+    pub configuration: str
+    pub framework: bool
+
+
+pub model NativeStoredShape:
+    """One selected reflection root and its closed declaration inventory, independent of live source objects."""
+
+    pub root: NativeShapeDeclaration
+    pub declarations: list[NativeShapeDeclaration]
+
+
+@derive(Eq)
+pub model NativeShapeDeclaration:
+    """A stored declaration identity and its ordered fields, variants, rename history and absence evidence."""
+
+    pub name: str
+    pub identity: Option[list[int]]
+    pub renamed_from: list[str]
+    pub renamed_from_lifecycle: Option[NativeFieldLifecycle]
+    pub selector: Option[str]
+    pub spelling: Option[str]
+    pub fields: list[NativeFieldMetadata]
+    pub variants: list[NativeShapeVariant]
+    pub identity_absence: Option[str]
+
+
+@derive(Eq)
+pub model NativeFieldLifecycle:
+    """The authored version and replacement guidance retained with a renamed field or declaration."""
+
+    pub since: Option[str]
+    pub retire_in: Option[str]
+    pub message: Option[str]
+    pub by: Option[str]
+    pub issue: Option[str]
+
+
+@derive(Eq)
+pub model NativeFieldMetadata:
+    """A field's checked reflection presentation, stored identity and codec facts, after visibility selection."""
+
+    pub name: str
+    pub record_identity: list[int]
+    pub record_canonical: bool
+    pub renamed_from: list[str]
+    pub renamed_from_lifecycle: Option[NativeFieldLifecycle]
+    pub position: int
+    pub default_is_empty: bool
+    pub stored_type: Option[str]
+    pub stored_identity_absence: Option[str]
+    pub alias: Option[str]
+    pub description: Option[str]
+    pub type_name: str
+    pub has_default: bool
+
+
+@derive(Eq)
+pub model NativeShapeVariant:
+    """One enum variant identity and its ordered fields, preserving its declared rename history."""
+
+    pub name: str
+    pub identity: list[int]
+    pub renamed_from: list[str]
+    pub renamed_from_lifecycle: Option[NativeFieldLifecycle]
+    pub fields: list[NativeFieldMetadata]
+
+
+pub model NativeTerminator:
+    """A block exit and the source position associated with its transfer of control."""
+
+    pub kind: NativeTerminatorKind
+    pub span: NativeSourceSpan
+
+
+pub enum NativeTerminatorKind:
+    """The closed branches, calls, drops, coroutine exits and unwind paths of native control flow."""
+
+    Goto(int)
+    SwitchBool(NativeOperand, int, int)
+    Call(NativeCallee, list[NativeOperand], NativePlace, int, NativeUnwind)
+    Drop(NativePlace, int, NativeUnwind)
+    AssertOverflow(NativeOperand, NativeBinaryOp, NativeOperand, NativeOperand, int, NativeUnwind)
+    Await(NativePlace, NativePlace, int, int, NativeUnwind, NativeUnwind)
+    CoroutineDrop
+    Return
+    Unreachable
+    UnwindResume
+
+
+pub enum NativeUnwind:
+    """The checked choice to continue unwinding, enter a cleanup block or terminate."""
+
+    Continue
+    Cleanup(int)
+    Terminate
+
+
+pub model NativeAttributeRecord:
+    """One authored native attribute path and its ordered checked arguments."""
+
+    pub path: str
+    pub arguments: list[NativeAttributeArgument]
+
+
+pub model NativeAttributeArgument:
+    """A checked attribute literal and its name; an empty name preserves a positional argument."""
+
+    pub name: str
+    pub value: NativeAttributeValue
+
+
+pub enum NativeAttributeValue:
+    """The closed native attribute literal alternatives, including ordered recursive lists."""
+
+    Text(str)
+    Int(int)
+    Float(float)
+    Bool(bool)
+    List(list[NativeAttributeValue])
+
+
+pub model NativeGenericLoan:
+    """A checked generic loan binding with its local slot, projection path, source parameter and carrier."""
+
+    pub slot: int
+    pub path: list[int]
+    pub parameter: int
+    pub ty: NativeReceiptType
+
+
+pub model NativeOpenParameter:
+    """One unresolved native type parameter and the complete bounds its declaration requires."""
+
+    pub name: str
+    pub bounds: list[NativeOpenBound]
+
+
+pub model NativeOpenBound:
+    """A checked bound path with its ordered generic carrier arguments."""
+
+    pub path: str
+    pub arguments: list[NativeGenericLayoutType]
+
+
+pub enum NativeGenericLayoutType:
+    """The closed parameter, concrete, applied, tuple, callable and shared-reference bound shapes."""
+
+    Parameter(str)
+    Concrete(NativeReceiptType)
+    Applied(str, list[NativeGenericLayoutType])
+    Tuple(list[NativeGenericLayoutType])
+    FunctionPointer(list[NativeGenericLayoutType])
+    SharedReference(list[NativeGenericLayoutType])
+    CallableView(list[NativeGenericLayoutType], bool)
+
+
+pub model NativeOpenOwner:
+    """An open native method owner with its binder count, visibility, default docs and forwarding contract."""
+
+    pub item: str
+    pub method: str
+    pub binders: u64
+    pub receiver: bool
+    pub public: bool
+    pub default_docs: list[str]
+    pub forwarder: Option[NativeOpenForwarder]
+
+
+pub model NativeOpenForwarder:
+    """A native forwarding target and the ordered owned arguments transferred to it."""
+
+    pub method: str
+    pub owned: list[u64]
+
+
+pub model NativeExternalFunction:
+    """A selected external callable with its generic arguments, full signature and checked loan contract."""
+
+    pub loan_contract: NativeExternalLoanContract
+    pub path: str
+    pub type_arguments: list[NativeReceiptType]
+    pub parameters: list[NativeReceiptType]
+    pub return_type: NativeReceiptType
+    pub span: NativeSourceSpan
+
+
+pub model NativeExternalLoanContract:
+    """Stored type-argument payload roles and the optional input supplying an external callable's returned view."""
+
+    pub container_payloads: list[int]
+    pub result_source: Option[int]
+
+
+pub model NativeSourceSpan:
+    """The authored file and one-based line and column used by a native diagnostic."""
+
+    pub file: str
+    pub line: int
+    pub column: int
+
+
+pub model NativeCallableRecord:
+    """The complete declaration authority, including independent slots and demanded native effects."""
+
+    pub name: str
+    pub parameters: list[NativeParameter]
+    pub return_type: NativeReceiptType
+    pub is_async: bool
+    pub span: NativeSourceSpan
+    pub future_callee: Option[NativeCallee]
+    pub injected_call: Option[NativeCallee]
+    pub rust_items: list[str]
+    pub attributes: list[NativeAttributeRecord]
+    pub signature_lifetimes: list[list[str]]
+    pub generic_loans: list[NativeGenericLoan]
+    pub retained_result_source: int
+    pub open_parameters: list[NativeOpenParameter]
+    pub open_owner: Option[NativeOpenOwner]
+    pub leading_slots: tuple[Option[NativeReceiptType], Option[NativeReceiptType]]
+    pub native_effects: list[NativeCallee]
+
+
+pub model NativeStagedProduct:
+    """One lowered or already placed function and its exact native dependency signatures."""
+
+    pub function: NativeFunction
+    pub externals: list[NativeExternalFunction]

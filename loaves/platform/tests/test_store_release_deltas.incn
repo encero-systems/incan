@@ -20,6 +20,8 @@ from loaf.store.history import set_history
 from loaf.store.history_state import HistoryPolicy
 from loaf.store.path import StorePath
 from loaf.store.release_state import release_directory
+from loaf.store.index import find
+from loaf.store.files import index_failure
 from loaf.store.collection import collect_layouts
 from loaf.store.view_layers import layered_view, register_layer
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
@@ -168,6 +170,23 @@ def verify_shared_parent(root: StorePath) -> Result[None, str]:
     assert selected.index == prior.index
     assert store_result(get(prior, "value"))? == Some(b"base before")
     assert store_result(get(selected, "value"))? == Some(b"base after")
+    # An explicit equal write owns a local binding, reusing the checked immutable parent frame.
+    inherited = store_result(find(root, selected.index, "value").map_err(index_failure))?
+    assert inherited is None
+    pinned = store_result(commit(put(begin(selected), "value", b"base after")))?
+    local = store_result(find(root, pinned.index, "value").map_err(index_failure))?
+    base = store_result(snapshot(root, "base"))?
+    own = match local:
+        Some(found) => found
+        None => return Err("the explicit equal write has no local frame binding")
+    source = match store_result(find(root, base.index, "value").map_err(index_failure))?:
+        Some(found) => found
+        None => return Err("the parent has no source frame binding")
+    assert own.segment == source.segment and own.offset == source.offset and own.length == source.length
+    assert own.digest == source.digest and own.tombstone == source.tombstone
+    assert own.inline_value == source.inline_value
+    _ = write_view(root, "base", b"base later")?
+    assert store_result(get(store_result(snapshot(root, name))?, "value"))? == Some(b"base after")
     return Ok(None)
 
 
@@ -195,7 +214,7 @@ def start_observation() -> Option[Clock]:
     return begin_span(true)
 
 
-def count_reference_write(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+def count_reference_write(operation: Operation, path: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count every write to the unaffected view's physical root reference."""
     if operation == Operation.StoreFileWrite and path == watched:
         rewrites += 1
@@ -230,7 +249,7 @@ def verify_obsolete_manifest_reads(root: StorePath) -> Result[None, str]:
     return Ok(None)
 
 
-def count_manifest_read(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+def count_manifest_read(operation: Operation, path: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count only actual admissions of the fixture's obsolete manifest."""
     if operation == Operation.StoreManifestRead and path == watched_manifest:
         manifest_reads += 1

@@ -1,0 +1,15 @@
+"""Provide a nominal union member from another module of the same project."""
+
+pub model Failure:
+    """Keep a scalar detail so member views need no copying capability."""
+
+    pub detail: int
+
+    pub def message(self) -> int:
+        """Read the same scalar through a method receiver."""
+        return self.detail
+
+
+pub def failure_result() -> Result[int, Failure | str]:
+    """Return a fresh union payload for guard and type-pattern comparisons."""
+    return Err(Failure(detail=7))

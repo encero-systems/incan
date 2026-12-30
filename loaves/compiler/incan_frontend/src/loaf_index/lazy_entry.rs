@@ -3,7 +3,6 @@
 
 use incan_loaf_names::artifact_stem;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -13,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::demand_journal::{DemandJournal, DemandKind};
 use super::manifest_input::compiler_generation;
-use super::manifest_input::{self, Generation, generation};
+use super::manifest_input::{self, Generation};
 use super::namespace_members::{NamespaceDirectory, NamespaceMemberSelection, PublicNamespaceRecord};
 use super::{LIBRARY_MANIFEST_EXTENSION, LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
 use crate::api_metadata::ApiDeclaration;
@@ -79,10 +78,7 @@ impl Summary {
                         .chain(abi.binding_paths.iter().cloned())
                         .collect::<BTreeSet<_>>()
                 })
-                .unwrap_or_default()
-                .into_iter()
-                .chain(artifact.stale_rust_paths.iter().cloned())
-                .collect(),
+                .unwrap_or_default(),
             rust_abi_cache_declared: manifest
                 .rust_abi
                 .as_ref()
@@ -359,9 +355,7 @@ impl IndexedLoaf {
             return Ok(self.demand()?.artifact.rust_abi_cache.clone());
         };
         self.rust_abi
-            .get_or_init(|| {
-                LoafArtifact::read_digested_rust_abi_cache(&self.dir, &self.name, expected).map(|(cache, _)| cache)
-            })
+            .get_or_init(|| LoafArtifact::read_digested_rust_abi_cache(&self.dir, &self.name, expected))
             .clone()
     }
 
@@ -932,14 +926,14 @@ impl Observation {
 /// Observe the exact file and running compiler; unsupported filesystems keep full admission.
 fn observation(path: &Path) -> Option<Observation> {
     let compiler = compiler_generation()?;
-    let optional = |extension| match fs::metadata(path.with_extension(extension)) {
-        Ok(metadata) => generation(&metadata).map(Some),
+    let optional = |extension| match manifest_input::path_generation(&path.with_extension(extension)) {
+        Ok(found) => found.map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
     };
     Some(Observation {
         path: path.canonicalize().ok()?,
-        source: generation(&fs::metadata(path).ok()?)?,
+        source: manifest_input::path_generation(path).ok()??,
         receipt: optional("incnfacts")?,
         records: optional(FACT_SET_EXTENSION)?,
         compiler: compiler.clone(),
@@ -1001,24 +995,17 @@ fn retain(path: &Path, observation: &Observation, summary: &Summary) -> std::io:
         abi_digest: summary.rust_abi_cache_digest.clone(),
         install_digest: summary.install_record_digest.clone(),
     };
-    let payload = internal_models::encode_manifest_inventory(&row).map_err(std::io::Error::other)?;
-    manifest_input::write_cache(
-        &cache,
-        &observation.path,
-        "inventory",
-        guard,
-        &summary.identity.digest,
-        payload,
-    )
+    manifest_input::write_cache(&cache, &observation.path, guard, &summary.identity.digest, Some(&row))
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
         ExecutableSurface, INSTALL_RECORD_SCHEMA, IndexedLoaf, LibraryManifestError, LoafIndexError, LoafInstallRecord,
-        LoafNamespace, artifact_stem, fs, manifest_input,
+        LoafNamespace, artifact_stem, manifest_input,
     };
     use crate::library_manifest::LibraryManifest;
+    use std::fs;
 
     /// A path executable projection reads a stable manifest, but a manifest replaced while the projection decodes it is
     /// refused as stale under the manifest's path.

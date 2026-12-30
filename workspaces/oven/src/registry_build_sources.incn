@@ -1,0 +1,208 @@
+"""Bind published sources to exact edges of the root lock, without selecting versions while building."""
+
+from std.fs import Path
+from pub::incan_platform.path_places import folded_path
+from closure_sources import LockedSource, coordinates, locked_source
+from lock_format import LockDependency, LockLoaf, OvenLock
+from git_pins import GitSource
+from git_sources import GIT_ARCHIVE_PROFILE, GitRevisionKind
+from observation import ObservationClock
+from registry_source_fetch import source_tree
+
+
+pub model RegistryPlacement:
+    """One locked child domain and its physical tree, shared when host and target use the same archive."""
+
+    pub root: Path
+    pub domain: str
+
+
+pub class RegistryBuildSources:
+    """One preparation's root-lock index and admitted placements; dependency locks never enter this index."""
+
+    entries: list[LockLoaf] = []
+    by_identity: Dict[str, list[int]] = {}
+    owners: Dict[str, int] = {}
+    ambiguous_owners: set[str] = set()
+    selected: Dict[str, LockedSource] = {}
+    slots: Dict[str, LockDependency] = {}
+    conflicting_slots: set[str] = set()
+    placements: Dict[str, Path] = {}
+    root: str = ""
+    pub source_graph: bool = false
+    pub offline: bool = false
+
+    pub def adopt(mut self, lock: OvenLock, root: Path) -> None:
+        """Index each owner/domain and recorded edge once, retaining coexisting compiled entries independently."""
+        self.root = root.0
+        self.entries = lock.loaves
+        for index in range(len(self.entries)):
+            entry = self.entries[index]
+            if entry.origin == "registry":
+                self.source_graph = true
+            for domain in domains(entry):
+                key = identity(entry.name, entry.version, domain)
+                mut indexes = self.by_identity.get(key).unwrap_or([])
+                indexes.append(index)
+                self.by_identity[key] = indexes
+                if entry.origin == "root":
+                    self.owners[owner_key(root.0, domain)] = index
+            for edge in entry.dependencies:
+                key = slot_key(index, edge.key, edge.domain)
+                if key in self.slots and self.slots[key] != edge:
+                    self.conflicting_slots.add(key)
+                self.slots[key] = edge
+
+    pub def bind(
+        mut self, project: str, name: str, version: str, original: str = "", git: Option[GitSource] = None,
+    ) -> None:
+        """Bind only provenance-matching local/Git owners; locate alone assigns fetched registry owners."""
+        if project in self.selected:
+            return
+        authored = match original:
+            "" => project
+            _ => original
+        for domain in ["target", "host"]:
+            key = owner_key(project, domain)
+            if key in self.owners:
+                continue
+            if let Some(indexes) = self.by_identity.get(identity(name, version, domain)):
+                candidates = [
+                    index for index in indexes if owner_matches(self.entries[index], self.root, authored, git)
+                ]
+                if len(candidates) == 1:
+                    self.owners[key] = candidates[0]
+                else:
+                    self.ambiguous_owners.add(key)
+
+    pub def source_of(self, project: str) -> Option[LockedSource]:
+        """The registry provenance of a handed-out source tree; no synthetic Git origin crosses this boundary."""
+        return self.selected.get(project)
+
+    pub def tree_of(self, project: str) -> Option[str]:
+        """Find a canonical project's admitted ancestor in path-depth work, without scanning other source trees."""
+        if len(self.selected) == 0:
+            return None
+        mut directory = Path(project)
+        while directory.0 != "":
+            if directory.0 in self.selected:
+                return Some(directory.0)
+            parent = directory.parent()
+            if len(parent.0) >= len(directory.0):
+                break
+            directory = parent
+        return None
+
+    pub def locked_edge(
+        self, project: str, alias: str, package: str, domain: str, required: bool = true,
+    ) -> Result[Option[LockDependency], str]:
+        """Find one active slot, including a target owner's macro promoted to the child's host domain."""
+        owner_identity = owner_key(project, domain)
+        if owner_identity in self.ambiguous_owners:
+            return Err(stale(project, alias, "the owning source entry is ambiguous"))
+        owner = match self.owners.get(owner_identity):
+            Some(index) => index
+            None =>
+                if required and self.source_graph:
+                    return Err(stale(project, alias, "the owning source entry no longer matches the manifest"))
+                return Ok(None)
+        primary_slot = slot_key(owner, alias, domain)
+        slot = match primary_slot in self.slots or domain != "target":
+            true => primary_slot
+            false => slot_key(owner, alias, "host")
+        if slot in self.conflicting_slots:
+            return Err(stale(project, alias, "more than one source answers the locked edge"))
+        edge = match self.slots.get(slot):
+            Some(found) => found
+            None =>
+                if required and self.entries[owner].origin == "registry":
+                    return Err(stale(project, alias, "the root lock has no dependency in this domain"))
+                return Ok(None)
+        if edge.loaf != package:
+            if not required:
+                return Ok(None)
+            return Err(stale(project, alias, f"the lock names {edge.loaf}, the manifest names {package}"))
+        return Ok(Some(edge))
+
+    pub def locate(
+        mut self, project: str, alias: str, package: str, domain: str,
+        mut clock: BorrowedMut[ObservationClock], required: bool = true,
+    ) -> Result[Option[RegistryPlacement], str]:
+        """
+        Read one active edge's exact source, preserving the root lock's child domain and compiled entry identity.
+
+        1. Find the owner, alias and child row without scanning the graph or selecting a version.
+        2. Admit its complete source tuple once, sharing physical placement across host and target domains.
+        """
+        # 1. A toolchain-origin entry stays on the existing compiled route.
+        edge = match self.locked_edge(project, alias, package, domain, required)?:
+            Some(found) => found
+            None => return Ok(None)
+        index = self.dependency_index(edge)?
+        entry = self.entries[index]
+        if entry.origin != "registry":
+            return Ok(None)
+        source = locked_source(entry)?
+        # 2. The archive identity includes issuer and revision as well as package and digest.
+        key = coordinates([source.loaf, source.version, source.issuer, str(source.revision), source.checksum])
+        tree = match self.placements.get(key):
+            Some(known) => known
+            None => source_tree(source, Path(self.root), self.offline, clock)?
+        self.placements[key] = tree
+        self.selected[tree.0] = source
+        self.owners[owner_key(tree.0, edge.domain)] = index
+        return Ok(Some(RegistryPlacement(root=tree, domain=edge.domain)))
+
+    def dependency_index(self, edge: LockDependency) -> Result[int, str]:
+        """Apply the checked lock's exact entry/domain rule within the indexed package bucket."""
+        candidates = self.by_identity.get(identity(edge.loaf, edge.version, edge.domain)).unwrap_or([])
+        matches = [index for index in candidates if edge.entry == "" or self.entries[index].entry == edge.entry]
+        if len(matches) != 1:
+            return Err(stale(self.root, edge.key, "the locked child entry is absent or ambiguous"))
+        return Ok(matches[0])
+
+
+def owner_matches(entry: LockLoaf, root: str, authored: str, git: Option[GitSource]) -> bool:
+    """An equal package/version never substitutes a different local path or selected Git source."""
+    match git:
+        None => return entry.origin == "path" and folded_path(root, entry.path) == authored
+        Some(source) =>
+            pin = source.pin
+            if (
+                entry.origin != "git" or entry.source != pin.repository or entry.commit != pin.commit
+                or entry.checksum != pin.digest or entry.path != source.location
+                or entry.git_archive != GIT_ARCHIVE_PROFILE or entry.git_loaf != pin.loaf.unwrap_or("")
+            ):
+                return false
+            if pin.kind == GitRevisionKind.Rev:
+                return entry.rev == pin.revision and entry.tag == "" and entry.branch == ""
+            if pin.kind == GitRevisionKind.Tag:
+                return entry.tag == pin.revision and entry.rev == "" and entry.branch == ""
+            return entry.branch == pin.revision and entry.rev == "" and entry.tag == ""
+
+
+def domains(entry: LockLoaf) -> list[str]:
+    """A lock entry without feature rows has the lock format's ordinary target domain."""
+    if len(entry.features) == 0:
+        return ["target"]
+    return sorted(list(set([selection.domain for selection in entry.features])))
+
+
+def owner_key(project: str, domain: str) -> str:
+    """Keep owner graphs distinct while their physical archive may be shared."""
+    return coordinates([project, domain])
+
+
+def slot_key(owner: int, alias: str, domain: str) -> str:
+    """Index each owner's active slot once; a lookup never scans the owner's other dependencies."""
+    return coordinates([str(owner), alias, domain])
+
+
+def identity(name: str, version: str, domain: str) -> str:
+    """Frame the package and compilation domain before an edge disambiguates its compiled producer."""
+    return coordinates([name, version, domain])
+
+
+def stale(project: str, alias: str, reason: str) -> str:
+    """Name the owning dependency boundary and the command that republishes its root lock."""
+    return f"INCAN-C0005: {project}: dependency {alias}: {reason}; run `oven lock` at the consuming project"

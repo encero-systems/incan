@@ -1,26 +1,30 @@
 """
-A project's shared library unit: every module of its source root but its test modules and root entry files, compiled
-once per project and profile. Each test unit and each program unit of the project links it, and the compiler reads the
-unit's project-local imports of those modules as imports of the library, so the unit compiles only its own modules.
+A project's shared library unit: every module of its source root but its test modules, library and program entries
+included, compiled once per project and profile. Each test unit and each program unit of the project
+links it, and the compiler reads the unit's project-local imports of those modules as imports of the library, so the
+unit compiles only its own modules.
 """
 
-from rust::incan_semantics_core::source_modules import is_incan_source_name
+from rust::incan_semantics_core::source_modules import is_incan_source_name, source_module_candidate_names
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from files import make_directory, read
 from home import dependency_artifact_dir, standard_packages
 from intake import read_project
 from observation import entered, skipped_directory
 from publication import publish
+from rust_activation import ActivationPurpose
 from unit import UnitDescription, UnitLoaf, project_root_of
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
-# The suffix that names a project's shared library, as package and dependency key, after the project's package.
+# The suffix that distinguishes a project's shared library linkage and artifact key from its declared package.
 pub const LIBRARY_SUFFIX: str = "_project_library"
-# The generated root of a shared library. It imports nothing: a library unit holds every module of its source root.
+# The generated root of a shared library, its root module `lib`. It imports nothing: a library unit holds every module
+# of its source root, `main` among them.
 const ROOT_TEXT: str = "\"\"\"A project's shared library: its source-root modules but its tests.\"\"\"\n"
-# A source root's own entry files, which no shared library holds.
-const ROOT_ENTRIES: FrozenList[str] = ["main.incn", "lib.incn"]
+# The conventional library entry, selected under the unit's already resolved source root.
+const LIBRARY_ROOT: str = "lib.incn"
 
 
 pub enum RootUnit:
@@ -41,8 +45,7 @@ pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] 
     Both leave out the same test modules, so the programs and tests of one project and profile link one library unit.
     A test unit whose entry batches further modules keeps compiling its whole source graph, as does a program with
     further program entries, each of which must stay a module of the program, a unit that registers a vocabulary, one
-    of a standard package, and one whose source root holds no module beside its tests, its root entry files and its own
-    entry.
+    of a standard package, and one whose source root holds no module beside its tests and its own entry.
     """
     if unit.vocab_entry != None:
         return Ok(unit)
@@ -130,6 +133,92 @@ pub def program_executable_name(unit: UnitDescription) -> Result[Option[str], st
     return Ok(Some(sorted(names)[0]))
 
 
+pub def reports_entry(unit: UnitDescription, source: str) -> Result[bool, str]:
+    """Whether the project declares `source` as a program whose check requires its main entry."""
+    if unit.kind not in ["program", "test"]:
+        return Ok(false)
+    return Ok(declares_source(source, declared_programs(unit)?))
+
+
+def declared_programs(unit: UnitDescription) -> Result[set[str], str]:
+    """Resolve this project's distinct script targets once, reusing its request's parsed manifest."""
+    root = Path(unit.project_root)
+    mut programs: set[str] = set()
+    if not root.joinpath("loaf.toml").is_file():
+        return Ok(programs)
+    for script in intake_result(read_project(root, unit.manifests))?.intent.scripts.values():
+        if let Some(program) = declared_program(root, script):
+            programs.add(program)
+    return Ok(programs)
+
+
+def declares_source(source: str, programs: set[str]) -> bool:
+    """Whether the source's physical target is one of the project's already resolved programs."""
+    if len(programs) == 0:
+        return false
+    match Path(source).resolve():
+        Ok(resolved) => return resolved.0 in programs
+        Err(_) => return false
+
+
+pub def checked_in_library(
+    unit: UnitDescription, captured: Option[list[str]] = None,
+) -> Result[tuple[UnitDescription, bool], str]:
+    """
+    Select a check's project library and declared-entry requirement from one set of resolved script targets.
+
+    1. Resolve the project's programs and remember whether they declare this source.
+    2. Link the shared library for an eligible program unit when at least two distinct programs share it.
+    """
+    # 1. A library root has no program entry; source units share one program-target census.
+    if unit.kind not in ["program", "test"]:
+        return Ok((unit, false))
+    programs = declared_programs(unit)?
+    program = declares_source(unit.source, programs)
+    # 2. Test units retain their own source reach, including a test-shaped source declared as a program.
+    if unit.kind != "program" or unit.project_library is not None or len(programs) < 2:
+        return Ok((unit, program))
+    return Ok((with_project_library(unit, captured)?, program))
+
+
+pub def checked_entry_options(
+    unit: UnitDescription, entry: str, editor_document: bool, program: bool,
+) -> Result[tuple[list[str], list[str]], str]:
+    """
+    Select the source reach a check reports using the entry contract established before preparation. Library roots
+    check the whole library. Test units keep test-entry validation and a declared script still requires main.
+    An editor document names the opened module when checking through a shared library. Products keep the two
+    entry contracts apart in replay identity.
+
+    1. Name the source below the project using the same directory normalization as unit description.
+    2. Select the opened module's editor document when the check uses a shared library.
+    3. Carry the established program or module contract into compiler options and report identity.
+    """
+    # 1. A library root checks the whole library; other sources have a project-relative identity.
+    if unit.kind not in ["library", "program", "test"] or Path(entry).name() == "lib.incn":
+        return Ok(([], []))
+    # Match unit description: resolve the owning directory, retaining an authored alias filename.
+    source = Path(entry)
+    named = io_result(source.parent().resolve())?.joinpath(source.name())
+    relative = match place_below(named.0, unit.project_root):
+        Some(path) => path
+        None => return Err(f"checked source {entry} is outside its project {unit.project_root}")
+    mut options: list[str] = []
+    mut products: list[str] = []
+    # 2. A shared library's generated root is not the document the editor opened.
+    if editor_document and unit.kind == "library":
+        options.extend(["--document-module", entry])
+        products.append(f"document-module:{relative}")
+    # 3. This flag is a request fact, not a second script-declaration lookup.
+    if program:
+        options.extend(["--entry-module", entry])
+        products.append(f"entry-module:{relative}")
+    else:
+        options.extend(["--source-module", entry])
+        products.append(f"source-module:{relative}")
+    return Ok((options, products))
+
+
 def declared_program(root: Path, script: str) -> Option[str]:
     """The resolved executable source a script declaration of the project at `root` names, if it names one."""
     path = root.joinpath(script)
@@ -148,7 +237,7 @@ def declared_program(root: Path, script: str) -> Option[str]:
 
 
 pub def library_key(package: str) -> str:
-    """The package name and dependency key of a project's shared library."""
+    """The linkage and artifact key of a project's shared library; never a package identity."""
     return package.replace("-", "_") + LIBRARY_SUFFIX
 
 
@@ -167,13 +256,12 @@ pub def with_testing_features(unit: UnitDescription, features: list[str]) -> Uni
 
 pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescription, str]:
     """
-    The shared library carries the requesting unit's own project, package features and Loaves. It has its own package
-    name and checks the project's modules as a program does. Testing features apply only to the test unit.
+    The shared library retains the project's declared package and registry identity, features and Loaves. Its key
+    selects a separate artifact directory; it checks modules as a program does. Testing features stay on the test.
     """
     mut library = unit.clone()
     library.kind = "library"
     library.source = library_root(unit, key)?.0
-    library.package = key
     library.project_library = None
     library.program_checks = true
     library.program_entries = []
@@ -214,13 +302,21 @@ pub def library_output(unit: UnitDescription, key: str, native_name: str) -> Pat
 
 
 pub def library_loaf(unit: UnitDescription, key: str, output: Path) -> UnitLoaf:
-    """The shared library as a project unit reaches it, under its key."""
-    return UnitLoaf(key=key, name=key, dir=output.parent().0, standard=false, source_root=Some(unit.source_root))
+    """Expose the declared producer under its shared-library linkage key without renaming its models."""
+    return UnitLoaf(
+        key=key, name=unit.package, native_crate=unit.library_native_crate(), dir=output.parent().0, standard=false,
+        source_root=Some(unit.source_root), registry_id=unit.registry_id,
+    )
 
 
 def library_root(unit: UnitDescription, key: str) -> Result[Path, str]:
-    """The shared library's generated root, written only when it is absent or differs."""
-    directory = Path(unit.project_root).joinpath("target/incan/project-library").joinpath(key)
+    """Use the authored library entry when present; otherwise publish an empty root for the project's modules."""
+    module = Path(unit.source_root).joinpath(Path(LIBRARY_ROOT).stem())
+    for candidate in source_module_candidate_names(module.0):
+        authored = Path(candidate)
+        if authored.is_file():
+            return Ok(authored)
+    directory = unit.build_directory().joinpath("project-library").joinpath(key)
     root = directory.joinpath("lib.incn")
     if root.is_file() and read(root)? == ROOT_TEXT:
         return Ok(root)
@@ -239,12 +335,22 @@ pub def is_test_module(name: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.incn") or name == "conftest.incn"
 
 
+pub def checked_purpose(source: Path) -> ActivationPurpose:
+    """
+    The purpose a check describes `source` for: a test module's environment, as `oven test` compiles it, so a check
+    grants the test-only dependencies the test command grants; any other source a program's or library's.
+    """
+    if is_test_module(source.name()):
+        return ActivationPurpose.Test
+    return ActivationPurpose.Normal
+
+
 pub def source_modules(
     source_root: Path, captured: Option[list[str]] = None,
 ) -> Result[tuple[list[str], list[str]], str]:
     """
-    The test modules under a source root and the modules its shared library provides, each in byte order. Root
-    `main.incn` and `lib.incn` are entry files of neither; the walk enters what every source walk enters (see
+    The test modules under a source root and the modules its shared library provides, each in byte order. Program
+    entries and the library root are modules like any other. The walk enters what every source walk enters (see
     `entered`): no hidden directory, build output or vendored packages, and no nested project.
     """
     if let Some(files) = captured:
@@ -279,16 +385,19 @@ def partition_sources(root: Path, files: list[str]) -> tuple[list[str], list[str
             continue
         if is_test_module(name):
             tests.append(file)
-        elif provides_source(file[len(root.0) + 1:]):
+        elif provides_source(place_below(file, root.0).unwrap_or(""), root):
             provided.append(file)
     return (sorted(tests), sorted(provided))
 
 
-pub def provides_source(relative: str) -> bool:
-    """Whether a source-root relative module is eligible for ownership by the project's shared library."""
-    if relative in ROOT_ENTRIES or not is_incan_source_name(relative) or is_test_module(Path(relative).name()):
+pub def provides_source(relative: str, root: Path) -> bool:
+    """Check shared-library ownership below the physical source root, including manifest-adjacent output boundaries."""
+    if not is_incan_source_name(relative) or is_test_module(Path(relative).name()):
         return false
+    # The traversal owns one small path cursor; the caller retains its root.
+    mut path = root.clone()
     for part in relative.split("/"):
-        if skipped_directory(part):
+        path = path.joinpath(part)
+        if skipped_directory(path.0):
             return false
     return true

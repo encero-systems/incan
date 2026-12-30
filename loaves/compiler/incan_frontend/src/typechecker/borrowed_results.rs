@@ -201,10 +201,17 @@ impl TypeChecker {
     ) -> Option<NativeResultReach> {
         use super::ownership_contracts::CallableSource;
         let (parameters, result, source) = match callable {
-            CallableSource::Function(function) => {
-                (&function.params, &function.return_type, function.result_source.as_ref())
-            }
-            CallableSource::Method(method) => (&method.params, &method.return_type, method.result_source.as_ref()),
+            CallableSource::Function(function) => (
+                function.params.as_slice(),
+                &function.return_type,
+                function.result_source.as_ref(),
+            ),
+            CallableSource::Method(method) => (
+                method.params.as_slice(),
+                &method.return_type,
+                method.result_source.as_ref(),
+            ),
+            CallableSource::Property(property, _) => (&[][..], &property.return_type, property.result_source.as_ref()),
         };
         let next = self
             .result_route(parameters, result, source)

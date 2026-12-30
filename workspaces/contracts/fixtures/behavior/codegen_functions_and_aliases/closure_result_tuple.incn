@@ -1,0 +1,14 @@
+# behavior: Capturing closures return tuple with the ordinary function result contract
+# expect-stdout:
+#   true
+
+"""Exercise the tuple closure result contract."""
+
+def main() -> None:
+    """Transfer a freshly constructed tuple through a capturing closure."""
+    value = 7
+    result: Callable[() -> tuple[int, str]] = () => (value, "value")
+    pair = result()
+    assert pair[0] == 7
+    assert pair[1] == "value"
+    println(true)

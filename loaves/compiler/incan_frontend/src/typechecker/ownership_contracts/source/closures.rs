@@ -1,6 +1,7 @@
 //! Closures bound to a local of an explicit body. Construction copies scalar captures, lends read-only storage,
 //! and transfers captures the invocation takes by ownership. A capture through an alias reborrows the original
-//! loan. A call uses the retained loans and transfers a consuming environment exactly once.
+//! loan. A call uses the retained loans and transfers a consuming environment exactly once. A local partial holds
+//! the loans and transfers its checked presets select (`PresetHold`), as a bound method holds its receiver's loan.
 
 use super::super::flow::{ClosureCaptures, InputEvaluation, InvocationArgument};
 use super::retained_results::RetainedResult;
@@ -9,10 +10,16 @@ use crate::ast::{CallArg, Expr, Span, Spanned};
 use crate::symbols::ResolvedType;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 
+mod inputs;
+
 /// An invocation uses the closure's retained loans and transfers its environment when the body takes a capture.
 pub(super) struct BoundClosure {
+    /// Exact lexical body whose checked deferred effects execute at invocation.
+    pub(super) expression: Span,
     pub(super) borrowed: Vec<Path>,
     pub(super) consumes_environment: bool,
+    /// Cached at construction from the retained capture events; native arguments do not rescan environments.
+    pub(super) reusable: bool,
     /// A local bound method has a checked receiver loan to use at every invocation.
     method_receiver: bool,
 }
@@ -46,13 +53,28 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let captured = self.evaluate_closure_captures(closure, false, incoming)?;
-        let method_receiver = self.bound_method_value(closure);
+        // A bound closure or partial is a loan holder without a written contract (`flow::copied_transfers`).
+        self.graph
+            .copy_holder_loans
+            .extend(captured.loans.iter().map(|(_, loan)| *loan));
+        // A bound method and a local partial keep their loans as a stored dependency of the local.
+        let method_receiver = self.bound_method_value(closure) || matches!(closure.node, Expr::Partial(_));
+        if self.static_effects.is_some() && !method_receiver {
+            self.root(&local, closure.span)?;
+            self.graph
+                .dependent_locals
+                .insert(local.clone(), captured.loans.iter().map(|(_, loan)| *loan).collect());
+        }
+        let mut reusable = false;
         if method_receiver {
             // A bound receiver is a stored dependency. Lexical closure records would require an exclusive
             // capture to be a reborrow of a previously declared local alias.
             self.root(&local, closure.span)?;
-            let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
-            self.graph.dependent_locals.insert(local.clone(), loans);
+            let loans = captured.loans.iter().map(|(_, loan)| *loan).collect::<Vec<_>>();
+            // A partial that holds only values of its own has no loan to keep.
+            if !loans.is_empty() {
+                self.graph.dependent_locals.insert(local.clone(), loans);
+            }
         } else {
             let record = ClosureCaptures {
                 local: Some(local.clone()),
@@ -61,6 +83,10 @@ impl Builder<'_> {
                 reads: captured.reads,
                 snapshot_candidates: captured.snapshot_candidates,
             };
+            reusable = self
+                .checker
+                .type_info
+                .reusable_closure(&self.graph, closure.span, &record);
             self.graph.closures.insert(closure.span, record);
         }
         if captured.consumes_environment {
@@ -69,16 +95,19 @@ impl Builder<'_> {
         self.closures.insert(
             local,
             BoundClosure {
+                expression: closure.span,
                 borrowed: captured.borrowed,
                 consumes_environment: captured.consumes_environment,
                 method_receiver,
+                reusable,
             },
         );
         Ok(captured.incoming)
     }
 
-    /// Evaluate a literal's captures for its invocation. Preserve exact alias captures for the deferred Body IR
-    /// frame, which can read the capture slots but cannot resolve aliases in the enclosing frame.
+    /// Evaluate a literal's captures for its invocation and retain its checked frame, including a capture-free
+    /// frame. Operation coverage uses this record to prove construction without executing the deferred body; Body IR
+    /// uses the same captures rather than resolving aliases again in the enclosing frame.
     pub(super) fn inline_closure_input(
         &mut self,
         closure: &Spanned<Expr>,
@@ -86,28 +115,45 @@ impl Builder<'_> {
     ) -> Result<RetainedResult, Unavailable> {
         let project_owned_captures = self.prospective;
         let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
-        let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
-        if !self.bound_method_value(closure)
-            && captured
-                .identities
-                .iter()
-                .any(|identity| self.aliases.contains_key(identity))
-        {
-            self.graph.closures.insert(
-                closure.span,
-                ClosureCaptures {
-                    local: None,
-                    captures: captured.identities,
-                    loans: captured.loans,
-                    reads: captured.reads,
-                    snapshot_candidates: Vec::new(),
-                },
-            );
+        if !self.bound_method_value(closure) {
+            return Ok(self.record_inline_closure(closure, captured));
         }
         Ok(RetainedResult {
             incoming: captured.incoming,
-            loans,
+            loans: captured.loans.iter().map(|(_, loan)| *loan).collect(),
         })
+    }
+
+    /// A synchronous builtin callback keeps all of its checked captures until the operation completes, including an
+    /// empty environment. The record lets current-source replay authenticate the callback without running its body.
+    pub(super) fn builtin_callback_input(
+        &mut self,
+        closure: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let mut captured = self.evaluate_closure_captures(closure, false, incoming)?;
+        // The callback ends with its operation, so none of its loans is replaced by a snapshot.
+        captured.snapshot_candidates.clear();
+        Ok(self.record_inline_closure(closure, captured))
+    }
+
+    /// Move one evaluated environment into its call-bounded proof record, retaining each loan identity once.
+    fn record_inline_closure(&mut self, closure: &Spanned<Expr>, captured: EvaluatedCaptures) -> RetainedResult {
+        let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
+        self.graph.closures.insert(
+            closure.span,
+            ClosureCaptures {
+                local: None,
+                captures: captured.identities,
+                loans: captured.loans,
+                reads: captured.reads,
+                snapshot_candidates: captured.snapshot_candidates,
+            },
+        );
+        RetainedResult {
+            incoming: captured.incoming,
+            loans,
+        }
     }
 
     /// Validate the loans a returned closure actually retains. The checked Callable result can carry a closure
@@ -120,6 +166,15 @@ impl Builder<'_> {
             });
         }
         let result = self.inline_closure_input(closure, incoming)?;
+        if self.static_effects.is_some()
+            && result.loans.iter().any(|id| {
+                self.graph.loans.get(id.0).is_some_and(|loan|
+                matches!(&loan.source.root, Root::Binding(root) if root.kind == SemanticSourceTargetKind::Static))
+            })
+        {
+            self.escape_retained_result(result, closure.span)?;
+            return Ok(());
+        }
         for id in &result.loans {
             let Some(loan) = self.graph.loans.get(id.0) else {
                 continue;
@@ -162,8 +217,10 @@ impl Builder<'_> {
         Ok(value.incoming)
     }
 
-    /// Evaluate checked captures in order. An ordinary inline value may copy a capture into its own environment.
-    /// Copies of the outer value still preserve dependencies held inside that value.
+    /// Evaluate captures from the invocation's transfer facts and their source permissions. Only a reusable ordinary
+    /// inline value may snapshot a non-Copy capture; consuming results transfer it at construction. Copies preserve
+    /// dependencies held inside the value. Thread-bound native storage moves even read-only captures, while a loan or a
+    /// nontransferable receiver still requires an independent clone before construction.
     fn evaluate_closure_captures(
         &mut self,
         closure: &Spanned<Expr>,
@@ -172,6 +229,9 @@ impl Builder<'_> {
     ) -> Result<EvaluatedCaptures, Unavailable> {
         if self.bound_method_value(closure) {
             return self.evaluate_method_capture(closure, incoming);
+        }
+        if let Expr::Partial(partial) = &closure.node {
+            return self.evaluate_partial_presets(partial, closure.span, incoming);
         }
         let refuse = |reason: &str| Unavailable {
             span: closure.span,
@@ -193,7 +253,16 @@ impl Builder<'_> {
             .closure_transfers(closure.span)
             .collect::<std::collections::BTreeSet<_>>();
         let mut consumes_environment = false;
+        let owns_environment = self.returned_closures.contains(&closure.span)
+            || self
+                .checker
+                .type_info
+                .rust
+                .closure_storage
+                .get(&closure.span)
+                .is_some_and(|storage| storage.move_capture && (storage.send || storage.sync));
         for capture in &captures {
+            self.require_static_capture_effects(&capture.ty, closure.span)?;
             let identity = capture
                 .identity
                 .clone()
@@ -220,25 +289,41 @@ impl Builder<'_> {
                     through: None,
                 },
             };
-            let retained_place = path.through.is_some() || self.borrowed_inputs.contains(&path.place.root);
+            let retained_place = path.through.is_some()
+                || self
+                    .graph
+                    .permissions
+                    .get(&path.place.root)
+                    .is_some_and(|permission| !permission.transferable);
             let can_snapshot = !retained_place
                 && !capture.writes
                 && self.checker.is_clone_type(&capture.ty)
                 && !self.checker.type_holds_borrow(&capture.ty)
                 && !self.checker.type_holds_native_loan(&capture.ty);
-            // A Copy capture can read through a loan into the new environment without transferring its source.
+            let static_reader = self.static_effects.is_some()
+                && self.graph.dependent_locals.contains_key(&identity)
+                && (capture.ty.iterator_item_type().is_some()
+                    || matches!(&capture.ty,
+                    ResolvedType::Generic(name, _) if incan_lang::lang::types::collections::from_str(name)
+                        == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator)));
+            // Invocation consumes its owned environment even when ordinary capture creation supplied a snapshot.
+            let consumes_capture = transfers.contains(&identity) || static_reader;
+            consumes_environment |= consumes_capture;
+            // Only Copy values remain readable after a consuming capture. Ordinary argument adaptation cannot
+            // turn this checked transfer into a hidden clone, even when the capture's type implements Clone.
             let copies_value = !capture.writes
-                && (self.copy_value(&capture.ty) || (!retained_place && project_owned_captures && can_snapshot));
-            let transfers_capture = !copies_value && transfers.contains(&identity);
+                && (self.copy_value(&capture.ty)
+                    || (!consumes_capture && !retained_place && project_owned_captures && can_snapshot));
+            let transfers_capture = !self.copy_value(&capture.ty) && (consumes_capture || owns_environment);
             if transfers_capture && retained_place {
-                return Err(refuse(
-                    "an owning closure capture cannot transfer from a borrowed place",
-                ));
+                return Err(refuse(&format!(
+                    "Callable capture '{}' borrows its source; bind an independent .clone() before constructing the Callable and capture that binding",
+                    identity.declaration_name,
+                )));
             }
             if copies_value || transfers_capture {
                 let access = if transfers_capture {
                     self.constrained.insert(path.place.root.clone());
-                    consumes_environment = true;
                     Access::Move
                 } else {
                     Access::Read
@@ -409,6 +494,105 @@ impl Builder<'_> {
         })
     }
 
+    /// Evaluate a local partial's receiver and presets in source order. A lent place is borrowed through the
+    /// partial's last use, shared or exclusive as its hold says; a kept place is moved in, so a later use of it is a
+    /// use after a move; every other preset is an ordinary value read or a fresh value the partial owns.
+    fn evaluate_partial_presets(
+        &mut self,
+        partial: &crate::ast::PartialExpr,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
+        use crate::typechecker::type_info::PresetHold;
+
+        let mut captured = EvaluatedCaptures {
+            incoming,
+            identities: Vec::new(),
+            borrowed: Vec::new(),
+            loans: Vec::new(),
+            reads: Vec::new(),
+            snapshot_candidates: Vec::new(),
+            consumes_environment: false,
+        };
+        let receiver = match &partial.target.node {
+            Expr::Field(receiver, _) => Some(receiver.as_ref()),
+            _ => None,
+        };
+        let values = receiver.into_iter().chain(partial.args.iter().map(|arg| &arg.value));
+        for value in values {
+            let hold = self
+                .checker
+                .type_info
+                .expressions
+                .local_partial_presets
+                .get(&value.span)
+                .copied();
+            let incoming = std::mem::take(&mut captured.incoming);
+            captured.incoming = match hold {
+                Some(hold) if hold.lends() => {
+                    let exclusive = hold == PresetHold::LentExclusive;
+                    self.lend_partial_preset(value, exclusive, span, incoming, &mut captured)?
+                }
+                Some(_) => match self.optional_place(value)? {
+                    Some(source) => {
+                        let incoming = self.evaluate_place(value, incoming)?;
+                        self.constrained.insert(source.place.root.clone());
+                        let moved = Event::Access {
+                            place: source.place,
+                            access: Access::Move,
+                            through: source.through,
+                        };
+                        self.event(incoming, moved, value.span)
+                    }
+                    None => self.expression(value, incoming, true)?,
+                },
+                None => self.expression(value, incoming, false)?,
+            };
+        }
+        Ok(captured)
+    }
+
+    /// Whether a local partial borrows its receiver or one of its presets.
+    pub(super) fn partial_lends(&self, partial: &crate::ast::PartialExpr) -> bool {
+        let presets = &self.checker.type_info.expressions.local_partial_presets;
+        let receiver = match &partial.target.node {
+            Expr::Field(receiver, _) => Some(receiver.span),
+            _ => None,
+        };
+        receiver
+            .into_iter()
+            .chain(partial.args.iter().map(|arg| arg.value.span))
+            .any(|span| presets.get(&span).is_some_and(|hold| hold.lends()))
+    }
+
+    /// Borrow one preset's place for the partial and keep the loan as the partial's dependency.
+    fn lend_partial_preset(
+        &mut self,
+        value: &Spanned<Expr>,
+        exclusive: bool,
+        span: Span,
+        incoming: Vec<usize>,
+        captured: &mut EvaluatedCaptures,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let source = self.place(value)?;
+        let Root::Binding(identity) = &source.place.root else {
+            return Err(Unavailable {
+                span: value.span,
+                reason: "a partial preset needs a checked local place".into(),
+            });
+        };
+        let identity = identity.clone();
+        let incoming = self.evaluate_place(value, incoming)?;
+        let loan = self.call_loan(source.clone(), exclusive, exclusive, span);
+        captured.identities.push(identity.clone());
+        captured.borrowed.push(Path {
+            place: source.place,
+            through: Some(loan),
+        });
+        captured.loans.push((identity, loan));
+        Ok(self.event(incoming, Event::Borrow(loan), span))
+    }
+
     /// The closure local an expression names, if it names one: a callee, or an argument passed on.
     pub(super) fn closure_local(&self, expression: &Spanned<Expr>) -> Option<CanonicalSymbolId> {
         if !matches!(expression.node, Expr::Ident(_)) {
@@ -503,8 +687,18 @@ impl Builder<'_> {
         let Some(binding) = self.closures.get(closure) else {
             return Ok(incoming);
         };
+        let expression = binding.expression;
         let borrowed = binding.borrowed.clone();
         let consumes_environment = binding.consumes_environment;
+        if self
+            .static_deferred
+            .is_some_and(|effects| effects.contains_key(&expression))
+        {
+            incoming = self.static_deferred_effects(expression, span, incoming);
+            let dependencies: Vec<_> = borrowed.iter().filter_map(|path| path.through).collect();
+            incoming = self.poll_static_environments(&dependencies, span, incoming);
+            self.static_lexical_calls.insert(span);
+        }
         for path in borrowed {
             incoming = {
                 let use_of_borrow = Event::Access {

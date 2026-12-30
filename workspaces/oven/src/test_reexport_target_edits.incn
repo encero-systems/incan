@@ -1,0 +1,134 @@
+"""A module that names a declaration through a re-export is checked again when the re-export names another one."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+const PROJECT: str = """[project]
+name = "reexport_edits"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+const MAIN: str = """from helper import greeting
+
+
+def main() -> None:
+    println(greeting())
+"""
+const KINDS: str = """pub enum Lookup:
+    Found(int)
+    Missing
+"""
+# `helper` names `Lookup` only through `facade`; no edit below touches `helper`.
+const HELPER: str = """from facade import Lookup
+
+
+pub def greeting() -> str:
+    match Lookup.Found(4):
+        Lookup.Found(value) => return f"hello {value}"
+        Lookup.Missing => return "never"
+"""
+
+
+model EditedProgram:
+    """One program built in its own Bakery, edited, and built again."""
+
+    root: Path
+    binary: str
+
+    def bakery(self) -> Path:
+        """The project's own store, whose engine this test starts and stops."""
+        return self.root.joinpath("bakery")
+
+    def place(self, files: list[tuple[str, str]]) -> Result[None, str]:
+        """Write each of `files` under the project root."""
+        for name, text in files:
+            path = self.root.joinpath(name)
+            make_directory(path.parent())?
+            write(path, text)?
+        return Ok(None)
+
+    def run(self) -> Result[None, str]:
+        """Build and run the program against the project's Bakery and require that it prints `hello 4`."""
+        mut command = Command.new(self.binary)
+        command.args(["run", self.root.joinpath("src/main.incn").0, "--profile", "debug"]).current_dir(
+            self.root.0,
+        ).env("INCAN_BAKERY", self.bakery().0)
+        result = command.output().map_err((error) => str(error))?
+        printed = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+        if not result.status.success():
+            return Err(printed + str(from_utf8(result.stderr).map_err((error) => str(error))?))
+        assert printed == "hello 4\n", f"expected hello 4, printed {printed}"
+        return Ok(None)
+
+    def stop(self) -> Result[None, str]:
+        """End the engine this test started."""
+        if self.bakery().joinpath("CURRENT").is_file():
+            return stop_example_engine(self.binary, self.bakery())
+        return Ok(None)
+
+
+def build_edit_build(
+    files: list[tuple[str, str]], edit: list[tuple[str, str]], removed: list[str],
+) -> Result[None, str]:
+    """Build `files`, write `edit`, delete `removed`, and build again; both builds must print `hello 4`."""
+    scratch = scratch_directory()?
+    program = EditedProgram(
+        root=io_result(scratch.path().resolve())?,
+        binary=get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"),
+    )
+    outcome = program.place(files).and_then((_) => program.run()).and_then((_) => program.place(edit)).and_then(
+        (_) => remove_files(program.root, removed),
+    ).and_then((_) => program.run())
+    program.stop()?
+    return outcome
+
+
+def remove_files(root: Path, names: list[str]) -> Result[None, str]:
+    """Delete each of `names` under `root`."""
+    for name in names:
+        io_result(root.joinpath(name).unlink())?
+    return Ok(None)
+
+
+def project_files(facades: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The project with `kinds` in `src`, `helper` and the given facade modules."""
+    mut files: list[tuple[str, str]] = [
+        ("loaf.toml", PROJECT),
+        ("src/main.incn", MAIN),
+        ("src/kinds.incn", KINDS),
+        ("src/helper.incn", HELPER),
+    ]
+    files.extend(facades)
+    return files
+
+
+pub def test_a_module_that_names_a_moved_declaration_is_checked_again() -> Result[None, str]:
+    """The enum's module moves into a folder and the facade follows it."""
+    files = project_files([("src/facade.incn", "pub from kinds import Lookup\n")])
+    edit = [("src/pkg/kinds.incn", KINDS), ("src/facade.incn", "pub from pkg.kinds import Lookup\n")]
+    return build_edit_build(files, edit, ["src/kinds.incn"])
+
+
+pub def test_a_retargeted_reexport_checks_its_reader_again_while_the_old_module_stays() -> Result[None, str]:
+    """The facade names another module's `Lookup`; the module it named before is unchanged and still in the project."""
+    files = project_files([("src/facade.incn", "pub from kinds import Lookup\n")])
+    edit = [("src/pkg/kinds.incn", KINDS), ("src/facade.incn", "pub from pkg.kinds import Lookup\n")]
+    return build_edit_build(files, edit, [])
+
+
+pub def test_a_reexport_through_two_facades_follows_the_inner_edit() -> Result[None, str]:
+    """`facade` re-exports `inner`'s `Lookup`; only `inner` changes what it names."""
+    files = project_files([
+        ("src/facade.incn", "pub from inner import Lookup\n"),
+        ("src/inner.incn", "pub from kinds import Lookup\n"),
+    ])
+    edit = [("src/pkg/kinds.incn", KINDS), ("src/inner.incn", "pub from pkg.kinds import Lookup\n")]
+    return build_edit_build(files, edit, ["src/kinds.incn"])

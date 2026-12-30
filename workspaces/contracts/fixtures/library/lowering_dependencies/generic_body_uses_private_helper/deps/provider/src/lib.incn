@@ -1,0 +1,14 @@
+pub trait Measure:
+    def read(self) -> int:
+        """Read the implementer's value through a shared receiver."""
+        pass
+
+
+def increment(value: int) -> int:
+    """Apply the library's private adjustment."""
+    return value + 1
+
+
+pub def measure[T with Measure](value: T) -> int:
+    """Read an external implementation and call the library's private helper."""
+    return increment(value.read())

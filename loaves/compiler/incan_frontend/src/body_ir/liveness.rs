@@ -41,6 +41,8 @@ struct PatternLoan {
 struct Liveness<'a> {
     /// Owners the frame holds by value, whose copied whole read may transfer.
     owners: &'a HashSet<bir::LocalId>,
+    /// A consuming closure owns exactly its value captures; caller loans remain outside this set.
+    owned_captures: Live,
     /// Owner and field of the copied field reads that may transfer.
     fields: &'a HashSet<(bir::LocalId, CanonicalSymbolId)>,
     /// Unguarded carrier payloads that may transfer at the carrier's last use on the successful arm.
@@ -53,6 +55,8 @@ struct Liveness<'a> {
     cursor_payloads: &'a HashSet<bir::LocalId>,
     /// Evaluated indexed aliases retain their physical roots while their reference locals are in use.
     indexed_alias_sources: &'a HashMap<bir::LocalId, bir::Place>,
+    /// The owners each loan holder may read in place, which stay in use while a value carrying the holder is live.
+    held_owners: &'a super::loan_holders::HeldOwners,
     /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
     facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
@@ -71,9 +75,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Transfer each owner at the read no later statement follows on any path, instead of copying it there.
     ///
     /// An owner is a non-Copy value this frame holds by value in a source binding, an owned parameter or a temporary:
-    /// never a receiver, caller-owned parameter storage, a borrowed iteration item, a capture or an unresolved
-    /// reference. Its scope-exit drop stays, and rustc elaborates it to the paths that still own the value
-    /// (DD-0018).
+    /// including a capture transferred into a consuming Callable. A receiver, caller-owned parameter storage,
+    /// borrowed iteration item, reusable capture or unresolved reference never grants a transfer. Its scope-exit drop
+    /// stays, and rustc elaborates it to the paths that still own the value (DD-0018).
     pub(in crate::body_ir) fn transfer_at_last_reads(&mut self, statements: &mut [bir::Statement]) {
         let cursor_payloads = self.settle_derived_cursors(statements);
         let owners = self
@@ -83,7 +87,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 matches!(
                     local.origin,
                     bir::LocalOrigin::UserBinding | bir::LocalOrigin::Parameter | bir::LocalOrigin::Temporary
-                )
+                ) || local.origin == bir::LocalOrigin::Captured && self.owned_parameters.contains(&local.id)
             })
             .filter(|local| !matches!(local.ty, IncanType::Ref(_)) && !self.reads_as_copy(&local.ty))
             .filter(|local| !self.is_borrowed_parameter(local.id) && !self.borrowed_iteration_items.contains(&local.id))
@@ -92,14 +96,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if owners.is_empty() {
             return;
         }
+        let held_owners = super::loan_holders::held_owners(statements, &owners, &self.locals);
         let mut liveness = Liveness {
             owners: &owners,
+            owned_captures: Live::new(),
             fields: &self.field_transfer_candidates,
             patterns: &self.pattern_transfer_candidates,
             input_payloads: &self.input_payload_candidates,
             unobservable_clones: &self.unobservable_clone_calls,
             cursor_payloads: &cursor_payloads,
             indexed_alias_sources: &self.indexed_alias_sources,
+            held_owners: &held_owners,
             facts: self.type_info,
             loops: Vec::new(),
             loop_transfers: HashMap::new(),
@@ -208,9 +215,27 @@ impl Liveness<'_> {
             }
             bir::StatementKind::Assign { rvalue, .. } => match rvalue {
                 bir::Rvalue::Match { scrutinee, arms } => self.arms(scrutinee, arms, live),
-                bir::Rvalue::Closure { body, .. } => {
-                    let exit = body.capture_locals.iter().copied().collect();
+                bir::Rvalue::Closure {
+                    body,
+                    captured_operands,
+                    ..
+                } => {
+                    let owned: Live = if body.consumes_environment {
+                        body.capture_locals.iter().copied().zip(captured_operands).filter_map(|(local, value)| {
+                            matches!(value, bir::Operand::Place(read) if matches!(read.fact, bir::OwnershipFact::Move | bir::OwnershipFact::Clone))
+                                .then_some(local)
+                        }).collect()
+                    } else {
+                        Live::new()
+                    };
+                    let exit = body
+                        .capture_locals
+                        .iter()
+                        .copied()
+                        .filter(|local| !owned.contains(local))
+                        .collect();
                     let mut frame = self.frame(exit);
+                    frame.owned_captures = owned;
                     let mut inner = frame.exit.clone();
                     frame.read(&mut body.result, &mut inner, &Live::new());
                     frame.block(&mut body.stmts, &mut inner);
@@ -227,7 +252,8 @@ impl Liveness<'_> {
         }
     }
 
-    /// The independent frame of a closure or generator body, whose captures outlive each run of it.
+    /// Keep a nested frame's loans and reusable captures alive independently of its enclosing frame. A consuming
+    /// closure separately records only the value captures it owns, which may transfer at their own last read.
     fn frame(&self, mut exit: Live) -> Liveness<'_> {
         let captured_alias_roots = exit
             .iter()
@@ -236,12 +262,14 @@ impl Liveness<'_> {
         exit.extend(captured_alias_roots);
         Liveness {
             owners: self.owners,
+            owned_captures: Live::new(),
             fields: self.fields,
             patterns: self.patterns,
             input_payloads: self.input_payloads,
             unobservable_clones: self.unobservable_clones,
             cursor_payloads: self.cursor_payloads,
             indexed_alias_sources: self.indexed_alias_sources,
+            held_owners: self.held_owners,
             facts: self.facts,
             loops: Vec::new(),
             loop_transfers: HashMap::new(),
@@ -271,7 +299,8 @@ impl Liveness<'_> {
         let Some(owner) = read.place.local_id() else {
             return;
         };
-        if !live.contains(&owner) && self.transfers_owner(owner, &read.place) {
+        if !live.contains(&owner) && !self.read_by_live_holder(owner, live) && self.transfers_owner(owner, &read.place)
+        {
             statement.kind = bir::StatementKind::Assign {
                 place: destination.clone(),
                 rvalue: bir::Rvalue::Use(bir::Operand::place(read.place.clone(), bir::OwnershipFact::Move, true)),
@@ -523,6 +552,7 @@ impl Liveness<'_> {
             && read.fact == bir::OwnershipFact::Clone
             && !live.contains(&local)
             && !lent.contains(&local)
+            && !self.read_by_live_holder(local, live)
             && self.apply
             && (self.transfers_owner(local, &read.place)
                 || self.transfers_field(local, &read.place)
@@ -532,6 +562,15 @@ impl Liveness<'_> {
             read.last_use = true;
         }
         self.read_place(&read.place, live);
+    }
+
+    /// Whether a live value carries a loan holder that may still read `owner` in place: a generator or iterator, a
+    /// partial or closure that borrows it, or a reference to it. Moving the owner there would leave the holder
+    /// reading storage that moved away, so the read keeps its copy. A holder's own construction writes the holder
+    /// first, so the read that builds it at the owner's last use still transfers.
+    fn read_by_live_holder(&self, owner: bir::LocalId, live: &Live) -> bool {
+        live.iter()
+            .any(|carrier| self.held_owners.get(carrier).is_some_and(|read| read.contains(&owner)))
     }
 
     /// Keep a retained indexed alias's owner live without evaluating its original index again.
@@ -590,7 +629,7 @@ impl Liveness<'_> {
 
     /// Whether this whole read names an owner that can transfer.
     fn transfers_owner(&self, local: bir::LocalId, place: &bir::Place) -> bool {
-        place.projection.is_empty() && self.owners.contains(&local)
+        place.projection.is_empty() && (self.owners.contains(&local) || self.owned_captures.contains(&local))
     }
 
     /// An unobservable cursor payload can lose its final selected child when no following access observes the list.

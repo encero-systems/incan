@@ -1,0 +1,5 @@
+n_6965f1763b6900.Refusal = Record { version: string, reason: string, package: string }
+
+n_cb6f0e96c13f00.BakeRefusals = Record { refusals: list<n_6965f1763b6900.Refusal> }
+
+n_cb6f0e96c13f00.BakeRefusals << (refusals=[(version="1.0.0", reason="fixture refusal", package="fixture")])

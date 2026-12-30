@@ -1,0 +1,37 @@
+# behavior: Rust-bounded type parameters refuse unsupported static lookup at the source call with a named-trait remedy.
+# expect-diagnostic: INCAN-T0158
+
+"""Refuse the same static lookup across native bounds and signatures."""
+
+from rust::std::default import Default
+from rust::std::convert import From
+from rust::std::fmt import Debug
+from rust::serde::de import DeserializeOwned
+from rust::serde::de::value import Error as DeserializeError, StrDeserializer
+
+
+def tag[T with DeserializeOwned](spelling: str) -> Result[T, str]:
+    """Keep the deserializer reproduction typed until its unsupported static call."""
+    decoder: StrDeserializer[DeserializeError] = StrDeserializer.new(spelling)
+    result: Result[T, DeserializeError] = T.deserialize(decoder)
+    return result.map_err((error) => str(error))
+
+
+def default_value[T with Default]() -> T:
+    """Refuse a receiver-free function through one native bound."""
+    return T.default()
+
+
+def default_debug[T with (Default, Debug)]() -> T:
+    """Refuse the same static form when another native bound applies."""
+    return T.default()
+
+
+def convert[T with From[int]](value: int) -> T:
+    """Refuse the static form when its native bound has a type argument."""
+    return T.from(value)
+
+
+def main() -> None:
+    """Checking every declaration establishes the call-site refusals."""
+    pass

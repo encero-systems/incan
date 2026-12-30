@@ -1,0 +1,67 @@
+"""Typed canonical helper identities, separated from the worker protocol's opaque JSON tokens."""
+
+
+pub enum StoredVocabularyNamespace:
+    """The three canonical lookup namespaces of an issued helper identity."""
+
+    OrdinaryLexical
+    Member
+    ModulePath
+
+
+pub enum StoredVocabularyOrigin:
+    """The defining module, package, native crate or builtin registry of a helper."""
+
+    Module(list[str])
+    Package(str, list[str])
+    RustCrate(list[str])
+    Builtin
+
+
+pub enum StoredVocabularyTarget:
+    """The compiler's complete canonical target-kind alternatives, including an explicit gap marker."""
+
+    Function
+    Model
+    Class
+    Newtype
+    Rusttype
+    Enum
+    TypeAlias
+    Partial
+    Variant
+    Trait
+    Capability
+    Field
+    Method
+    Property
+    Const
+    Static
+    Local
+    Parameter
+    Receiver
+    GenericBinder
+    Module
+    RustItem
+    Builtin
+    Other(str)
+
+
+pub model StoredVocabularyIdentity:
+    """Canonical identity facts; none of these fields contains a serialized identity or its field names."""
+
+    pub namespace: StoredVocabularyNamespace
+    pub origin: StoredVocabularyOrigin
+    pub declaration_name: str
+    pub kind: StoredVocabularyTarget
+    pub scope_discriminant: Option[u64]
+    pub span_start: u64
+    pub span_end: u64
+    pub expansion: Option[bytes]
+
+
+pub model StoredVocabularyHelper:
+    """One helper placeholder's preorder syntax ordinal and complete canonical declaration identity."""
+
+    pub ordinal: u64
+    pub identity: StoredVocabularyIdentity

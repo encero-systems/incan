@@ -1,0 +1,330 @@
+"""An installed registry's two files always describe one closure, and a home seeded from an earlier one gets both."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_registry_contract import (
+    INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry, NativeOwner, registry_document,
+)
+from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
+from installed_registry_files import (
+    IndexOrigins, TypedFacts, installed_registry, own_receipt, own_seed_registry, record_publishers,
+    select_seed_registry, typed_facts, write_registry, write_selection,
+)
+from registry_checksums import prepare_seed_registry
+from release_helpers import host_target, read_json
+from registry_rows import place_seed_registry
+from release_registry_fixture import assert_paired_registry
+
+const BARE: str = "4444444444444444444444444444444444444444444444444444444444444444"
+# A unit of each age: one that names no issuer, one a registry issued, and one its producer refused.
+const CLOSURE: str = """{
+"declared_supply":[{"default-features":true,"defines_default":true,"features":["std"],"loaf":"crates-io/itoa",
+"req":"^1","version":"1.0.0"}],
+"externs":{"sha256:1111111111111111111111111111111111111111111111111111111111111111":{"path":
+"entries/one/artifacts/libone.rlib","payload_digest":
+"4444444444444444444444444444444444444444444444444444444444444444"},
+"sha256:2222222222222222222222222222222222222222222222222222222222222222":{"path":
+"entries/two/artifacts/libtwo.rlib","payload_digest":
+"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
+"schema":"incan.oven.closure/1","units":[
+{"artifact":"entries/one/artifacts/libone.rlib","checksum":
+"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","crate_hash":"a","dependencies":[],
+"domain":"target","entry":"sha256:1111111111111111111111111111111111111111111111111111111111111111","features":
+["std"],"kind":"","loaf":"crates-io/itoa","name":"itoa","payload_digest":
+"sha256:4444444444444444444444444444444444444444444444444444444444444444",
+"profile":"release","target":"one-triple","refusal":"","registry":"",
+"resolved_modes":["lowest","newest"],"version":"1.0.0"},
+{"artifact":"entries/two/artifacts/libtwo.rlib","checksum":
+"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","crate_hash":"b","dependencies":[{"entry":
+"sha256:1111111111111111111111111111111111111111111111111111111111111111"}],"domain":"host","entry":
+"sha256:2222222222222222222222222222222222222222222222222222222222222222","features":[],"kind":"rlib","loaf":
+"crates-io/two","name":"two","payload_digest":
+"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","profile":"debug","refusal":"","registry":
+"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+"revision":"12","source":"sources/two.loaf","target":"one-triple","unit":"two","version":"2.0.0"},
+{"artifact":null,"checksum":
+"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","crate_hash":"","domain":"target","entry":
+"sha256:3333333333333333333333333333333333333333333333333333333333333333","features":[],"kind":"","loaf":
+"crates-io/three","name":"","profile":"release","target":"one-triple","refusal":"no library","registry":"","version":"3.0.0"}]}"""
+const SELECTION: str = """{"producer":"first release","schema":"incan.oven.closure/1","units":[
+{"domain":"host","entry":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+{"domain":"target","entry":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}"""
+
+const PINS: str = """{"checksums":{
+"crates-io/itoa":{"1.0.0":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+"crates-io/two":{"2.0.0":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+"crates-io/three":{"3.0.0":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+"source_archives":{"crates-io/two":{"2.0.0":{"revision":"12",
+"registry":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+"checksum":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}}}}"""
+const SEED_MANIFEST: str = """{"registry_units":"registry/closure.json","registry_lock":"registry/selected.json"}"""
+
+
+pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str]:
+    """
+    1. Every fact of every kind of unit survives in the typed record, and its document has the original's exact text.
+    2. A later write replaces both files, through a link too, and never what the link names.
+    3. A document the typed record cannot describe is refused before either file changes.
+    4. A seed unit may inherit its matching extern's recorded digest, never one for another artifact or entry.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    registry = temporary.path().joinpath("registry")
+    make_directory(registry)?
+    document = json_result(JsonValue.parse(CLOSURE))?
+    selection = json_result(JsonValue.parse(SELECTION))?
+    # 1. The projection is compared as text, which is what an earlier Oven and its digests see.
+    write_registry(registry.joinpath("closure.json"), document, TypedFacts())?
+    write_selection(registry.joinpath("selected.json"), selection)?
+    assert_paired_registry(registry)?
+    typed = InstalledRegistry.read(io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?)?
+    assert json_result(registry_document(typed)?.to_json())? == json_result(document.to_json())?
+    assert [unit.revision for unit in typed.closure.units] == [0, 12, 0]
+    assert [fact.recorded for fact in typed.facts] == [true, true, false]
+    assert typed.closure.externs[0].payload_digest == "sha256:" + BARE
+    # 2. A candidate's own record never reaches the installation it was seeded from.
+    candidate = temporary.path().joinpath("candidate")
+    make_directory(candidate)?
+    io_result(candidate.joinpath(INSTALLED_REGISTRY).symlink_to(registry.joinpath(INSTALLED_REGISTRY)))?
+    before = io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?
+    mut fields = json_result(document.expect_object())?
+    fields["units"] = JsonValue.array([])
+    fields["externs"] = JsonValue.object({})
+    write_registry(candidate.joinpath("closure.json"), JsonValue.object(fields), TypedFacts())?
+    assert_paired_registry(candidate)?
+    assert io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())? == before
+    # 3. An unknown resolution mode has no typed form.
+    kept = read(registry.joinpath("closure.json"))?
+    unknown = json_result(JsonValue.parse(CLOSURE.replace("\"lowest\"", "\"latest\"")))?
+    assert write_registry(registry.joinpath("closure.json"), unknown, TypedFacts()).is_err()
+    assert read(registry.joinpath("closure.json"))? == kept
+    assert_paired_registry(registry)?
+    # 4. Carry recorded evidence forward without inspecting a library or trusting its present bytes.
+    earlier_text = CLOSURE.replace(f'"payload_digest":\n"sha256:{BARE}",', "")
+        .replace('"profile":"release","target":"one-triple",', '"profile":"release",')
+    earlier = registry.joinpath("earlier.json")
+    write(earlier, earlier_text)?
+    owned = registry.joinpath("owned")
+    make_directory(owned)?
+    own_receipt(earlier, owned, seed=true)?
+    assert_paired_registry(owned)?
+    inherited = InstalledRegistry.read(io_result(owned.joinpath(INSTALLED_REGISTRY).read_bytes())?)?
+    assert inherited.closure.units[0].target == host_target()?
+    copied = required_items(read_json(owned.joinpath("closure.json"))?, "units")?
+    assert required_text(copied[0], "target")? == host_target()?
+    assert inherited.closure.units[0].payload_digest == "sha256:" + BARE
+    assert inherited.closure.units[0].payload_digest == inherited.closure.externs[0].payload_digest
+    for damaged in [
+        earlier_text.replace('"path":\n"entries/one/artifacts/libone.rlib"', '"path":"entries/other/libone.rlib"'),
+        earlier_text.replace('"externs":{"sha256:111', '"externs":{"sha256:999'),
+        CLOSURE.replace(f'"sha256:{BARE}",', '"sha256:' + "".join(list.repeat("b", 64)) + '",'),
+    ]:
+        mut document = json_result(JsonValue.parse(damaged))?
+        _ = place_seed_registry(document, "seed/source/closure.json", host_target()?)?
+        match installed_registry(document, TypedFacts()):
+            Ok(_) => return Err("a seed library inherited unrelated payload evidence")
+            Err(reason) =>
+                assert "INCAN-REGISTRY-PAYLOAD" in reason and "regenerate" in reason, reason
+                assert inherited.closure.units[0].entry in reason, reason
+    return assert_seed_row_diagnostics()
+
+
+pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None, str]:
+    """
+    1. The seeded home selects its own files, keeps the seed's exact text and entries, and leaves the seed unchanged.
+    2. The home may then become a candidate: the seed's registry is selected again and prepared as any candidate's is.
+    3. A later preparation takes the selected seed's changed choices, or its absence of choices.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed = temporary.path().joinpath("seed/registry")
+    make_directory(seed.joinpath("entries"))?
+    make_directory(seed.joinpath("sources"))?
+    write(seed.joinpath("closure.json"), CLOSURE)?
+    write(seed.joinpath("selected.json"), SELECTION)?
+    toolchain = temporary.path().joinpath("home")
+    make_directory(toolchain)?
+    write(toolchain.joinpath("toolchain.json"), json_result(JsonValue.object({
+        "registry_units": JsonValue.string(seed.joinpath("closure.json").0),
+        "registry_lock": JsonValue.string(seed.joinpath("selected.json").0),
+    }).to_json())?)?
+    # 1. An Oven runs in the home on these files.
+    own_seed_registry(toolchain)?
+    registry = toolchain.joinpath("registry")
+    assert_paired_registry(registry)?
+    assert read(registry.joinpath("closure.json"))? == CLOSURE
+    assert read(registry.joinpath("selected.json"))? == SELECTION
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    assert required_text(manifest, "registry_units")? == "registry/closure.json"
+    assert required_text(manifest, "registry_lock")? == "registry/selected.json"
+    assert registry.joinpath("entries").is_symlink()
+    assert not seed.joinpath(INSTALLED_REGISTRY).exists() and not seed.joinpath(INSTALLED_SELECTION).exists()
+    # 2. Preparation admits only a seed's closure, never this home's own copy of it.
+    pins = json_result(JsonValue.parse(PINS))?
+    assert prepare_seed_registry(toolchain, pins, [], "one-triple").is_err()
+    write(seed.parent().joinpath("toolchain.json"), SEED_MANIFEST)?
+    select_seed_registry(toolchain, seed.parent())?
+    prepared = prepare_seed_registry(toolchain, pins, [], "one-triple")?
+    assert len(required_items(prepared, "units")?) == 3
+    assert_paired_registry(registry)?
+    named = read_json(toolchain.joinpath("toolchain.json"))?
+    assert required_text(named, "registry_units")? == "registry/closure.json"
+    assert required_text(named, "registry_lock")? == registry.joinpath("selected.json").0
+    assert read(seed.joinpath("closure.json"))? == CLOSURE
+    # 3. Repreparing the home takes the named seed's current choices, even when a local copy already exists.
+    original_choices = json_result(JsonValue.parse(SELECTION))?
+    mut changed_choices = json_result(original_choices.expect_object())?
+    changed_choices["producer"] = JsonValue.string("later release")
+    changed_choices["units"] = JsonValue.array(required_items(original_choices, "units")?[1:])
+    changed = json_result(JsonValue.object(changed_choices).to_json())?
+    write(seed.joinpath("selected.json"), changed)?
+    select_seed_registry(toolchain, seed.parent())?
+    _ = prepare_seed_registry(toolchain, pins, [], "one-triple")?
+    assert read(registry.joinpath("selected.json"))? == changed
+    assert_paired_registry(registry)?
+    # A relative choice outside the registry is copied there, and the manifest names that owned pair.
+    select_seed_registry(toolchain, seed.parent())?
+    make_directory(toolchain.joinpath("inputs"))?
+    write(toolchain.joinpath("inputs/selected.comic"), changed)?
+    mut relative = json_result(read_json(toolchain.joinpath("toolchain.json"))?.expect_object())?
+    relative["registry_lock"] = JsonValue.string("inputs/selected.comic")
+    write(toolchain.joinpath("toolchain.json"), json_result(JsonValue.object(relative).to_json())?)?
+    _ = prepare_seed_registry(toolchain, pins, [], "one-triple")?
+    chosen = read_json(toolchain.joinpath("toolchain.json"))?
+    assert required_text(chosen, "registry_lock")? == registry.joinpath("selected.json").0
+    assert read(registry.joinpath("selected.json"))? == changed
+    assert_paired_registry(registry)?
+    # A seed without producer choices does not inherit the home's preceding choice.
+    write(seed.parent().joinpath("toolchain.json"), '{"registry_units":"registry/closure.json"}')?
+    select_seed_registry(toolchain, seed.parent())?
+    assert read_json(toolchain.joinpath("toolchain.json"))?.get("registry_lock").is_none()
+    return Ok(None)
+
+
+pub def test_the_typed_record_alone_keeps_each_units_native_owners_and_publisher() -> Result[None, str]:
+    """
+    1. A unit's compiler owners and publisher go to the typed record and are copied from it, never to the JSON document.
+    2. A home without a record names no owner.
+    3. A damaged record, and one of another revision, is refused by its path, since dropping its owners would hide a
+       substitute. The latter names the homes to start from.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed = temporary.path().joinpath("seed")
+    make_directory(seed)?
+    closure = seed.joinpath("closure.json")
+    document = json_result(JsonValue.parse(CLOSURE))?
+    entry = "sha256:" + "".join(list.repeat("1", 64))
+    # 1. The seeded home reads them back from its own copy.
+    owner = NativeOwner(library="zstd", recorded="sha256:aa", substitute=Some("sha256:bb"))
+    write_registry(closure, document, TypedFacts(owners={entry: [owner]}, publishers={entry: "one maintainers"}))?
+    assert "sha256:bb" not in read(closure)?
+    assert json_result(read_json(closure)?.to_json())? == json_result(document.to_json())?
+    home = temporary.path().joinpath("home")
+    make_directory(home)?
+    own_receipt(closure, home)?
+    copied = typed_facts(home.joinpath("closure.json"))?
+    assert list(copied.owners.keys()) == [entry] and copied.owners[entry] == [owner]
+    assert list(copied.publishers.keys()) == [entry] and copied.publishers[entry] == "one maintainers"
+    assert_paired_registry(home)?
+    # 2. An earlier toolchain wrote only the JSON document.
+    record = seed.joinpath(INSTALLED_REGISTRY)
+    current = read(record)?
+    io_result(record.unlink())?
+    assert len(typed_facts(closure)?.owners) == 0
+    # 3. Every declaration but one is unchanged, and the substitute is still there to lose.
+    write(record, current.replace("refusal", "refused"))?
+    match typed_facts(closure):
+        Ok(_) => return Err("a record of another revision was read as one without owners")
+        Err(reason) => assert record.0 in reason and "BUILD_TOOLCHAIN names" in reason, reason
+    # Truncated bytes are no revision of anything.
+    write(record, current[:len(current) // 2])?
+    match typed_facts(closure):
+        Ok(_) => return Err("a damaged record was read as one without owners")
+        Err(reason) => assert record.0 in reason, reason
+    return Ok(None)
+
+
+pub def test_a_registry_row_names_the_publisher_its_issuer_records() -> Result[None, str]:
+    """
+    1. The unit the issuer issued takes the publisher of its exact revision. A unit without a registry takes the
+       publisher and the archives that adopted its own archive, and is reported while the index adopted another
+       archive of that version.
+    2. The same index changes nothing the second time, and an index without the version keeps the name.
+    3. A present empty publisher does not retain an inherited name; an issued unit is refused before writing, and an
+       adopted unit is reported without a publisher while its adopted archives stay recorded.
+    4. An issued unit that would end without a publisher is refused by name, and the record stays as it was.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    closure = temporary.path().joinpath("closure.json")
+    write_registry(closure, json_result(JsonValue.parse(CLOSURE))?, TypedFacts())?
+    issuer = "sha256:" + "".join(list.repeat("f", 64))
+    entry = "sha256:" + "".join(list.repeat("2", 64))
+    adopted = "sha256:" + "".join(list.repeat("1", 64))
+    archives = ["sha256:" + "".join(list.repeat(digit, 64)) for digit in ["7", "8"]]
+    mut listed = IndexOrigins()
+    listed.add("crates-io/two", "2.0.0", 11, archives[0], "", "earlier maintainers")
+    listed.add("crates-io/two", "2.0.0", 12, archives[1], "", "two maintainers")
+    listed.add("crates-io/itoa", "1.0.0", 1, archives[1], "sha256:" + "".join(list.repeat("9", 64)), "itoa maintainers")
+    # 1. The version alone does not name an archive's publisher.
+    nothing = IndexOrigins()
+    assert not record_publishers(closure, "sha256:other", nothing)?.changed
+    first = record_publishers(closure, issuer, listed)?
+    assert first.changed and first.unnamed == ["crates-io/itoa 1.0.0", "crates-io/three 3.0.0"]
+    assert typed_facts(closure)?.publishers == {entry: "two maintainers"}
+    # Two revisions adopt the archive the unit was compiled from; a repeated row adds nothing.
+    upstream = "sha256:" + "".join(list.repeat("c", 64))
+    for revision, archive in [(2, archives[1]), (3, archives[0]), (3, archives[0])]:
+        listed.add("crates-io/itoa", "1.0.0", revision, archive, upstream, "itoa maintainers")
+    listed.add("crates-io/itoa", "1.0.1", 1, "sha256:" + "".join(list.repeat("6", 64)), upstream, "itoa maintainers")
+    second = record_publishers(closure, issuer, listed)?
+    assert second.changed and second.adopted == 1 and second.unnamed == ["crates-io/three 3.0.0"]
+    assert typed_facts(closure)?.adopted_archives == {adopted: archives}
+    assert typed_facts(closure)?.publishers == {entry: "two maintainers", adopted: "itoa maintainers"}
+    assert_paired_registry(temporary.path())?
+    # 2. Nothing moves without a new statement of the index.
+    assert not record_publishers(closure, issuer, listed)?.changed
+    assert not record_publishers(closure, issuer, nothing)?.changed
+    assert typed_facts(closure)?.publishers[entry] == "two maintainers"
+    # 3. Absence and a present empty name are different statements.
+    record = temporary.path().joinpath(INSTALLED_REGISTRY)
+    named = read(record)?
+    listed.add("crates-io/two", "2.0.0", 12, archives[1], "", "")
+    match record_publishers(closure, issuer, listed):
+        Ok(_) => return Err("a present empty publisher kept an inherited name")
+        Err(reason) => assert "crates-io/two 2.0.0 revision 12" in reason, reason
+    assert read(record)? == named
+    listed.add("crates-io/two", "2.0.0", 12, archives[1], "", "two maintainers")
+    listed.add("crates-io/itoa", "1.0.0", 4, archives[1], upstream, "")
+    unnamed = record_publishers(closure, issuer, listed)?
+    assert unnamed.changed and unnamed.adopted == 1
+    assert unnamed.unnamed == ["crates-io/itoa 1.0.0", "crates-io/three 3.0.0"]
+    assert typed_facts(closure)?.publishers == {entry: "two maintainers"}
+    assert typed_facts(closure)?.adopted_archives == {adopted: archives}
+    # 4. A publisher revocation could never reach such a unit.
+    write_registry(closure, json_result(JsonValue.parse(CLOSURE))?, TypedFacts())?
+    before = read(record)?
+    match record_publishers(closure, issuer, nothing):
+        Ok(_) => return Err("an issued unit without a publisher was recorded")
+        Err(reason) => assert record.0 in reason and "crates-io/two 2.0.0 revision 12" in reason, reason
+    assert read(record)? == before
+    return Ok(None)
+
+
+def assert_seed_row_diagnostics() -> Result[None, str]:
+    """The raw seed-copy boundary names the selecting entry, source file and required extern or link fact."""
+    rows = required_items(json_result(JsonValue.parse(CLOSURE))?, "units")?
+    first = required_text(rows[0], "entry")?
+    parent = required_text(rows[1], "entry")?
+    link = '"dependencies":[{"entry":\n"' + first + '"}]'
+    cases = [
+        (CLOSURE.replace('"path":\n"entries/one/artifacts/libone.rlib"', '"other":"ignored"'), "extern.path", first),
+        (CLOSURE.replace(link, '"dependencies":[{}]'), "dependencies.entry", parent),
+    ]
+    source = "seed/source/closure.json"
+    for damaged, field, entry in cases:
+        assert damaged != CLOSURE, "the malformed fixture must omit the required fact"
+        match installed_registry(json_result(JsonValue.parse(damaged))?, TypedFacts(), source=source):
+            Ok(_) => return Err("a malformed raw seed record was admitted")
+            Err(reason) =>
+                for detail in ["INCAN-REGISTRY-ROW", source, entry, field, "regenerate"]:
+                    assert detail in reason, reason
+    return Ok(None)

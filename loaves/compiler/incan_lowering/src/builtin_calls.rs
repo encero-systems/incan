@@ -33,7 +33,7 @@ use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::newtype_hooks::{NewtypeExtract, lower_newtype_constraint_validation, lower_newtype_hook_result};
 use crate::newtype_sums::lower_newtype_sum_add;
 use crate::numerics::{float_conversion, integer_conversion};
-use crate::numerics::{has_sized_numeric, numeric_carrier};
+use crate::numerics::{has_sized_numeric, integer_carrier, numeric_carrier};
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
 use crate::operators::{binary_operands, operand_type, scalar_operator_operand};
 use crate::options::carrier_layout;
@@ -143,29 +143,14 @@ pub fn lower_builtin(
     if builtin == BuiltinFnId::Bool {
         return lower_truth_builtin(builder, arguments, destination, span);
     }
-    if arguments.len() == 1 && builtin == BuiltinFnId::Abs {
-        let operand = argument_value(builder, arguments, 0, span)?;
-        let ty = value_type(builder, &operand)?;
-        if matches!(ty, PlanType::Parameter(..)) {
-            return Err("open `abs` requires an explicit conversion or a declared trait for absolute value".into());
-        }
-        if let Some(scalar) = ScalarBuiltin::select(builtin, &ty) {
-            let declaration = scalar.declare(span);
-            let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
-            builder
-                .claim_declared(declaration, span)?
-                .emit(builder, vec![operand], output, span)?;
-            return Ok(());
-        }
-    }
     match builtin {
         BuiltinFnId::Print => lower_print(builder, arguments, destination, span),
         BuiltinFnId::Float => lower_scalar_conversion(builder, arguments, destination, false, span),
         BuiltinFnId::Int => lower_scalar_conversion(builder, arguments, destination, true, span),
         BuiltinFnId::Str => lower_str_builtin(builder, arguments, destination, span),
-        BuiltinFnId::Sum | BuiltinFnId::Sorted => {
-            lower_sequence_builtin(builder, builtin, arguments, destination, span)
-        }
+        BuiltinFnId::Sum => crate::numeric_builtins::lower_sum(builder, arguments, destination, span),
+        BuiltinFnId::Abs => crate::numeric_builtins::lower_absolute(builder, arguments, destination, span),
+        BuiltinFnId::Sorted => lower_sequence_builtin(builder, builtin, arguments, destination, span),
         BuiltinFnId::Min | BuiltinFnId::Max => lower_extrema_builtin(builder, builtin, arguments, destination, span),
         BuiltinFnId::ReadFile | BuiltinFnId::WriteFile => {
             lower_file_builtin(builder, builtin, arguments, destination, span)
@@ -260,6 +245,11 @@ fn lower_scalar_conversion(
     }
     let conversion = if integer {
         integer_conversion(operand, &ty)
+    } else if ty == PlanType::Bool {
+        // A bool converts to the float of its int: `float(true)` is `1.0`.
+        let count = temporary(builder, PlanType::Int, span);
+        builder.emit(plan_assign(count.clone(), RvalueKind::BoolToInt(operand), span));
+        float_conversion(read_place(count, false, span), &PlanType::Int)
     } else {
         float_conversion(operand, &ty)
     };
@@ -282,10 +272,7 @@ fn lower_text_scalar_conversion(
         return Err("unsupported Body IR spread scalar conversion".into());
     };
     let text_input = match value {
-        SourceOperand::Constant(SourceConstant::FrozenStr(_)) => {
-            return Err("static text cannot be converted to a number by a numeric cast".into());
-        }
-        SourceOperand::Constant(SourceConstant::Str(_)) => true,
+        SourceOperand::Constant(SourceConstant::Str(_) | SourceConstant::FrozenStr(_)) => true,
         SourceOperand::Constant(_) => false,
         SourceOperand::Place(_) => matches!(
             source_operand_type(builder, value, span)?,
@@ -400,6 +387,7 @@ pub fn clone_enum_reference(
 pub(crate) fn linked_enum_clone(index: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
     let owned = PlanType::Enum(index, name.to_owned());
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::clone::Clone::clone".into(),
         type_arguments: vec![owned.clone()],
         parameters: vec![PlanType::EnumRef(index, name.to_owned())],
@@ -432,6 +420,13 @@ pub fn lower_runtime_helper(
         HelperOp::StrSplit => return lower_split_helper(builder, arguments, destination, span),
         HelperOp::StrJoin => return lower_join_helper(builder, arguments, destination, span),
         HelperOp::ListConcat => return lower_list_concat(builder, arguments, destination, span),
+        HelperOp::BytesConcat => {
+            return crate::bytes_plan::lower_bytes_concat(builder, arguments, destination, span);
+        }
+        HelperOp::BytesContains | HelperOp::BytesNotContains => {
+            let negate = helper == HelperOp::BytesNotContains;
+            return crate::bytes_plan::lower_bytes_contains(builder, negate, arguments, destination, span);
+        }
         HelperOp::ListRepeat | HelperOp::RangeListFill => {
             return lower_list_repeat(builder, arguments, destination, span);
         }
@@ -512,6 +507,7 @@ pub(crate) const fn value_error_path() -> [&'static str; 3] {
 /// Declare the canonical diverging error ABI shared by checked preparation and emission.
 pub(crate) fn value_error_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: value_error_path().join("::"),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StrRef],
@@ -628,6 +624,7 @@ fn lower_file_builtin(
     let local = output.local;
     let path = format!("incan_native_runtime::{name}");
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters,
@@ -653,6 +650,9 @@ fn lower_zip_builtin(
         return Err("unsupported Body IR zip arity".into());
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
+    if crate::static_generator_loans::zip_source(builder, arguments, &output, span)? {
+        return Ok(());
+    }
     let checked = builder.locals[table_position(output.local)].ty.clone();
     // The frame lays out zip over two iterators as a generator of pairs, which draws from both lazily.
     if generator_shape(&checked).is_some() {
@@ -699,23 +699,25 @@ fn lower_zip_builtin(
     Ok(())
 }
 
-/// Construct a checked builtin `range` value as legacy's lazy integer range, rejecting a zero step now.
-///
-/// The checker types the call as a list, but legacy never materializes one: the value is a native range that only
-/// iteration consumes. The call's fresh temporary therefore holds the runtime's integer generator, and a consumer that
-/// needs a list materializes that fresh owned range at the checked parameter boundary.
+/// Evaluate the bounds once. A range stored as its bounds is validated now and keeps them; every other range is
+/// collected once into the list that its readers observe.
 fn lower_range_builtin(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let operands = fixed_arguments(builder, arguments, span)?;
-    let bounds = builtin_range_bounds(operands, span)?;
-    for bound in &bounds {
-        if value_type(builder, bound)? != PlanType::Int {
+    let mut operands = Vec::with_capacity(arguments.len());
+    for operand in fixed_arguments(builder, arguments, span)? {
+        // The checker admits exactly the integer bounds that widen to `int` without loss.
+        if !integer_carrier(&value_type(builder, &operand)?) {
             return Err("unsupported Body IR builtin range bound type".into());
         }
+        operands.push(coerce_numeric_operand(builder, operand, &PlanType::Int, span)?);
+    }
+    let bounds = builtin_range_bounds(operands, span)?;
+    if let Some(stored) = crate::range_values::stored_destination(builder, destination, span)? {
+        return crate::range_values::store_bounds(builder, bounds, stored, span);
     }
     let list = PlanType::List(ListLeaf::Int, 1);
     let output = call_destination(builder, destination, list.clone(), span)?;
@@ -726,11 +728,12 @@ fn lower_range_builtin(
         return Err("unsupported Body IR builtin range destination type".into());
     }
     let declaration = FrameRuntimeCall::ConstructRange.declare(span);
-    builder.locals[table_position(output.local)].ty = declaration.return_type.clone();
-    let local = output.local;
+    let producer = temporary(builder, declaration.return_type.clone(), span);
     builder
         .claim_declared(declaration, span)?
-        .emit(builder, bounds, output, span)?;
-    builder.owned.push(local);
+        .emit(builder, bounds, producer.clone(), span)?;
+    builder.owned.push(producer.local);
+    crate::generators::generator_collect(builder, producer, output.clone(), span)?;
+    builder.owned.push(output.local);
     Ok(())
 }

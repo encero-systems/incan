@@ -7,7 +7,7 @@ from rust::std::mem import take
 from pub::incan_platform.store import Snapshot, Transaction, get, stage_delete
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, Write
 from pub::incan_mir_plan import PLAN_MODULE_FAMILY
-from pub::internal_models import CompiledBodyOutputs
+from compiler_publication_owners import CheckedOwnerCensus
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
@@ -15,7 +15,7 @@ from compiler_body_keys import IDENTITY_PROFILE, body_identity_profile
 from compiler_body_row_headers import CompiledRowHeader
 from compiler_graph_records import (
     InputReaders, OutputSlots, decode_record_key, family_outputs, output_index_key, readers_of,
-    reusable_evaluation, select_edit_readers,
+    reusable_evaluation, select_edit_readers, stale_readers,
 )
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import (
@@ -31,7 +31,8 @@ pub const OWNER_FAMILIES: FrozenList[str] = ["local", "final", "body-ir", "lower
 
 pub def retire_missing_functions(
     selected: Snapshot, mut transaction: Transaction, origin: str,
-    changes: Borrowed[list[RecordKey]], projections: Borrowed[Dict[str, SourceProjection]], rechecked: Borrowed[list[str]], outputs: Borrowed[CompiledBodyOutputs],
+    changes: Borrowed[list[RecordKey]], projections: Borrowed[Dict[str, SourceProjection]],
+    rechecked: Borrowed[list[str]], outputs: Borrowed[CheckedOwnerCensus],
     carried: Dict[str, CompiledRowHeader] = {},
 ) -> Result[None, str]:
     """Use changed source slots and the compiler's checked free-function census in the same source module."""
@@ -111,24 +112,22 @@ model CheckedFunctions:
 
 
 def checked_function_censuses(
-    outputs: Borrowed[CompiledBodyOutputs], modules: Borrowed[set[str]],
+    outputs: Borrowed[CheckedOwnerCensus], modules: Borrowed[set[str]],
 ) -> Dict[str, CheckedFunctions]:
     """Visit each checked row and fallback once for the modules eligible for retirement."""
     mut by_module: Dict[str, CheckedFunctions] = {module: CheckedFunctions() for module in modules}
-    for value in outputs.values:
+    for value in outputs.owners:
         if value.module in by_module:
             by_module[value.module].report(value.name, value.identity)
-    for fallback in outputs.fallbacks:
-        if fallback.module in by_module:
-            match fallback.identity:
-                Some(identity) => by_module[fallback.module].report(fallback.name, identity)
-                None => by_module[fallback.module].ambiguous.add(fallback.name)
+    for module in outputs.ambiguous.keys():
+        if module in by_module:
+            by_module[module].ambiguous = outputs.ambiguous[module]
     return by_module
 
 
 pub def retire_missing_methods(
     selected: Snapshot, mut transaction: Transaction, origin: str, changes: Borrowed[list[RecordKey]],
-    outputs: Borrowed[CompiledBodyOutputs], carried: set[str] = set(),
+    outputs: Borrowed[CheckedOwnerCensus], carried: set[str] = set(),
 ) -> Result[None, str]:
     """
     Withdraw the output slots of methods whose enclosing declaration's source changed and that the compile no longer
@@ -141,14 +140,12 @@ pub def retire_missing_methods(
     ]
     if len(changed) == 0:
         return Ok(None)
-    mut named: set[str] = set([value.identity for value in outputs.values])
+    mut named: set[str] = set([value.identity for value in outputs.owners])
     for identity in carried:
         named.add(identity)
-    for fallback in outputs.fallbacks:
-        match fallback.identity:
-            Some(identity) => named.add(identity)
-            # A fallback without an identity cannot certify which methods are gone.
-            None => return Ok(None)
+    # A fallback without an identity cannot certify which methods are gone.
+    if len(outputs.ambiguous) > 0:
+        return Ok(None)
     mut retired: set[str] = set()
     for input in select_edit_readers(selected, changed, [CHECKER_PROFILE], false)?.direct:
         for reader in input.readers:
@@ -282,7 +279,7 @@ pub def retire_stale_readers(
     mut inputs = [input for input in direct]
     removed = removed_source_records(transaction, already_current)?
     if len(removed) > 0:
-        inputs.extend(select_edit_readers(selected, removed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct)
+        inputs.extend(stale_readers(selected, removed)?)
 
     # 2. Retire stale readers and their owners' later outputs.
     mut outputs = OutputRetirements.open(transaction)

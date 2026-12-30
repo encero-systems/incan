@@ -1,0 +1,151 @@
+"""The registry supply profile policy shared by relink and release staging."""
+
+from std.json import JsonValue
+from check_support import json_result, required_items, required_text
+from registry_checksums import is_sha256, moved_registry_source
+from release_helpers import optional_string
+from registry_rows import row_placement
+
+
+pub def registry_profile(row: JsonValue) -> Result[str, str]:
+    """Target producers always use release; host producers retain their existing compilation profile."""
+    placed = row_placement(row)?
+    if placed.domain == "target":
+        return Ok("release")
+    return Ok(placed.profile)
+
+
+pub def profile_replacements(rows: list[JsonValue]) -> Result[list[str], str]:
+    """Name old target producers whose profile requires replacing them and every compiled parent that linked them."""
+    return Ok([
+        required_text(row, "entry")? for row in rows
+        if needs_release(row)?
+    ])
+
+
+pub def require_registry_profiles(closure: JsonValue) -> Result[None, str]:
+    """Refuse a final catalog that could ship an unoptimized target producer, naming its exact feature demand."""
+    for row in required_items(closure, "units")?:
+        if needs_release(row)?:
+            return profile_refusal(row, "supply lacks a release producer")
+    return Ok(None)
+
+
+pub def require_profile_supply(
+    closure: JsonValue, pins: JsonValue, replacing: list[str],
+) -> Result[None, str]:
+    """
+    Refuse missing profile authority before source-index transport or native work.
+
+    1. Retain the affected target demands after seed intake has bound every row's placement.
+    2. Prefer coherent compiled release graphs, checking each exact dependency once.
+    3. Require a pinned source locator otherwise; ordinary staging authenticates the archive before baking.
+    """
+    # 1. Only a profile migration needs this preflight.
+    rows = required_items(closure, "units")?
+    retired = set(replacing)
+    needed = [row for row in rows if required_text(row, "entry")? in retired]
+    if len(profile_replacements(needed)?) == 0:
+        return Ok(None)
+    demands = sorted_profile_demands(needed)?
+    # 2. One catalog and memo serve every affected demand.
+    mut graph = ReleaseProfiles(
+        entries={required_text(row, "entry")?: row for row in rows}, pins=pins,
+        checksums=json_result(pins.require("checksums"))?, retired=retired,
+    )
+    wanted = set([profile_demand(row)? for row in demands])
+    mut available: set[str] = set()
+    for row in rows:
+        if required_text(row, "domain")? != "target" or profile_demand(row)? not in wanted:
+            continue
+        if graph.coherent(required_text(row, "entry")?, "target")?:
+            available.add(profile_demand(row)?)
+    # 3. A locator authorizes ordinary staging; it is not proof of cached or authenticated bytes.
+    for row in demands:
+        if profile_demand(row)? in available:
+            continue
+        loaf = required_text(row, "loaf")?
+        version = required_text(row, "version")?
+        source_pin = pins.require("source_archives").and_then((packages) => packages.require(loaf))
+            .and_then((versions) => versions.require(version)).and_then((pin) => pin.require("checksum"))
+            .and_then((value) => value.expect_str())
+        checksum = match source_pin:
+            Ok(value) => value
+            Err(error) => return profile_refusal(row, "supply has no issued source archive pin: " + error.message())
+        if is_sha256(checksum):
+            continue
+        return profile_refusal(
+            row, f"supply has no coherent release producer and its issued source archive pin is malformed: {checksum}",
+        )
+    return Ok(None)
+
+
+def needs_release(row: JsonValue) -> Result[bool, str]:
+    """Only a usable target producer outside release needs replacing; refused slots and host profiles stay."""
+    if optional_string(row, "refusal")? != "":
+        return Ok(false)
+    return Ok(required_text(row, "domain")? == "target" and required_text(row, "profile")? != "release")
+
+
+def profile_refusal(row: JsonValue, reason: str) -> Result[None, str]:
+    """Render the exact demand only on failure, without capturing a feature vector in a native error callback."""
+    loaf = required_text(row, "loaf")?
+    version = required_text(row, "version")?
+    features = ", ".join([json_result(item.expect_str())? for item in required_items(row, "features")?])
+    return Err(f"registry unit {loaf} {version} with features [{features}] requires profile release: {reason}")
+
+
+def profile_demand(row: JsonValue) -> Result[str, str]:
+    """The package, target and exact features a release producer must cover, independent of its old artifact."""
+    features = sorted([json_result(item.expect_str())? for item in required_items(row, "features")?])
+    target = row_placement(row)?.target
+    return Ok("|".join([required_text(row, field)? for field in ["loaf", "version"]] + [target] + features))
+
+
+def sorted_profile_demands(rows: list[JsonValue]) -> Result[list[JsonValue], str]:
+    """Inspect each affected target demand once in stable coordinate order for a reproducible missing-supply refusal."""
+    demands = {
+        profile_demand(row)?: row for row in rows
+        if required_text(row, "domain")? == "target"
+    }
+    return Ok([demands[key] for key in sorted(list(demands.keys()))])
+
+
+class ReleaseProfiles:
+    """One stage's memoized release graph; only exact recorded children can qualify a baked producer."""
+
+    pub entries: Dict[str, JsonValue]
+    pub pins: JsonValue
+    pub checksums: JsonValue
+    pub retired: set[str]
+    checked: Dict[str, bool] = {}
+
+    pub def coherent(mut self, entry: str, domain: str) -> Result[bool, str]:
+        """Check every entry and use domain once; an absent child or a cycle supplies no release producer."""
+        key = domain + ":" + entry
+        if key in self.checked:
+            return Ok(self.checked[key])
+        self.checked[key] = false
+        if entry not in self.entries or entry in self.retired:
+            return Ok(false)
+        row = self.entries[entry]
+        if optional_string(row, "refusal")? != "" or moved_registry_source(row, self.pins, self.checksums)?:
+            return Ok(false)
+        if domain == "target" and required_text(row, "domain")? == "host":
+            return Ok(false)
+        role = match optional_string(row, "kind")?:
+            "proc-macro" => "host"
+            _ => domain
+        if role == "target" and required_text(row, "profile")? != "release":
+            return Ok(false)
+        if row.get("dependencies") is None:
+            return Ok(false)
+        for edge in required_items(row, "dependencies")?:
+            child = required_text(edge, "entry")?
+            if child in self.entries and optional_string(self.entries[child], "kind")? == "proc-macro":
+                if not self.coherent(child, "host")?:
+                    return Ok(false)
+            elif not self.coherent(child, role)?:
+                return Ok(false)
+        self.checked[key] = true
+        return Ok(true)

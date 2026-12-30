@@ -1,5 +1,4 @@
 [dependencies]
-hex = { loaf = "crates-io/hex", version = "0.4.3" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../incan_semantics_core" }
 incan_crumb_codec = { loaf = "incan_crumb_codec", path = "../incan_crumb_codec" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../incan_loaf_names" }
@@ -13,7 +12,7 @@ description = "Stable codegraph facts for Incan tooling and agent context"
 license = "Apache-2.0"
 name = "incan_codegraph"
 private = true
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 
 [rust]
 edition = "2024"
@@ -26,6 +25,7 @@ inputs = [
     "src/artifact/fixtures/icu_normalizer_data.layout8.jsonl",
 ]
 
-# The origins test writes and reopens graph files in the test temporary directory.
+# The origins test reopens private temporary graphs; installed graphs are checked by the relink support form.
+# The runner grants reads and writes in each contained test's private temporary directory.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+allow = []

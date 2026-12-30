@@ -1,0 +1,635 @@
+"""
+A signed revocation refuses the artifacts and publishers it names on every route that selects a version.
+
+`oven lock`, `oven add` and `oven update` choose from installed compiled units, so those routes are tested through the
+functions the commands call. A target's source lock and `oven compile-closure` choose from a registry's index.
+"""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.audit_feed import Envelope, RevocationKind as WireRevocationKind
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.registry_offers import index_offers
+from closure_fixture import ADOPTER
+from closure_sources import stage_sources
+from dependency_plans import plan_add, plan_update, unconditional_dependencies
+from files import make_directory, write
+from home_paths import written_installation_catalog
+from intake import ManifestReader
+from observation import now_seconds
+from loaf_local_graph import LocalFacet
+from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock
+from project_lock import LockCommand, retained_bindings
+from registry_demand import RegistryDemand
+from registry_feed import FeedReader
+from test_registry_feed_fixtures import FeedFixture
+from test_registry_mirror_fixtures import PACKAGE, fresh_project, locked_version, plan, publish_version
+from registry_observation import retain_audit
+from registry_units import RegistryUnit, RegistryUnits
+from rust_activation import DependencyDomain
+from rust_registry import project_registry
+from scratch import scratch_directory
+from target_source_lock import lock_target_sources
+from unix_source_mode import set_unix_source_mode
+from withdrawn_pins import EVERY_REGISTRY_LOAF, registry_key
+
+const REVOKED: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+const KEPT: str = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+const WRITER: str = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+const MANIFEST: str = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n"
+
+
+pub def test_a_home_without_registrations_refuses_units_its_default_registry_revoked(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    1. The installed archive writer pins the default registry; the home registers none and holds a verified feed.
+    2. Its revoked unit is refused as a direct, transitive and host-domain dependency, also when the unit records no
+       registry id or has only its source; a requirement another version meets selects that version.
+    3. A recorded lock choice of the revoked unit is refused, not replaced.
+    4. `oven add` and `oven update` pass over the revoked version and name the revocation when no other is left.
+    5. A unit of another registry with the same archive digest is not touched, nor is anything before a feed is seen.
+    """
+    scratch = scratch_directory()?
+    # 1. No registration names the registry anywhere in this home.
+    now = now_seconds()
+    fixture = revoking_feed(env, scratch.path(), now)?
+    issuer = "sha256:" + fixture.root.registry
+    other = "sha256:" + "".join(list.repeat("3", 64))
+    mut writer = unit("crates-io/ar_archive_writer", "0.5.3", issuer, WRITER)
+    writer.recorded = true
+    mut user = unit("example/user", "1.0.0", issuer, KEPT)
+    user.dependencies = ["example/widget 1.0.0"]
+    mut macro_unit = unit("example/macros", "1.0.0", issuer, REVOKED)
+    macro_unit.domain = "host"
+    # A row without a compiled artifact, whose source a build could otherwise compile.
+    archive = scratch.path().joinpath("source-only.loaf")
+    write(archive, "never opened\n")?
+    mut source_row = unit("example/source", "1.0.0", issuer, REVOKED)
+    source_row.recorded = true
+    source_row.profile = ""
+    source_row.source_archive = archive.0
+    installed = RegistryUnits(units=[
+        writer, unit("example/widget", "1.0.0", issuer, REVOKED), unit("example/widget", "1.1.0", issuer, KEPT), user,
+        macro_unit, source_row, unit("example/unnamed", "1.0.0", "", REVOKED),
+        unit("other/widget", "1.0.0", other, REVOKED),
+    ], search=[], installation_bindings=[("target", writer.entry)])
+    unseen = project_registry(installed, "", ManifestReader(), false)?
+    assert len([unit for unit in unseen.units if unit.refusal != ""]) == 0
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now)?
+    selected = project_registry(installed, "", ManifestReader(), false)?
+    assert len(selected.units) == len(installed.units)
+    # 2. Every route into the unit is refused with the revocation.
+    revocation = f"artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: fixture removal"
+    for loaf, domain in [
+        ("example/widget", "target"), ("example/user", "target"), ("example/macros", "host"),
+        ("example/unnamed", "target"), ("example/source", "target"),
+    ]:
+        match selected.select([demand(loaf, "=1.0.0", domain)]):
+            Ok(_) => return Err(f"a build of {loaf} bound a revoked unit")
+            Err(reason) => assert revocation in reason, reason
+    for mode in ["", "lowest", "lowest-direct", "newest"]:
+        mut moded = selected.clone()
+        moded.resolution_mode = mode
+        newer = moded.select([demand("example/widget", "^1")])?
+        assert [unit.version for unit in newer.units] == ["1.1.0"], mode
+    # 3. The lock's exact producer has no substitute.
+    mut locked = selected.clone()
+    locked.recorded_bindings = [("target", "example/widget 1.0.0")]
+    match locked.select([demand("example/widget", "^1")]):
+        Ok(_) => return Err("a locked revoked unit was selected or replaced")
+        Err(reason) => assert revocation in reason, reason
+    # 4. The newest version that is not revoked is offered.
+    added = plan_add("example/widget", "", "", MANIFEST, "loaf.toml", selected.units)?
+    assert "version = \"1.1.0\"" in added.text, added.text
+    match plan_add("example/unnamed", "", "", MANIFEST, "loaf.toml", selected.units):
+        Ok(_) => return Err("`oven add` chose a revoked version")
+        Err(reason) => assert revocation in reason, reason
+    depends = MANIFEST + "\n[dependencies]\nunnamed = { loaf = \"example/unnamed\", version = \"^1.0\" }\n"
+    updated = plan_update("example/unnamed", depends, "loaf.toml", selected.units)?
+    assert updated.text == depends and revocation in updated.report[0], updated.report[0]
+    # 5. The same digest from another registry is that registry's artifact.
+    assert selected.select([demand("other/widget", "=1.0.0")]).is_ok()
+    return Ok(None)
+
+
+pub def test_a_new_selection_passes_over_revoked_versions_before_its_mode_selects(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    The registry's lowest and newest versions are revoked, and two between them are not. The revoked producers
+    realize no resolution mode, which cannot hide their revocation from the declared version choice.
+
+    1. Each mode selects among the versions that are not revoked, with and without a declared supply.
+    2. A lock that records a revoked version is refused with the revocation in each mode.
+    3. A requirement only revoked versions satisfy is refused with it, also as `oven add --version` writes it.
+    """
+    scratch = scratch_directory()?
+    now = now_seconds()
+    fixture = revoking_feed(env, scratch.path(), now)?
+    issuer = "sha256:" + fixture.root.registry
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now)?
+    mut writer = unit("crates-io/ar_archive_writer", "0.5.3", issuer, WRITER)
+    writer.recorded = true
+    mut units = [writer]
+    mut declared: list[RegistryOffer] = []
+    for version, source in [("1.0.0", REVOKED), ("1.1.0", KEPT), ("1.2.0", KEPT), ("1.3.0", REVOKED)]:
+        mut candidate = unit("example/widget", version, issuer, source)
+        if source == REVOKED:
+            candidate.resolved_modes = Some([])
+        units.append(candidate)
+        declared.append(RegistryOffer(
+            request=RegistryRequest(loaf="example/widget", requirement="1", features=[]), version=version,
+            defines_default=false,
+        ))
+    installed = RegistryUnits(units=units, search=[], installation_bindings=[("target", writer.entry)])
+    selected = project_registry(installed, "", ManifestReader(), false)?
+    revocation = f"artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: fixture removal"
+    advice = "lock another version of example/widget"
+    for offers in [None, Some(index_offers(declared)?)]:
+        for mode, direct, version in [
+            ("lowest", true, "1.1.0"), ("lowest-direct", true, "1.1.0"), ("lowest-direct", false, "1.2.0"),
+            ("newest", true, "1.2.0"),
+        ]:
+            mut registry = selected.clone()
+            registry.offers = offers.clone()
+            registry.resolution_mode = mode
+            # 1. The mode picks among the rest.
+            mut wanted = demand("example/widget", "^1")
+            wanted.direct = direct
+            chosen = registry.select([wanted])?
+            assert [unit.version for unit in chosen.units] == [version], f"{mode} {direct}"
+            # 3. Nothing else satisfies the requirement.
+            for only in ["=1.0.0", "^1.3"]:
+                match registry.select([demand("example/widget", only)]):
+                    Ok(_) => return Err(f"{mode} selected a revoked version for {only}")
+                    Err(reason) => assert revocation in reason and advice in reason, reason
+            # 2. The recorded unit is refused, never replaced.
+            for recorded in ["1.0.0", "1.3.0"]:
+                registry.recorded_bindings = [("target", f"example/widget {recorded}")]
+                match registry.select([wanted]):
+                    Ok(_) => return Err(f"{mode} replaced the recorded {recorded}")
+                    Err(reason) =>
+                        assert f"example/widget {recorded}: {revocation}" in reason and advice in reason, reason
+    added = plan_add("example/widget", "=1.0.0", "", MANIFEST, "loaf.toml", selected.units)?
+    assert "version = \"=1.0.0\"" in added.text, added.text
+    return Ok(None)
+
+
+pub def test_a_recorded_withdrawn_unit_is_refused_whatever_else_would_serve(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A lock that also records a clean version of the Loaf does not move the request onto it.
+    2. A version that links a revoked unit is passed over while another fits, and refused by the unit's name when none
+       does or when the lock records it.
+    3. A target unit revoked by its identity is not replaced by the host unit of its version.
+    4. A recorded entry the installed closure dropped is refused when it is revoked or links a revoked one. An update
+       that names the Loaf releases it, one that names a Loaf that does not link it does not, and a clean dropped entry
+       is chosen again.
+    """
+    scratch = scratch_directory()?
+    fixture = revoking_feed(env, scratch.path(), now_seconds())?
+    issuer = "sha256:" + fixture.root.registry
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now_seconds())?
+    mut linking = unit("example/user", "1.0.0", issuer, KEPT)
+    linking.dependencies = ["example/middle 1.0.0"]
+    mut middle = unit("example/middle", "1.0.0", issuer, KEPT)
+    middle.dependencies = ["example/widget 1.0.0"]
+    mut target_tool = unit("example/tool", "1.0.0", issuer, KEPT)
+    target_tool.entry = REVOKED
+    mut host_tool = unit("example/tool", "1.0.0", issuer, KEPT)
+    host_tool.domain = "host"
+    installed = RegistryUnits(units=[
+        unit("example/widget", "1.0.0", issuer, REVOKED), unit("example/widget", "1.1.0", issuer, KEPT), linking,
+        middle, unit("example/user", "1.1.0", issuer, KEPT), target_tool, host_tool,
+    ], search=[])
+    mut selected = project_registry(installed, "", ManifestReader(), false)?
+    revocation = f"artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: fixture removal"
+    # 1. Both recorded versions satisfy the request.
+    selected.recorded_bindings = [("target", "example/widget 1.0.0"), ("target", "example/widget 1.1.0")]
+    refused_naming(selected.select([demand("example/widget", "^1")]), f"example/widget 1.0.0: {revocation}")?
+    # 2. The middle unit is refused with the user; the refusal names the revoked one.
+    selected.recorded_bindings = []
+    selected.resolution_mode = "lowest"
+    passed = selected.select([demand("example/user", "^1")])?
+    assert [unit.version for unit in passed.units] == ["1.1.0"]
+    refused_naming(selected.select([demand("example/user", "=1.0.0")]), f"links example/widget 1.0.0: {revocation}")?
+    selected.recorded_bindings = [("target", "example/user 1.0.0")]
+    refused_naming(selected.select([demand("example/user", "^1")]), "`oven update` selects another version")?
+    # 3. The host unit still serves a host request.
+    selected.recorded_bindings = []
+    refused_naming(selected.select([demand("example/tool", "^1")]), f"example/tool 1.0.0: {revocation}")?
+    assert selected.select([demand("example/tool", "^1", "host")]).is_ok()
+    # 4. The closure of another installation has only the clean versions.
+    mut moved = selected.clone()
+    moved.units = [unit for unit in selected.units if unit.version == "1.1.0"]
+    for loaf, others, refusal in [
+        ("example/widget", "example/tool", f"example/widget 1.0.0: {revocation}"),
+        ("example/user", "example/widget", f"links example/widget 1.0.0: {revocation}"),
+    ]:
+        lock = recorded_lock(selected.units)
+        facets = [requesting(loaf)]
+        refused_naming(retained_bindings(lock, facets, moved, []), refusal)?
+        refused_naming(retained_bindings(lock, facets, moved, [registry_key(others)]), refusal)?
+        assert len(retained_bindings(lock, facets, moved, [registry_key(loaf)])?) == 0
+        assert len(retained_bindings(lock, facets, moved, [registry_key(EVERY_REGISTRY_LOAF)])?) == 0
+    # The same holds for an entry that was selected as a source and names no unit.
+    mut sourced = recorded_lock([unit("example/widget", "1.0.0", issuer, REVOKED)])
+    for index in range(len(sourced.loaves)):
+        if sourced.loaves[index].name == "example/widget":
+            sourced.loaves[index].origin = "registry"
+            sourced.loaves[index].entry = ""
+    facets = [requesting("example/widget")]
+    refused_naming(retained_bindings(sourced, facets, moved, []), f"example/widget 1.0.0: {revocation}")?
+    assert len(retained_bindings(sourced, facets, moved, [registry_key("example/widget")])?) == 0
+    clean = recorded_lock([unit("example/widget", "1.0.0", issuer, KEPT)])
+    assert len(retained_bindings(clean, [requesting("example/widget")], moved, [])?) == 0
+    return Ok(None)
+
+
+pub def test_a_revocation_holds_when_a_target_unit_needs_the_release_profile(mut env: TestEnv) -> Result[None, str]:
+    """
+    A target request takes release code, and a debug unit with its source can be rebuilt as release.
+
+    1. A revoked release unit leaves the rebuild of the debug one open: the revocation names one unit.
+    2. A revoked archive refuses both, and a row that has only that source as well.
+    3. A lock that records both units is refused when either is revoked, whichever profile it has.
+    """
+    scratch = scratch_directory()?
+    fixture = revoking_feed(env, scratch.path(), now_seconds())?
+    issuer = "sha256:" + fixture.root.registry
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now_seconds())?
+    archive = scratch.path().joinpath("kept.loaf")
+    write(archive, "never opened\n")?
+    revocation = f"artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: fixture removal"
+    # 1. The result asks for source work and names no compiled artifact of another profile.
+    release_revoked = project_registry(profiled(issuer, KEPT, archive, "release"), "", ManifestReader(), false)?
+    rebuilt = release_revoked.select([demand("example/widget", "^1")], "release")?
+    assert [(unit.entry, unit.profile, unit.directory) for unit in rebuilt.units] == [("debug entry", "", "")]
+    debug_revoked = project_registry(profiled(issuer, KEPT, archive, "debug"), "", ManifestReader(), false)?
+    compiled = debug_revoked.select([demand("example/widget", "^1")], "release")?
+    assert [(unit.entry, unit.profile) for unit in compiled.units] == [("release entry", "release")]
+    # 2. No producer of the archive is left, compiled or not.
+    mut withdrawn = profiled(issuer, REVOKED, archive, "")
+    mut source_row = unit("example/source", "1.0.0", issuer, REVOKED)
+    source_row.profile = ""
+    source_row.source_archive = archive.0
+    withdrawn.units.append(source_row)
+    refusing = project_registry(withdrawn, "", ManifestReader(), false)?
+    for loaf in ["example/widget", "example/source"]:
+        refused_naming(refusing.select([demand(loaf, "^1")], "release"), f"{loaf} 1.0.0: {revocation}")?
+    # 3. The other recorded unit is no substitute.
+    for known in [release_revoked, debug_revoked]:
+        mut recorded = known.clone()
+        recorded.recorded_bindings = [("target", entry.entry) for entry in known.units]
+        refused_naming(recorded.select([demand("example/widget", "^1")], "release"), "the lock records it")?
+    return Ok(None)
+
+
+def profiled(issuer: str, source: str, archive: Path, revoked: str) -> RegistryUnits:
+    """A debug and a release unit of one version, both with their source; the one of profile `revoked` is withdrawn."""
+    mut units: list[RegistryUnit] = []
+    for profile in ["debug", "release"]:
+        mut produced = unit("example/widget", "1.0.0", issuer, source)
+        produced.profile = profile
+        produced.source_archive = archive.0
+        produced.entry = match profile == revoked:
+            true => REVOKED
+            false => f"{profile} entry"
+        units.append(produced)
+    return RegistryUnits(units=units, search=[])
+
+
+pub def test_an_operators_age_bound_holds_for_installed_units(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A home that verified the registry three days ago selects its units: offline use has no bound by default.
+    2. A registration that states a longer bound changes nothing, and one that states a shorter bound refuses the
+       selection, naming the setting and the command that fetches the feed.
+    3. A registry this home never read has no checkpoint to hold to the bound, so it is refused as well.
+    """
+    scratch = scratch_directory()?
+    now = now_seconds()
+    seen = now - 3 * 86400
+    fixture = revoking_feed(env, scratch.path(), seen)?
+    issuer = "sha256:" + fixture.root.registry
+    installed = RegistryUnits(units=[unit("example/widget", "1.1.0", issuer, KEPT)], search=[])
+    config = scratch.path().joinpath("home/config.toml")
+    registration = ("[registries.fixture]\nkind = \"loaf\"\ntrust = \"require-signature\"\n"
+        + f"id = \"{issuer}\"\nroot-keys = [\"{fixture.encoded_root()?}\"]\n"
+        + "endpoints = [\"https://registry.invalid\"]\n")
+    # 3. Before the first read.
+    write(config, registration + "checkpoint-max-age = \"30d\"\n")?
+    refused_naming(project_registry(installed, "", ManifestReader(), false), "has not verified a feed")?
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, seen)?
+    # 1. and 2.
+    for bound in ["", "checkpoint-max-age = \"4d\"\n"]:
+        write(config, registration + bound)?
+        assert project_registry(installed, "", ManifestReader(), false).is_ok(), bound
+    write(config, registration + "checkpoint-max-age = \"2d\"\n")?
+    for expected in ["72 hours old", "`checkpoint-max-age` in ", "`oven audit`"]:
+        refused_naming(project_registry(installed, "", ManifestReader(), false), expected)?
+    return Ok(None)
+
+
+def refused_naming[T](result: Result[T, str], expected: str) -> Result[None, str]:
+    """Require a refusal that names `expected`."""
+    match result:
+        Ok(_) => return Err(f"expected a refusal naming: {expected}")
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def recorded_lock(units: list[RegistryUnit]) -> OvenLock:
+    """A lock that records version 1.0.0 of each Loaf among `units` as an earlier installation compiled it."""
+    mut loaves: list[LockLoaf] = []
+    for unit in units:
+        if unit.version != "1.0.0":
+            continue
+        loaves.append(LockLoaf(
+            name=unit.loaf, version=unit.version, origin="toolchain", registry=unit.registry,
+            checksum=unit.source_digest, entry=unit.entry,
+            dependencies=[
+                LockDependency(key="linked", loaf=entry.split(" ")[0], version="1.0.0", entry=entry)
+                for entry in unit.dependencies
+            ],
+            features=[LockFeatures(target="test", domain=unit.domain)],
+        ))
+    return OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="earlier"), loaves=loaves)
+
+
+def requesting(loaf: str) -> LocalFacet:
+    """A local target facet that requires `loaf` at `^1`."""
+    request = JsonValue.object({
+        "loaf": JsonValue.string(loaf), "req": JsonValue.string("^1"), "features": JsonValue.array([]),
+    })
+    return LocalFacet(
+        project="/app", domain=DependencyDomain.Target, features=[], local=[], registry=[request],
+        registry_aliases=[loaf.split("/")[-1]],
+    )
+
+
+pub def test_a_source_lock_refuses_a_withdrawn_version_it_records_or_links() -> Result[None, str]:
+    """
+    1. A lock records 1.0.0, which the feed then revokes and the plan stops offering: the lock is refused with the
+       reason and unchanged, and an update that names the Loaf moves it.
+    2. A version whose dependency only the revoked version satisfies is passed over while another fits, and refused by
+       the revoked version's name when none does.
+    3. A dependency for one target alone says nothing about a version on every target.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    mirror = root.joinpath("mirror")
+    fixture = FeedFixture.create(mirror)?
+    reader = FeedReader(root=fixture.root)
+    issuer = "sha256:" + fixture.root.registry
+    mut events: list[Envelope] = [fixture.delegation(1, fixture.online)?, fixture.delegation(2, fixture.replacement)?]
+    _ = fixture.publish(events, fixture.now)?
+    widgets = publish_version(root, mirror, fixture, ["1.0.0", "1.1.0"], 2)?
+    gadgets = publish_version(root, mirror, fixture, ["1.0.0", "1.1.0"], 2, "incan/gadgets", {
+        "1.0.0": "=1.0.0", "1.1.0": "^1.1",
+    })?
+    project = root.joinpath("app")
+    fresh_project(project, "^1")?
+    clean = plan(mirror, issuer, reader, reader.read(mirror, None, fixture.now)?, widgets)
+    _ = lock_target_sources(LockCommand(path=project.0), clean)?
+    assert locked_version(project)? == "1.0.0"
+    events.append(fixture.revocation(3, WireRevocationKind.Artifact, widgets[0].checksum)?)
+    _ = fixture.publish(events, fixture.now)?
+    audit = reader.read(mirror, None, fixture.now)?
+    named = f"{PACKAGE} 1.0.0: artifact {widgets[0].checksum} is revoked: fixture removal"
+    # 1. The plan offers only the newer version.
+    newer = plan(mirror, issuer, reader, audit, [widgets[1]])
+    refused_naming(lock_target_sources(LockCommand(path=project.0), newer), named)?
+    refused_naming(
+        lock_target_sources(LockCommand(path=project.0, moving=[registry_key("incan/gadgets")]), newer), named,
+    )?
+    assert locked_version(project)? == "1.0.0"
+    _ = lock_target_sources(LockCommand(path=project.0, moving=[registry_key(PACKAGE)]), newer)?
+    assert locked_version(project)? == "1.1.0"
+    # 2. gadgets 1.0.0 needs exactly the revoked version.
+    all = plan(mirror, issuer, reader, audit, widgets + gadgets)
+    linked = root.joinpath("linked")
+    fresh_project(linked, "^1", "incan/gadgets")?
+    _ = lock_target_sources(LockCommand(path=linked.0, mode="lowest"), all)?
+    assert locked_version(linked, "incan/gadgets")? == "1.1.0" and locked_version(linked)? == "1.1.0"
+    exact = root.joinpath("exact")
+    fresh_project(exact, "=1.0.0", "incan/gadgets")?
+    refused_naming(lock_target_sources(LockCommand(path=exact.0), all), f"incan/gadgets 1.0.0 links {named}")?
+    # 3. Activation judges such a dependency where its target is selected.
+    edge = "widgets = { loaf = \"incan/widgets\", version = \"=1.0.0\""
+    for suffix, always in [(" }", 1), (", target = \"cfg(windows)\" }", 0), (", optional = true }", 0)]:
+        manifest = f"[dependencies]\n{edge}{suffix}\n"
+        assert len(unconditional_dependencies(manifest, "loaf.toml")?) == always, manifest
+    return Ok(None)
+
+
+def revoking_feed(
+    mut env: BorrowedMut[TestEnv], root: Path, now: int, kind: WireRevocationKind = WireRevocationKind.Artifact,
+    target: str = REVOKED,
+) -> Result[FeedFixture, str]:
+    """
+    A fresh home below `root`, and a feed that revokes `target`, the archive `REVOKED` unless named. Selection reads
+    the machine's clock, so the feed is signed `now`; the fixture's transition is dated later than that.
+    """
+    home = root.joinpath("home")
+    make_directory(home)?
+    env.set("INCAN_HOME", home.0)
+    mut fixture = FeedFixture.create(root.joinpath("feed"))?
+    fixture.transition = None
+    mut events = fixture.events.clone()
+    events[3] = fixture.revocation(4, kind, target)?
+    _ = fixture.publish(events, now)?
+    return Ok(fixture)
+
+
+pub def test_a_revoked_publisher_withdraws_the_source_rows_that_name_it(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A source row that names the revoked publisher is refused before a build compiles it, and a compiled unit that
+       names it is passed over for another publisher's version.
+    2. A unit of another publisher, of none, and of another registry with the same publisher stay selectable.
+    """
+    scratch = scratch_directory()?
+    now = now_seconds()
+    fixture = revoking_feed(env, scratch.path(), now, WireRevocationKind.Publisher, ADOPTER)?
+    issuer = "sha256:" + fixture.root.registry
+    other = "sha256:" + "".join(list.repeat("3", 64))
+    archive = scratch.path().joinpath("source-only.loaf")
+    write(archive, "never opened\n")?
+    mut source_row = published_by("example/source", "1.0.0", issuer, ADOPTER)
+    source_row.profile = ""
+    source_row.source_archive = archive.0
+    writer = unit("crates-io/ar_archive_writer", "0.5.3", issuer, WRITER)
+    installed = RegistryUnits(units=[
+        writer, source_row, published_by("example/widget", "1.0.0", issuer, "another/repository maintainers"),
+        published_by("example/widget", "1.1.0", issuer, ADOPTER), unit("example/unnamed", "1.0.0", issuer, KEPT),
+        published_by("other/widget", "1.0.0", other, ADOPTER),
+    ], search=[], installation_bindings=[("target", writer.entry)])
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now)?
+    selected = project_registry(installed, "", ManifestReader(), false)?
+    # 1. The refusal names the publisher, not the archive.
+    revocation = f"publisher {ADOPTER} is revoked by registry {issuer} at feed sequence 4: fixture removal"
+    match selected.select([demand("example/source", "^1")]):
+        Ok(_) => return Err("a build selected the source of a revoked publisher")
+        Err(reason) => assert f"example/source 1.0.0: {revocation}" in reason, reason
+    newer = selected.select([demand("example/widget", "^1")])?
+    assert [unit.version for unit in newer.units] == ["1.0.0"]
+    # A recorded entry the closure no longer has is judged by the publisher of its version's remaining row.
+    mut sourced = recorded_lock([published_by("example/source", "1.0.0", issuer, ADOPTER)])
+    for index in range(len(sourced.loaves)):
+        if sourced.loaves[index].name == "example/source":
+            sourced.loaves[index].entry = "sha256:an entry of another installation"
+    refused_naming(retained_bindings(sourced, [requesting("example/source")], selected, []), revocation)?
+    # Beside another revision of that version, the entry is judged by the publisher of its own archive.
+    mut later = published_by("example/source", "1.0.0", issuer, "another/repository maintainers")
+    later.entry = "example/source 1.0.0 revision 2"
+    later.source_digest = WRITER
+    mut resident = selected.clone()
+    resident.units.append(later)
+    refused_naming(retained_bindings(sourced, [requesting("example/source")], resident, []), revocation)?
+    for index in range(len(sourced.loaves)):
+        if sourced.loaves[index].name == "example/source":
+            sourced.loaves[index].checksum = WRITER
+    assert retained_bindings(sourced, [requesting("example/source")], resident, []).is_ok()
+    # 2. Only the issuer's own rows that name the publisher are withdrawn.
+    assert selected.select([demand("example/unnamed", "^1"), demand("other/widget", "^1")]).is_ok()
+    return Ok(None)
+
+
+pub def test_a_revoked_archive_refuses_the_unit_compiled_from_the_archive_it_adopts(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    1. A unit without a registry that names the revoked archive as adopted is refused with the reason, and so is a unit
+       that links it.
+    2. One that names another version's adopted archive stays selectable, and so does a unit of another registry.
+    3. A lock that records the unit is refused also when the installation holds it under another entry.
+    """
+    scratch = scratch_directory()?
+    now = now_seconds()
+    fixture = revoking_feed(env, scratch.path(), now)?
+    issuer = "sha256:" + fixture.root.registry
+    writer = unit("crates-io/ar_archive_writer", "0.5.3", issuer, WRITER)
+    adopted = taken_over("example/widget", "1.0.0", "", [KEPT, REVOKED])
+    mut user = unit("example/user", "1.0.0", issuer, KEPT)
+    user.dependencies = [adopted.entry]
+    installed = RegistryUnits(units=[
+        writer, adopted, user, taken_over("example/widget", "1.1.0", "", [KEPT]),
+        taken_over("other/widget", "1.0.0", "sha256:" + "".join(list.repeat("3", 64)), [REVOKED]),
+    ], search=[], installation_bindings=[("target", writer.entry)])
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now)?
+    selected = project_registry(installed, "", ManifestReader(), false)?
+    # 1. The unit's own checksum is the other registry's, which the revocation does not name.
+    revocation = (f"example/widget 1.0.0: artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: "
+        + "fixture removal; the unit was taken over from crates.io")
+    refused_naming(selected.select([demand("example/widget", "=1.0.0")]), revocation)?
+    refused_naming(selected.select([demand("example/user", "=1.0.0")]), revocation)?
+    # 2. The other version answers a requirement both meet.
+    assert [unit.version for unit in selected.select([demand("example/widget", "^1")])?.units] == ["1.1.0"]
+    assert selected.select([demand("other/widget", "^1")]).is_ok()
+    # 3. The lock records the checksum the installed row was compiled from.
+    mut recorded = recorded_lock([adopted])
+    for index in range(len(recorded.loaves)):
+        recorded.loaves[index].entry = "sha256:an entry of another installation"
+    return refused_naming(retained_bindings(recorded, [requesting("example/widget")], selected, []), revocation)
+
+
+def taken_over(loaf: str, version: str, registry: str, archives: list[str]) -> RegistryUnit:
+    """A resident unit compiled from an upstream archive that the registry's `archives` were adopted from."""
+    mut named = unit(loaf, version, registry, WRITER)
+    named.adopted_archives = archives
+    return named
+
+
+def published_by(loaf: str, version: str, registry: str, publisher: str) -> RegistryUnit:
+    """A resident unit whose installed row names its publisher."""
+    mut named = unit(loaf, version, registry, KEPT)
+    named.publisher = publisher
+    return named
+
+
+pub def test_a_source_lock_and_a_closure_refuse_a_revoked_archive_or_publisher() -> Result[None, str]:
+    """
+    1. Once the feed revokes 1.0.0's archive, a new target lock takes 1.1.0 in every mode; one that admits only 1.0.0
+       is refused.
+    2. An earlier lock of 1.0.0 is refused and left unchanged until another mode is asked for, and `compile-closure`
+       stages only 1.1.0.
+    3. A revoked publisher refuses every version it published on both routes.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    mirror = root.joinpath("mirror")
+    fixture = FeedFixture.create(mirror)?
+    reader = FeedReader(root=fixture.root)
+    issuer = "sha256:" + fixture.root.registry
+    mut events: list[Envelope] = [fixture.delegation(1, fixture.online)?, fixture.delegation(2, fixture.replacement)?]
+    _ = fixture.publish(events, fixture.now)?
+    versions = publish_version(root, mirror, fixture, ["1.0.0", "1.1.0"], 2)?
+    clean = plan(mirror, issuer, reader, reader.read(mirror, None, fixture.now)?, versions)
+    project = root.joinpath("app")
+    exact = root.joinpath("exact")
+    fresh_project(project, "^1")?
+    fresh_project(exact, "=1.0.0")?
+    _ = lock_target_sources(LockCommand(path=project.0), clean)?
+    _ = lock_target_sources(LockCommand(path=exact.0), clean)?
+    assert locked_version(project)? == "1.0.0" and locked_version(exact)? == "1.0.0"
+    # 1. and 2. The revocation names the archive digest both versions' rows are compared by.
+    events.append(fixture.revocation(3, WireRevocationKind.Artifact, versions[0].checksum)?)
+    _ = fixture.publish(events, fixture.now)?
+    revoked = plan(mirror, issuer, reader, reader.read(mirror, None, fixture.now)?, versions)
+    named = f"artifact {versions[0].checksum} is revoked: fixture removal"
+    for mode in ["lowest", "lowest-direct", "newest"]:
+        fresh = root.joinpath(f"fresh-{mode}")
+        fresh_project(fresh, "^1")?
+        _ = lock_target_sources(LockCommand(path=fresh.0, mode=mode), revoked)?
+        assert locked_version(fresh)? == "1.1.0", mode
+    match lock_target_sources(LockCommand(path=project.0), revoked):
+        Ok(_) => return Err("a target lock replaced the revoked version it records")
+        Err(reason) => assert named in reason and "lock another version" in reason, reason
+    assert locked_version(project)? == "1.0.0"
+    _ = lock_target_sources(LockCommand(path=project.0, mode="newest"), revoked)?
+    assert locked_version(project)? == "1.1.0"
+    match lock_target_sources(LockCommand(path=exact.0), revoked):
+        Ok(_) => return Err("a target lock selected a revoked archive")
+        Err(reason) => assert named in reason, reason
+    sources = root.joinpath("sources")
+    match stage_sources({versions[0].key(): versions[0]}, sources, revoked.index, staging(root, "revoked")?,
+        set_unix_source_mode):
+        Ok(_) => return Err("compile-closure opened a revoked archive")
+        Err(reason) => assert named in reason, reason
+    staged = stage_sources({versions[1].key(): versions[1]}, sources, revoked.index, staging(root, "kept")?,
+        set_unix_source_mode)?
+    assert len(staged) == 1
+    # 3. The index rows are adopted ones, which name the adopting repository's maintainers.
+    events[2] = fixture.revocation(3, WireRevocationKind.Publisher, ADOPTER)?
+    _ = fixture.publish(events, fixture.now)?
+    withdrawn = plan(mirror, issuer, reader, reader.read(mirror, None, fixture.now)?, versions)
+    match lock_target_sources(LockCommand(path=project.0), withdrawn):
+        Ok(_) => return Err("a target lock selected a revoked publisher's version")
+        Err(reason) => assert f"publisher {ADOPTER} is revoked: fixture removal" in reason, reason
+    match stage_sources({versions[1].key(): versions[1]}, sources, withdrawn.index, staging(root, "publisher")?,
+        set_unix_source_mode):
+        Ok(_) => return Err("compile-closure opened a revoked publisher's archive")
+        Err(reason) => assert f"publisher {ADOPTER} is revoked: fixture removal" in reason, reason
+    return Ok(None)
+
+
+def staging(root: Path, name: str) -> Result[Path, str]:
+    """A fresh staging directory for one attempt."""
+    path = root.joinpath(name)
+    io_result(path.mkdir(false, false))?
+    return Ok(path)
+
+
+def unit(loaf: str, version: str, registry: str, source: str) -> RegistryUnit:
+    """One resident release-compiled unit of `loaf` from `registry`, built from the archive `source`."""
+    return RegistryUnit(
+        loaf=loaf, version=version, domain="target", directory=f"/units/{loaf}/{version}", registry=registry,
+        entry=f"{loaf} {version}", source_digest=source, profile="release",
+    )
+
+
+def demand(loaf: str, requirement: str, domain: str = "target") -> RegistryDemand:
+    """A requirement with no features."""
+    return RegistryDemand(selection=RegistryRequest(loaf=loaf, requirement=requirement, features=[]), domain=domain)

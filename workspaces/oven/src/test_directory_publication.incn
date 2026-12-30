@@ -1,0 +1,55 @@
+"""A public view publication replaces complete trees and restores the old view after a failed placement."""
+
+from rust::std::process import id
+from rust::incan_semantics_core::generated_names import component
+from std.fs import Path
+from files import read, write
+from scratch import scratch_directory
+from view_directory import replace_view_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_directory_publication_preserves_complete_trees() -> Result[None, str]:
+    """
+    1. Publish an absent view and replace it with a complete second tree under its normal view lock.
+    2. Sweep only this destination's retired generations, including long names with the same readable prefix.
+    3. Restore the second tree when the next swap has no stage to publish.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    name = "".join(list.repeat("view", 50))
+    view = root.joinpath(name)
+    other = root.joinpath(name + "other")
+    assert len(retired_fixture_name(view, "4294967295")) <= 143
+    assert retired_fixture_name(view, "1") != retired_fixture_name(other, "1")
+    retired = [root.joinpath(retired_fixture_name(view, generation)) for generation in ["1", "2", "4294967295"]]
+    kept = root.joinpath(retired_fixture_name(other, "1"))
+    staged = root.joinpath("staged")
+    io_result(staged.mkdir(true, false))?
+    write(staged.joinpath("member"), "first")?
+    # 1. Readers see a complete tree at each publication.
+    replace_view_directory(staged, view)?
+    assert read(view.joinpath("member"))? == "first"
+    io_result(staged.mkdir(false, false))?
+    write(staged.joinpath("member"), "second")?
+    # 2. An earlier process can leave several retired siblings behind.
+    for directory in retired + [kept]:
+        io_result(directory.mkdir(false, false))?
+    replace_view_directory(staged, view)?
+    for directory in retired:
+        assert not directory.exists()
+    assert kept.is_dir()
+    assert read(view.joinpath("member"))? == "second"
+    # 3. A missing replacement rolls the retired view back into place.
+    assert replace_view_directory(staged, view).is_err()
+    assert read(view.joinpath("member"))? == "second"
+    assert not root.joinpath(retired_fixture_name(view, str(id()))).exists()
+    directories = sorted([entry.name() for entry in io_result(root.iterdir())? if entry.is_dir()])
+    assert directories == sorted([view.name(), kept.name()]), f"publication left directory generations {directories}"
+    return Ok(None)
+
+
+def retired_fixture_name(destination: Path, generation: str) -> str:
+    """Construct an old generation that the public publication must recognize and sweep by complete identity."""
+    identity = f"{destination.name()}.retired-{generation}"
+    return f"{component(identity)}.retired-{generation}"

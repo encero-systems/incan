@@ -1,11 +1,12 @@
 """Authenticate current Loaf positions and place the executable image that carries them."""
 
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from std.io import BytesIO, Endian
 from pub::internal_models.library_fact_archive import published_runtime_positions
 from pub::incan_platform.error_text import io_result
+from target_selection import compile_only
 from loaf.codegen import SOURCE_PREFIX
 from loaf.bakery import payload_current
 from loaf.bakery_records import FactFile
@@ -15,9 +16,12 @@ from loaf.darwin_debug_positions import retire_link_debug_map, write_authored_de
 from loaf.dwarf_line_program import line_positions
 from loaf.native_caller_positions import bind_caller_positions
 from loaf.elf_debug_positions import write_authored_elf_positions
-from loaf.files import make_directory
+from loaf.files import make_directory, read_bytes
+from loaf.linked_source_positions import linked_position_rows
+from loaf.observation import trace
 from loaf.publication import place
-from loaf.target_selection import targets_apple, targets_linux
+from pub::incan_platform.target_names import TargetNames
+from loaf.target_selection import selected_target, targets_apple, targets_linux
 from loaf.unit_freshness import fingerprint
 from loaf.view_directory import clone, replace_view_directory
 from loaf.view_lock import read_view_lock
@@ -28,13 +32,16 @@ from loaf.verification_execution_layout import execution_file
 
 
 pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Borrowed[Toolchain]) -> list[str]:
-    """Carry the selected manifest paths with the launch descriptor without reading any position records."""
-    if not toolchain.supports_native_library_reuse:
+    """
+    Carry the selected manifest paths with the launch descriptor without reading any position records. A link plan
+    (`--no-link`) carries none: its program is linked, and its positions placed, on the target host.
+    """
+    if not toolchain.supports_native_library_reuse or compile_only():
         return []
     mut entries: set[str] = set()
     for loaf in unit.loaves:
         manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
-        entries.add(f"{native_crate_name(loaf.name)}\t{manifest.0}")
+        entries.add(f"{loaf.native_crate}\t{manifest.0}")
     return sorted([entry for entry in entries])
 
 
@@ -59,16 +66,28 @@ pub def positioned_image_key(code: str, rows: str, debug: bool) -> Result[str, s
     if rows == "":
         return Ok(code)
     if debug and targets_linux():
-        return fingerprint(["incan.positioned-executable.elf-debug/1", code, rows])
+        return fingerprint(["incan.positioned-executable.elf-debug/2", code, rows])
     if debug and targets_apple():
-        return fingerprint(["incan.positioned-executable.darwin-debug/2", code, rows])
-    return fingerprint(["incan.positioned-executable/1", code, rows])
+        # 4: the runtime footer carries only filenames retained in the linked image, as in the other profiles.
+        return fingerprint(["incan.positioned-executable.darwin-debug/4", code, rows])
+    return fingerprint(["incan.positioned-executable/2", code, rows])
+
+
+pub def debug_executable(output: Path) -> bool:
+    """Whether `output` is a debug profile's executable: `<profile>/bin/<name>` or `<profile>/tests/<source>/<name>`."""
+    directory = output.parent()
+    if directory.parent().name() == "tests":
+        return directory.parent().parent().name() == "debug"
+    return directory.parent().name() == "debug"
 
 
 pub def positioned_file(output: Path, identity: str, code: str, rows: str) -> Result[Path, str]:
     """Name the image of `output` that carries the positions in `rows` beside its baked code."""
-    debug = output.parent().parent().name() == "debug"
-    return execution_file(output, identity, positioned_image_key(code, rows, debug)?)
+    return execution_file(output, identity, positioned_image_key(code, rows, debug_executable(output))?)
+
+
+# The trace line a request records each time it writes an executable's debug bundle.
+pub const DEBUG_BUNDLE_TRACE: str = "debug bundle written"
 
 
 pub def view_positioned_image(
@@ -92,17 +111,20 @@ pub def view_positioned_image(
     scratch = io_result(TemporaryDirectory.try_new_with(".oven-positions-", "", Some(destination.parent())))?
     staged = scratch.path().joinpath(destination.name())
     clone(payload_path(store, code.digest), staged, true)?
-    footer = position_payload(rows)?
+    # Only the runtime table uses caller-name reach; debug rewriting still needs every published file map.
+    footer = position_payload(linked_position_rows(read_bytes(staged)?, rows))?
     positions = line_positions(rows)?
     staged_debug = bundle_path(staged)
     target_debug = bundle_path(destination)
     mut members: list[str] = []
-    mut authored = false
-    if debug and targets_apple():
-        authored = write_authored_debug_bundle(store, staged, positions, scratch.path(), staged_debug)?
-        if authored:
-            retire_link_debug_map(staged)?
-    if targets_apple() or targets_linux():
+    # Every debug executable linked here gets a bundle beside it, so its lines never depend on the Bakery's objects.
+    authored = debug and targets_apple()
+    if authored:
+        trace(f"{DEBUG_BUNDLE_TRACE} for {destination.0}")
+        write_authored_debug_bundle(store, staged, positions, scratch.path(), staged_debug)?
+        retire_link_debug_map(staged)?
+    # A Windows program carries its cells in a COFF section, which the same binder reads.
+    if targets_apple() or targets_linux() or TargetNames(triple=selected_target()).windows():
         bind_caller_positions(staged, positions)?
     if targets_apple():
         append_image_positions(staged, footer)?
@@ -144,7 +166,10 @@ def debug_data(bundle: Path, name: str) -> Path:
 
 
 def position_payload(rows: str) -> Result[bytes, str]:
-    """Write UTF-8 bytes followed by a fixed length and versioned magic."""
+    """
+    Write UTF-8 bytes followed by a fixed length and versioned magic. 2: each point of a row holds its line, byte column
+    and character column.
+    """
     data = rows.encode("utf-8")
     if len(data) > 64 * 1024 * 1024:
         return Err("native source positions exceed the executable table limit")
@@ -152,5 +177,5 @@ def position_payload(rows: str) -> Result[bytes, str]:
     _ = io_result(buffer.seek(0, 2))?
     count: u64 = len(data).wrapping_resize()
     _ = io_result(buffer.write(count, Endian.Little))?
-    _ = io_result(buffer.write_bytes(b"INCNPOS1"))?
+    _ = io_result(buffer.write_bytes(b"INCNPOS2"))?
     return Ok(buffer.getvalue())

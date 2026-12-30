@@ -1,0 +1,145 @@
+"""
+A local registry mirror as `oven publish` and `oven yank` hand work to it (RFC 125, "Mirrors"): the index checkout
+`oven compile-closure --index` reads, with its public root and typed sparse index, and the source archives it stages
+from `blobs/sha256/`. Oven only adds content-addressed files; the index lines, manifests and events stay the
+registry's to write.
+"""
+
+from std.encoding.hex import hexlify
+from std.environ import get_or
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import IndexVersion, PackageIndex, ROOT_FILE, RegistryRoot
+from files import make_directory, read_bytes
+from publication import publish_binary
+
+# GitHub Actions sets both in a job that may request its OpenID Connect token, the keyless identity the registry
+# checks against a scope's trusted publishers.
+pub const IDENTITY_REQUEST_URL: str = "ACTIONS_ID_TOKEN_REQUEST_URL"
+pub const IDENTITY_REQUEST_TOKEN: str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+
+
+pub def publisher_identity() -> bool:
+    """Whether this process runs where the publisher's keyless OpenID Connect identity can be requested."""
+    return get_or(IDENTITY_REQUEST_URL, "") != "" and get_or(IDENTITY_REQUEST_TOKEN, "") != ""
+
+
+pub def hosted_handoff(dry_run: bool, prepared: Path) -> Result[str, str]:
+    """
+    What happens to the release assets in the folder `prepared` when no mirror is named: a dry run without the
+    publisher's identity or when asked for, and otherwise a refusal, since this toolchain has no hosted transport of
+    its own. Callers ask before they build or write anything.
+    """
+    if dry_run or not publisher_identity():
+        return Ok(
+            f"dry run: nothing was sent; the files in {prepared.0} are what would be sent. Handing them to the "
+            + "registry needs the publishing workflow's OpenID Connect identity, which the registry checks against the "
+            + "scope's trusted publishers",
+        )
+    return Err(
+        f"this toolchain has no hosted transport to the registry: run this with `--dry-run` to prepare {prepared.0}, "
+        + "whose files the publishing workflow attests and attaches to a release the registry reads",
+    )
+
+
+pub def content_digest(data: bytes) -> str:
+    """The `sha256:` digest that addresses `data` in a registry."""
+    return "sha256:" + hexlify(sha256.digest(data))
+
+
+pub enum PublicationKind:
+    """The registry content store that receives a prepared publication."""
+
+    SourceLoaf
+    YankRequest
+
+
+pub model PreparedPublication:
+    """A complete local publication whose identity can be reported before a separate hand-off."""
+
+    pub lines: list[str]
+    pub data: bytes
+    pub digest: str
+    pub kind: PublicationKind
+    pub mirror: Option[Mirror] = None
+    pub hosted: str = ""
+
+    pub def handoff(self) -> Result[str, str]:
+        """Hand the prepared bytes to the chosen mirror, or report the already selected dry run."""
+        match self.mirror:
+            None => return Ok(self.hosted)
+            Some(mirror) =>
+                placed = match self.kind:
+                    PublicationKind.SourceLoaf => mirror.place_archive(self.data, self.digest)?
+                    PublicationKind.YankRequest => mirror.place_request(self.data, self.digest)?
+                return Ok(f"handed to the mirror {mirror.root.0}: {placed.0}")
+
+
+pub model Mirror:
+    """One local registry index checkout, opened after its public root decodes."""
+
+    pub root: Path
+
+    @staticmethod
+    pub def open(directory: Path) -> Result[Mirror, str]:
+        """Require the registry's typed public root at `keys/root` before anything is read or written."""
+        root = io_result(directory.resolve())?
+        document = root.joinpath(ROOT_FILE)
+        if not document.is_file() or document.is_symlink():
+            return Err(f"{directory.0}: no registry public root at {ROOT_FILE}; a mirror is a registry index checkout")
+        _ = RegistryRoot.read(read_bytes(document)?).map_err((reason) => f"{document.0}: {reason}")?
+        return Ok(Mirror(root=root))
+
+    pub def versions(self, name: str) -> Result[list[IndexVersion], str]:
+        """The typed sparse index records of `name`, none when the index has no file for it."""
+        path = self.root.joinpath("index").joinpath(name)
+        if not path.exists():
+            return Ok([])
+        if path.is_symlink() or not path.is_file():
+            return Err(f"{path.0}: a sparse index file is a regular file")
+        package = PackageIndex.read(read_bytes(path)?, name).map_err((reason) => f"{path.0}: {reason}")?
+        return Ok([package.records[key] for key in sorted(package.records.keys())])
+
+    pub def require_new(self, name: str, version: str) -> Result[None, str]:
+        """Refuse a version the index already holds: a published name and version are permanent (RFC 125)."""
+        for record in self.versions(name)?:
+            if record.version == version:
+                return Err(
+                    f"{name} {version} is already published in {self.root.0}; a published version is permanent: "
+                    + "raise the version in loaf.toml",
+                )
+        return Ok(None)
+
+    pub def require_yankable(self, name: str, version: str) -> Result[None, str]:
+        """Require a published version that no yank already withdrew."""
+        for record in self.versions(name)?:
+            if record.version == version:
+                if record.yanked:
+                    return Err(f"{name} {version} is already yanked in {self.root.0}")
+                return Ok(None)
+        return Err(f"{name} {version} is not published in {self.root.0}")
+
+    pub def place_archive(self, data: bytes, digest: str) -> Result[Path, str]:
+        """Place a source archive where the index's archive reader stages it: `blobs/sha256/HEX.tar`."""
+        return place_content(self.root.joinpath("blobs/sha256").joinpath(f"{digest[7:]}.tar"), data, digest)
+
+    pub def place_request(self, data: bytes, digest: str) -> Result[Path, str]:
+        """Place a publisher's request where the registry stores it for its attestation: `content/sha256/HEX`."""
+        return place_content(self.root.joinpath("content/sha256").joinpath(digest[7:]), data, digest)
+
+
+def place_content(path: Path, data: bytes, digest: str) -> Result[Path, str]:
+    """
+    Publish the bytes the caller printed `digest` for, once. The bytes written are the ones hashed here; other bytes
+    are refused, also when they already hold the place.
+    """
+    if content_digest(data) != digest:
+        return Err(f"{path.0}: the bytes to hand over do not have the printed digest {digest}")
+    if path.exists() or path.is_symlink():
+        if path.is_file() and not path.is_symlink() and read_bytes(path)? == data:
+            return Ok(path)
+        return Err(f"{path.0}: holds other bytes than its digest names")
+    make_directory(path.parent())?
+    publish_binary(path, data)?
+    return Ok(path)

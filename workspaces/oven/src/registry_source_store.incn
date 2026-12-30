@@ -1,0 +1,142 @@
+"""Admit an exact locked registry archive through the Bakery's shared immutable source-tree reader."""
+
+from std.fs import Path
+from closure_sources import LockedSource, archive_digest, coordinates
+from error_text import intake_result
+from git_store import GitStore
+from loaf_source_manifest import selection_of
+from loaf_sources import SourceArchiveKind, loaf_archive_entries, loaf_sources
+from manifest_intent import decoded_manifest
+from manifest_models import ManifestSnapshot
+from observation import ObservationClock, trace
+from source_loaf import read_source_archive, source_representation_name
+
+# A source-coordinate domain, distinct from every canonical Git repository URL.
+const SOURCE_COORDINATES: str = "registry-source:1:"
+pub const REGISTRY_SOURCE_REFUSAL: str = "INCAN-C0005"
+
+
+pub model RegistrySourceAdmission:
+    """A held source tree and the authenticated publisher retained by its one selected-tree proof."""
+
+    pub root: Path
+    pub publisher: str
+
+
+pub def is_registry_origin(origin: str) -> bool:
+    """Whether a shared selected-tree origin belongs to registry coordinates rather than a Git repository."""
+    return origin.startswith(SOURCE_COORDINATES)
+
+
+pub def held_registry_source(source: LockedSource) -> Result[Option[Path], str]:
+    """
+    Return a retained immutable tree for the complete lock tuple, without opening an archive or asking an index.
+
+    Trust and revocation admission belong to the caller. A held selection is the proof of an earlier successful
+    archive admission, read through the same receipt and source retention lease as a pinned Git tree.
+    """
+    match held_registry_admission(source)?:
+        None => return Ok(None)
+        Some(held) => return Ok(Some(held.root))
+
+
+pub def held_registry_admission(source: LockedSource) -> Result[Option[RegistrySourceAdmission], str]:
+    """Read one retained tree proof and its publisher; trust checks remain the caller's responsibility."""
+    repository = source_coordinates(source)?
+    store = match GitStore.existing().map_err((reason) => refusal(source, reason))?:
+        None => return Ok(None)
+        Some(found) => found
+    held = store.held_registry(repository, source.checksum[7:], source.checksum)
+        .map_err((reason) => refusal(source, reason))?
+    match held:
+        None => return Ok(None)
+        Some((root, publisher)) => return Ok(Some(RegistrySourceAdmission(root=root, publisher=publisher)))
+
+
+pub def admit_registry_source(
+    source: LockedSource, archive: Path, mut clock: BorrowedMut[ObservationClock], publisher: str = "",
+) -> Result[Path, str]:
+    """
+    Admit the already fetched archive the lock names; neither version selection nor fetching happens here.
+
+    1. Reuse an existing retained tree without opening or unpacking the archive.
+    2. Verify its digest before parsing any archive content, then require canonical regular-file encoding.
+    3. Check its explicit manifest identity and its complete selected membership before publishing one tree.
+    """
+    # 1. Even a removed archive is sufficient once this exact selection is held.
+    if let Some(held) = held_registry_admission(source)?:
+        if publisher == "" or publisher == held.publisher:
+            return Ok(held.root)
+        if held.publisher != "":
+            return Err(refusal(source, "the held source proof names a different registry publisher"))
+    repository = source_coordinates(source)?
+    # 2. The canonical reader shares its entries with placement; there is no second archive decode.
+    checked = read_source_archive(archive, source.checksum).map_err((reason) => refusal(source, reason))?
+    provenance = f"{source.loaf} {source.version}:loaf.toml"
+    snapshot = intake_result(decoded_manifest(checked.source.manifest, provenance))
+        .map_err((reason) => refusal(source, reason))?
+    require_manifest_identity(source, snapshot).map_err((reason) => refusal(source, reason))?
+    # 3. Only a private stage is read while the manifest's source-selection rules are checked.
+    store = GitStore.selected().map_err((reason) => refusal(source, reason))?
+    tree = store.admit_archive(
+        repository, source.checksum[7:], source.checksum, checked.entries,
+        (root) => require_selected_members(root, snapshot, checked.source.members), clock, publisher,
+    ).map_err((reason) => refusal(source, reason))?
+    trace(f"registry source admitted {source.loaf} {source.version} ({source.checksum})")
+    return Ok(tree)
+
+
+def source_coordinates(source: LockedSource) -> Result[str, str]:
+    """Keep every lock fact in an unambiguous logical origin, and only the digest's safe suffix in the layout."""
+    if source.loaf == "" or source.version == "" or source.issuer == "" or source.revision < 0:
+        return Err(refusal(source, "the lock has incomplete source coordinates"))
+    if not archive_digest(source.checksum):
+        return Err(refusal(source, "the lock has no canonical source archive digest"))
+    return Ok(SOURCE_COORDINATES + coordinates([
+        source.loaf, source.version, source.issuer, str(source.revision), source.checksum,
+    ]))
+
+
+def require_manifest_identity(source: LockedSource, snapshot: ManifestSnapshot) -> Result[None, str]:
+    """Require literal name and version before selection can consult an inherited workspace outside this archive."""
+    name = snapshot.parsed.get[str]("project.name").map_err((error) => error.message())?
+    version = snapshot.parsed.get[str]("project.version").map_err((error) => error.message())?
+    if name != source.loaf or version != source.version:
+        return Err(f"archive manifest names {name} {version}, while oven.lock names {source.loaf} {source.version}")
+    return Ok(None)
+
+
+def require_selected_members(root: Path, snapshot: ManifestSnapshot, members: list[str]) -> Result[None, str]:
+    """
+    Apply the producer's one source-selection rule, including Rust/C literal reach, to the private physical tree.
+
+    The archive's carried lock was already checked by the canonical reader; admission does not resolve or regenerate
+    it. Lock-free selection inventories the manifest's files, and only that already checked carried lock is added.
+    No unselected file can become observable through the immutable source reader.
+    """
+    mut selection = selection_of(root, snapshot)?
+    selection.kind = SourceArchiveKind.Adopted
+    sources = loaf_sources(selection)?
+    selected = loaf_archive_entries(
+        root, sources.files, snapshot.evidence.raw_bytes, names=Some(sources.names),
+        crate_roots=sources.crate_roots, c_files=sources.c_files,
+    )?
+    mut allowed = set([entry.path for entry in selected])
+    library = Path(selection.source_root).joinpath("lib.incn").0
+    if library in sources.files:
+        allowed.add(source_representation_name(selection.intent.name))
+    if "oven.lock" in members:
+        allowed.add("oven.lock")
+    for member in members:
+        if member not in allowed:
+            return Err(f"archive member `{member}` is not selected by the Loaf manifest")
+    return Ok(None)
+
+
+def refusal(source: LockedSource, reason: str) -> str:
+    """Name the selected lock entry and the concrete recovery for archive, manifest and membership damage."""
+    return (
+        f"{REGISTRY_SOURCE_REFUSAL}: {source.loaf} {source.version}: {reason}; "
+        + "run `oven fetch` in the consuming project to retrieve the locked archive; "
+        + "if that archive is invalid, publish a corrected version and run `oven update`"
+    )

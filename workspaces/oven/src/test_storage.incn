@@ -4,17 +4,18 @@ counted once, ended attempts kept only for their window, and a status that attri
 """
 
 from rust::std::fs import remove_dir_all
-from rust::std::os::unix::fs import symlink
+from pub::incan_platform.names import folder_name
 from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, prior_size, seal, staging
 from bakery_records import staging_root
 from bakery_registration import registration_index, registration_lock
 from bakery_roots import register_root
-from files import make_directory, parse_json, read, write as write_file
+from files import make_directory, parse_json, read, read_bytes, write as write_file
 from scratch import scratch_directory
 from storage_admission import (
     DECISION_SCHEMA,
+    Reservation,
     available_space,
     maintain,
     observe_free_space,
@@ -212,14 +213,16 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
 
 def refuse_unaccounted_reservation(store: Path, staged: Path, second: str) -> Result[None, str]:
     """An unreadable live reservation blocks another admission until its accounting is restored."""
-    record = reservations_root(store).joinpath(staged.name() + ".json")
-    original = read(record)?
-    invalid_bytes = original.replace('"reserved_bytes":600', '"reserved_bytes":-1')
-    assert invalid_bytes != original, original
-    for malformed in ["{", invalid_bytes]:
-        write(record, malformed)?
+    record = reservations_root(store).joinpath(staged.name() + ".crumb")
+    original = read_bytes(record)?
+    invalid = Reservation(
+        name=staged.name(), work="invalid accounting", claim="", reserved=-1,
+        basis="estimate", phase="staging", created=0,
+    )
+    for malformed in [b"CRMB", invalid.encoded()?]:
+        io_result(record.write_bytes(malformed))?
         refused = staging(store, second, 600)
-        write(record, original)?
+        io_result(record.write_bytes(original))?
         match refused:
             Ok(_) =>
                 assert false, "a bake was admitted beside an unaccounted reservation"
@@ -501,6 +504,13 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     file = home.joinpath("config.toml")
     implicit = select_bakery("", Ok(home))?
     assert implicit.path.0 == home.joinpath("bakery").0 and implicit.source == "default", implicit.path.0
+    # The check is given the location as written, so it sees a link the developer named; every use takes the
+    # resolved location.
+    home_link = scratch.path().joinpath("home-link")
+    folder_name(home.0, home_link.0)?
+    through_link = select_bakery("", Ok(home_link))?
+    assert through_link.written.0 == home_link.joinpath("bakery").0, through_link.written.0
+    assert through_link.path.0 == home.joinpath("bakery").0, through_link.path.0
     write(file, "[storage]\nroot = \"work/bakery\"\n")?
     relative = select_bakery("", Ok(home))?
     assert relative.path.0 == home.joinpath("work").joinpath("bakery").0, relative.path.0
@@ -519,8 +529,9 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     unhomed = select_bakery(chosen.0, Err("no home directory"))?
     assert unhomed.path.0 == chosen.0 and unhomed.source == "INCAN_BAKERY"
     linked = scratch.path().joinpath("chosen-link")
-    symlink(chosen.0, linked.0).map_err((error) => str(error))?
-    assert select_bakery(linked.0, Ok(home))?.path.0 == chosen.0
+    folder_name(chosen.0, linked.0)?
+    linked_selection = select_bakery(linked.0, Ok(home))?
+    assert linked_selection.path.0 == chosen.0 and linked_selection.written.0 == linked.0, linked_selection.written.0
     assert select_bakery(linked.joinpath("later").0, Ok(home))?.path.0 == chosen.joinpath("later").0
     status = store_status(selected)?
     document = status_document(status)
@@ -548,4 +559,33 @@ pub def test_free_space_is_read_from_the_filesystem_holding_the_store() -> Resul
         drift = -drift
     assert drift < 67108864, f"two observations of one filesystem differ by {drift} bytes"
     println(f"observed free space: {free} bytes")
+    return Ok(None)
+
+
+pub def test_an_earlier_reservation_is_absent_and_admitted_again() -> Result[None, str]:
+    """Ignore an older lease, then redo admission with fresh accounting and observe its typed lease."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    observe_free_space(store, RESERVE + 5000)
+    identity = digest_of("ce")
+    held = claim(store, identity)?
+    staged = staging(store, identity, 600)?
+    records = read_reservations(store)?
+    assert len(records) == 1 and records[0].reserved == 600
+    current = reservations_root(store).joinpath(staged.name() + ".crumb")
+    old = reservations_root(store).joinpath(staged.name() + ".json")
+    io_result(current.unlink())?
+    earlier = (
+        '{"schema":"incan.oven.reservation/1","staging":"' + staged.name() + '","work":"earlier bake",' +
+        '"claim":"","reserved_bytes":600,"basis":"estimate","phase":"staging","created":0,"ended":0}'
+    )
+    write(old, earlier)?
+    assert len(read_reservations(store)?) == 0
+    write(current, earlier)?
+    assert len(read_reservations(store)?) == 0
+    _ = staging(store, identity, 700)?
+    fresh = read_reservations(store)?
+    assert len(fresh) == 1 and fresh[0].reserved == 700 and fresh[0].live
+    assert fresh[0].basis == "estimate" and fresh[0].phase == "staging"
+    assert read_bytes(current)?[:4] == b"CRMB"
     return Ok(None)

@@ -679,6 +679,7 @@ pub class Writer:
     let api_methods = methods(
         &class.methods,
         &class.method_aliases,
+        &class.method_partials,
         &checked_methods,
         &checker,
         &["demo".to_string()],
@@ -807,6 +808,7 @@ pub class Parser:
     let api_methods = methods(
         &class.methods,
         &class.method_aliases,
+        &class.method_partials,
         &checked_methods,
         &checker,
         &["demo".to_string()],
@@ -967,8 +969,8 @@ pub model Customer:
     fields.remove("record_identity");
     fields.remove("record_canonical");
     fields.remove("renamed_from");
-    let bytes = crate::library_manifest::fact_value::encode(&raw)?;
-    let field: crate::library_manifest::FieldExport = crate::library_manifest::fact_value::decode(&bytes)?;
+    let projected = internal_models_native::library_fact_values::project(&raw)?;
+    let field: crate::library_manifest::FieldExport = internal_models_native::library_fact_values::restore(projected)?;
     assert!(field.record_identity.is_empty());
     assert!(field.record_canonical);
     assert!(field.renamed_from.is_empty());

@@ -4,17 +4,17 @@ from rust::incan_semantics_core::source_modules import is_incan_source_name
 from bakery_registration import Registration
 from unit_rust import view_library
 from engine_library_records import LinkedLibrary
+from library_refusal import take_library_refusal
 from project_library import RootUnit
 from provider_body_work import ProviderBodyCount
 from std.fs import Path
+from compiler_publication_memory import observe_staging_memory
 from request_environment import get_or
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import ReaderLease
 from rust::std::mem import drop, take
 from std.encoding.hex import hexlify
 from engine_channel import Channel
-from compiler_graph_records import ReceiptProjectionCache
-from compiler_owner_retirement import retire_stale_readers
 from engine_messages import BindingOutcome, Captured, Complete, CompletionStatus, Message
 from engine_overlay import is_editor_view, preparation_stop_report
 from files import discard_file, write
@@ -25,16 +25,18 @@ from engine_programs import (
     prepare_selection, program_handle, view_sealed,
 )
 from selection_owners import capture_owner
-from graph_view_moves import holding_evaluations, settle_on_moved_view
+pub from graph_publication import GraphAttempts
+from graph_publication import observe_release_maintenance, published_program
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, admit_compiler_inputs, after_projection, initial_program_epoch
 from compiler_observations import begin_compiler_observations, finish_compiler_observations
 from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
-from engine_proofs import retain, prepare_report
+from engine_proofs import retain
 from pub::incan_platform.store import (
-    HOME_VIEW, Publication, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin as begin_selection,
+    HOME_VIEW, Snapshot, SnapshotAdmission, Transaction, begin as begin_selection,
     commit, read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
+    begin_own_publications, end_own_publications,
 )
 from observation import FileDigest, trace
 from jec import begin, record
@@ -88,26 +90,20 @@ pub model Ready:
     pub pin: Option[ExecutionLease] = None
 
 
-pub model GraphAttempts:
-    """Publication work already performed for a request, including any earlier stale attempts."""
-
-    pub reruns: int = 0
-    pub moves: int = 0
-    pub validations: int = 0
-
-
 pub def finish_request(
     store: Path, mut admission: SnapshotAdmission, mut pending: Pending, mut channel: BorrowedMut[Channel],
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[Ready, str]:
     """
     Capture installed facts once for this activation and resume reconciliation before the next request. The unit
-    reasons the request records travel back with its completion, so they reach the caller's own trace channel.
+    reasons the request records travel back with its completion, so they reach the caller's own trace channel. What
+    the request publishes itself while it runs, such as its Bakery seals, is recorded as its own (`moved_only_by_own`).
     """
     begin_command()
     serve_from(pending.directory)
     collect_reasons()
-    settled = settled_request(store, admission, pending, channel, receipts)
+    begin_own_publications()
+    settled = settled_request(store, admission, pending, channel)
+    end_own_publications()
     notes = "\n".join(collected_reasons())
     served()
     end_command()
@@ -118,7 +114,6 @@ pub def finish_request(
 
 def settled_request(
     store: Path, mut admission: SnapshotAdmission, mut pending: Pending, mut channel: BorrowedMut[Channel],
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[Ready, str]:
     """
     Settle one request without executing user code in the engine.
@@ -139,7 +134,7 @@ def settled_request(
     if pending.command == "test":
         pending.root = RootUnit.TestLibrary
     elif links_changed_library(pending.capture):
-        match settled_program_library(store, admission, pending, run, f"{console}-library", channel, receipts):
+        match settled_program_library(store, admission, pending, run, f"{console}-library", channel):
             Ok(linked) => pending.linked = linked
             Err(reason) => trace(f"records library of {pending.capture.epoch.roots[0]} unavailable: {reason}")
     # 2. The compiler owns whole-unit production; the engine holds no semantic closure after this activation.
@@ -149,13 +144,16 @@ def settled_request(
     while true:
         mut counters = pending.capture.counters.clone()
         mut produced = measured_program(
-            store, admission, pending, console, channel, receipts, counters, attempts.reruns == 0,
+            store, admission, pending, console, channel, counters, attempts.reruns == 0,
         )?
         produced.graph_conflict_reruns = attempts.reruns
         produced.graph_view_moves = attempts.moves
         produced.graph_view_validations = attempts.validations
-        # 3. Return library builds or failed programs without selecting a native descriptor.
-        if produced.library and produced.code == 0:
+        # 3. Return library builds or failed programs without selecting a native descriptor. A unit another command
+        #    sealed meanwhile is selected on the graph it published, in the next attempt.
+        if produced.sealed_meanwhile:
+            pass
+        elif produced.library and produced.code == 0:
             if let Some(ready) = settled_library(store, admission, pending, run, counters, produced, attempts)?:
                 return Ok(ready)
         else:
@@ -181,13 +179,14 @@ def links_changed_library(capture: Borrowed[CapturedRequest]) -> bool:
 
 def settled_program_library(
     store: Path, mut admission: SnapshotAdmission, program: Borrowed[Pending], run: str, console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel],
 ) -> Result[LinkedLibrary, str]:
     """
     Compile the shared library that `program` links through its own records, as a tested project's library is, so an
     edit checks and lowers only what it changed. Its records and Fact are published in the home graph before the
     program is prepared; the capture stays the program's to publish. What it prints is dropped: the program replays the
-    warnings of an accepted library, and reports only what it reaches of a refused one.
+    warnings of an accepted library, and prints only what it reaches of a refused one, whose first error the build's
+    report and trace carry.
     """
     mut library = program.clone()
     library.root = RootUnit.ProgramLibrary
@@ -195,22 +194,29 @@ def settled_program_library(
     library.capture.transaction = None
     library.capture.commits = 0
     library.capture.refresh_compiler_inputs = false
-    settled = library_attempts(store, admission, library, run, console, channel, receipts)
+    settled = library_attempts(store, admission, library, run, console, channel)
     discard_console(console)
     return settled
 
 
 def library_attempts(
     store: Path, mut admission: SnapshotAdmission, mut library: Pending, run: str, console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel],
 ) -> Result[LinkedLibrary, str]:
-    """Settle a program's shared library, again while another request changes a record it read."""
+    """
+    Settle a program's shared library, again while another request changes a record it read, or seals the library
+    while this one waits to compile it.
+    """
     mut attempts = GraphAttempts()
     while true:
         mut counters = CaptureCounters()
-        mut produced = measured_program(store, admission, library, console, channel, receipts, counters, false)?
+        mut produced = measured_program(store, admission, library, console, channel, counters, false)?
+        if produced.sealed_meanwhile:
+            discard_console(console)
+            attempts.reruns += 1
+            continue
         if produced.code != 0:
-            return Ok(LinkedLibrary(refused=true))
+            return Ok(LinkedLibrary(refusal=take_library_refusal(produced.code, console)?))
         linked = LinkedLibrary(
             bodies=ProviderBodyCount(
                 observed=Some(produced.body_evaluations), incomplete=produced.incomplete_provider_proof,
@@ -232,19 +238,20 @@ def discard_console(console: str) -> None:
 
 def measured_program(
     store: Path, mut admission: SnapshotAdmission, mut pending: BorrowedMut[Pending], console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+    mut channel: BorrowedMut[Channel],
     mut counters: BorrowedMut[CaptureCounters], announce: bool,
 ) -> Result[ProgramOutcome, str]:
     """Produce the request's program, counting the store reads and frozen work it took into the outcome."""
     producing = begin()
-    toolchain = toolchain_directory()?.0 + "/"
-    standard = standard_library_dir()?.0 + "/"
+    # Joining an empty name ends each root with the host's separator, as the paths below it are spelled.
+    toolchain = toolchain_directory()?.joinpath("").0
+    standard = standard_library_dir()?.joinpath("").0
     count_frozen_work([toolchain, standard])
     reading = read_counts()
     begin_graph_demands(pending.proofs)
     begin_request_reads()
     measure_frame_reads(pending.proofs)
-    produced_result = produce_program(store, admission, pending, console, channel, receipts, announce)
+    produced_result = produce_program(store, admission, pending, console, channel, announce)
     frame_reads = finish_frame_reads()
     end_request_reads()
     graph_demands = finish_graph_demands()
@@ -279,7 +286,9 @@ def selected_program(
     """
     # 3. A completed native descriptor is selected independently for each caller.
     selecting = begin()
-    mut captured = after_projection(pending.capture, entry_only=produced.entry_only)?
+    mut captured = after_projection(
+        pending.capture, entry_only=produced.entry_only, source_view=produced_source_view(produced),
+    )?
     handle = match produced.transient:
         true => program_handle(unit.identity, unit.payload, pending.view)?
         false => pending.handle
@@ -337,6 +346,15 @@ def selected_program(
     return Ok(Some(Ready(message=complete, console=produced.console, pin=Some(pin), incomplete_proof=incomplete)))
 
 
+def produced_source_view(produced: Borrowed[ProgramOutcome]) -> str:
+    """Name the source graph a completed request publishes, without changing the caller's selection view."""
+    if let Some(transaction) = produced.view_transaction:
+        return transaction.view
+    if let Some(transaction) = produced.transaction:
+        return transaction.view
+    return ""
+
+
 def request_group(
     mut captured: BorrowedMut[CapturedRequest], mut produced: BorrowedMut[ProgramOutcome],
 ) -> tuple[list[Transaction], int]:
@@ -355,69 +373,6 @@ def request_group(
     if let Some(transaction) = take(produced.view_transaction):
         group.append(transaction)
     return (group, graph)
-
-
-def published_program(
-    admission: SnapshotAdmission, mut group: list[Transaction], graph: int, view: str, proofs: bool,
-    run: str, counters: CaptureCounters,
-    mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
-) -> Result[Option[Publication], str]:
-    """
-    Publish the request's views under one switch. Validate a moved graph and commit against the same revision under the
-    store's publication lock. A stale input leaves the independent evaluations available to the next attempt.
-    """
-    mut order = store_result(PublicationOrder.acquire(admission))?
-    published = reconcile_publication(order, group, graph, view, proofs, run, counters, produced, attempts)
-    order.release()
-    return published
-
-
-def reconcile_publication(
-    mut order: BorrowedMut[PublicationOrder], mut group: list[Transaction], graph: int, view: str, proofs: bool,
-    run: str, counters: CaptureCounters, mut produced: BorrowedMut[ProgramOutcome],
-    mut attempts: BorrowedMut[GraphAttempts],
-) -> Result[Option[Publication], str]:
-    """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
-    if let Some(base) = produced.graph_base:
-        if graph < 0:
-            return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
-        current = store_result(order.home())?
-        # Move the graph transaction out for reconciliation, then restore its place in the group.
-        last = len(group) - 1
-        group.swap(graph, last)
-        mut transaction = group.pop()
-        kept = set(produced.kept_bodies)
-        if current.index == base.index:
-            unchanged_sources: set[str] = set()
-            produced.stale_readers_retired = retire_stale_readers(
-                current, transaction, produced.graph_readers, kept, unchanged_sources,
-            )?
-        else:
-            moved = settle_on_moved_view(
-                base, current, transaction, produced.changed_records, kept, produced.carried_evaluations,
-            )?
-            attempts.moves += 1
-            attempts.validations += moved.validated
-            if len(moved.stale) > 0:
-                if not moved.profile_moved:
-                    if let Some(holding) = holding_evaluations(current, transaction)?:
-                        held = store_result(order.commit([holding]))?
-                        observe_release_maintenance(held)
-                return Ok(None)
-            produced.graph_view_moves = attempts.moves
-            produced.graph_view_validations = attempts.validations
-            produced.stale_readers_retired = moved.retired
-        group.append(transaction)
-        group.swap(graph, last)
-    if proofs and produced.incomplete_provider_proof == "":
-        group.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
-    return store_result(order.commit(take(group), view)).map((selected) => Some(selected))
-
-
-def observe_release_maintenance(publication: Borrowed[Publication]) -> None:
-    """Keep release failures visible without changing the engine's committed selection."""
-    if let Some(notice) = publication.maintenance_notice():
-        trace(notice)
 
 
 def settled_failure(
@@ -448,7 +403,7 @@ def settled_failure(
 
 def produce_program(
     store: Path, mut admission: SnapshotAdmission, mut pending: BorrowedMut[Pending], console: str,
-    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache], announce: bool = true,
+    mut channel: BorrowedMut[Channel], announce: bool = true,
 ) -> Result[ProgramOutcome, str]:
     """
     Announce the selected epoch before using its exact handle, prepared unit and deferred receipt metadata. A request
@@ -461,7 +416,7 @@ def produce_program(
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
     return obtain(
-        store, admission, pending.capture.revision, pending.handle, console, receipts, pending.capture.epoch,
+        store, admission, pending.capture.revision, pending.handle, console, pending.capture.epoch,
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
         pending.capture.readings, prepared, report_lowering=pending.proofs, for_execution=pending.command == "run",
         root=pending.root, linked=pending.linked,
@@ -543,13 +498,14 @@ pub def settled_library(
     views its Fact and retains its Bakery identities, as it does when it reused a sealed one. It returns nothing, to
     run again, when a record it read changed in the shared view.
     """
-    mut captured = after_projection(pending.capture)?
+    mut captured = after_projection(pending.capture, source_view=produced_source_view(produced))?
     mut snapshot = captured.snapshot.digest.clone()
     mut group, graph = request_group(captured, produced)
     mut warning_claim: Option[LockGuard] = None
     if let Some(warnings) = take(produced.prepared_warnings):
         warning_claim = Some(warnings.claim)
         group.append(warnings.transaction)
+    observe_staging_memory("before_graph_commit")
     if len(group) > 0:
         published = match published_program(
             admission, group, graph, pending.view, false, run, counters, produced, attempts,
@@ -558,6 +514,7 @@ pub def settled_library(
             None => return Ok(None)
         observe_release_maintenance(published)
         snapshot = published.snapshot.digest
+    observe_staging_memory("graph_committed")
     drop(warning_claim)
     # The commit flushed a baked Fact's payloads; only now may the library's artifact directory view it.
     if let Some(sealed) = take(produced.sealed):
@@ -590,8 +547,8 @@ pub def settled_library(
 
 def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pending, console: str) -> Result[Ready, str]:
     """
-    Check the captured build reach, publish its capture with the source projections a successful check prepared, and
-    return no native selection or execution lease.
+    Check the captured source reach, publish its capture with the completed check's projections and clean owners,
+    and return no native selection or execution lease.
     """
     checking = begin()
     reading = read_counts()
@@ -618,7 +575,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     end_request_reads()
     graph_demands = finish_graph_demands()
     read = read_counts()
-    outcome = result?
+    mut outcome = result?
     record(Operation.EngineUnit, pending.capture.revision, checking)
     if let Some(stopped) = outcome.preparation_stop:
         # A trust stop precedes compiler work and leaves the previous capture selected.
@@ -634,40 +591,42 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
             ),
             console=outcome.console,
         ))
-    mut captured = after_projection(pending.capture)?
+    source_view = match outcome.projections:
+        Some(projections) => projections.transaction.view
+        None => ""
+    mut captured = after_projection(pending.capture, source_view=source_view)?
     mut status = CompletionStatus.Success
     if outcome.code != 0:
         status = CompletionStatus.Failed
-    # A requested report shows that a check produced no unit, no plans and no native bake, and which bodies it checked.
-    mut checked = ProgramOutcome(
-        code=outcome.code,
-        index_pages=read.pages - reading.pages,
-        keys_listed=read.listed - reading.listed,
-        store_frames_read=read.records - reading.records,
-        store_frame_bytes=read.bytes - reading.bytes,
-        store_decoded_bytes=read.decoded - reading.decoded,
-        store_metadata_bytes_copied=read.copied - reading.copied,
-        store_index_bytes_checked=read.index_bytes_checked - reading.index_bytes_checked,
-        store_digest_only_payload_bytes=read.digest_only_payload_bytes - reading.digest_only_payload_bytes,
-        store_digest_only_reads=read.digest_only_reads - reading.digest_only_reads,
-        frame_reads=frame_reads,
-        graph_demands=graph_demands,
-        body_evaluations=outcome.body_evaluations,
-        body_reuses=outcome.body_reuses,
-        body_page_writes=outcome.body_page_writes,
-        body_page_decodes=outcome.body_page_decodes,
-    )
+    # Preserve the shared request's retained owners and carried evaluations through publication, as a build does.
+    mut checked = match take(outcome.records):
+        Some(records) => records
+        None => ProgramOutcome(code=outcome.code, console=outcome.console)
+    checked.index_pages = read.pages - reading.pages
+    checked.keys_listed = read.listed - reading.listed
+    checked.store_frames_read = read.records - reading.records
+    checked.store_frame_bytes = read.bytes - reading.bytes
+    checked.store_decoded_bytes = read.decoded - reading.decoded
+    checked.store_metadata_bytes_copied = read.copied - reading.copied
+    checked.store_index_bytes_checked = read.index_bytes_checked - reading.index_bytes_checked
+    checked.store_digest_only_payload_bytes = read.digest_only_payload_bytes - reading.digest_only_payload_bytes
+    checked.store_digest_only_reads = read.digest_only_reads - reading.digest_only_reads
+    checked.frame_reads = frame_reads
+    checked.graph_demands = graph_demands
     run = hexlify(pending.request)
     capture = take(captured.transaction)
     mut snapshot = captured.snapshot.digest.clone()
     mut observation = ""
     mut incomplete = ""
-    # A successful check keeps its projections: they publish with its capture, and report, through the build's route.
+    # A completed check keeps its projections: they publish with its capture, and report, through the build's route.
     mut published: Option[Snapshot] = None
     if let Some(projections) = outcome.projections:
         published = published_check(
             admission, capture, projections, pending.proofs, run, pending.capture.counters, checked,
         )?
+        if published is None:
+            discard_console(console)
+            return settled_check(store, admission, pending, console)
     match published:
         Some(selected) =>
             if selected.view == captured.snapshot.view:
@@ -702,11 +661,11 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
 
 
 def published_check(
-    admission: SnapshotAdmission, capture: Borrowed[Option[Transaction]], projections: CheckProjections, proofs: bool,
-    run: str, counters: CaptureCounters, mut checked: BorrowedMut[ProgramOutcome],
+    mut admission: SnapshotAdmission, capture: Borrowed[Option[Transaction]], projections: CheckProjections,
+    proofs: bool, run: str, counters: CaptureCounters, mut checked: BorrowedMut[ProgramOutcome],
 ) -> Result[Option[Snapshot], str]:
     """
-    Publish a successful check's source projections with its capture in one generation, reconciled under the
+    Publish a completed check's source projections with its capture in one generation, reconciled under the
     publication lock exactly as a build's graph writes are, so the next check of unchanged sources projects nothing.
     Nothing is published when the shared graph moved under a conflicting source; the caller then publishes the capture
     alone, as a check did before it kept projections.

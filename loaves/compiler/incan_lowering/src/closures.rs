@@ -104,9 +104,6 @@ pub fn semantic_input(
     if input_access != IncanInputAccess::Inferred {
         return Err("unsupported Body IR explicit rest input access".into());
     }
-    if mutable {
-        return Err("unsupported Body IR mutable rest parameter".into());
-    }
     match kind {
         IncanCallableParamKind::RestPositional => {
             if let PlanType::List(leaf, depth) = &ty {
@@ -119,7 +116,7 @@ pub fn semantic_input(
     }
 }
 
-/// Consume a checked frame pack as owned storage.
+/// Consume a checked frame pack as owned storage. Binding mutability changes this local pack, never caller storage.
 pub fn packed_input(
     ty: PlanType,
     kind: IncanCallableParamKind,
@@ -132,9 +129,6 @@ pub fn packed_input(
     }
     if input_access != IncanInputAccess::Inferred {
         return Err("unsupported Body IR explicit rest input access".into());
-    }
-    if mutable {
-        return Err("unsupported Body IR mutable rest parameter".into());
     }
     match &ty {
         PlanType::List(_, depth) => {
@@ -284,14 +278,16 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
     Ok(ty)
 }
 
-/// Validate retained input and result storage, including native validation errors, loans and reusable callables.
+/// Validate retained input storage without narrowing the checked function result contract.
 ///
-/// 1. Validate scalar/text inputs, owned nominal values, shared views, and exclusive `mut` borrows.
-/// 2. Validate the result's scalar or owned transfer carrier.
-/// 3. Return input types in their checked call order.
+/// The result has already been resolved by `native_source_type`, exactly as for a named function. Its carrier and
+/// ownership are preserved by the lifted evaluator and native callback; no closure-specific result list applies.
+///
+/// 1. Validate scalar/text inputs, owned nominal and tuple values, shared views, and exclusive `mut` borrows.
+/// 2. Return input types in their checked call order, leaving the result unchanged.
 pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String> {
     // 1. Validate each retained input representation.
-    let Some((result, inputs)) = signature.split_last() else {
+    let Some((_, inputs)) = signature.split_last() else {
         return Err("invalid Body IR callable signature without return type".into());
     };
     for input in inputs {
@@ -311,6 +307,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
                 | PlanType::ModelRef(..)
                 | PlanType::EnumMutRef(..)
                 | PlanType::Parameter(..)
+                | PlanType::Tuple(_)
                 | PlanType::Closure(_) => {}
                 _ => {
                     return Err(
@@ -321,19 +318,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
             }
         }
     }
-    // 2. Validate the result's owned transfer representation.
-    if !closure_value_type(result)
-        && !is_owned_collection(result)
-        && !is_generator_type(result)
-        && !owned_nominal_value(result)
-        && !matches!(result, PlanType::Closure(_) | PlanType::Parameter(..))
-    {
-        return Err(
-            "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"
-                .into(),
-        );
-    }
-    // 3. Keep the checked input order.
+    // 2. Keep the checked input order and the ordinary function result representation.
     Ok(inputs.to_vec())
 }
 
@@ -349,19 +334,24 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 
 /// Admit captures according to the retained reusable or consuming environment contract.
 ///
-/// Reusable environments copy scalars and function pointers, and clone owned text, collection, tuple, model, and enum
-/// snapshots for every call.
-/// A reusable environment can also hold checked loans. Each invocation copies a shared reference or reborrows an
-/// exclusive reference for the duration of the call.
-/// A proven consuming environment transfers its captured owners into the lifted body once.
+/// Reusable environments can hold Copy carriers, owned snapshots and checked loans. Their checked invocation
+/// governs whether an input is borrowed or needs an independent value. A consuming environment transfers its captured
+/// owners into the lifted body once; a returned non-Copy capture never gains reusable invocation through this guard.
 pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     match ty {
-        PlanType::ZipIterator(..) => consumes_environment,
+        PlanType::ZipIterator(..) | PlanType::Generator(..) | PlanType::NativeClosureOnce(..) => consumes_environment,
         _ => {
             owned_capture(ty)
-                || matches!(ty, PlanType::FunctionPointer(_))
-                || (closure_value_type(ty) && *ty != PlanType::Unit)
-                || (!consumes_environment && (reference_capture(ty) || exclusive_capture(ty)))
+                || matches!(
+                    ty,
+                    PlanType::FunctionPointer(_)
+                        | PlanType::FrozenStr
+                        | PlanType::FrozenBytes
+                        | PlanType::FrozenCollection(..)
+                )
+                || closure_value_type(ty)
+                || borrowed_capture(ty)
+                || consumes_environment && matches!(ty, PlanType::Generator(..))
         }
     }
 }
@@ -392,14 +382,19 @@ pub fn exclusive_capture(ty: &PlanType) -> bool {
         || crate::explicit_arguments::reference_contract(ty).is_ok_and(|(_, exclusive)| exclusive)
 }
 
-/// Identify capture fields that borrow storage retained outside a reusable closure's environment.
+/// Identify capture fields that borrow storage retained outside a reusable closure's environment. The lent list
+/// carrier still borrows its checked source even though its erased native representation is a raw slice pointer.
+/// Classifying it here selects the existing thread-local step ABI instead of promising Send/Sync for that pointer.
 pub fn borrowed_capture(ty: &PlanType) -> bool {
     reference_capture(ty)
+        || crate::lent_lists::lent_list_element(ty).is_some()
         || exclusive_capture(ty)
+        || matches!(ty, PlanType::BorrowingClosureOnce(_))
         || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))
 }
 
-/// Select owned snapshots for construction, validation and invocation. Reusable calls clone these snapshots.
+/// Select environment-owned values for construction, validation and invocation. Reusable calls clone snapshots;
+/// a generator is admitted only by the consuming capture contract and moves into its single invocation.
 pub fn owned_capture(ty: &PlanType) -> bool {
     match ty {
         PlanType::Tuple(elements) => elements.iter().all(owned_tuple_element),
@@ -410,7 +405,9 @@ pub fn owned_capture(ty: &PlanType) -> bool {
         | PlanType::Closure(_)
         | PlanType::BorrowingClosure(_)
         | PlanType::NativeClosure(..)
-        | PlanType::ZipIterator(..) => true,
+        | PlanType::NativeClosureOnce(..)
+        | PlanType::ZipIterator(..)
+        | PlanType::Generator(..) => true,
         _ => owned_nominal_value(ty),
     }
 }
@@ -493,7 +490,9 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::FunctionItem(_, signature)
         | PlanType::Closure(signature)
         | PlanType::NativeClosure(signature, ..)
+        | PlanType::NativeClosureOnce(signature, ..)
         | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosureOnce(signature)
         | PlanType::ClosureRef(signature)
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)

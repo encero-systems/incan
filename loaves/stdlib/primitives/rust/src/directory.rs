@@ -97,14 +97,15 @@ pub fn program_current_dir() -> io::Result<PathBuf> {
 mod tests {
     /// The observation names the directory the process works in, even where the test's containment refuses the host
     /// lookup that reads the directory's contents.
-    #[cfg(unix)]
     #[test]
     fn observes_the_working_directory() -> std::io::Result<()> {
-        use std::os::unix::fs::MetadataExt;
+        use crate::file_status::FileStatus;
 
-        let observed = std::fs::metadata(super::program_current_dir()?)?;
-        let current = std::fs::metadata(".")?;
-        assert_eq!((observed.dev(), observed.ino()), (current.dev(), current.ino()));
+        let directory = super::program_current_dir()?;
+        assert!(directory.is_absolute());
+        let observed = FileStatus::of_path(&directory, true)?;
+        let current = FileStatus::of_path(std::path::Path::new("."), true)?;
+        assert!(observed.directory && observed.same_file(&current));
         Ok(())
     }
 }

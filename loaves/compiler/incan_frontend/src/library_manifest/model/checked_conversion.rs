@@ -524,13 +524,20 @@ pub(super) fn field_from_checked(package_name: &str, field: &crate::library_expo
 
 /// Convert checked computed-property metadata into artifact metadata.
 pub(super) fn property_from_checked(package_name: &str, property: &CheckedProperty) -> PropertyExport {
+    let ownership = property
+        .ownership
+        .as_ref()
+        .map(|contract| super::ownership::project(package_name, contract));
+    let mut return_type = type_ref_from_resolved(&property.return_type);
+    super::ownership::mark_types(ownership.as_ref(), &mut [], &mut return_type);
     PropertyExport {
+        ownership,
         name: property.name.clone(),
         canonical: property
             .canonical
             .as_ref()
             .and_then(|identity| CanonicalIdentityExport::from_canonical(package_name, identity)),
-        return_type: type_ref_from_resolved(&property.return_type),
+        return_type,
     }
 }
 
@@ -626,6 +633,11 @@ pub(super) fn trait_export_from_checked(package_name: &str, export: &CheckedTrai
     TraitExport {
         name: export.name.clone(),
         source_name: (export.source_name != export.name).then(|| export.source_name.clone()),
+        properties: export
+            .properties
+            .iter()
+            .map(|property| property_from_checked(package_name, property))
+            .collect(),
         type_params: export.type_params.iter().map(type_param_from_checked).collect(),
         supertraits: export.supertraits.iter().map(type_bound_from_checked).collect(),
         requires: export

@@ -1,0 +1,16 @@
+# behavior: Capturing closures return frozen list with the ordinary function result contract
+# expect-stdout:
+#   true
+
+"""Exercise the frozen list closure result contract."""
+
+const VALUES: FrozenList[int] = [7]
+
+
+def main() -> None:
+    """Return a captured frozen list handle on repeated calls."""
+    values = VALUES
+    result: Callable[() -> FrozenList[int]] = () => values
+    assert result()[0] == 7
+    assert result()[0] == 7
+    println(true)

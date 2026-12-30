@@ -151,7 +151,7 @@ impl ReceiverSelection {
             usize,
             NamespaceReceiverDemand<'_>,
         ) -> Result<Option<ReceiverDeclaration<'a>>, CliDiagnosticFailure>,
-        package: &str,
+        package: Option<&str>,
     ) -> Result<Self, CliDiagnosticFailure> {
         let mut selection = Self::default();
         for (index, module) in modules.iter().enumerate() {
@@ -175,8 +175,7 @@ impl ReceiverSelection {
             .iter()
             .filter_map(|(_, extension)| {
                 let parent = &extension.edge.parent;
-                matches!(&parent.origin, SymbolOrigin::Package { library, .. } if library != package)
-                    .then(|| parent.clone())
+                crate::body_ir::requires_package_artifact(parent, package).then(|| parent.clone())
             })
             .collect();
         Ok(selection)
@@ -251,12 +250,7 @@ impl ReceiverSelection {
                         *call,
                         extension.child.origin == method.origin,
                     );
-                    diagnostics.push(CliDiagnostic {
-                        file_path: module.file_path.to_string_lossy().into_owned(),
-                        source: module.source.clone(),
-                        phase: DiagnosticPhase::Typecheck,
-                        error,
-                    });
+                    diagnostics.push(CliDiagnostic::in_module(module, error, DiagnosticPhase::Typecheck));
                 }
             }
         }
@@ -273,13 +267,7 @@ impl ReceiverSelection {
                     },
                     None => SymbolOrigin::Module(module.path_segments.clone()),
                 };
-                (
-                    origin,
-                    CliDiagnosticSource {
-                        file_path: module.file_path.to_string_lossy().into_owned(),
-                        source: module.source.clone(),
-                    },
-                )
+                (origin, CliDiagnosticSource::of_module(module))
             })
             .collect();
         Err(CliDiagnosticFailure {
@@ -293,10 +281,9 @@ impl ReceiverSelection {
     pub(crate) fn unavailable(&self, modules: &[ParsedModule], message: String) -> CliDiagnosticFailure {
         if let Some((index, extension)) = self.extensions.first() {
             let module = &modules[*index];
-            return CliDiagnosticFailure::single(
-                module.file_path.to_string_lossy(),
-                &module.source,
-                CompileError::new(message, extension.span),
+            return CliDiagnosticFailure::in_module(
+                module,
+                vec![CompileError::new(message, extension.span)],
                 DiagnosticPhase::Tooling,
             );
         }

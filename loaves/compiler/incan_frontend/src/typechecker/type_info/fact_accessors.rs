@@ -85,21 +85,6 @@ impl TypeCheckInfo {
             .filter_map(|selected| Some((&selected.body.direct_call_id, selected.meaning.as_deref()?)))
     }
 
-    /// Lend native proofs from physically admitted source owners before Body IR construction retires these facts.
-    /// Runtime preparation must still match each proof's complete prepared nominal scope.
-    pub fn selected_native_meanings(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            &incan_semantics_core::CompilerNodeId,
-            &std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>,
-        ),
-    > {
-        self.reused_callable_bodies
-            .values()
-            .filter_map(|selected| Some((&selected.body.direct_call_id, selected.native_meaning.as_ref()?)))
-    }
-
     /// Return the final compiler-selected type of a binding introduced by an assignment statement.
     pub fn assignment_binding_type(&self, span: Span) -> Option<&ResolvedType> {
         self.expressions.assignment_binding_types.get(&span)
@@ -331,17 +316,26 @@ impl TypeCheckInfo {
     /// Borrow an already evaluated scalar for executable or API publication. Attribute metadata still sees its
     /// original limited scalar projection through `const_value`.
     pub(crate) fn evaluated_const_scalar(&self, name: &str) -> Option<&ConstValue> {
-        self.const_value(name)
-            .or_else(|| match self.consts.baked_values.get(name)?.as_ref() {
-                crate::typechecker::BakedConst::Scalar(ConstValue::Float(value)) if !value.is_finite() => None,
-                crate::typechecker::BakedConst::Scalar(value) => Some(value),
-                _ => None,
-            })
+        self.const_value(name).or_else(|| {
+            crate::typechecker::const_eval::published_const_scalar(
+                None,
+                self.consts.baked_values.get(name).map(AsRef::as_ref),
+            )
+        })
     }
 
     /// Return the recorded Rust-boundary argument coercion for the expression at `span`, if any.
     pub fn rust_arg_coercion(&self, span: Span) -> Option<&RustArgCoercionInfo> {
         self.rust.arg_coercions.get(&span)
+    }
+
+    /// Whether this argument constructs an independent native path owner from borrowed source text. The checker
+    /// already selected the adapter; flow analysis uses its owned result instead of moving the source expression.
+    pub(crate) fn text_path_argument_owns(&self, span: Span) -> bool {
+        self.rust_arg_coercion(span).is_some_and(|coercion| {
+            coercion.kind == super::RustArgCoercionKind::TextPath
+                && !matches!(coercion.target_type, crate::symbols::ResolvedType::Ref(_))
+        })
     }
 
     /// Return the validated-newtype coercion recorded for the expression at `span`, if any.

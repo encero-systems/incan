@@ -1,0 +1,35 @@
+"""Render the published caller eligibility report from selected typed facts."""
+
+from std.json import JsonValue
+from pub::internal_models.caller_eligibility import CallerAnchor, CallerEligibility
+
+
+pub def anchor_document(anchor: CallerAnchor) -> JsonValue:
+    """Preserve the documented canonical identity's exact public field names and alternatives."""
+    mut origin: Dict[str, JsonValue] = {"kind": JsonValue.string(anchor.origin)}
+    if anchor.origin == "package":
+        origin["library"] = JsonValue.string(anchor.library)
+        origin["module_path"] = JsonValue.array([JsonValue.string(part) for part in anchor.module_path])
+    elif anchor.origin == "rust_crate":
+        origin["path"] = JsonValue.array([JsonValue.string(part) for part in anchor.path])
+    mut expansion = JsonValue.null()
+    if let Some(data) = anchor.expansion:
+        expansion = JsonValue.array([JsonValue.int(int(octet)) for octet in data])
+    return JsonValue.object({
+        "namespace": JsonValue.string(anchor.namespace), "origin": JsonValue.object(origin),
+        "declaration_name": JsonValue.string(anchor.declaration_name), "kind": JsonValue.string(anchor.kind),
+        "declaration_span": JsonValue.object({
+            "expansion": expansion, "start": JsonValue.int(int(anchor.start)), "end": JsonValue.int(int(anchor.end)),
+        }),
+    })
+
+
+pub def eligibility_document(facts: CallerEligibility) -> JsonValue:
+    """Keep the caller inspection/editor report distinct from its private query and retained record."""
+    return JsonValue.object({
+        "package": JsonValue.string(facts.package), "version": JsonValue.string(facts.version),
+        "eligible": JsonValue.object({name: anchor_document(facts.eligible[name]) for name in facts.eligible.keys()}),
+        "ineligible": JsonValue.object({
+            name: JsonValue.string(facts.ineligible[name]) for name in facts.ineligible.keys()
+        }),
+    })

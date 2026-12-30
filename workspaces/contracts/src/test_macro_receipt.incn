@@ -1,0 +1,34 @@
+"""The case's receipt reader agrees with the record the compiler encodes."""
+
+from pub::internal_models.native_handoff_records import MacroCompilerReceipt, MacroContainment, MacroSdk
+from macro_receipt import read_macro_receipt
+
+
+def test_the_reader_reads_the_receipt_the_compiler_encodes() -> Result[None, str]:
+    """A receipt with and without a contained process gives the same facts as the compiler's own record."""
+    contained = MacroContainment(
+        pid=7, mechanism="seatbelt", channels=["trace"], read=["/in"], directories=["/dir"], write=[], execute=["/bin"],
+    )
+    for containment in [Some(contained), None]:
+        receipt = MacroCompilerReceipt(
+            unit="consumer", compiler="compiler", invocation="invocation", diagnostics="", mode="governed",
+            macros=["sha256:b", "sha256:a"], policy=["policy"], terminal="exit 0", containment=containment,
+            sdk=Some(MacroSdk(name="macosx", digest="sha256:c")),
+        )
+        facts = read_macro_receipt(receipt.encode()?)?
+        assert facts.unit == "consumer" and facts.mode == "governed"
+        assert facts.macros == ["sha256:b", "sha256:a"], str(facts.macros)
+        expected = match containment:
+            Some(found) => found.mechanism
+            None => ""
+        assert facts.mechanism == expected, facts.mechanism
+    return Ok(None)
+
+
+def test_a_record_of_another_kind_is_refused() -> Result[None, str]:
+    """Another record of the same family is not read as a receipt."""
+    other = MacroSdk(name="macosx", digest="sha256:c")
+    match read_macro_receipt(other.encode()?):
+        Ok(_) => assert false, "a different record was read as a receipt"
+        Err(_) => pass
+    return Ok(None)

@@ -3,7 +3,7 @@ Local Rust crates whose facts checked metadata may not read, as the unit descrip
 compiler writes the refusal's words from these values; Oven never refuses on their account.
 """
 
-from std.json import JsonValue
+from pub::internal_models.unit_document import UnitRustRefusalRecord
 
 
 pub enum UnadmittedReason(str):
@@ -35,14 +35,19 @@ pub model UnadmittedRust:
     # From the imported crate's first dependency to the library whose proof is missing or stale.
     pub linked: list[str] = []
 
-    pub def to_json(self) -> JsonValue:
+    pub def identity(self) -> str:
+        """The refusal as one identity line of a checked-metadata key."""
+        changed = ",".join([kind.value() for kind in self.changed])
+        return f"unadmitted-rust={self.crate_name}|{self.reason.value()}|{changed}|{",".join(self.linked)}"
+
+    pub def record(self) -> UnitRustRefusalRecord:
         """The description's entry for this crate."""
-        return JsonValue.object({
-            "crate": JsonValue.string(self.crate_name),
-            "reason": JsonValue.string(self.reason.value()),
-            "changed": JsonValue.array([JsonValue.string(kind.value()) for kind in self.changed]),
-            "linked": JsonValue.array([JsonValue.string(name) for name in self.linked]),
-        })
+        return UnitRustRefusalRecord(
+            krate=self.crate_name,
+            reason=self.reason.value(),
+            changed=[kind.value() for kind in self.changed],
+            linked=self.linked,
+        )
 
 
 pub def input_kind(name: str) -> Option[RustInputKind]:

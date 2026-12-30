@@ -12,6 +12,7 @@ use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 
 const ROOT: &[u8] = b"libmet\0";
 const CACHE: &[u8] = b"cache_";
+const CRATE: &[u8] = b"crate_";
 const DECLARED: &[u8] = b"cached";
 const FORMAT: &[u8] = b"format";
 const NAME: &[u8] = b"name__";
@@ -26,10 +27,11 @@ const VOCABULARY: &[u8] = b"vocab_";
 static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
         ROOT,
-        "compiler.library.library/1",
+        "compiler.library.library/2",
         &[
             ModelField::new(CACHE, "rust_abi_cache_digest", "option<string>"),
             ModelField::new(DECLARED, "rust_abi_cache_declared", "boolean"),
+            ModelField::new(CRATE, "native_crate", "string"),
             ModelField::new(FORMAT, "manifest_format", "u32"),
             ModelField::new(NAME, "name", "string"),
             ModelField::new(UNIONS, "native_unions", "boolean"),
@@ -52,6 +54,8 @@ static SCHEMA: LazyLock<Result<Vec<u8>, String>> = LazyLock::new(|| {
 pub struct LibraryMetadata {
     /// The defining library identity.
     pub name: String,
+    /// The native crate the library was compiled as, which consumers bind and name its items by.
+    pub native_crate: String,
     /// Publication version supplied by the Loaf manifest.
     pub version: String,
     /// Toolchain that checked the publication.
@@ -129,7 +133,7 @@ fn admitted_fields(encoded: &[u8], key: &str) -> Result<Vec<ValueField>, String>
             crate::hex_text::hexlify(expected)
         ));
     }
-    decode_graph_row(encoded, ROOT, &DESCRIPTION, 11)
+    decode_graph_row(encoded, ROOT, &DESCRIPTION, 12)
 }
 
 /// Reuse the registered library description hash across all publications and lookups.
@@ -152,6 +156,7 @@ impl LibraryMetadata {
                     .map_or(Value::NoneValue, |digest| Value::Some(vec![Value::Text(digest)])),
             ),
             required_value(DECLARED, Value::Boolean(self.rust_abi_cache_declared)),
+            required_value(CRATE, Value::Text(self.native_crate)),
             required_value(
                 FORMAT,
                 Value::Integer(IntegerValue::Unsigned(u128::from(self.manifest_format))),
@@ -177,6 +182,7 @@ impl LibraryMetadata {
             [
                 cache,
                 Value::Boolean(rust_abi_cache_declared),
+                Value::Text(native_crate),
                 Value::Integer(IntegerValue::Unsigned(format)),
                 Value::Text(name),
                 Value::Boolean(native_unions),
@@ -187,7 +193,7 @@ impl LibraryMetadata {
                 Value::Text(version),
                 Value::Boolean(vocabulary),
             ],
-        ) = <[Value; 11]>::try_from(values)
+        ) = <[Value; 12]>::try_from(values)
         else {
             return Err("invalid library record fields".into());
         };
@@ -210,6 +216,7 @@ impl LibraryMetadata {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             name,
+            native_crate,
             version,
             incan_version,
             manifest_digest,
@@ -221,5 +228,68 @@ impl LibraryMetadata {
             rust_abi_cache_declared,
             rust_abi_cache_digest,
         })
+    }
+}
+
+/// Borrow the registered current root and its exact description for publication field-index admission.
+pub(crate) fn publication_model() -> Result<(&'static [u8], &'static Description), String> {
+    Ok((ROOT, &DESCRIPTION))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A library record names the crate its producer compiled, and a record of the earlier form, which named none, is
+    /// not this record: its schema is unknown to the reader, so the library it belongs to is built again.
+    #[test]
+    fn the_native_crate_is_recorded_and_an_earlier_form_is_not_read() -> Result<(), String> {
+        let record = || LibraryMetadata {
+            name: "duo".to_owned(),
+            native_crate: "__incan_lib_duo".to_owned(),
+            version: "0.1.0".to_owned(),
+            incan_version: "test".to_owned(),
+            manifest_format: 1,
+            manifest_digest: "digest".to_owned(),
+            vocabulary: false,
+            provider_operations: false,
+            native_unions: false,
+            rust_paths: BTreeSet::new(),
+            rust_abi_cache_declared: false,
+            rust_abi_cache_digest: None,
+        };
+        let decoded = decode_library_metadata(&encode_library_metadata(record())?, "duo")?;
+        assert_eq!(decoded.native_crate, "__incan_lib_duo");
+        let earlier = model_description(ROOT, "compiler.library.library/1", &fields_before_the_crate());
+        let schema = description_hash(&earlier.metadata, &mut operation_budget(0)?, false)
+            .map_err(|error| internal_models_bindings::crumb_message(&error))?
+            .digest;
+        let fields = record()
+            .into_fields()
+            .into_iter()
+            .filter(|field| field.identity != CRATE)
+            .collect();
+        let mut encoded = schema;
+        encoded.extend(encode_graph_row(ROOT, &earlier, fields)?);
+        let refused = decode_library_metadata(&encoded, "duo").err().unwrap_or_default();
+        assert!(refused.contains("unknown schema"), "{refused}");
+        Ok(())
+    }
+
+    /// The fields of the earlier library record, which named no native crate.
+    fn fields_before_the_crate() -> Vec<ModelField> {
+        vec![
+            ModelField::new(CACHE, "rust_abi_cache_digest", "option<string>"),
+            ModelField::new(DECLARED, "rust_abi_cache_declared", "boolean"),
+            ModelField::new(FORMAT, "manifest_format", "u32"),
+            ModelField::new(NAME, "name", "string"),
+            ModelField::new(UNIONS, "native_unions", "boolean"),
+            ModelField::new(OPERATIONS, "provider_operations", "boolean"),
+            ModelField::non_canonical(MANIFEST, "manifest_digest", "string"),
+            ModelField::new(RUST_PATHS, "rust_paths", "list<string>"),
+            ModelField::non_canonical(TOOLCHAIN, "incan_version", "string"),
+            ModelField::non_canonical(VERSION, "version", "string"),
+            ModelField::new(VOCABULARY, "vocabulary", "boolean"),
+        ]
     }
 }

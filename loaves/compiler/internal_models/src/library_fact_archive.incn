@@ -1,9 +1,14 @@
 """Receipts and position or documentation reads from an admitted compiler archive."""
 
 pub from rust::internal_models_native::library_fact_archive import (
-    FactSetReceipt, published_archive_semantic_facts, published_documentation_revisions, published_runtime_positions,
+    ARCHIVE_RECEIPT_MODEL, MAX_RECEIPT_BYTES, FactSetReceipt,
+    published_archive_codegen_facts,
+    published_archive_semantic_facts,
+    published_documentation_revisions,
+    published_runtime_positions,
 )
 pub from rust::internal_models_native::signature_documentation_records import (
+    SIGNATURE_DOCUMENTATION_FILE, SIGNATURE_DOCUMENTATION_MODULE_PROFILE, SignatureDocumentationRows,
     decode_signature_documentation_module, decode_signature_documentation_page, encode_signature_documentation_page,
 )
-pub from rust::internal_models_native::signature_reflection_records import published_signature_reflection_read
+pub from rust::internal_models_native::signature_reflection_records import SignatureReflectionReads, signature_reflection_reads

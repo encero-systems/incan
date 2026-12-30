@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{
     CallArg, ClassDecl, Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictEntry, EnumDecl, Expr, FieldDecl,
-    FunctionDecl, ImportDecl, ImportItem, ImportKind, ListEntry, MethodAliasDecl, MethodDecl, ModelDecl, NewtypeDecl,
-    Program, Span, Spanned, Statement, TraitDecl, TypeAliasDecl, Visibility,
+    FunctionDecl, ImportDecl, ImportItem, ImportKind, ListEntry, MethodAliasDecl, MethodDecl, MethodPartialDecl,
+    ModelDecl, NewtypeDecl, Program, Span, Spanned, Statement, TraitDecl, TypeAliasDecl, Visibility,
 };
 use crate::decorator_resolution;
 use crate::diagnostics::CompileError;
@@ -40,6 +40,7 @@ mod decorator_metadata;
 mod docstrings;
 pub(crate) use docstrings::parse_docstring;
 mod documentation;
+mod documentation_transport;
 mod export_conversion;
 mod member_metadata;
 mod native_source_docs;
@@ -49,7 +50,7 @@ mod type_names;
 
 use crate::ownership_metadata::StoredBorrows;
 pub(crate) use checked_collection::collect_checked_namespace_api;
-pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
+pub use checked_collection::{checked_program_entry, collect_checked_api_alias_metadata, collect_checked_api_metadata};
 use declaration_builders::{
     api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,
     checked_api_aliases_for_declaration, checked_api_ownership,
@@ -67,6 +68,10 @@ pub use export_conversion::{
 use member_metadata::{canonical_identity_export, field, fields_in_source_order, methods, properties, type_params};
 pub use native_source_docs::native_documentation_spans;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
+pub(crate) use public_namespaces::{
+    PACKAGE_ROOT_MODULE, api_alias_target_coordinates, checked_api_public_namespaces, is_package_root_module,
+    resolve_api_alias_target,
+};
 pub use public_namespaces::{
     api_declaration_public_name, checked_api_declaration_is_public_namespace_member,
     checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
@@ -74,7 +79,6 @@ pub use public_namespaces::{
     validate_checked_api_public_namespaces,
 };
 use public_namespaces::{callable_from_function, checked_kind, public};
-pub(crate) use public_namespaces::{checked_api_public_namespaces, is_package_root_module, resolve_api_alias_target};
 pub use type_names::present_checked_api_type_names;
 
 /// Schema version of checked API metadata packages and modules.
@@ -202,6 +206,23 @@ impl ApiDeclaration {
         }
     }
 
+    /// Where the declaration is declared: the span its canonical identity carries.
+    pub fn anchor_span(&self) -> SourceSpan {
+        match self {
+            Self::Function(item) => item.anchor.span,
+            Self::Model(item) => item.anchor.span,
+            Self::Class(item) => item.anchor.span,
+            Self::Trait(item) => item.anchor.span,
+            Self::Enum(item) => item.anchor.span,
+            Self::Newtype(item) => item.anchor.span,
+            Self::TypeAlias(item) => item.anchor.span,
+            Self::Const(item) => item.anchor.span,
+            Self::Static(item) => item.anchor.span,
+            Self::Alias(item) => item.anchor.span,
+            Self::Partial(item) => item.anchor.span,
+        }
+    }
+
     /// Drop what only the checker reads of a nominal declaration: what its values store and the derives it provides.
     pub(crate) fn drop_checker_facts(&mut self) {
         let (stored, derives, complete) = match self {
@@ -238,6 +259,9 @@ impl ApiDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiFunction {
+    /// Stable source declaration identity produced by the checker, independent of source positions or aliases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
     /// Checked input dependency of a returned callable.
     #[serde(
         default,
@@ -322,6 +346,9 @@ pub struct ApiClass {
 /// Public computed-property metadata in checked API output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiProperty {
+    /// Producer-checked immutable receiver and result-source contract, keyed by this property declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
     pub name: String,
     /// Canonical member declaration identity, absent only for legacy or non-package metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +367,9 @@ pub struct ApiTrait {
     pub type_params: Vec<TypeParamExport>,
     pub supertraits: Vec<TypeBoundExport>,
     pub requires: Vec<FieldExport>,
+    /// Computed property requirements and their checked result contracts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<ApiProperty>,
     pub methods: Vec<ApiMethod>,
 }
 
@@ -468,7 +498,7 @@ pub struct ApiAlias {
     pub is_public: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_function: Option<ApiProjectedFunction>,
-    /// Checked nominal target retained by a public type re-export.
+    /// Checked nominal target or normalized concrete transparent-alias target retained by a public type re-export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_type: Option<TypeRef>,
 }

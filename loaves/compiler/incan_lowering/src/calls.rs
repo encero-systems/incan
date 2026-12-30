@@ -155,7 +155,7 @@ fn native_result_mismatch(
     let Some(place) = destination else {
         return Ok(None);
     };
-    if !place.projection.is_empty() || builder.local_offset != 0 {
+    if !place.projection.is_empty() {
         return Ok(None);
     }
     let Some(local) = place.local_id() else {
@@ -279,6 +279,7 @@ fn lower_delegated_call(
         return Err("the standard library call target has no checked native identity".into());
     };
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments,
         parameters,
@@ -351,34 +352,28 @@ pub(crate) fn emit_native_delegation(
         declaration = selected;
         operands.push(value);
     }
-    let ExternalFunction {
-        path,
-        type_arguments,
-        parameters,
-        return_type: result,
-        ..
-    } = declaration;
-    if let PlanType::Future(outputs) = &result {
+    if let PlanType::Future(outputs) = &declaration.return_type {
         let [output_type] = outputs.as_slice() else {
             return Err("the standard library future requires exactly one output type".into());
         };
-        let callee = if type_arguments.is_empty() {
-            CalleeKind::External(path)
+        let callee = if declaration.type_arguments.is_empty() {
+            CalleeKind::External(declaration.path)
         } else {
-            CalleeKind::Instantiated(path, type_arguments)
+            CalleeKind::Instantiated(declaration.path, declaration.type_arguments)
         };
-        return construct_boxed_future(builder, callee, parameters, output_type.clone(), operands, output, span);
+        return construct_boxed_future(
+            builder,
+            callee,
+            declaration.parameters,
+            output_type.clone(),
+            operands,
+            output,
+            span,
+        );
     }
-    instantiated_external_call(
-        builder,
-        &path,
-        type_arguments,
-        parameters,
-        result,
-        operands,
-        output,
-        span,
-    )
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output, span)
 }
 
 /// Close a delegated ABI type under the selected native or source frame before resolving its carrier.
@@ -495,6 +490,7 @@ pub fn instantiated_external_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_string(),
         type_arguments,
         parameters,
@@ -532,6 +528,7 @@ pub(crate) fn ordered_arguments(
             body,
             parameter_offset: 0,
             owned: false,
+            partial: None,
         };
         return default_arguments(module, builder, binding, elements, &types, &call, span);
     }

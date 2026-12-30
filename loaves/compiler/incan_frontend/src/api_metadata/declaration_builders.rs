@@ -58,6 +58,11 @@ pub(super) fn api_function(
         &mut callable.return_type,
     );
     ApiFunction {
+        source_identity: signature
+            .identity
+            .as_ref()
+            .and_then(|identity| checker.type_info().declarations.source_identities.get(identity))
+            .map(incan_semantics_core::stable_identity::StableDeclarationId::render_compact),
         result_dependency: callable.result_dependency,
         ownership: callable.ownership.clone(),
         name: callable.name.clone(),
@@ -97,10 +102,11 @@ pub(super) fn api_model(
         builtin_derives: export.builtin_derives.clone(),
         derive_list_complete: export.derive_list_complete,
         fields: fields_in_source_order(&model.fields, &export.fields),
-        properties: properties(&export.properties),
+        properties: properties(&export.properties, checker),
         methods: methods(
             &model.methods,
             &model.method_aliases,
+            &model.method_partials,
             &export.methods,
             checker,
             module_path,
@@ -142,10 +148,11 @@ pub(super) fn api_class(
         // Reordering the checked sequence to the child's AST declaration order would make manifest-backed consumers
         // pass positional bridge arguments in a different order than the native constructor.
         fields: export.fields.iter().map(field).collect(),
-        properties: properties(&export.properties),
+        properties: properties(&export.properties, checker),
         methods: methods(
             &class.methods,
             &class.method_aliases,
+            &class.method_partials,
             &export.methods,
             checker,
             module_path,
@@ -173,6 +180,7 @@ pub(super) fn api_trait(
         decorators: decorators_metadata(&trait_decl.decorators, checker, None),
         type_params: type_params(&export.type_params),
         supertraits: export.supertraits.iter().map(type_bound).collect(),
+        properties: properties(&export.properties, checker),
         requires: export
             .requires
             .iter()
@@ -200,6 +208,7 @@ pub(super) fn api_trait(
         methods: methods(
             &trait_decl.methods,
             &trait_decl.method_aliases,
+            &trait_decl.method_partials,
             &export.methods,
             checker,
             module_path,
@@ -256,6 +265,7 @@ pub(super) fn api_enum(
         methods: methods(
             &enum_decl.methods,
             &[],
+            &[],
             &export.methods,
             checker,
             module_path,
@@ -305,6 +315,7 @@ pub(super) fn api_newtype(
         methods: methods(
             &newtype.methods,
             &newtype.method_aliases,
+            &newtype.method_partials,
             &export.methods,
             checker,
             module_path,

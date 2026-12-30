@@ -1,0 +1,217 @@
+"""Recorded local and target-host links retain their inputs and the invocation each plan promises."""
+
+from std.fs import Path
+from codegen import SOURCE_PREFIX
+from files import make_directory, read, remove, write
+from observation import hash_file_bytes
+from scratch import scratch_directory
+from target_link_plan import PlanInput, TargetLinkPlan, write_link_plan
+from local_link_plan import read_local_link_plan, write_local_link_plan
+from link_recording import record, requested, response_arguments
+from link_policy import PLAN_OUTPUT_ARGUMENT, RECORDED_LINK_MARKER
+from link_recording_options import recorded_link_command
+from codegen import compiled_arguments
+from target_selection import COMPILE_ONLY_SELECTION, build_host
+from target_link import cross_link, PLAN_ARGUMENT
+from request_environment import EnvironmentEntry, begin_environment, end_environment
+from pub::incan_platform.target_support import CRuntime, FinalLink, SupportComponent, TargetSupportRecord
+
+const DIGEST: str = "81d123f834111ebeaf8b1eed0e93b0b66ea4bcf4cc1d3836d9a0314d4ea94a73"
+
+
+def listing() -> str:
+    """The companion's listing of a static-std program, as rustc 1.98.0 links one for x86_64-pc-windows-msvc."""
+    return "\n".join([
+        "argument\t/NOLOGO", "input\tsymbols.o", "input\tmain.rcgu.o", "input\tlibstd-f01d16aa207effe6.rlib",
+        "argument\tkernel32.lib", "argument\tkernel32.lib", "argument\tntdll.lib", "argument\t/defaultlib:libcmt",
+        "argument\t/NXCOMPAT", "output\tmain.exe.link-plan", "argument\t/OPT:REF,ICF", "argument\t/DEBUG",
+        "argument\t/PDBALTPATH:%_PDB%", "input\tlong-paths.res",
+    ]) + "\n"
+
+
+def support() -> TargetSupportRecord:
+    """A Windows support that links on the target host with the static C runtime."""
+    return TargetSupportRecord(
+        target="x86_64-pc-windows-msvc", release="0.6.0-fixture.1", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
+        final_link=FinalLink.TargetHost, linker="rust-lld.exe", linker_sha256=DIGEST, minimum_sdk="10.0.22621.0",
+        minimum_build_tools="14.40", c_runtime=CRuntime.Static,
+        system_libraries=[
+            "kernel32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "libcmt.lib", "libvcruntime.lib",
+            "libucrt.lib", "msvcrt.lib",
+        ],
+        components=[SupportComponent(name="rust-std", archive_sha256=DIGEST)],
+    )
+
+
+def recorded(root: Path, listing: str) -> Result[Path, str]:
+    """The inputs as the link companion leaves them beside the plan of `main.exe`, with one byte string per input."""
+    inputs = root.joinpath("main.exe.link-plan.inputs")
+    make_directory(inputs)?
+    for name in ["symbols.o", "main.rcgu.o", "libstd-f01d16aa207effe6.rlib", "long-paths.res"]:
+        write(inputs.joinpath(name), f"bytes of {name}")?
+    write(inputs.joinpath(".arguments"), listing)?
+    return Ok(root.joinpath("main.exe.link-plan"))
+
+
+def planned(name: str, role: str) -> PlanInput:
+    """The plan's entry of one fixture input."""
+    content = f"bytes of {name}".encode("utf-8")
+    return PlanInput(name=name, role=role, length=len(content), sha256=hash_file_bytes(Path(name), content))
+
+
+pub def test_a_recorded_link_becomes_one_typed_plan() -> Result[None, str]:
+    """
+    1. The listing becomes the plan row: inputs in link order with their roles, libraries once each, typed options.
+    2. The C runtime rustc names is replaced by the support's choice, and the listing is gone.
+    """
+    begin_environment(Some([EnvironmentEntry.text(COMPILE_ONLY_SELECTION, "1")]))
+    selected = cross_link()
+    end_environment()
+    link = match selected?:
+        Some(value) => value
+        None => return Err("a compile-only host build selected an executable link")
+    assert link.recorded and f"link-arg={PLAN_ARGUMENT}" in link.arguments
+    begin_environment(Some([EnvironmentEntry.text(COMPILE_ONLY_SELECTION, "1")]))
+    host_tool = compiled_arguments("release", "same-symbols", "/project", true, host_tool=true)
+    end_environment()
+    assert f"-Clink-arg={PLAN_ARGUMENT}" not in host_tool?
+    verify_local_plan()?
+    verify_recording()?
+
+    scratch = scratch_directory()?
+    output = recorded(scratch.path(), listing())?
+    path = write_link_plan(output, support(), [])?
+    # 1. Field for field, the plan this listing must give.
+    expected = TargetLinkPlan(
+        target="x86_64-pc-windows-msvc", host=build_host(), release="0.6.0-fixture.1",
+        rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea", output_kind="program", output_name="main.exe",
+        subsystem="console",
+        inputs=[
+            planned("symbols.o", "symbols"), planned("main.rcgu.o", "object"),
+            planned("libstd-f01d16aa207effe6.rlib", "rlib"), planned("long-paths.res", "resource"),
+        ],
+        runtime=[],
+        system_libraries=["kernel32.lib", "ntdll.lib", "libcmt.lib", "libvcruntime.lib", "libucrt.lib"],
+        linker="rust-lld.exe", linker_sha256=DIGEST, minimum_sdk="10.0.22621.0", minimum_build_tools="14.40",
+        c_runtime="static",
+        options=[
+            "no-default-libraries", "reproducible", "no-execute", "optimize-references", "fold-identical-code", "debug",
+            "debug-file-name-only",
+        ],
+        debug_source_prefix=SOURCE_PREFIX, debug_file="main.pdb",
+    )
+    assert path == output
+    assert path.read_bytes().map_err((error) => error.message())? == expected.encode()?
+    # 2. Only the plan and its inputs stay.
+    assert not path.parent().joinpath("main.exe.link-plan.inputs").joinpath(".arguments").exists()
+    return Ok(None)
+
+
+pub def test_a_link_outside_the_plan_contract_is_refused() -> Result[None, str]:
+    """
+    1. A linker option the plan does not carry is refused, so no host path passes as an option.
+    2. A system library the support does not allow is refused.
+    3. A library named by a path of this host is refused.
+    4. A library of the other C runtime is refused, though the support allows it: one link takes one C runtime.
+    """
+    for argument, expected in [
+        ("/LIBPATH:/opt/sdk/lib", "/LIBPATH:/opt/sdk/lib"),
+        ("advapi32.lib", "advapi32.lib"),
+        ("/opt/sdk/lib/kernel32.lib", "/opt/sdk/lib/kernel32.lib"),
+        ("msvcrt.lib", "a dynamic C runtime library"),
+    ]:
+        scratch = scratch_directory()?
+        output = recorded(scratch.path(), listing() + f"argument\t{argument}\n")?
+        match write_link_plan(output, support(), []):
+            Ok(_) => return Err(f"the plan accepted `{argument}`")
+            Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def verify_local_plan() -> Result[None, str]:
+    """A local plan retains input bytes, linker, platform paths and repeated arguments in their original order."""
+    scratch = scratch_directory()?
+    lines = "\n".join([
+        "argument\t-isysroot", "argument\t/sdk with spaces", "input\tmain.rcgu.o",
+        "argument\t-lSystem", "output\tmain.exe.link-plan", "argument\t-lSystem",
+    ]) + "\n"
+    output = recorded(scratch.path(), lines)?
+    write_local_link_plan(output, "/tools/cc", "sdk-identity")?
+    plan = read_local_link_plan(output)?
+    assert plan.linker == "/tools/cc" and plan.platform == "sdk-identity"
+    assert plan.entries == [
+        "argument\t-isysroot", "argument\t/sdk with spaces", "input\tmain.rcgu.o",
+        "argument\t-lSystem", "output\tmain.exe", "argument\t-lSystem",
+    ]
+    assert plan.inputs == [f"main.rcgu.o\t{planned('main.rcgu.o', 'object').sha256}"]
+    assert not output.parent().joinpath("main.exe").exists()
+    assert not output.parent().joinpath("main.exe.link-plan.inputs/.arguments").exists()
+    assert "LC_ALL=C" in plan.environment
+    missing = scratch_directory()?
+    absent = recorded(missing.path(), lines)?
+    remove(missing.path().joinpath("main.exe.link-plan.inputs/main.rcgu.o"))?
+    assert write_local_link_plan(absent, "/tools/cc", "sdk-identity").is_err()
+    assert not absent.exists()
+    return Ok(None)
+
+
+def verify_recording() -> Result[None, str]:
+    """The Incan recorder retains local SDK search options, repeated files, equal basenames and response escaping."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    first = root.joinpath("one/main.o")
+    second = root.joinpath("two/main.o")
+    make_directory(first.parent())?
+    make_directory(second.parent())?
+    write(first, "first object")?
+    write(second, "second object")?
+    output = root.joinpath("main.exe.link-plan")
+    arguments = [PLAN_ARGUMENT, first.0, second.0, first.0, "/LIBPATH:C:/sdk/lib", f"/OUT:{output.0}"]
+    directory = record(arguments, false)?
+    assert output.read_bytes().map_err((error) => error.message())? == RECORDED_LINK_MARKER
+    assert directory == root.joinpath("main.exe.link-plan.inputs")
+    assert read(directory.joinpath("main.o"))? == "first object"
+    assert read(directory.joinpath("1-main.o"))? == "second object"
+    write_local_link_plan(output, "rust-lld.exe", "sdk")?
+    plan = read_local_link_plan(output)?
+    assert plan.entries == [
+        "input\tmain.o", "input\t1-main.o", "input\tmain.o", "argument\t/LIBPATH:C:/sdk/lib", "output\tmain.exe",
+    ]
+    assert len(plan.inputs) == 2, "repeated operands must share one verified input"
+    assert not directory.joinpath("long-paths.res").exists()
+    assert not root.joinpath("main.exe").exists()
+    target = root.joinpath("target.exe.link-plan")
+    target_inputs = record([PLAN_ARGUMENT, first.0, f"/OUT:{target.0}"], true)?
+    resource_path = target_inputs.joinpath("long-paths.res")
+    resource = resource_path.read_bytes().map_err((error) => error.message())?
+    assert len(resource) == 452
+    expected_resource = "9e36417c91fbe380ff93b8a665d69a2d06bc3ebe150faa12868327d541ffd78d"
+    assert hash_file_bytes(resource_path, resource) == expected_resource
+    write_link_plan(target, support(), [])?
+    assert response_arguments(b"/a\\ b/c\\\\d.o\n-lm\n")? == ["/a b/c\\d.o", "-lm"]
+    assert response_arguments(b'\xff\xfe"\x00-\x00l\x00m\x00"\x00\n\x00')? == ["-lm"]
+    assert response_arguments(b"\\" + b"\\\\" + b" \n")? == ["\\ "]
+    assert response_arguments(b"\\\\" + b"\\\\" + b" \n")? == ["\\\\ "]
+    native = root.joinpath("private/native-output")
+    published = root.joinpath("published.link-plan")
+    make_directory(native.parent())?
+    retained = record([
+        PLAN_ARGUMENT, first.0, "-o", native.0, f"{PLAN_OUTPUT_ARGUMENT}{published.0}",
+    ], false)?
+    assert retained == Path(published.0 + ".inputs")
+    assert native.read_bytes().map_err((error) => error.message())? == RECORDED_LINK_MARKER
+    assert not published.exists() and not Path(native.0 + ".inputs").exists()
+    write_local_link_plan(published, "/ordinary/cc", "sdk")?
+    assert read_local_link_plan(published)?.entries == ["input\tmain.o", "output\tpublished"]
+    assert requested(["build", "source.incn"])?.is_none()
+    assert requested(["run", "source.incn", "--", PLAN_ARGUMENT])?.is_none()
+    response = root.joinpath("link-arguments")
+    write(response, PLAN_ARGUMENT + "\n")?
+    assert requested(["-flavor", "link", f"@{response.0}"])?.is_some()
+    assert requested([PLAN_ARGUMENT, "-o", output.0])?.is_some()
+    selected = match recorded_link_command([f"-Clink-arg={PLAN_ARGUMENT}"], ["-Clinker=/ordinary/cc"])?:
+        Some(value) => value
+        None => return Err("a governed compile-only carrier selected no recorder")
+    assert f"-Clinker={selected.program}" in selected.options
+    assert "-Clink-arg=--incan-record-linker=/ordinary/cc" in selected.options
+    return Ok(None)

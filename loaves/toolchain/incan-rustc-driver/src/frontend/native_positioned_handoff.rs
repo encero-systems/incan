@@ -8,7 +8,7 @@ use std::sync::Arc;
 use incan_driver::loaf_publication::StagedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 use incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX;
-use serde::{Deserialize, Serialize};
+use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{CheckedNativeReceipt, CompilationSession, NativePlacement};
@@ -17,8 +17,9 @@ use crate::native_plan_report::PlanDigest;
 use crate::native_shared::InstalledNative;
 use crate::rustc_process::{PlanRecordProducts, place_governed_link};
 
-/// Version 7 names each settled frame by its position, checked input and staged product, and carries no checked body.
-pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/7\n";
+/// Version 10 separates compact native request authority from independently selected typed source rows.
+/// No predecessor packet payload is decoded.
+pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/10\n";
 
 /// The worker's already verified sysroot and fixed exchange for one authenticated request.
 pub(crate) struct CheckedWorker<'a> {
@@ -30,7 +31,6 @@ pub(crate) struct CheckedWorker<'a> {
 }
 
 /// Selected rustc inputs and publication handles under the preparing process's descriptor pin.
-#[derive(Serialize, Deserialize)]
 pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::library_native_reuse::Prepared> {
     pub(super) descriptor: [u8; 32],
     pub(super) arguments: Vec<String>,
@@ -48,11 +48,12 @@ pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::
     pub(super) products: Option<PlanRecordProducts>,
     pub(super) capture: Option<PathBuf>,
     pub(super) native_documentation: crate::spans::NativeDocumentation,
+    pub(super) published_sources: crate::spans::PublishedSources,
     pub(super) project_root: PathBuf,
     pub(super) staging: PathBuf,
     pub(super) governed: bool,
     pub(super) tests: Option<Vec<u8>>,
-    pub(super) capabilities: Option<Vec<u8>>,
+    pub(super) capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
     pub(super) publication: Option<P>,
     pub(super) archive_receipt: Option<A>,
     pub(super) checked_sources: Vec<(PathBuf, String)>,
@@ -70,33 +71,44 @@ struct PositionedPaths {
     session: Option<PathBuf>,
 }
 
-impl<P: Serialize, A: Serialize> PositionedNativeHandoff<P, A> {
+#[path = "native_positioned_handoff/wire.rs"]
+mod wire;
+
+impl PositionedNativeHandoff<&StagedLoafPublication, &crate::library_native_reuse::Prepared> {
     /// Seal the packet that Oven authenticates against the macro-reach receipt.
-    pub(super) fn write(&self, path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    pub(super) fn write(self, path: &Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
         let parent = path.parent().ok_or("prepared native packet has no staging directory")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         let mut writer = PlanDigest::new(BufWriter::new(file.as_file_mut()));
         writer.write_all(MAGIC)?;
-        postcard::to_io(self, &mut writer)?;
+        let selection = self.products.as_ref().and_then(|products| products.selection);
+        let encoded = wire::encode(self).map_err(|reason| {
+            format!(
+                "positioned native handoff {}: {reason}; prepare the request again with the matching toolchain",
+                path.display()
+            )
+        })?;
+        writer.write_all(&encoded)?;
         writer.flush()?;
         let (size, digest) = writer.finish();
-        file.persist_noclobber(path)?;
+        crate::adapter::publish_new(file, path)?;
         if observes_packet() {
-            self.record_packet("writer", path, size, digest);
+            record_packet("writer", path, size, digest, selection);
         }
         Ok(digest)
     }
+}
 
+impl<P, A> PositionedNativeHandoff<P, A> {
     /// Identify the same issued packet before or after it moves through the exchange.
     fn record_packet(&self, role: &'static str, path: &Path, size: usize, digest: [u8; 32]) {
-        let selection = self
-            .products
-            .as_ref()
-            .and_then(|products| products.selection)
-            .map(hex::encode);
-        tracing::trace!(target: "incan::invocation", role,
-            packet = %path.display(), packet_size = size, packet_sha256 = %hex::encode(digest),
-            selection_sha256 = %selection.as_deref().unwrap_or_default(), "rustc handoff packet");
+        record_packet(
+            role,
+            path,
+            size,
+            digest,
+            self.products.as_ref().and_then(|products| products.selection),
+        );
     }
 }
 
@@ -191,6 +203,7 @@ impl PositionedNativeHandoff {
                     captured: crate::spans::CapturedSourceInput {
                         directory: capture,
                         documentation: Arc::new(self.native_documentation),
+                        published: Arc::new(self.published_sources),
                         ..Default::default()
                     },
                     project_root: &self.project_root,
@@ -204,7 +217,11 @@ impl PositionedNativeHandoff {
         {
             return Err("the governed compiler requested a second native handoff".into());
         }
-        publish_companions(&output, self.tests, self.capabilities)?;
+        publish_companions(
+            &output,
+            self.tests,
+            self.capabilities.as_ref().map(serde_json::to_vec).transpose()?,
+        )?;
         if let Some(receipt) = self.archive_receipt {
             receipt.write(&output)?;
         }
@@ -247,6 +264,7 @@ impl PositionedNativeHandoff {
         let carriers = place_governed_link(
             &inputs,
             &outputs,
+            &worker.identity.target,
             &mut self.shared_native,
             &mut self.installed,
             &mut self.rustc_args,
@@ -286,38 +304,52 @@ impl PositionedNativeHandoff {
 /// Check the retained process's request slot before decoding its positioned packet.
 pub(crate) fn compile_positioned_handoff(
     path: &Path,
-    encoded: Vec<u8>,
+    mut encoded: Vec<u8>,
     worker: Option<CheckedWorker<'_>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let payload = encoded
-        .strip_prefix(MAGIC)
-        .ok_or("unsupported prepared native receipt format")?;
-    let receipt: PositionedNativeHandoff = postcard::from_bytes(payload)?;
-    if observes_packet() {
+    if !encoded.starts_with(MAGIC) {
+        return Err(
+            "unsupported prepared native receipt format; prepare the request again with the matching toolchain".into(),
+        );
+    }
+    let packet_size = encoded.len();
+    let packet_digest = observes_packet().then(|| Sha256::digest(&encoded).into());
+    // Remove only the fixed routing prefix in place; the existing owned buffer crosses into the typed reader.
+    encoded.drain(..MAGIC.len());
+    let receipt = wire::decode(encoded).map_err(|reason| {
+        format!(
+            "positioned native handoff {}: {reason}; prepare the request again with the matching toolchain",
+            path.display()
+        )
+    })?;
+    if let Some(packet_digest) = packet_digest {
         let issued = receipt
             .arguments
             .get(2)
             .map(|output| Path::new(output).with_extension("rustc-handoff"));
-        receipt.record_packet(
-            "reader",
-            issued.as_deref().unwrap_or(path),
-            encoded.len(),
-            Sha256::digest(&encoded).into(),
-        );
+        receipt.record_packet("reader", issued.as_deref().unwrap_or(path), packet_size, packet_digest);
     }
-    drop(encoded);
     let staging =
         (worker.is_none() && receipt.matches_detached_stage(path, &receipt.arguments)).then(|| receipt.staging.clone());
     let result = receipt.compile(path, worker);
     if let Some(staging) = staging {
-        let packet = std::fs::remove_file(path);
-        let stage = std::fs::remove_dir_all(staging);
+        // A scanner that reads a file here for a moment must not turn a finished compilation into a failure.
+        let packet = remove_file_when_free(path);
+        let stage = when_free(&[&staging], || std::fs::remove_dir_all(&staging));
         result?;
         packet?;
         stage?;
         return Ok(());
     }
     result
+}
+
+/// Report the issued bytes using the retained product selection after the writer transfers its owning model.
+fn record_packet(role: &'static str, path: &Path, size: usize, digest: [u8; 32], selection: Option<[u8; 32]>) {
+    let selection = selection.map(hex::encode);
+    tracing::trace!(target: "incan::invocation", role,
+        packet = %path.display(), packet_size = size, packet_sha256 = %hex::encode(digest),
+        selection_sha256 = %selection.as_deref().unwrap_or_default(), "rustc handoff packet");
 }
 
 /// Honor the existing opt-in handoff proof mode.
@@ -345,15 +377,14 @@ pub(super) fn publish_detached_staging(
         .parent()
         .ok_or("prepared native packet has no staging directory")?;
     let mut issuer = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(
-        &mut issuer,
-        &serde_json::json!({
-            "schema": "incan.oven.native-checked-stage/1",
-            "packet_digest": hex::encode(digest),
-            "checked_stage": stage,
-        }),
-    )?;
-    issuer.persist_noclobber(packet.with_extension("rustc-checked-stage"))?;
+    let receipt = internal_models::NativeCheckedStage {
+        packet_digest: hex::encode(digest),
+        checked_stage: crate::native_shared::wire::path(stage)?,
+    };
+    issuer.write_all(&incan_semantics_core::incan_call!(
+        internal_models::encode_native_checked_stage(&receipt)
+    )?)?;
+    crate::adapter::publish_new(issuer, &packet.with_extension("rustc-checked-stage"))?;
     Ok(())
 }
 
@@ -364,7 +395,9 @@ pub(super) fn publish_companions(
     capabilities: Option<Vec<u8>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(tests) = tests {
-        std::fs::write(output.with_extension("tests.json"), tests)?;
+        let mut path = output.as_os_str().to_os_string();
+        path.push(".tests.crumb");
+        std::fs::write(PathBuf::from(path), tests)?;
     }
     if let Some(capabilities) = capabilities {
         let mut catalog_path = output.as_os_str().to_os_string();
@@ -372,4 +405,14 @@ pub(super) fn publish_companions(
         std::fs::write(PathBuf::from(catalog_path), capabilities)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[path = "native_positioned_handoff/tests.rs"]
+mod tests;
+
+/// Extend the existing retired-packet case with complete current declared packet controls.
+#[cfg(test)]
+pub(crate) fn qualify_positioned_packet() -> Result<(), Box<dyn std::error::Error>> {
+    tests::qualify()
 }

@@ -42,7 +42,7 @@ use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
 use internal_models_native::library_documentation::decode_library_documentation;
 use internal_models_native::library_fact_archive::decode_documentation_sections;
-use internal_models_native::library_metadata::decode_library_metadata;
+use internal_models_native::library_metadata::{LibraryMetadata, decode_library_metadata};
 use inventory::{Metadata, read_summary};
 pub(super) use inventory::{admit_capabilities, summary};
 pub(super) use runtime_bindings::read_runtime_bindings;
@@ -281,10 +281,9 @@ fn range_value<T: DeserializeOwned>(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let key = format!("loaf/{profile}/{name}/{}", record_key(family, member));
     let mut cached = selections(&set).lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(value) = cached.get(&key) {
@@ -337,10 +336,9 @@ pub(super) fn installed_docstring(dir: &Path, name: &str, anchor: &str) -> Resul
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|part| part.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/{DOCUMENTATION}/");
     let hash = format!("{:x}", Sha256::digest(anchor.as_bytes()));
     let entries = set
@@ -379,10 +377,9 @@ fn read_surface_in(
     dir: &Path,
     name: &str,
 ) -> Result<Option<(Arc<ExecutableSurface>, String)>, LoafIndexError> {
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/");
     if let Some(found) = set.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&prefix) {
         return Ok(Some(found.clone()));
@@ -442,13 +439,7 @@ fn read_surface_in(
             "compiler-record metadata requires exactly one value".to_owned(),
         )
     })?;
-    if metadata.name != name {
-        return Err(unreadable(
-            dir,
-            name,
-            format!("compiler records name the Loaf `{}`", metadata.name),
-        ));
-    }
+    admit_identity(&metadata, dir, name)?;
     surface.version = metadata.version;
     let found = (Arc::new(surface), metadata.manifest_digest);
     set.surfaces
@@ -532,10 +523,9 @@ fn read_group(
     name: &str,
     projection: Projection,
 ) -> Result<Option<(Arc<LibraryManifest>, String)>, LoafIndexError> {
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/");
     if let Some(group) = set.admitted(&prefix, projection) {
         tracing::trace!(target: "incan::invocation", phase = "reuse", loaf = name);
@@ -742,13 +732,7 @@ fn decode_manifest(
 ) -> Result<(LibraryManifest, String), LoafIndexError> {
     let metadata = decode_library_metadata(&single_value(&mut families, "metadata", name, dir)?, name)
         .map_err(|error| unreadable(dir, name, error))?;
-    if metadata.name != name {
-        return Err(unreadable(
-            dir,
-            name,
-            format!("compiler records name the Loaf `{}`", metadata.name),
-        ));
-    }
+    admit_identity(&metadata, dir, name)?;
     valid_digest(&metadata.manifest_digest).map_err(|reason| unreadable(dir, name, reason))?;
     let vocab = optional_value(&mut families, "vocabulary", name, dir)?
         .map(|value| VocabExports::decode_fact_value(&value, name))
@@ -772,12 +756,7 @@ fn decode_manifest(
             .iter()
             .map(|bytes| {
                 let item = decode_library_documentation(bytes, name).map_err(|error| unreadable(dir, name, error))?;
-                let docstring_sections = item
-                    .sections
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()
-                    .map_err(|error| unreadable(dir, name, format!("invalid checked docstring sections: {error}")))?;
+                let docstring_sections = item.sections.map(Into::into);
                 Ok(ApiDocumentation {
                     position: item.position,
                     anchor: item.anchor,
@@ -966,10 +945,9 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|part| part.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/vocabulary/");
     if let Some(found) = set
         .vocabularies
@@ -1161,6 +1139,28 @@ fn record_failure(key: &str, reason: String) -> String {
 }
 
 /// Attach record failures to the corresponding ordinary Loaf artifact path.
+/// Admit a library record only for the Loaf the unit names, compiled as the crate the unit's description records.
+fn admit_identity(metadata: &LibraryMetadata, dir: &Path, name: &str) -> Result<(), LoafIndexError> {
+    if metadata.name != name {
+        return Err(unreadable(
+            dir,
+            name,
+            format!("compiler records name the Loaf `{}`", metadata.name),
+        ));
+    }
+    match incan_loaf_names::recorded_crate(name) {
+        Some(linked) if linked != metadata.native_crate => Err(unreadable(
+            dir,
+            name,
+            format!(
+                "compiler records name the crate `{}`, the unit links `{linked}`",
+                metadata.native_crate
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn unreadable(dir: &Path, name: &str, reason: String) -> LoafIndexError {
     LoafIndexError::Unreadable {
         path: dir.join(format!("{}.incnlib", incan_loaf_names::artifact_stem(name))),

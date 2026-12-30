@@ -10,22 +10,10 @@ use super::{
     NominalDeclaration, Serialize, TraitFieldBindings, malformed,
 };
 
-/// Encode a checked declaration in a request-private native receipt. Named fields preserve optional Body IR facts.
-pub fn encode_native_declaration<T: ?Sized + Serialize>(value: &T) -> Result<Vec<u8>, ExecutableRepresentationError> {
-    crumb_projection::write(Kind::NativeDeclarations, value)
-}
-
-/// Restore that declaration with the published checked types and their field defaults.
-pub fn decode_native_declaration<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-) -> Result<T, ExecutableRepresentationError> {
-    crumb_projection::read(Kind::NativeDeclarations, bytes)
-}
-
 /// Encode an entire checked module for internal round-trip diagnostics through the same Crumb codec as Loaf facts.
 pub fn encode_module(module: &BodyIrModule) -> Result<Vec<u8>, ExecutableRepresentationError> {
     let fields = trait_fields(&module.nominal_declarations);
-    crumb_projection::write(Kind::Module, &(module, fields))
+    super::typed_pools::write(super::typed_pools::Record::Module(module, fields))
 }
 
 /// Restore the checked module and the ownership witnesses for any adopted trait fields.
@@ -39,7 +27,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<BodyIrModule, ExecutableRepresentat
 /// Identify the current executable record format without reading the first record's contents.
 /// A former positional version number is recovered only to explain the refusal to rebuild that artifact.
 pub fn representation_version(bytes: &[u8]) -> Result<u32, ExecutableRepresentationError> {
-    if crumb_projection::is_crumb(bytes) {
+    if crumb_projection::is_typed(bytes) {
         return Ok(EXECUTABLE_REPRESENTATION_VERSION);
     }
     let mut version = 0_u32;
@@ -58,7 +46,7 @@ pub fn representation_version(bytes: &[u8]) -> Result<u32, ExecutableRepresentat
 
 /// Refuse preceding and unknown representations before reading a checked model.
 pub fn require_supported_version(bytes: &[u8]) -> Result<(), ExecutableRepresentationError> {
-    if crumb_projection::is_crumb(bytes) {
+    if crumb_projection::is_typed(bytes) {
         return Ok(());
     }
     Err(ExecutableRepresentationError::UnsupportedVersion {

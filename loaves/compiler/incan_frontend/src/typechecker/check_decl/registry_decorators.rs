@@ -1,5 +1,6 @@
 //! Registry description and provider operation decorators and registry structural values.
 
+use crate::typechecker::structural_consts::{StructuralConstContext, StructuralConstValue};
 use incan_lang::lang::stdlib;
 
 use super::{
@@ -7,7 +8,7 @@ use super::{
     FunctionDecl, HashSet, ImportPath, ListEntry, Literal, ProviderOperationDeclarationInfo, RegistryDefinitionInfo,
     RegistryDescriptionInfo, RegistryDescriptionRegistry, ResolvedType, SemanticRegistrySubjectKind,
     SemanticRegistryValue, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeChecker, TypeInfo, constructors,
-    dotted_path_segments, errors,
+    dotted_path_segments,
 };
 
 impl TypeChecker {
@@ -127,11 +128,7 @@ impl TypeChecker {
         if self.types_compatible(&actual, expected) {
             return true;
         }
-        self.errors.push(errors::type_mismatch(
-            &self.diagnostic_type(expected),
-            &self.diagnostic_type(&actual),
-            value.span,
-        ));
+        self.errors.push(self.type_mismatch(expected, &actual, value.span));
         false
     }
 
@@ -399,23 +396,23 @@ impl TypeChecker {
         &self,
         expr: &Spanned<Expr>,
     ) -> Result<SemanticRegistryValue, String> {
-        self.registry_structural_value_with_consts(expr, &mut HashSet::new())
+        self.registry_structural_value_with_consts(expr, &mut StructuralConstContext::new(true))
     }
 
     /// Convert one expression to a checked structural snapshot, expanding local const declarations through the
     /// compiler's already-parsed declaration graph. An imported `pub const` is recorded as the value its declaring
     /// module computed for it. This is not runtime evaluation: only the RFC 113 literal/model subset is traversed, and
     /// cycles are rejected explicitly.
-    pub(super) fn registry_structural_value_with_consts(
+    pub(in crate::typechecker) fn registry_structural_value_with_consts(
         &self,
         expr: &Spanned<Expr>,
-        expanding_consts: &mut HashSet<String>,
+        expanding_consts: &mut StructuralConstContext,
     ) -> Result<SemanticRegistryValue, String> {
-        if let Expr::Ident(name) = &expr.node
-            && !self.const_decls.contains_key(name)
-            && let Some(value) = self.imported_registry_const(expr.span, name)
+        if !matches!(&expr.node, Expr::Ident(name) if self.const_decls.contains_key(name))
+            && let Some(value) = self.imported_registry_const(expr, expanding_consts.checked)
         {
-            return value.clone();
+            // A descriptor owns its snapshot; namespace and dependency tables share the producer's payload.
+            return value.as_ref().map(|value| value.as_ref().clone()).map_err(Clone::clone);
         }
         match &expr.node {
             Expr::Literal(Literal::Int(value)) => Ok(SemanticRegistryValue::Int(value.value)),
@@ -449,12 +446,7 @@ impl TypeChecker {
                 let Some(konst) = self.const_decls.get(name) else {
                     return Err(format!("unknown const `{name}` in registry descriptor"));
                 };
-                if !expanding_consts.insert(name.clone()) {
-                    return Err(format!("registry descriptor const `{name}` is cyclic"));
-                }
-                let value = self.registry_structural_value_with_consts(&konst.0.value, expanding_consts);
-                expanding_consts.remove(name);
-                value
+                self.build_structural_const(&konst.0, expanding_consts).map(|value| value.as_ref().clone())
             }
             Expr::Ident(name) if self.lookup_type_info(name).is_some() => Ok(SemanticRegistryValue::Type(name.clone())),
             Expr::Field(_, _) => self
@@ -492,13 +484,19 @@ impl TypeChecker {
         }
     }
 
-    /// The structural value recorded for the imported `pub const` an identifier names, found by the const's canonical
-    /// identity rather than its spelling. A name that is not an imported source const has none.
-    fn imported_registry_const(&self, span: Span, name: &str) -> Option<&Result<SemanticRegistryValue, String>> {
-        let identity = self
-            .type_info
-            .resolved_identity(span)
-            .or_else(|| self.symbols.lookup(name).and_then(|id| self.symbols.identity_of(id)))?;
+    /// Read the producer's structural result for an imported constant selected by an identifier or qualified
+    /// expression. Checked expression identities are authoritative only in their owning module; unchecked source
+    /// collection uses its current lexical binding instead.
+    fn imported_registry_const(&self, expr: &Spanned<Expr>, checked: bool) -> Option<&StructuralConstValue> {
+        let identity = checked
+            .then(|| self.type_info.resolved_identity(expr.span))
+            .flatten()
+            .or_else(|| {
+                let Expr::Ident(name) = &expr.node else {
+                    return None;
+                };
+                self.symbols.lookup(name).and_then(|id| self.symbols.identity_of(id))
+            })?;
         self.dependency_registry_consts.get(identity)
     }
 
@@ -506,7 +504,7 @@ impl TypeChecker {
     pub(super) fn registry_structural_some(
         &self,
         arguments: &[CallArg],
-        expanding_consts: &mut HashSet<String>,
+        expanding_consts: &mut StructuralConstContext,
     ) -> Result<SemanticRegistryValue, String> {
         let [CallArg::Positional(value)] = arguments else {
             return Err("@describe Some(...) requires exactly one positional structural value".to_string());
@@ -521,7 +519,7 @@ impl TypeChecker {
         &self,
         name: &str,
         arguments: &[CallArg],
-        expanding_consts: &mut HashSet<String>,
+        expanding_consts: &mut StructuralConstContext,
     ) -> Result<SemanticRegistryValue, String> {
         if !matches!(self.lookup_type_info(name), Some(TypeInfo::Model(_))) {
             return Err("@describe structural constructors must be models".to_string());

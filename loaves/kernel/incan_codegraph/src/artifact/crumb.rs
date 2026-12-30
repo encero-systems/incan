@@ -28,7 +28,7 @@ use incan_crumb_codec::crumb::{
 };
 
 pub(super) use directory::{decode_origins, encode_origins, read_first_row};
-pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph, RowModel};
+pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph};
 pub(super) use reader::GraphColumns;
 pub(super) use store_record::{StoreProjection, StoreRecords};
 pub(super) use writer::GraphWriter;
@@ -77,7 +77,7 @@ fn encode_directory(
 }
 
 /// Check the exact model and read only this directory row, leaving the following records uninterpreted.
-fn decode_directory(
+pub(super) fn decode_directory(
     data: &[u8],
     selector: &[u8],
     model: &str,
@@ -96,7 +96,7 @@ fn decode_directory(
         data,
         &ReadInputs {
             encoded_descriptions: None,
-            supplied: &[],
+            supplied: &[description(selector, model, fields)],
             kinds: &[],
             require_sealed: false,
             exact: true,

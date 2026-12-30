@@ -1,6 +1,8 @@
 """Pack compaction contracts: collection rewrites mostly-dead index packs, and a stopped compaction leaves one index."""
 
 from pub::incan_platform.store.collection import collect_records as platform_collect_records
+from pub::incan_platform.store.collection_debt import REWRITE_DEAD_RATIO, worth_rewriting
+from pub::incan_platform.store.index import pages_written
 from rust::std::env import current_exe
 from rust::std::mem import drop
 from rust::std::process import Command
@@ -26,23 +28,31 @@ const EDITS: int = 24
 
 model PackReport:
     """
-    The packs in a store's index directory, their bytes, how many of those bytes are pages a view reaches, and the content
-    names of the leaves the views reach, sorted.
+    The packs in a store's index directory, their bytes, how many of those bytes are pages a view reaches, the content
+    names of the leaves the views reach, each with the segments its locations name.
     """
 
     packs: int = 0
     size: int = 0
     live: int = 0
     mostly_dead: int = 0
-    leaves: list[str] = []
+    leaf_segments: Dict[str, set[str]] = {}
+
+    def segments(self) -> set[str]:
+        """Every segment a leaf of the current views names."""
+        mut named: set[str] = set()
+        for leaf in self.leaf_segments:
+            for segment in self.leaf_segments[leaf]:
+                named.add(segment)
+        return named
 
 
 pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     """
     A commit's pack holds every index page it wrote, and later commits replace most of them, so one live page used to
-    keep a whole pack. Collection rewrites the live pages of each pack that is less than half live in bounded batches.
+    keep a whole pack. Collection rewrites live pages when dead bytes cover the shared rewrite cost, in bounded batches.
     The entire live index exceeds the working allowance. The collector keeps every key readable, and a leaf keeps its
-    content name because its bytes are unchanged.
+    content name unless the collection moved the live frames of a segment it names: then it points at the copies.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
@@ -52,12 +62,18 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     allowance = 524288
     assert before.live * 16 > allowance, "the live pages must exceed the allowance in aggregate"
     reclaimed = store_result(platform_collect_records(store_path(root), (_key, _value) => Ok([]), false, allowance))?
+    assert reclaimed.relocated_frames > 0, "the narrow budget fixture did not exercise frame relocation"
     assert reclaimed.mark_peak_bytes <= allowance
     println(f"pack collection mark peak {reclaimed.mark_peak_bytes} bytes of {allowance}")
     after = pack_report(root)?
     assert after.mostly_dead == 0, f"collection kept {after.mostly_dead} mostly-dead packs of {after.packs}"
-    assert after.size <= 2 * after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"
-    assert after.leaves == before.leaves, "a leaf compaction moved changed its content name"
+    dead, whole = REWRITE_DEAD_RATIO
+    observed = f"collection kept {after.size} pack bytes for {after.live} live page bytes"
+    assert after.size * (whole - dead) <= whole * after.live, observed
+    kept = after.segments()
+    for leaf in before.leaf_segments:
+        if len([segment for segment in before.leaf_segments[leaf] if segment not in kept]) == 0:
+            assert leaf in after.leaf_segments, f"a leaf whose segments all stayed changed its content name: {leaf}"
     verify_contents(root, expected)?
     verify_retained_selection(scratch.path().joinpath("retained-store"))?
     println(
@@ -133,12 +149,18 @@ def verify_retained_selection(path: Path) -> Result[None, str]:
     store_io_result(root.store_mkdir(false, false))?
     store_result(manage_layouts(root, registered_readers))?
     marker = publish_retaining_selection(root)?
+    written = pages_written()
+    generation = store_result(platform_snapshot(root))?.generation
     store_result(platform_collect_layouts(root))?
+    assert pages_written() == written, "collection rewrote a pack a retained old selection still holds"
+    assert store_result(platform_snapshot(root))?.generation == generation
     retained = match store_result(selected_root(marker))?:
         Some(root) => root
         None => return Err("the retained root identity was lost")
     historical = store_result(admit_manifest(root, retained.generation, retained.digest, HOME_VIEW, None))?
     assert store_result(get(historical, "asset"))? == Some(b"first")
+    assert store_result(get(historical, "kept-1000"))? == Some(b"before")
+    assert store_result(get(store_result(platform_snapshot(root))?, "kept-1000"))? == Some(b"after")
     remove_retaining_selection(root, marker)?
     store_result(platform_collect_layouts(root))?
     assert not manifest_path(root, retained.generation, retained.digest).is_file()
@@ -156,9 +178,14 @@ def remove_retaining_selection(root: StorePath, marker: str) -> Result[None, str
 def publish_retaining_selection(root: StorePath) -> Result[str, str]:
     """Release the live historical handle before the caller collects the selected graph."""
     empty = store_result(platform_snapshot(root))?
-    first = store_result(commit(put(begin(empty), "asset", b"first")))?
+    mut writing = put(begin(empty), "asset", b"first")
+    for number in range(512):
+        writing = put(writing, f"kept-{1000 + number}", b"before")
+    first = store_result(commit(writing))?
     marker = retention_marker("owner", "asset", first)
-    staged = put(begin(first), marker, b"")
+    mut staged = put(begin(first), marker, b"")
+    for number in range(448):
+        staged = put(staged, f"kept-{1000 + number}", b"after")
     _ = store_result(commit(put(staged, "asset", b"second")))?
     return Ok(marker)
 
@@ -238,13 +265,19 @@ def aged_store(root: Path) -> Result[Dict[str, str], str]:
     """
     A store whose packs are mostly dead: 2,048 keys in 64 leaves, then 24 commits that each change one key in a leaf no
     later commit changes and one key in each of the last 32 leaves. Each of those commits but the last keeps one live
-    leaf of the 35 pages its pack holds. Returns every key's value.
+    leaf of the 35 pages its pack holds. Initial values the edits replace carry most frame bytes, making that segment
+    worth evacuating under the shared threshold. Returns every key's value.
     """
     mut expected: Dict[str, str] = {}
     mut transaction = begin(store_result(snapshot(root))?)
+    discarded = "initial-" + "".join(list.repeat("x", 2048))
     for item in range(KEYS):
-        expected[key_name(item)] = "initial"
-        transaction = put(transaction, key_name(item), b"initial")
+        later_edit = (item >= 1024 and item % 32 < EDITS) or (item < 32 * EDITS and item % 32 == 0)
+        value = match later_edit:
+            true => discarded
+            false => "initial"
+        expected[key_name(item)] = value
+        transaction = put(transaction, key_name(item), value.encode("utf-8"))
     store_result(commit(transaction))?
     for edit in range(EDITS):
         mut changed = begin(store_result(snapshot(root))?)
@@ -278,7 +311,7 @@ def pack_report(root: Path) -> Result[PackReport, str]:
     """Every pack in the index directory, with the bytes of the pages the current views reach in each."""
     latest = store_result(snapshot(root))?
     mut live: Dict[str, int] = {}
-    mut leaves: list[str] = []
+    mut leaf_segments: Dict[str, set[str]] = {}
     mut seen: set[str] = set()
     mut pending: list[str] = [entry.root for entry in latest.views.as_ref()]
     mut position = 0
@@ -294,11 +327,15 @@ def pack_report(root: Path) -> Result[PackReport, str]:
         )
         page = read_page(store_path(root), reference).map_err((error) => error.detail)?
         if page.level == 0:
-            leaves.append(parts[REFERENCE_DIGEST_PART])
+            mut segments: set[str] = set()
+            for entry in page.entries:
+                if let Some(location) = entry.location:
+                    segments.add(location.segment)
+            leaf_segments[parts[REFERENCE_DIGEST_PART]] = segments
         if page.level > 0:
             for entry in page.entries:
                 pending.append(entry.child)
-    mut report = PackReport(leaves=sorted(leaves))
+    mut report = PackReport(leaf_segments=leaf_segments)
     for path in io_result(root.joinpath("indexes").iterdir())?:
         name = path.name()
         if not name.endswith(".pack"):
@@ -308,6 +345,6 @@ def pack_report(root: Path) -> Result[PackReport, str]:
         report.packs += 1
         report.size += size
         report.live += used
-        if used * 2 < size:
+        if worth_rewriting(size, used):
             report.mostly_dead += 1
     return Ok(report)

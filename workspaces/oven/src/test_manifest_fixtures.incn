@@ -1,0 +1,23 @@
+"""Typed test companions used by executable storage fixtures."""
+
+from pub::internal_models import TestCaseMetadata, TestManifest, encode_test_manifest, decode_test_manifest
+from std.fs import Path
+from files import read_bytes
+
+
+pub def manifest_fixture(names: list[str]) -> Result[bytes, str]:
+    """Use complete metadata even where a fixture only inspects the case name."""
+    return encode_test_manifest(TestManifest(tests=[case_fixture(name) for name in names]))
+
+
+pub def case_fixture(name: str) -> TestCaseMetadata:
+    """The complete default case policy, with individual facts available to boundary fixtures."""
+    return TestCaseMetadata(
+        name=name, entry=name, member=None, parameters=[], skip=None, xfail=None, slow=false,
+        marks=[], unregistered=[], timeout_ms=None, resources=[], serial=false, file=None, sessions=[],
+    )
+
+
+pub def manifest_names(path: Path) -> Result[list[str], str]:
+    """Read the exact current companion rather than search its binary representation as text."""
+    return Ok([test_case.name for test_case in decode_test_manifest(read_bytes(path)?)?.tests])

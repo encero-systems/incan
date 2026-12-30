@@ -64,12 +64,13 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         validated_newtype_coercions,
         source_targets: _,
         local_partial_method_targets,
+        local_partial_presets,
         restriction_declarations,
         bound_method_values,
         signature_reflections: _,
     } = value;
     collect_nonempty!(refusals, "ExpressionArtifacts"; vocabulary_helper_tokens, restriction_declarations);
-    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets, bound_method_values);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets, local_partial_presets, bound_method_values);
 }
 
 /// Refuse every unrepresented nonempty ReferenceArtifacts field; additions must choose a canonical capability.
@@ -159,6 +160,8 @@ fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'st
         native_input_contracts: _,
         explicit_local_modes: _,
         explicit_input_flow: _,
+        // Static-reader storage ends are derived after record settlement, never transported.
+        static_reader_flows: _,
         // The mutation record transports this graph's source projection; restore rebuilds it at settlement.
         mutation_flows: _,
         explicit_input_copy: _,

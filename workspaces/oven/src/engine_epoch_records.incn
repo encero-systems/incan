@@ -1,11 +1,15 @@
-"""Typed capture revisions and selection heads, with readers for captures saved by earlier Oven installations."""
+"""Retain current capture revisions and selection heads; obsolete layouts are absent evidence."""
 
-from rust::std::str import from_utf8
-from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.encoding_errors import BinaryFailure
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.views import MappedFile
+from error_text import binary_result, crumb_result
 from std.primitives.crumb.values import Value, ValueField
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import (
-    decode_graph_row,
+    graph_read_budget,
     encode_graph_row,
     integer as signed,
     items,
@@ -41,27 +45,19 @@ from engine_capture import (
     InputSelection,
     role_of,
 )
-from engine_legacy_epoch import decoded_epoch
 from observation import FileMetadata
 from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, lane_name, read_page_lanes
 
 const EPOCH: bytes = b"bldepo\x00"
 const EPOCH_PAGE: bytes = b"bldepg\x00"
 const HEAD: bytes = b"bldhd3\x00"
-const LEGACY_HEAD: bytes = b"bldhea\x00"
-const META: str = "tuple<i64,i64,i64,i64,i64,i64>"
-const META_VOLUME: str = "tuple<i64,i64,i64,i64,i64,i64,string>"
+const META_ID: str = "tuple<i64,i64,i64,i64,i64,i64,string,i64>"
+const CURRENT_EPOCH_VERSION: int = 11
+const METADATA_VOLUME_PART: int = 6
+const METADATA_INODE_HIGH_PART: int = 7
+# Each capture frame keeps the graph record family's existing encoded-byte boundary.
+const MAX_CAPTURE_FRAME_BYTES: int = 67108864
 const DECLARATIONS: str = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>,list<string>>>"
-# Where each field of an epoch row sits once decoded: Crumb orders a record's fields by identity.
-const EPOCH_ABSENT_FIELD: int = 0
-const EPOCH_ADMITTED_FIELD: int = 1
-const EPOCH_DECLARATIONS_FIELD: int = 2
-const EPOCH_INPUTS_FIELD: int = 3
-const EPOCH_LISTINGS_FIELD: int = 4
-const EPOCH_ROOTS_FIELD: int = 5
-const EPOCH_SELECTION_FIELD: int = 6
-const EPOCH_ENVIRONMENT_FIELD: int = 7
-const EPOCH_ENVIRONMENT_OBSERVED_FIELD: int = 8
 # Where each part of what a manifest declares sits in its encoded tuple.
 const DECLARED_MANIFEST_PART: int = 0
 const DECLARED_FILES_PART: int = 1
@@ -71,63 +67,52 @@ const DECLARED_DEPENDENCIES_PART: int = 4
 const DECLARED_SCRIPTS_PART: int = 5
 
 
-def epoch_description(version: int) -> Description:
-    """Describe retained epochs, including the volume identity carried by version seven."""
-    mut profile = "incan.engine.build-epoch/3"
-    mut stamp = META
-    if version >= 7:
-        stamp = META_VOLUME
-    mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
-    if version >= 4:
-        profile = f"incan.engine.build-epoch/{version}"
-        declarations = DECLARATIONS
-    mut fields = [
+def epoch_description() -> Description:
+    """Describe the current capture, with creation times aligned to the complete source inventories."""
+    return model_description(EPOCH, f"incan.engine.build-epoch/{CURRENT_EPOCH_VERSION}", [
         ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
         ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
-        ModelField(identity=b"declar", name="declarations", storage=declarations),
-        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{stamp},string,boolean>>"),
+        ModelField(identity=b"declar", name="declarations", storage=DECLARATIONS),
+        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META_ID},string,boolean>>"),
         ModelField(
-            identity=b"listin",
-            name="listings",
-            storage=f"list<tuple<string,{stamp},boolean,list<string>,list<string>>>",
+            identity=b"listin", name="listings",
+            storage=f"list<tuple<string,{META_ID},boolean,list<string>,list<string>>>",
         ),
         ModelField(identity=b"roots_", name="roots", storage="list<string>"),
         ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
-    ]
-    if version >= 5:
-        fields.append(ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"))
-    if version >= 6:
-        fields.append(
-            ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
-        )
-    return model_description(EPOCH, profile, fields)
+        ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
+        ModelField(identity=b"srcvue", name="source_view", storage="string"),
+        ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
+        ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
+    ])
 
 
 def epoch_page_description() -> Description:
-    """Describe the independently numbered inventories of a retained capture."""
-    return model_description(EPOCH_PAGE, "incan.engine.build-epoch.page/1", [
+    """Describe current ordered inventory pages without admitting any retired page layout."""
+    return model_description(EPOCH_PAGE, "incan.engine.build-epoch.page/3", [
         ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
         ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
         ModelField(identity=b"declar", name="declarations", storage=DECLARATIONS),
         ModelField(identity=b"featur", name="selected_features", storage="list<string>"),
-        ModelField(
-            identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META_VOLUME},string,boolean>>",
-        ),
+        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META_ID},string,boolean>>"),
         ModelField(
             identity=b"listin", name="listings",
-            storage=f"list<tuple<string,{META_VOLUME},boolean,list<string>,list<string>>>",
+            storage=f"list<tuple<string,{META_ID},boolean,list<string>,list<string>>>",
         ),
         ModelField(identity=b"number", name="page_number", storage="i64"),
         ModelField(identity=b"roots_", name="roots", storage="list<string>"),
         ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
+        ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
     ])
 
 
-def head_description(key: bytes = HEAD, profile: str = "incan.engine.capture-head/3") -> Description:
+def head_description() -> Description:
     """The physical revision and semantic identity are independently selected by the capture head."""
     return model_description(
-        key,
-        profile,
+        HEAD,
+        "incan.engine.capture-head/3",
         [
             ModelField(identity=b"ident_", name="identity", storage="string"),
             ModelField(identity=b"revisi", name="revision", storage="string"),
@@ -166,30 +151,24 @@ def metadata(value: FileMetadata) -> Value:
             signed(value.modified_ns),
             signed(value.changed_ns),
             Value.Text(value.volume),
+            signed(value.inode_high),
         ],
     )
 
 
-def read_metadata(value: Value, version: int) -> Result[FileMetadata, str]:
-    """Restore the status tuple, including the volume on versions that bound it to the stamp."""
-    mut parts = 6
-    if version >= 7:
-        parts = 7
-    p = tuple_items(value, parts)?
-    mut volume = ""
-    if version >= 7:
-        volume = text(p[6])?
-    return Ok(
-        FileMetadata(
-            device=number(p[METADATA_DEVICE_PART])?,
-            inode=number(p[METADATA_INODE_PART])?,
-            size=number(p[METADATA_SIZE_PART])?,
-            mode=number(p[METADATA_MODE_PART])?,
-            modified_ns=number(p[METADATA_MODIFIED_PART])?,
-            changed_ns=number(p[METADATA_CHANGED_PART])?,
-            volume=volume,
-        ),
-    )
+def read_metadata(value: Value) -> Result[FileMetadata, str]:
+    """Restore the current physical status tuple; creation times are carried by the aligned inventories."""
+    p = tuple_items(value, 8)?
+    return Ok(FileMetadata(
+        device=number(p[METADATA_DEVICE_PART])?,
+        inode=number(p[METADATA_INODE_PART])?,
+        inode_high=number(p[METADATA_INODE_HIGH_PART])?,
+        size=number(p[METADATA_SIZE_PART])?,
+        mode=number(p[METADATA_MODE_PART])?,
+        modified_ns=number(p[METADATA_MODIFIED_PART])?,
+        changed_ns=number(p[METADATA_CHANGED_PART])?,
+        volume=text(p[METADATA_VOLUME_PART])?,
+    ))
 
 
 def paths(values: list[InputPath]) -> Value:
@@ -207,7 +186,12 @@ def read_paths(value: Value) -> Result[list[InputPath], str]:
 
 
 pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
-    """Store roots, absences, editable inputs and manifest declarations without parsing source files again."""
+    """
+    1. Collect ordered source inventories and their creation times without reading source files again.
+    2. Encode the current header with empty paged inventories and the selected environment state.
+    3. Encode each ordered inventory lane and retain the exact page count.
+    """
+    # 1. Creation times follow the same inventory traversal as their source observations.
     selection = Value.Tuple(
         [
             Value.Text(epoch.selection.command),
@@ -215,8 +199,10 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
             Value.List([]),
         ],
     )
+    mut input_births: list[Value] = []
     mut inputs: list[Value] = []
     for item in epoch.inputs:
+        input_births.append(signed(item.metadata.created))
         inputs.append(
             Value.Tuple(
                 [
@@ -228,8 +214,10 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
                 ],
             ),
         )
+    mut listing_births: list[Value] = []
     mut listings: list[Value] = []
     for listing in epoch.listings:
+        listing_births.append(signed(listing.metadata.created))
         count = max([len(listing.files), len(listing.directories), 1])
         for offset in range(0, count, PAGE_ROWS):
             end = offset + PAGE_ROWS
@@ -247,6 +235,7 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
                 Value.Text(decl.rust_source_root), texts(decl.dependencies[offset:end]),
                 texts(decl.scripts[offset:end]),
             ]))
+    # 2. The header records the selection while pages carry the inventories.
     mut fields = [
         required_value(b"absent", Value.List([])),
         required_value(b"admitt", Value.List([])),
@@ -260,8 +249,16 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
     witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
     fields.append(required_value(b"witenv", Value.List([])))
     fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
-    header = encode_graph_row(EPOCH, epoch_description(7), fields)?
+    fields.append(required_value(b"srcvue", Value.Text(epoch.source_view)))
+    fields.extend([
+        required_value(b"birthi", Value.List([])),
+        required_value(b"birthl", Value.List([])),
+    ])
+    header = encode_graph_row(EPOCH, epoch_description(), fields)?
+    # 3. All lanes share the same page ordering and independently bounded frames.
     lanes = [
+        PageLane(identity=b"birthi", rows=input_births),
+        PageLane(identity=b"birthl", rows=listing_births),
         PageLane(identity=b"absent", rows=items(paths(epoch.absent))?),
         PageLane(identity=b"admitt", rows=[Value.Text(item) for item in epoch.admitted]),
         PageLane(identity=b"declar", rows=declarations),
@@ -271,78 +268,86 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
         PageLane(identity=b"roots_", rows=[Value.Text(item) for item in epoch.roots]),
         PageLane(identity=b"witenv", rows=witnesses),
     ]
-    return write_paged_record(header, encode_pages("build epoch", EPOCH_PAGE, epoch_page_description(), lanes)?)
+    pages = encode_pages("build epoch", EPOCH_PAGE, epoch_page_description(), lanes)?
+    return write_paged_record(header, pages)
 
 
-pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
-    """Reopen the exact captured revision through its versioned record encoding."""
-    if data[:4] != b"CRMB":
-        return decoded_epoch(str(from_utf8(data).map_err((error) => str(error))?))
-    f, version, paged = paged_epoch_fields(data)?
-    declaration_fields = match version:
-        3 => 5
-        _ => 6
+pub def read_epoch(data: bytes) -> Result[Option[BuildEpoch], str]:
+    """
+    1. Admit the current header, returning None for obsolete layouts and errors for malformed current frames.
+    2. Restore ordered source inventories, joining fragments before assigning their creation times.
+    3. Restore the selected command, profile and observed environment for this activation.
+    """
+    # 1. Obsolete evidence cannot supply any part of the current capture.
+    f, paged = match paged_epoch_fields(data)?:
+        Some(found) => found
+        None => return Ok(None)
+    fields = {field.identity: field.value for field in f}
+    # 2. Each inventory and its aligned creation-time lane are visited once.
     mut declarations: list[Declarations] = []
-    for item in items(f[EPOCH_DECLARATIONS_FIELD].value)?:
-        p = tuple_items(item, declaration_fields)?
-        mut scripts: list[str] = []
-        if declaration_fields == 6:
-            scripts = read_texts(p[DECLARED_SCRIPTS_PART])?
+    for item in items(fields[b"declar"])?:
+        p = tuple_items(item, 6)?
         declaration = Declarations(
             manifest=text(p[DECLARED_MANIFEST_PART])?,
             files=read_paths(p[DECLARED_FILES_PART])?,
             source_root=text(p[DECLARED_SOURCE_ROOT_PART])?,
             rust_source_root=text(p[DECLARED_RUST_SOURCE_ROOT_PART])?,
             dependencies=read_texts(p[DECLARED_DEPENDENCIES_PART])?,
-            scripts=scripts,
+            scripts=read_texts(p[DECLARED_SCRIPTS_PART])?,
         )
         append_declaration(declarations, declaration, paged)?
     mut inputs: list[CapturedInput] = []
-    for item in items(f[EPOCH_INPUTS_FIELD].value)?:
+    for item in items(fields[b"inputs"])?:
         p = tuple_items(item, 5)?
         inputs.append(
             CapturedInput(
                 path=text(p[INPUT_PATH_PART])?,
                 role=role_of(text(p[INPUT_ROLE_PART])?)?,
-                metadata=read_metadata(p[INPUT_METADATA_PART], version)?,
+                metadata=read_metadata(p[INPUT_METADATA_PART])?,
                 digest=text(p[INPUT_DIGEST_PART])?,
-                settled=flag(p[INPUT_SETTLED_PART])? and version >= 6,
+                settled=flag(p[INPUT_SETTLED_PART])?,
             ),
         )
     mut listings: list[CapturedListing] = []
-    for item in items(f[EPOCH_LISTINGS_FIELD].value)?:
+    for item in items(fields[b"listin"])?:
         p = tuple_items(item, 5)?
         listing = CapturedListing(
             path=text(p[LISTING_PATH_PART])?,
-            metadata=read_metadata(p[LISTING_METADATA_PART], version)?,
-            settled=flag(p[LISTING_SETTLED_PART])? and version >= 6,
+            metadata=read_metadata(p[LISTING_METADATA_PART])?,
+            settled=flag(p[LISTING_SETTLED_PART])?,
             files=read_texts(p[LISTING_FILES_PART])?,
             directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
         )
         append_listing(listings, listing, paged)?
-    selected = tuple_items(f[EPOCH_SELECTION_FIELD].value, 3)?
+    input_births = items(fields[b"birthi"])?
+    listing_births = items(fields[b"birthl"])?
+    if len(input_births) != len(inputs) or len(listing_births) != len(listings):
+        return Err("build epoch creation-time inventories do not match their source inventories")
+    for index in range(len(inputs)):
+        inputs[index].metadata.created = number(input_births[index])?
+    for index in range(len(listings)):
+        listings[index].metadata.created = number(listing_births[index])?
+    # 3. Selection and environment remain part of the exact captured input identity.
+    selected = tuple_items(fields[b"select"], 3)?
     selection = InputSelection(
         command=text(selected[SELECTION_COMMAND_PART])?,
         profile=text(selected[SELECTION_PROFILE_PART])?,
         features=read_texts(selected[SELECTION_FEATURES_PART])?,
     )
     mut environment: Option[list[tuple[str, str]]] = None
-    if version >= 5:
-        entries = read_environment(f[EPOCH_ENVIRONMENT_FIELD].value)?
-        if version == 5 or flag(f[EPOCH_ENVIRONMENT_OBSERVED_FIELD].value)?:
-            environment = Some(entries)
-    return Ok(
-        BuildEpoch(
-            roots=read_texts(f[EPOCH_ROOTS_FIELD].value)?,
-            selection=selection,
-            inputs=inputs,
-            absent=read_paths(f[EPOCH_ABSENT_FIELD].value)?,
-            listings=listings,
-            declarations=declarations,
-            admitted=read_texts(f[EPOCH_ADMITTED_FIELD].value)?,
-            compiler_environment=environment,
-        ),
-    )
+    if flag(fields[b"witset"])?:
+        environment = Some(read_environment(fields[b"witenv"])?)
+    return Ok(Some(BuildEpoch(
+        roots=read_texts(fields[b"roots_"])?,
+        selection=selection,
+        inputs=inputs,
+        absent=read_paths(fields[b"absent"])?,
+        listings=listings,
+        declarations=declarations,
+        admitted=read_texts(fields[b"admitt"])?,
+        compiler_environment=environment,
+        source_view=text(fields[b"srcvue"])?,
+    )))
 
 
 def append_declaration(
@@ -378,15 +383,19 @@ def append_listing(
     return Ok(None)
 
 
-def paged_epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int, bool], str]:
-    """Restore a bounded epoch or join the inventory lanes of a paged capture in their original field order."""
+def paged_epoch_fields(data: bytes) -> Result[Option[tuple[list[ValueField], bool]], str]:
+    """Join current inventory lanes once; an obsolete header does not authorize reading its old payload."""
+    if data[:4] != b"CRMB":
+        return Ok(None)
     envelope = read_page_envelope(data)?
-    mut fields, version = epoch_fields(data[envelope.start:envelope.end])?
+    mut fields = match retained_fields(data[envelope.start:envelope.end], EPOCH, epoch_description(), 12)?:
+        Some(found) => found
+        None => return Ok(None)
     if envelope.count is None:
-        return Ok((fields, version, false))
-    if version != 7:
-        return Err("unsupported paged epoch header")
-    identities = [b"absent", b"admitt", b"declar", b"featur", b"inputs", b"listin", b"roots_", b"witenv"]
+        return Ok(Some((fields, false)))
+    identities = [
+        b"absent", b"admitt", b"declar", b"featur", b"inputs", b"listin", b"roots_", b"witenv", b"birthi", b"birthl",
+    ]
     lanes = read_page_lanes(data, envelope, EPOCH_PAGE, epoch_page_description(), identities)?
     for index in range(len(fields)):
         identity = fields[index].identity
@@ -394,26 +403,49 @@ def paged_epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int, bool]
             if len(items(fields[index].value)?) != 0:
                 return Err("paged epoch header already holds inventory rows")
             fields[index] = required_value(identity, Value.List(lanes[lane_name(identity)?]))
-    selected = tuple_items(fields[EPOCH_SELECTION_FIELD].value, 3)?
-    if len(items(selected[SELECTION_FEATURES_PART])?) != 0:
-        return Err("paged epoch header already holds selected features")
-    fields[EPOCH_SELECTION_FIELD] = required_value(b"select", Value.Tuple([
-        selected[SELECTION_COMMAND_PART], selected[SELECTION_PROFILE_PART], Value.List(lanes["featur"]),
-    ]))
-    return Ok((fields, version, true))
+        elif identity == b"select":
+            selected = tuple_items(fields[index].value, 3)?
+            if len(items(selected[SELECTION_FEATURES_PART])?) != 0:
+                return Err("paged epoch header already holds selected features")
+            fields[index] = required_value(b"select", Value.Tuple([
+                selected[SELECTION_COMMAND_PART], selected[SELECTION_PROFILE_PART], Value.List(lanes["featur"]),
+            ]))
+    return Ok(Some((fields, true)))
 
 
-def epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int], str]:
-    """Admit an exact epoch schema. Only version seven carries the volume of a Darwin proof."""
-    if let Ok(current) = decode_graph_row(data, EPOCH, epoch_description(7), 9):
-        return Ok((current, 7))
-    if let Ok(clock) = decode_graph_row(data, EPOCH, epoch_description(6), 9):
-        return Ok((clock, 6))
-    if let Ok(plain) = decode_graph_row(data, EPOCH, epoch_description(3), 7):
-        return Ok((plain, 3))
-    if let Ok(scripted) = decode_graph_row(data, EPOCH, epoch_description(4), 7):
-        return Ok((scripted, 4))
-    return Ok((decode_graph_row(data, EPOCH, epoch_description(5), 8)?, 5))
+def retained_fields(
+    data: bytes, selector: bytes, description: Description, count: int,
+) -> Result[Option[list[ValueField]], str]:
+    """
+    Admit the current referenced schema once before projecting a capture. Only an unavailable schema is a cache miss;
+    other binary failures remain errors. The row set owns one immutable byte buffer until its fields are materialized.
+    """
+    if len(data) > MAX_CAPTURE_FRAME_BYTES:
+        return Err("encoded capture frame exceeds its byte boundary")
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("capture frame has no complete view")
+    mut budget = graph_read_budget()?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    rows = match read_rows(view, [description], registry, false, budget):
+        Ok(found) => found
+        Err(error) =>
+            if error.kind in [BinaryFailure.DescriptionMismatch, BinaryFailure.MissingDescription]:
+                return Ok(None)
+            return Err(error.message())
+    dictionary = binary_result(rows.descriptions(budget))?
+    if rows.len() != 1 or len(dictionary) != 1 or dictionary[0].mode != DescriptionMode.Reference:
+        return Err("unexpected capture Crumb row")
+    row = binary_result(rows.read_record(0, budget))?
+    if row.key != selector:
+        return Err("unexpected capture Crumb row")
+    match row.value:
+        Value.Record(fields) =>
+            if len(fields) != count:
+                return Err("capture Crumb row has the wrong field count")
+            return Ok(Some(fields))
+        _ => return Err("expected capture Crumb record")
 
 
 def read_environment(value: Value) -> Result[list[tuple[str, str]], str]:
@@ -434,30 +466,19 @@ pub def encode_head(revision: str, identity: str) -> Result[bytes, str]:
     )
 
 
-pub def read_head(data: bytes) -> Result[tuple[str, str], str]:
-    """Recognize the earlier revision-only head and validate every stored SHA-256 identifier."""
-    mut fields: list[str] = []
-    mut current_identity = false
-    if data[:4] == b"CRMB":
-        match decode_graph_row(data, HEAD, head_description(), 2):
-            Ok(row) =>
-                fields = [text(row[1].value)?, text(row[0].value)?]
-                current_identity = true
-            Err(_) =>
-                legacy = head_description(LEGACY_HEAD, "incan.engine.capture-head/2")
-                row = decode_graph_row(data, LEGACY_HEAD, legacy, 2)?
-                fields = [text(row[1].value)?, text(row[0].value)?]
-    else:
-        fields = str(from_utf8(data).map_err((error) => str(error))?).split(" ")
-    if len(fields) not in [1, 2]:
-        return Err(f"malformed capture head: {len(fields)} fields, expected 1 or 2")
-    for field in fields:
+pub def read_head(data: bytes) -> Result[Option[tuple[str, str]], str]:
+    """Read a current head, miss retired layouts, and validate both stored SHA-256 identifiers."""
+    if data[:4] != b"CRMB":
+        return Ok(None)
+    row = match retained_fields(data, HEAD, head_description(), 2)?:
+        Some(found) => found
+        None => return Ok(None)
+    revision = text(row[1].value)?
+    identity = text(row[0].value)?
+    for field in [revision, identity]:
         if len(field) != 64:
             return Err(f"malformed capture identity {field}")
         for character in field:
             if character not in "0123456789abcdef":
                 return Err(f"malformed capture identity {field}")
-    if not current_identity:
-        # The prior epoch remains readable. Recompute its JSON-derived identity once under the Crumb schema.
-        return Ok((fields[0], ""))
-    return Ok((fields[0], fields[1]))
+    return Ok(Some((revision, identity)))

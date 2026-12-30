@@ -3,8 +3,12 @@ Units the records producer cannot give per-declaration records are compiled whol
 inputs: one canonical spelling of a request's unit options names one engine unit, and an unchanged rerun does no work.
 """
 
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 from rust::std::process import Command
 from rust::std::str import from_utf8
+from std.encoding.base64 import b64decode, b64encode
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -12,8 +16,12 @@ from pub::internal_models import NamespaceAtom, NamespaceField, decode_callable_
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from features import FeatureRequest
 from unit_options import parse_options
-from engine_unit_options import decode_unit_options, unit_options_text
-from engine_client import project_view_name
+from engine_unit_options import UnitOptions, decode_unit_options, unit_options_text
+from pub::incan_platform.store import begin, commit, get, put
+from store_path_conversion import snapshot
+from pub::incan_platform.error_text import store_result
+from engine_client import project_view_name, view_scope
+from engine_program_records import SELECTION_KEY
 from files import json_text, make_directory, read, read_bytes, write
 from unit import describe
 from lowering_record_fixtures import command_proof, metadata_native_starts, proof_count, stop_example_engine
@@ -30,13 +38,23 @@ pub def test_unit_options_name_one_unit_whichever_spelling() -> Result[None, str
     first = parse_options(["src/main.incn", "--features", "b,a", "--program-entry", entry.0], ".")?
     second = parse_options(["src/main.incn", "--features", "a", "--features", " b", "--program-entry", entry.0], ".")?
     text = unit_options_text(first)?
-    assert text != ""
+    assert text.startswith("crumb-unit-options/1:")
+    assert b64decode(text[len("crumb-unit-options/1:"):]).map_err((error) => error.message())?[:4] == b"CRMB"
     assert unit_options_text(second)? == text, f"{unit_options_text(second)?} != {text}"
     assert unit_options_text(parse_options(["src/main.incn"], ".")?)? == ""
     decoded = decode_unit_options(text)?
     assert decoded.request.features == ["a", "b"], str(decoded.request.features)
     assert decoded.program_entries == [entry.0], str(decoded.program_entries)
     assert decode_unit_options("")?.request.default_features
+    complete = UnitOptions(
+        request=FeatureRequest(features=["a", "b"], default_features=false, all_features=true),
+        program_entries=[entry.0, entry.0 + "-other"], interop_target="foreign-target", c_compiler="caller-cc",
+    )
+    restored = decode_unit_options("crumb-unit-options/1:" + b64encode(complete.encoded()?))?
+    assert restored.request.features == ["a", "b"]
+    assert not restored.request.default_features and restored.request.all_features
+    assert restored.program_entries == complete.program_entries
+    assert restored.interop_target == "foreign-target" and restored.c_compiler == "caller-cc"
     plain = project_view_name("scope", "/project/src/main.incn", "debug", None)?
     selected = project_view_name("scope", "/project/src/main.incn", "debug", None, text)?
     assert selected != plain
@@ -45,25 +63,53 @@ pub def test_unit_options_name_one_unit_whichever_spelling() -> Result[None, str
     return Ok(None)
 
 
+pub def test_an_older_unit_option_view_is_absent_and_rebuilt() -> Result[None, str]:
+    """
+    1. Leave an obsolete selection in the view named by the earlier option form.
+    2. Build from the caller's current options into the missing current view.
+    3. Reuse that result unchanged, without ever consulting the obsolete selection.
+    """
+    scratch = scratch_directory()?
+    project = whole_unit_project(scratch.path())?
+    source = project.joinpath("src/main.incn").0
+    store = scratch.path().joinpath("options-store")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    # 1. The earlier view would fail if read, rather than silently supplying a current native result.
+    older = (
+        '{"all_features":false,"c_compiler":"","default_features":false,'
+        + '"features":[],"interop_target":"","program_entries":[]}'
+    )
+    scope = view_scope(None)?
+    previous_view = project_view_name(scope, source, "debug", None, older)?
+    previous = store_result(snapshot(store, previous_view))?
+    _ = store_result(commit(put(begin(previous), SELECTION_KEY, b"obsolete selection")))?
+
+    # 2. A fresh request selects a missing view and the normal build publishes its current result there.
+    selected = unit_options_text(parse_options([source, "--no-default-features"], ".")?)?
+    current_view = project_view_name(scope, source, "debug", None, selected)?
+    assert current_view != previous_view
+    assert store_result(get(store_result(snapshot(store, current_view))?, SELECTION_KEY))? is None
+    cold = whole_unit_build(binary, project, store, ["--no-default-features"])?
+    assert proof_count(cold, "whole_unit_compiles")? == 1, json_text(cold)?
+    assert proof_count(cold, "native_bakes")? == 1, json_text(cold)?
+    assert store_result(get(store_result(snapshot(store, current_view))?, SELECTION_KEY))? is not None
+
+    # 3. The second build reuses the newly published unit; the earlier view stays unobserved.
+    warm = whole_unit_build(binary, project, store, ["--no-default-features"])?
+    assert proof_count(warm, "unit_evaluations")? == 0, json_text(warm)?
+    assert proof_count(warm, "native_bakes")? == 0, json_text(warm)?
+    retained = store_result(snapshot(store, previous_view))?
+    assert store_result(get(retained, SELECTION_KEY))? == Some(b"obsolete selection")
+    return stop_example_engine(binary, store)
+
+
 pub def test_an_unchanged_whole_unit_rerun_does_no_work() -> Result[None, str]:
     """
     A program built with a second program entry is compiled whole by the records engine, and its report says so;
     building it again unchanged evaluates and bakes nothing.
     """
     scratch = scratch_directory()?
-    project = scratch.path().joinpath("entries")
-    source = project.joinpath("src")
-    io_result(source.mkdir(true, true))?
-    write(
-        project.joinpath("loaf.toml"),
-        "[project]\nname = \"entries\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
-    )?
-    # A program entry is one of the program's modules, so the first entry imports it.
-    write(
-        source.joinpath("main.incn"),
-        "from second import main as second_main\n\n\ndef main() -> None:\n    println(\"first\")\n",
-    )?
-    write(source.joinpath("second.incn"), "pub def main() -> None:\n    println(\"second\")\n")?
+    project = whole_unit_project(scratch.path())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = scratch.path().joinpath("store")
     cold = whole_unit_build(binary, project, store)?
@@ -77,14 +123,35 @@ pub def test_an_unchanged_whole_unit_rerun_does_no_work() -> Result[None, str]:
     return stop_example_engine(binary, store)
 
 
-def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValue, str]:
-    """Build the program with its second entry through the records engine and decode its report."""
+def whole_unit_project(scratch: Path) -> Result[Path, str]:
+    """Create the declared two-module program shared by whole-unit build cases."""
+    project = scratch.joinpath("entries")
+    source = project.joinpath("src")
+    io_result(source.mkdir(true, true))?
+    write(
+        project.joinpath("loaf.toml"),
+        "[project]\nname = \"entries\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    # A program entry is one of the program's modules, so the first entry imports it.
+    write(
+        source.joinpath("main.incn"),
+        "from second import main as second_main\n\n\ndef main() -> None:\n    println(\"first\")\n",
+    )?
+    write(source.joinpath("second.incn"), "pub def main() -> None:\n    println(\"second\")\n")?
+    return Ok(project)
+
+
+def whole_unit_build(
+    binary: str, project: Path, store: Path, options: list[str] = ["--program-entry", "src/second.incn"],
+) -> Result[JsonValue, str]:
+    """Build one selected whole unit through the records engine and decode its report."""
     outcome = Command
         .new(binary)
         .current_dir(project.0)
         .arg("build")
         .arg("src/main.incn")
-        .args(["--program-entry", "src/second.incn", "--engine-report"])
+        .args(options)
+        .arg("--engine-report")
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?
@@ -149,7 +216,7 @@ def build_library_graph(binary: str, project: Path, store: Path, package: str) -
     errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
     if not outcome.status.success():
         return Err(f"library graph build: status={outcome.status.code()} stdout={output} stderr={errors}")
-    graph = project.joinpath(f"target/incan/loaves/{package}/debug/{package}.incngraph")
+    graph = project.joinpath(f"target/incan/loaves/{component(package)}/debug/{package}.incngraph")
     assert graph.is_file(), f"no graph at {graph.0}; stderr={errors}"
     return Ok(None)
 
@@ -191,8 +258,8 @@ def unused_rust_report(binary: str, project: Path, source: Path, label: str) -> 
     trace = project.joinpath(label).joinpath("trace")
     store = project.joinpath(label).joinpath("bakery")
     make_directory(trace)?
-    outcome = Command
-        .new(binary)
+    # `tools` is a language command: the engine binary answers it as `incan`, whatever its file is named.
+    outcome = named_program(binary, host_program("incan"))
         .current_dir(project.0)
         .args(["tools", "metadata", "api", "src/main.incn", "--format", "markdown"])
         .env("INCAN_BAKERY", store.0)
@@ -216,7 +283,7 @@ def unused_rust_report(binary: str, project: Path, source: Path, label: str) -> 
 
 def verify_typed_callable_owner(project: Path) -> Result[None, str]:
     """Open the sole callable inventory written by the completed, isolated graphlib build."""
-    root = project.joinpath("target/incan/loaves/graphlib/.products")
+    root = project.joinpath(f"target/incan/loaves/{component("graphlib")}/.products")
     mut inventories: list[Path] = []
     for context in io_result(root.iterdir())?:
         profile = context.joinpath(CHECKER_PROFILE)
@@ -260,7 +327,8 @@ def verify_callable_entry(entry: NamespaceAtom) -> Result[None, str]:
             assert callable_text(callable_field(typed, 121364726243167u64)?)? == "helper"
             assert callable_text(callable_field(typed, 115879919383647u64)?)? == owner
             assert callable_text(callable_field(typed, 109270115774047u64)?)? != ""
-            body = callable_fields(callable_field(typed, 108230566570354u64)?)?
+            body = callable_fields(inline_body(callable_field(typed, 108230566570354u64)?)?)?
+            assert callable_field(typed, 108205063892319u64)? == NamespaceAtom.Missing
             assert callable_text(callable_field(body, 143637992173787u64)?)? == "helper"
             assert callable_field(body, 15318956776891u64)? == NamespaceAtom.Present([canonical.clone()])
             assert callable_field(typed, 126870908593503u64)? == NamespaceAtom.Missing
@@ -274,6 +342,15 @@ def verify_callable_entry(entry: NamespaceAtom) -> Result[None, str]:
         _ => return Err("graphlib callable owner has no nested executable bytes")
     return Ok(None)
 
+
+def inline_body(cell: NamespaceAtom) -> Result[NamespaceAtom, str]:
+    """A standalone callable holds its checked body inline, never by naming a body item."""
+    match cell:
+        NamespaceAtom.Present(values) =>
+            if len(values) == 1:
+                return Ok(values[0].clone())
+        _ => pass
+    return Err("graphlib callable owner does not hold its body inline")
 
 def verify_inline_nominal(body: Borrowed[list[NamespaceField]], owner_origin: NamespaceAtom) -> Result[None, str]:
     """Require the exact source-owned nominal in the selected scalar body itself."""

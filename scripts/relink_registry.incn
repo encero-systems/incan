@@ -1,0 +1,145 @@
+"""Admit a relink's seed policy and replace registry bindings invalidated by the tree's pins."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, json_result
+from installed_registry_files import typed_facts, write_registry, write_selection
+from native_build import NativeContext
+from registry_checksums import (
+    PreparedRegistrySupply, checksummed_closure, prepare_seed_registry, read_registry_supply, seed_registry_pins,
+)
+from registry_pin_transition import RegistryPinTransition, registry_pin_transition
+from registry_rows import JSON_HANDOFF_SEED, require_registry_rows, place_seed_registry
+from release_helpers import host_target, optional_string, read_json, replace_json
+from release_registry_index import RegistryIndex
+from release_archive_writer import registry_source_inputs
+from release_registry_supply import refresh_registry_pins
+from relink_seed_search import recorded_source
+
+
+pub def declare_tree_registry(
+    context: NativeContext, seed: Path, seed_source: str = "",
+) -> Result[tuple[PreparedRegistrySupply, Option[RegistryIndex], Option[TemporaryDirectory]], str]:
+    """
+    Give the private destination the tree's registry supply before its first source build.
+
+    1. Read the seed policy from its selected source commit, or its installed-source record.
+    2. Admit that policy and plan the affected graph against the tree's pins.
+    3. Publish replacements only when a pin moved; the installed seed home remains read-only.
+
+    The returned index is reused by later supply publication. Its scratch owner must stay alive until that
+    publication ends; provider-only callers retain it through their source builds.
+    """
+    # 1. A recorded commit supplies pins, never a guess derived from a disagreeing closure.
+    supply = read_registry_supply(context.repo, context.repo)?
+    stage_pins = tree_seed_pins(context.repo, seed, seed_source)?
+    target = match context.target:
+        "" => host_target()?
+        selected => selected
+
+    # 2. A target support can inherit only the release's host-domain units.
+    transition = prepare_tree_registry(
+        context.toolchain_directory(), stage_pins, supply, target, host_only=context.target != "",
+    )?
+
+    # 3. The release publisher selects the replacement closure and producer choices together.
+    if not transition.needed():
+        return Ok((supply, None, None))
+    scratch = io_result(TemporaryDirectory.try_new_with("registry-transition-", "", Some(context.home)))?
+    mut publication = context.clone()
+    publication.lane = scratch.path()
+    index = refresh_registry_pins(
+        publication, target, supply, transition, staged_sources=Some(registry_source_inputs(context)),
+    )?
+    return Ok((supply, Some(index), Some(scratch)))
+
+
+pub def registry_publication_context(
+    context: NativeContext, scratch: Borrowed[Option[TemporaryDirectory]],
+) -> NativeContext:
+    """
+    Reuse a transition's staged index and source plan in later supply publication without staging either again.
+    Borrow the scratch owner so the caller retains its files until publication and its lock children finish.
+    """
+    if let Some(directory) = scratch:
+        mut publication = context.clone()
+        publication.lane = directory.path()
+        return publication
+    return context
+
+
+pub def registry_sources_changed(
+    repo: Path, seed: Path, manifest: JsonValue, seed_source: str,
+) -> Result[bool, str]:
+    """Require private providers even on a same-native-source relink when a compiled seed registry binding moved."""
+    supply = read_registry_supply(repo, repo)?
+    pins = tree_seed_pins(repo, seed, seed_source)?.unwrap_or(supply.pins)
+    named = json_result(manifest.require("registry_units").and_then((value) => value.expect_str()))?
+    source = seed.joinpath(named)
+    mut inherited = read_json(source)?
+    if optional_string(manifest, "name")? == JSON_HANDOFF_SEED:
+        _ = place_seed_registry(inherited, source.0, host_target()?)?
+    require_registry_rows(inherited, source.0)?
+    closure = checksummed_closure(inherited, pins)?
+    return Ok(registry_pin_transition(closure, supply.pins)?.needed())
+
+
+def tree_seed_pins(repo: Path, seed: Path, source: str) -> Result[Option[JsonValue], str]:
+    """Use the selected source commit or the seed's canonical installed-source record; never infer its policy."""
+    if source != "":
+        return seed_registry_pins(repo, source)
+    return seed_registry_pins(repo, recorded_source(seed)?)
+
+
+pub def prepare_tree_registry(
+    toolchain: Path, stage_pins: Option[JsonValue], supply: PreparedRegistrySupply, target: str,
+    host_only: bool = false,
+) -> Result[RegistryPinTransition, str]:
+    """
+    Admit the seed with its own pins, then use the release's pin-transition planner.
+
+    An unidentified seed is still checked against the tree policy. A target support retains only host-domain units
+    after full seed admission. Release-only relocation does not invalidate an unchanged relink's libraries.
+    """
+    mut stage = prepare_seed_registry(toolchain, stage_pins.unwrap_or(supply.pins), supply.offers, target)?
+    if host_only:
+        stage = host_registry(stage)?
+        closure = toolchain.joinpath("registry/closure.json")
+        write_registry(closure, stage, typed_facts(closure)?)?
+        retain_host_selection(toolchain)?
+    return registry_pin_transition(stage, supply.pins)
+
+
+def retain_host_selection(toolchain: Path) -> Result[None, str]:
+    """Keep any inherited producer preferences in the same host-only domain as the target's private closure."""
+    path = toolchain.joinpath("toolchain.json")
+    manifest = read_json(path)?
+    selected = optional_string(manifest, "registry_lock")?
+    if selected == "":
+        return Ok(None)
+    selection = host_registry(read_json(toolchain.joinpath(selected))?)?
+    write_selection(toolchain.joinpath("registry/selected.json"), selection)?
+    mut fields = json_result(manifest.expect_object())?
+    fields["registry_lock"] = JsonValue.string("registry/selected.json")
+    return replace_json(path, JsonValue.object(fields))
+
+
+def host_registry(closure: JsonValue) -> Result[JsonValue, str]:
+    """Keep the release's host-domain units and their externs for a target support's starting closure."""
+    mut fields = json_result(closure.expect_object())?
+    mut kept: list[JsonValue] = []
+    mut entries: set[str] = set()
+    for unit in json_result(fields["units"].expect_array())?:
+        if json_result(json_result(unit.require("domain"))?.expect_str())? == "host":
+            kept.append(unit)
+            entries.add(json_result(json_result(unit.require("entry"))?.expect_str())?)
+    fields["units"] = JsonValue.array(kept)
+    if let Some(externs) = fields.get("externs"):
+        named = json_result(externs.expect_object())?
+        mut retained: Dict[str, JsonValue] = {}
+        for entry in named.keys():
+            if entry in entries:
+                retained[entry] = named[entry]
+        fields["externs"] = JsonValue.object(retained)
+    return Ok(JsonValue.object(fields))

@@ -1,0 +1,7 @@
+[project]
+name = "caller_enumerate"
+version = "1.0.0"
+
+[[rust.bin]]
+name = "caller_enumerate"
+path = "src/main.rs"

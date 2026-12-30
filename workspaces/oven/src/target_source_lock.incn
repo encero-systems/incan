@@ -15,12 +15,14 @@ The index projection's public root names the issuing registry; every candidate i
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_registry_contract import OvenResolution, RecordCodec, ResolutionRoots
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
 from bootstrap_source_activation import source_for
+from closure_operator_index import selected_operator_index
 from closure_sources import IssuedManifest, LockedSource, SourceIndex, archive_digest, stage_issued_manifests
-from intake import ManifestReader
-from files import json_text, read, read_json
+from intake import ManifestReader, admission_lines, restrict_git_pins
+from files import read_bytes, read_json
 from home_paths import TOOLCHAIN
 from json_fields import required_items, required_text
 from loaf_local_graph import (
@@ -34,16 +36,22 @@ from loaf_local_graph import (
 from lock_format import (
     LockDependency, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
 )
-from project_lock import LockCommand, LockResult, reconcile_source_lock, relative_path, root_project, selected_mode
-from publication import publish
+from project_lock import (
+    LockCommand, LockResult, keeps_existing, placed_local, reconcile_source_lock, refuse_two_commits, relative_path,
+    root_project, selected_mode,
+)
+from publication import publish_binary
+from project_files import discover_project_file
 from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
+from registry_units import RegistryUnits
 from rust_registry import read_registry_units
 from rust_activation import DependencyDomain, TargetConfiguration
 from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
-from error_text import json_result
+from withdrawn_pins import released_pins
+from withdrawn_sources import with_withdrawn
 
 pub const TARGET_SOURCES: str = "INCAN_TARGET_SOURCES"
 const PLAN_SCHEMA: str = "incan.target-sources/1"
@@ -55,6 +63,10 @@ pub model TargetSources:
     pub index: SourceIndex
     pub candidates: list[LockedSource]
     pub upstream: Option[JsonValue] = None
+    # Whether a release locks a carrier, which also records the archives it fetches before it compiles.
+    pub released: bool = true
+    # What the lock records as sources of this index, when it was made from the toolchain's units; None reads the lock.
+    pub recorded: Option[OvenLock] = None
 
 
 pub def target_sources() -> Result[Option[TargetSources], str]:
@@ -65,11 +77,13 @@ pub def target_sources() -> Result[Option[TargetSources], str]:
     plan = read_json(Path(named))?
     if required_text(plan, "schema")? != PLAN_SCHEMA:
         return Err(f"{named}: expected {PLAN_SCHEMA}")
-    index = Path(required_text(plan, "index")?)
-    root = read_json(index.joinpath("keys").joinpath("root.json"))?
-    issuer = "sha256:" + required_text(root, "registry")?
-    if not archive_digest(issuer):
-        return Err(f"{index.0}: the index projection names no registry root identity")
+    # The projection's root is joined to a pinned registry and its feed verified before any candidate is read.
+    toolchain = load_toolchain()?
+    mut installed = RegistryUnits(units=[], search=[])
+    if toolchain.registry_units != "":
+        installed = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
+    selected = selected_operator_index(required_text(plan, "index")?, installed)?
+    issuer = selected.issuer
     mut candidates: list[LockedSource] = []
     for row in required_items(plan, "candidates")?:
         checksum = required_text(row, "checksum")?
@@ -80,9 +94,7 @@ pub def target_sources() -> Result[Option[TargetSources], str]:
             loaf=required_text(row, "loaf")?, version=required_text(row, "version")?, issuer=issuer,
             revision=int(revision), checksum=checksum,
         ))
-    return Ok(Some(TargetSources(
-        index=SourceIndex(root=index, issuer=issuer), candidates=candidates, upstream=plan.get("upstream"),
-    )))
+    return Ok(Some(TargetSources(index=selected, candidates=candidates, upstream=plan.get("upstream"))))
 
 
 pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result[LockResult, str]:
@@ -95,46 +107,72 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
     root = match root_project(Path(command.path))?:
         None => return Err(f"{command.path}: no root loaf.toml")
         Some(value) => value
+    path = lock_path(root)
+    existing = discover_project_file(path)?
     # 1. The selected target's configuration decides every active edge; host-domain edges see the build host's.
     toolchain = load_toolchain()?
     stamp = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
     configuration = target_configuration(rust_compiler(toolchain))?
     work = io_result(TemporaryDirectory.try_new())?
     scratch = io_result(work.path().resolve())?
-    manifests = stage_issued_manifests(plan.candidates, plan.index, scratch)?
-    path = lock_path(root)
     mut previous: Option[OvenLock] = None
-    if path.is_file():
+    if existing:
         previous = Some(read_lock(path)?)
+    mut recorded = previous.clone()
+    if plan.recorded.is_some():
+        recorded = plan.recorded.clone()
+    offered = stage_issued_manifests(plan.candidates, plan.index, scratch, recorded)?
+    manifests = with_withdrawn(offered, plan.index, scratch, recorded)?
     mode = selected_mode(previous, command.mode)
-    selected = activate_target_sources(root, configuration, mode, manifests)?
+    # An explicit change of mode asks for another selection, and an update gives up a refused version; everything else
+    # the existing lock records is kept.
+    mut kept: set[str] = set()
+    if let Some(known) = recorded:
+        if keeps_existing(known, command.mode, mode):
+            released = released_pins(known, command.moving)
+            kept = set([
+                unit.source.key() for unit in manifests.values()
+                if unit.recorded and (unit.refusal == "" or unit.source.key() not in released)
+            ])
+    reader = ManifestReader.for_issued({
+        unit.root.joinpath("loaf.toml").0: unit.manifest_digest for unit in manifests.values()
+    })
+    restrict_git_pins(reader, false, command.moving)
+    selected = activate_target_sources(root, configuration, mode, manifests, kept, reader)?
     # 2. A changed lock is published with the archive demands it makes.
     mut lock = carrier_lock(root, stamp, configuration, mode, selected)?
+    if not plan.released:
+        lock.loaves = placed_loaves(lock.loaves, root, reader)?
     changed = reconcile_source_lock(path, previous, lock, stamp.identity, command.check)?
     if command.check:
         return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=false))
     if changed:
         write_lock(path, lock)?
-    mut report = issued_source_resolution(lock)?
+    if not plan.released:
+        return Ok(LockResult(
+            name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=changed,
+            admitted=admission_lines(reader),
+        ))
+    mut report = issued_source_resolution(lock)
     if let Some(upstream) = plan.upstream:
         report = release_resolution(report, lock, toolchain.registry_units, configuration.triple, upstream)?
-    resolution = root.joinpath("source-resolution.json")
-    if not resolution.is_file() or read(resolution)? != report:
-        publish(resolution, report)?
+    resolution = root.joinpath("source-resolution.comic")
+    encoded = RecordCodec.comic([report])?
+    if not resolution.is_file() or read_bytes(resolution)? != encoded:
+        publish_binary(resolution, encoded)?
     return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=changed))
 
 
-def release_resolution(report: str, lock: OvenLock, closure: str, target: str, upstream: JsonValue) -> Result[str, str]:
+def release_resolution(
+    report: OvenResolution, lock: OvenLock, closure: str, target: str, upstream: JsonValue,
+) -> Result[OvenResolution, str]:
     """Keep the plan's exact previously compiled root entries beside its ordinary source archive demands."""
     registry = read_registry_units(Path(closure), use_project_lock=false)?
-    mut roots: Dict[str, JsonValue] = {}
+    mut roots: list[ResolutionRoots] = []
     for profile in ["debug", "release"]:
         reuse: ReleaseRegistryReuse = release_registry_reuse(lock, registry, upstream, target, profile)?
-        roots[profile] = JsonValue.array([JsonValue.string(entry) for entry in reuse.root_entries()])
-    document = json_result(JsonValue.parse(report).and_then((value) => value.expect_object()))?
-    mut fields = document.clone()
-    fields["reused_roots"] = JsonValue.object(roots)
-    return json_text(JsonValue.object(fields))
+        roots.append(ResolutionRoots(profile=profile, entries=reuse.root_entries()))
+    return Ok(OvenResolution(units=report.units, reused_roots=Some(roots)))
 
 
 def carrier_lock(
@@ -172,12 +210,28 @@ def carrier_lock(
             # A path dependency of the root keeps its location relative to the root, as an ordinary lock records it.
             entries.append(LockLoaf(
                 name=facet.package, version=facet.version, origin="path",
-                path=relative_path(root, Path(facet.project)), dependencies=edges, features=features,
+                path=relative_path(root, Path(facet.project))?, dependencies=edges, features=features,
             ))
     match root_entry:
         None => return Err(f"{root.0}: the target source lock has no root")
         Some(entry) =>
             return Ok(OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=[entry] + entries))
+
+
+def placed_loaves(loaves: list[LockLoaf], root: Path, reader: ManifestReader) -> Result[list[LockLoaf], str]:
+    """
+    A project's own lock records each Git Loaf by its commit and each admitted local Loaf by its copy, as a lock from
+    the toolchain's units does. A release's carriers are workspace members, whose path is enough.
+    """
+    mut placed: list[LockLoaf] = []
+    for entry in loaves:
+        if entry.origin == "path":
+            directory = root.joinpath(entry.path).resolve().map_err((error) => f"{entry.path}: {error.message()}")?
+            placed.append(placed_local(entry, directory.0, root, reader)?)
+        else:
+            placed.append(entry)
+    refuse_two_commits(placed)?
+    return Ok(placed)
 
 
 def positive_decimal(text: str) -> bool:
@@ -192,17 +246,21 @@ def positive_decimal(text: str) -> bool:
 
 def activate_target_sources(
     root: Path, configuration: TargetConfiguration, mode: str, sources: Dict[str, IssuedManifest],
+    kept: set[str], reader: ManifestReader,
 ) -> Result[IssuedSourceGraph, str]:
-    """Select every registry edge from the admitted candidates and unify its feature demands once from this root."""
+    """
+    Select every registry edge from the admitted candidates and unify its feature demands once from this root. The
+    `kept` versions are the existing lock's own, so the refusal of one is not passed over.
+    """
     candidates = [
-        IssuedSourceCandidate(loaf=unit.source.loaf, version=unit.source.version, root=unit.root)
+        IssuedSourceCandidate(
+            loaf=unit.source.loaf, version=unit.source.version, root=unit.root, refusal=unit.refusal,
+            recorded=unit.source.key() in kept,
+        )
         for unit in sources.values()
     ]
-    selection = IssuedSourceSelection(project=root.0, mode=mode, candidates=candidates, installed_target_edges={})
+    selection = IssuedSourceSelection(project=root.0, mode=mode, candidates=candidates)
     resolver = IssuedSourceResolver(selection=selection, select=source_for)
     demand = LocalDemand(project=root.0, domain=DependencyDomain.Target, features=[], defaults=true)
-    mut manifests: Dict[str, str] = {}
-    for unit in sources.values():
-        manifests[unit.root.joinpath("loaf.toml").0] = unit.manifest_digest
-    facets = local_facets(demand, configuration, reader=ManifestReader.for_issued(manifests), issued=Some(resolver))?
+    facets = local_facets(demand, configuration, reader=reader, issued=Some(resolver))?
     return Ok(IssuedSourceGraph(facets=facets, sources=sources))

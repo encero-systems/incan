@@ -2,8 +2,8 @@
 
 use super::{
     CanonicalSymbolId, ClassInfo, CompileError, Declaration, HashMap, HashSet, ImportPath, NewtypeInfo, Program,
-    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, Visibility,
-    trait_capabilities, type_info,
+    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, SymbolOrigin, TypeBoundInfo, TypeChecker, TypeInfo,
+    Visibility, trait_capabilities, type_info,
 };
 
 impl TypeChecker {
@@ -119,10 +119,8 @@ impl TypeChecker {
         for (id, sym) in self.symbols.all_symbols().iter().enumerate() {
             match &sym.kind {
                 SymbolKind::Trait(info) => {
-                    self.type_info
-                        .traits
-                        .direct_supertraits
-                        .insert(sym.name.clone(), info.supertraits.clone());
+                    let edges = self.supertrait_edges_here(info);
+                    self.type_info.traits.direct_supertraits.insert(sym.name.clone(), edges);
                     self.type_info
                         .traits
                         .type_params
@@ -177,7 +175,8 @@ impl TypeChecker {
         }
         for adoption in &adopted_traits {
             if let Some(info) = self.lookup_trait_adoption_info(adoption).cloned() {
-                self.load_supertrait_sources(Some(&info), &info.supertraits);
+                let edges = self.supertrait_edges_here(&info);
+                self.load_supertrait_sources(Some(&info), &edges);
             }
         }
         self.record_standard_trait_metadata_for_lowering();
@@ -186,8 +185,9 @@ impl TypeChecker {
             let Some(info) = self.lookup_trait_adoption_info(&adoption).cloned() else {
                 continue;
             };
+            let trait_key = self.bound_name_here(&adoption);
             for (method_name, method) in &info.methods {
-                self.type_info.traits.record_method(&adoption.name, method_name, method);
+                self.type_info.traits.record_method(&trait_key, method_name, method);
             }
         }
         self.record_standard_trait_methods();
@@ -212,10 +212,11 @@ impl TypeChecker {
     fn record_dependency_trait_metadata_for_lowering(&mut self) {
         for (qualified_trait_name, info) in &self.dependency_module_traits {
             if qualified_trait_name.starts_with("pub::") {
+                let edges = self.supertrait_edges_here(info);
                 self.type_info
                     .traits
                     .direct_supertraits
-                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
+                    .insert(qualified_trait_name.clone(), edges);
                 self.type_info
                     .traits
                     .type_params
@@ -355,10 +356,8 @@ impl TypeChecker {
                 continue;
             };
             let key = format!("{}.{name}", module.join("."));
-            self.type_info
-                .traits
-                .direct_supertraits
-                .insert(key.clone(), info.supertraits.clone());
+            let edges = self.supertrait_edges_here(&info);
+            self.type_info.traits.direct_supertraits.insert(key.clone(), edges);
             self.type_info
                 .traits
                 .type_params

@@ -6,7 +6,7 @@ use super::{
     SemanticSourceTargetKind, Serialize, SymbolNamespace, SymbolOrigin, export_identity_from_checked,
 };
 use incan_semantics_core::stable_identity::DeclarationSignature;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::rust_abi_cache::NativeDeclaration;
 
@@ -60,12 +60,22 @@ impl LibraryIdentityGraph {
     /// `api.public_namespaces` owns the consumer-visible path, while `checked_modules` owns the compiler-selected
     /// declaration identities. Joining them by the namespace's exact source-module path avoids inferring identity from
     /// the public spelling and preserves overload, alias, and reexport targets independently.
-    pub fn extend_checked_api_exports(
+    pub fn extend_checked_api_exports<E: AsRef<[CheckedNamedExport]>>(
         &mut self,
         package_name: &str,
         api: &CheckedApiMetadataPackage,
-        checked_modules: &[(Vec<String>, Vec<CheckedNamedExport>)],
+        checked_modules: &[(Vec<String>, E)],
     ) -> Result<(), LibraryManifestError> {
+        let checked_modules = checked_modules
+            .iter()
+            .map(|(path, exports)| {
+                let mut names = HashMap::<&str, Vec<&CheckedNamedExport>>::new();
+                for export in exports.as_ref() {
+                    names.entry(export.name.as_str()).or_default().push(export);
+                }
+                (path.as_slice(), names)
+            })
+            .collect::<HashMap<_, _>>();
         for namespace in &api.public_namespaces {
             for member in &namespace.members {
                 let (source_name, source_module_path) = member.source_path.split_last().ok_or_else(|| {
@@ -74,20 +84,21 @@ impl LibraryIdentityGraph {
                         member.name
                     ))
                 })?;
-                let module_exports = checked_modules
-                    .iter()
-                    .find(|(module_path, _)| module_path == source_module_path)
-                    .map(|(_, exports)| exports)
-                    .ok_or_else(|| {
-                        LibraryManifestError::Invalid(format!(
-                            "checked public namespace member `{}` refers to unknown source module `{}`",
-                            member.name,
-                            source_module_path.join(".")
-                        ))
-                    })?;
-                let mut matched = false;
-                for export in module_exports.iter().filter(|export| export.name == *source_name) {
-                    matched = true;
+                let module_exports = checked_modules.get(source_module_path).ok_or_else(|| {
+                    LibraryManifestError::Invalid(format!(
+                        "checked public namespace member `{}` refers to unknown source module `{}`",
+                        member.name,
+                        source_module_path.join(".")
+                    ))
+                })?;
+                let matched = module_exports.get(source_name.as_str()).ok_or_else(|| {
+                    LibraryManifestError::Invalid(format!(
+                        "checked public namespace member `{}` has no checked export in source module `{}`",
+                        member.name,
+                        source_module_path.join(".")
+                    ))
+                })?;
+                for export in matched {
                     let mut entry = export_identity_from_checked(package_name, export);
                     entry.public_name = member.name.clone();
                     entry.public_path = std::iter::once(package_name.to_string())
@@ -95,13 +106,6 @@ impl LibraryIdentityGraph {
                         .chain(std::iter::once(member.name.clone()))
                         .collect();
                     self.exports.push(entry);
-                }
-                if !matched {
-                    return Err(LibraryManifestError::Invalid(format!(
-                        "checked public namespace member `{}` has no checked export in source module `{}`",
-                        member.name,
-                        source_module_path.join(".")
-                    )));
                 }
             }
         }
@@ -181,6 +185,19 @@ impl LibraryIdentityGraph {
         candidates.all(|candidate| candidate == selected).then_some(selected)
     }
 
+    /// Whether a recorded identity names a declaration the graph still exports, but no longer at the recorded
+    /// position: an edit moved it, or moved what precedes it. Same-named overloads count too, since a consumer that
+    /// meets a moved declaration re-resolves it from source rather than choosing one here.
+    pub(crate) fn moved_declaration(&self, recorded: &CanonicalSymbolId) -> bool {
+        let mut declared = self
+            .exports
+            .declared_as(&recorded.declaration_name)
+            .filter_map(|export| export.canonical.as_ref())
+            .filter(|identity| identity.represents_declaration(recorded))
+            .peekable();
+        declared.peek().is_some() && !declared.any(|identity| identity.represents(recorded))
+    }
+
     /// Return the declaring compiler's signature for this exact selected function, including overload provenance.
     pub fn function_source_signature(
         &self,
@@ -251,19 +268,18 @@ impl LibraryIdentityGraph {
 
     /// Retain identities from the declaration source the checked namespace selected. A module's own member can
     /// precede a same-named child projection at one public path; its signature and identity must select the same
-    /// source. Reexports without an exact source record retain the public path's existing ambiguity.
+    /// source. Producers record declaration coordinates for direct and re-exported rows alike. Reexports without an
+    /// exact source record retain the public path's existing ambiguity.
     pub fn identities_for_public_source_path(
         &self,
         public_path: &[String],
         source_path: &[String],
     ) -> Vec<Option<CanonicalSymbolId>> {
-        let exact_source = self
-            .exports
-            .at_path(public_path)
-            .any(|entry| entry.source_path == source_path);
+        let matches_source = |entry: &ExportIdentity| entry.source_path == source_path;
+        let exact_source = self.exports.at_path(public_path).any(matches_source);
         self.exports
             .at_path(public_path)
-            .filter(|entry| !exact_source || entry.source_path == source_path)
+            .filter(|entry| !exact_source || matches_source(entry))
             .map(|entry| entry.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate))
             .collect()
     }
@@ -773,6 +789,102 @@ mod tests {
             graph.declaration_source_path(&hydrated),
             Some(["records".to_string(), "load".to_string()].as_slice())
         );
+        // A facade's package-local target and a sibling function share one public namespace. Source coordinates
+        // must select the facade's checked declaration in the declaration coordinates its producer writes.
+        let source_path = vec!["records".to_string(), "load".to_string()];
+        let qualified_path = std::iter::once("crate".to_string())
+            .chain(source_path.iter().cloned())
+            .collect::<Vec<_>>();
+        let local_target = ExportIdentity {
+            source_path: source_path.clone(),
+            ..facade.clone()
+        };
+        let sibling_identity = CanonicalSymbolId::module_declaration(
+            vec!["other".to_string()],
+            "load",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(40, 52),
+        );
+        let sibling = ExportIdentity {
+            source_path: vec!["other".to_string(), "load".to_string()],
+            projection: ExportIdentityProjection::Direct,
+            canonical: CanonicalIdentityExport::from_canonical("pkg", &sibling_identity),
+            ..facade.clone()
+        };
+        let physical_identity = CanonicalSymbolId::module_declaration(
+            vec!["crate".to_string(), "records".to_string()],
+            "load",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(60, 72),
+        );
+        let physical_canonical = CanonicalIdentityExport::from_canonical("pkg", &physical_identity)
+            .ok_or("physical module identity missing")?;
+        let physical = ExportIdentity {
+            source_path: qualified_path.clone(),
+            projection: ExportIdentityProjection::Reexport {
+                target_path: qualified_path.clone(),
+            },
+            canonical: Some(physical_canonical.clone()),
+            ..facade.clone()
+        };
+        let mut selected = LibraryIdentityGraph {
+            schema_version: LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
+            exports: vec![local_target, sibling, physical].into(),
+        };
+        assert_eq!(
+            selected.identities_for_public_source_path(&facade.public_path, &source_path),
+            [Some(hydrated.clone())]
+        );
+        assert_eq!(
+            selected.identities_for_public_source_path(&facade.public_path, &qualified_path),
+            [physical_canonical.hydrate()]
+        );
+        // Missing proof on the selected row must remain missing; neither the sibling nor a source spelling can fill it.
+        selected.exports[0].canonical = None;
+        assert_eq!(
+            selected.identities_for_public_source_path(&facade.public_path, &source_path),
+            [None]
+        );
+        Ok(())
+    }
+
+    /// A function recorded where an edit has since moved it, or recorded before a body edit on one line changed its
+    /// extent, is named moved; one still at its exact span, and a name the graph does not export, are not.
+    #[test]
+    fn a_function_recorded_before_an_edit_moved_it_is_a_moved_declaration() -> Result<(), &'static str> {
+        let current = CanonicalSymbolId::module_declaration(
+            vec!["helpers".to_string()],
+            "lookup",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(40, 90),
+        );
+        let canonical = CanonicalIdentityExport::from_canonical("pkg", &current).ok_or("canonical identity missing")?;
+        let graph = LibraryIdentityGraph {
+            schema_version: LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
+            exports: vec![ExportIdentity {
+                public_name: "lookup".to_string(),
+                public_path: vec!["pkg".to_string(), "lookup".to_string()],
+                source_path: vec!["helpers".to_string(), "lookup".to_string()],
+                kind: ExportIdentityKind::Function,
+                projection: ExportIdentityProjection::Direct,
+                canonical: Some(canonical.clone()),
+                source_signature: None,
+            }]
+            .into(),
+        };
+        let placed = canonical.hydrate().ok_or("canonical identity did not hydrate")?;
+        let mut recorded = placed.clone();
+        recorded.declaration_span = HirSourceSpan::new(20, 70);
+        let mut lengthened = placed.clone();
+        lengthened.declaration_span = HirSourceSpan::new(40, 95);
+        let mut other = recorded.clone();
+        other.declaration_name = "find".to_string();
+
+        assert!(graph.moved_declaration(&recorded));
+        assert!(graph.moved_declaration(&lengthened));
+        assert!(!graph.moved_declaration(&placed));
+        assert!(!graph.moved_declaration(&other));
+        assert!(graph.retained_type_declaration(&recorded).is_none());
         Ok(())
     }
 }

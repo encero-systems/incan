@@ -1,0 +1,181 @@
+"""The compiled registry a toolchain installs: one closure result with the facts its release settled beside it."""
+
+from declared_supply import RegistryOffer
+from oven_closure import ClosureResult
+from oven_unit import ClosureUnit
+from record_codec import RecordCodec
+
+# The installed names, beside the registry's `entries` and `sources`. A compiled closure's own handoff is
+# `closure.comic`, so neither can be read as the other.
+pub const INSTALLED_REGISTRY: str = "installed-registry.comic"
+pub const INSTALLED_SELECTION: str = "selected.comic"
+
+
+pub model InstalledUnit:
+    """What a release settled about one installed unit; `entry` names the unit in the closure."""
+
+    pub entry: str
+    # The resolution modes whose exact linked graph holds this unit; none when no declared offer names its version.
+    pub modes: Option[list[str]]
+    # The source archive, relative to the registry directory; empty when the unit ships without one.
+    pub source: str
+    # Whether the producer recorded the unit's dependency edges. An older unit's edges are read from its library.
+    pub recorded: bool
+    # The identity the issuing registry's index records as the publisher of the unit's version, which a publisher
+    # revocation names. A unit compiled from another registry's archive names the publisher that adopted this archive,
+    # and is empty when none did. A release refuses an issued unit without it.
+    pub publisher: str
+    # The digests of the registry archives its index states as adopted from the archive this unit was compiled from,
+    # sorted and unique; an artifact revocation of any of them reaches the unit. Empty for a unit compiled from an
+    # archive of the registry itself, which its `checksum` names, and for one whose archive the registry never adopted.
+    pub adopted_archives: list[str]
+
+
+pub model InstalledRegistry:
+    """
+    Every installed unit in the closure result's own form, one installed fact row for each, in the same order, and the
+    declared offers. A target's list of host units declares no offers. A registry joins the results of several
+    producers, so the closure's producer fields (profile, compiler, locks) are empty.
+    """
+
+    pub closure: ClosureResult
+    pub facts: list[InstalledUnit]
+    pub offers: Option[list[RegistryOffer]]
+
+    pub def admit(self) -> Result[None, str]:
+        """
+        1. Require one ordered fact row per unit, valid resolution modes and unique unit entries.
+        2. Require canonical recorded digests, unique extern entries and nonempty digests for every extern path.
+        3. Bind every library to its nonempty digest and one extern with the same entry, artifact path and digest.
+
+        Artifactless units need no digest or extern. Extern-only receipts may attest payloads without unit rows.
+        """
+        # 1. Keep each release fact attached to its own unique unit.
+        if len(self.facts) != len(self.closure.units):
+            return Err("the installed registry needs one fact row for every unit")
+        for index in range(len(self.facts)):
+            fact = self.facts[index]
+            if fact.entry != self.closure.units[index].entry:
+                return Err(f"the installed registry's fact row {index + 1} names another unit: {fact.entry}")
+            if let Some(modes) = fact.modes:
+                mut previous = ""
+                for mode in modes:
+                    if (mode != "lowest" and mode != "newest") or mode <= previous:
+                        return Err(f"invalid compiled registry resolution modes for {fact.entry}")
+                    previous = mode
+            mut archive = ""
+            for adopted in fact.adopted_archives:
+                if not is_digest(adopted) or adopted <= archive:
+                    return Err(f"the adopted archives of unit {fact.entry} are not sorted, unique digests")
+                archive = adopted
+        mut entries: set[str] = set()
+        for unit in self.closure.units:
+            if unit.entry in entries:
+                return Err(f"the installed registry repeats unit {unit.entry}")
+            entries.add(unit.entry)
+            payload_digest(f"unit {unit.entry}", unit.payload_digest)?
+        # 2. Index each extern once, keeping row positions instead of copying payload records.
+        mut attested: Dict[str, int] = {}
+        for index in range(len(self.closure.externs)):
+            row = self.closure.externs[index]
+            if row.unit in attested:
+                return Err(payload_refusal(row.unit, "repeats extern"))
+            attested[row.unit] = index
+            payload_digest(f"extern {row.unit}", row.payload_digest)?
+            if row.path != "" and row.payload_digest == "":
+                return Err(payload_refusal(row.unit, "has no payload_digest on its extern"))
+        # 3. A library's own row and attestation must agree before any reader can import its bytes.
+        for unit in self.closure.units:
+            if unit.artifact == "":
+                continue
+            if unit.payload_digest == "":
+                return Err(payload_refusal(unit.entry, "has no payload_digest for its library"))
+            index = match attested.get(unit.entry):
+                Some(value) => value
+                None => return Err(payload_refusal(unit.entry, "has no extern for its library"))
+            row = self.closure.externs[index]
+            if row.payload_digest == "":
+                return Err(payload_refusal(unit.entry, "has no payload_digest on its extern"))
+            if row.path != unit.artifact:
+                return Err(payload_refusal(unit.entry, "names another artifact on its extern"))
+            if row.payload_digest != unit.payload_digest:
+                return Err(payload_refusal(unit.entry, "names another payload_digest on its extern"))
+        return Ok(None)
+
+    @staticmethod
+    pub def read(data: bytes) -> Result[Self, str]:
+        """Read the one record of an installed registry file."""
+        registry = RecordCodec.one[InstalledRegistry](data)?
+        registry.admit()?
+        return Ok(registry)
+
+    pub def comic(self) -> Result[bytes, str]:
+        """The one record an installed registry file holds."""
+        self.admit()?
+        return RecordCodec.comic([self.clone()])
+
+
+pub model SelectedUnit:
+    """One unit the installation prefers in its compilation domain."""
+
+    pub domain: str
+    pub entry: str
+
+
+pub model InstalledSelection:
+    """The installation's producer choices, in selection order, and the note its first release recorded about them."""
+
+    pub producer: str
+    pub units: list[SelectedUnit]
+
+    pub def admit(self) -> Result[None, str]:
+        """Require every producer choice to name a compilation domain the installed registry supports."""
+        for unit in self.units:
+            if unit.domain != "target" and unit.domain != "host":
+                return Err(f"recorded registry closure names invalid domain {unit.domain}")
+        return Ok(None)
+
+    @staticmethod
+    pub def read(data: bytes) -> Result[Self, str]:
+        """Read the one record of an installed selection file, refusing an unknown domain."""
+        selection = RecordCodec.one[InstalledSelection](data)?
+        selection.admit()?
+        return Ok(selection)
+
+    pub def comic(self) -> Result[bytes, str]:
+        """Encode the admitted producer choices as the one record an installed selection file holds."""
+        self.admit()?
+        return RecordCodec.comic([self.clone()])
+
+
+pub def unit_revision(unit: ClosureUnit) -> str:
+    """The issued revision as releases compare it: decimal, or empty for a unit no registry issued."""
+    if unit.revision == 0:
+        return ""
+    return str(unit.revision)
+
+
+def is_digest(value: str) -> bool:
+    """Whether `value` is `sha256:` and 64 lowercase hexadecimal digits."""
+    if not value.startswith("sha256:") or len(value) != 71:
+        return false
+    for character in value[7:]:
+        if character not in "0123456789abcdef":
+            return false
+    return true
+
+
+def payload_digest(record: str, value: str) -> Result[None, str]:
+    """Refuse a recorded payload digest that no artifact's digest could equal; an empty one was never recorded."""
+    if value == "":
+        return Ok(None)
+    if not is_digest(value):
+        return Err(f"INCAN-REGISTRY-PAYLOAD: the installed registry's {record} has the malformed "
+            + f"payload_digest `{value}`; regenerate it with `sha256:` and 64 lowercase hexadecimal digits")
+    return Ok(None)
+
+
+def payload_refusal(entry: str, reason: str) -> str:
+    """Name the invalid attestation and require its producer to rebuild a complete installed record."""
+    return (f"INCAN-REGISTRY-PAYLOAD: the installed registry entry {entry} {reason}; "
+        + "regenerate the installed registry from the producer with one matching extern and library payload_digest")

@@ -1,0 +1,3 @@
+pub def seven() -> int:
+    """Give a value to the modules that import this entry module, which defines no `main`."""
+    return 7

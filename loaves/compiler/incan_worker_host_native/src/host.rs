@@ -9,13 +9,14 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use incan_worker_host_bindings::{
-    Clock, Connection, Emitter, Listener, Operation, SocketFile, bound_reads, bound_writes, close_connection,
-    connection_descriptor, dial, emit_worker_operation, listen, open_emitter, peer_uid, poll_listener, reachable,
-    receive_frame, send_frame, socket_file, socket_owner, trace_begin, wait_for_caller, withdraw,
+    Clock, Connection, Emitter, Listener, Operation, Owner, SocketFile, bound_reads, bound_writes, close_connection,
+    connection_descriptor, dial, emit_worker_operation, finish_connection, listen, open_emitter, peer_owner,
+    poll_listener, reachable, receive_frame, send_frame, socket_file, socket_owner, trace_begin, wait_for_caller,
+    withdraw,
 };
 
 use crate::endpoint::CallerWatch;
@@ -23,7 +24,10 @@ use crate::lifecycle::{
     ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, IDLE_SECONDS, Lifecycle, RELEASE_IDLE_MILLIS,
     Retirement, lifecycle,
 };
-use crate::protocol::{Admission, CompileRequest, MISMATCH, Reply, WorkerCommand, admit, ready_frame, reply_frame};
+use crate::protocol::{
+    Admission, CompileRequest, MISMATCH, Reply, WorkerCommand, admit, read_ready_acknowledgment, ready_frame,
+    reply_frame,
+};
 use crate::record_protocol::{RecordAdmission, RecordMessage, accept_record_reply, admit_record, record_frame};
 use crate::retention::{Retention, Selection};
 
@@ -49,7 +53,7 @@ pub struct HostSettings {
     pub home: String,
     pub bounds: Bounds,
     /// The only user served; `None` serves the user that owns the socket, which is the worker's own.
-    pub owner: Option<u32>,
+    pub owner: Option<Owner>,
     /// The descriptor directory authorizing record reads; socket lifecycle continues to use home.
     pub snapshot_authority: String,
 }
@@ -104,7 +108,7 @@ impl ActivationContext {
         }
         if ![&oven, &temporary, &authority]
             .into_iter()
-            .all(|path| path.is_empty() || path.starts_with('/'))
+            .all(|path| path.is_empty() || Path::new(path.as_str()).is_absolute())
         {
             return Err("compiler activation context paths must be absolute".to_owned());
         }
@@ -134,7 +138,7 @@ pub struct WorkerHost {
     home: String,
     socket: SocketFile,
     listener: Listener,
-    owner: u32,
+    owner: Owner,
     policy: Lifecycle,
     active: Option<Connection>,
     active_record: Option<RecordMessage>,
@@ -489,10 +493,7 @@ impl WorkerHost {
                     return None;
                 }
                 self.active_editor = request.command == WorkerCommand::Check
-                    && request
-                        .arguments
-                        .iter()
-                        .any(|argument| argument == "--retain-checked-modules");
+                    && request.arguments.iter().any(|argument| argument == "--editor-document");
                 self.active_record_build = request.command == WorkerCommand::Unit
                     && request
                         .arguments
@@ -526,18 +527,24 @@ impl WorkerHost {
         true
     }
 
-    /// Whether the OS reports the caller as the user this worker serves.
+    /// Whether the OS reports the caller as the user this worker serves. A caller whose owner cannot be read is not.
     fn served_peer(&self, caller: &Connection) -> bool {
-        peer_uid(caller).is_ok_and(|uid| uid == self.owner)
+        peer_owner(caller).is_ok_and(|owner| owner == self.owner)
     }
 
-    /// Send one reply, marked retired once the socket is withdrawn, then close the connection.
+    /// Send one reply, marked retired once the socket is withdrawn, then close the connection. A refusal can leave
+    /// part of the caller's input unread, so its connection is finished rather than closed: the caller reads the
+    /// refusal on every host. A served request was read whole, so its connection closes at once.
     fn answer(&self, caller: Connection, reply: &Reply) {
         if let Ok(frame) = reply_frame(reply, self.phase != Phase::Serving, &self.generation) {
             // A reply whose caller has gone needs no delivery: it already left.
             let _ = send_frame(&caller, &frame);
         }
-        hang_up(&caller);
+        if matches!(reply, Reply::Refused(_)) {
+            let _ = finish_connection(&caller);
+        } else {
+            hang_up(&caller);
+        }
     }
 
     /// Send one record reply and close its activation; lifecycle never adds fields to this schema.
@@ -571,12 +578,15 @@ pub fn start(arguments: &[String], footprint: i64) -> Result<WorkerHost, String>
     if !(4..=5).contains(&arguments.len()) {
         return Err("usage: --resident SOCKET GENERATION READY SOCKET_DIRECTORY [SNAPSHOT_AUTHORITY]".to_owned());
     }
-    if [0, 2, 3].iter().any(|index| !arguments[*index].starts_with('/')) {
+    if [0, 2, 3]
+        .iter()
+        .any(|index| !Path::new(&arguments[*index]).is_absolute())
+    {
         return Err("compiler worker endpoints and home must be absolute".to_owned());
     }
     let mut authority = arguments[3].clone();
     if let Some(selected) = arguments.get(4) {
-        if !selected.starts_with('/') {
+        if !Path::new(selected).is_absolute() {
             return Err("compiler snapshot authority must be absolute".to_owned());
         }
         authority = selected.clone();
@@ -611,7 +621,10 @@ fn retention_selection(ready: &str) -> Result<Option<Selection>, String> {
     };
     let (root, bytes, slot, report): (String, u64, String, String) =
         serde_json::from_slice(&encoded).map_err(|error| format!("compiler worker retention settings: {error}"))?;
-    if !root.starts_with('/') || !slot.starts_with('/') || !report.starts_with('/') {
+    if ![&root, &slot, &report]
+        .iter()
+        .all(|path| Path::new(path.as_str()).is_absolute())
+    {
         return Err("compiler worker retention paths must be absolute".to_owned());
     }
     Ok(Some(Selection {
@@ -642,7 +655,7 @@ fn bind_host(settings: &HostSettings, selection: Option<Selection>, footprint: i
     } else {
         settings.snapshot_authority.clone()
     };
-    let owner = settings.owner.unwrap_or_else(|| socket_owner(&bound));
+    let owner = settings.owner.clone().unwrap_or_else(|| socket_owner(&bound));
     let mut host = WorkerHost {
         generation: settings.generation.clone(),
         phase: Phase::Serving,
@@ -684,14 +697,22 @@ fn bind_host(settings: &HostSettings, selection: Option<Selection>, footprint: i
             }
         }
     }
-    // A worker that cannot announce itself is never sent a request.
+    // A worker that cannot announce itself is never sent a request. A write can succeed after the starter has gone
+    // (Windows reports the closed peer only on the next write), so only the starter's answer confirms that a starter
+    // took the announcement and records this worker; without it no caller would ever find the worker, so it retires.
     if !settings.ready.is_empty() {
-        let announcing = dial(&settings.ready)?;
+        let mut announcing = dial(&settings.ready)?;
         send_frame(
             &announcing,
             &ready_frame(&settings.generation, i64::from(std::process::id()))?,
         )?;
+        bound_reads(&mut announcing, READ_SECONDS);
+        let taken = receive_frame(&announcing).and_then(|answer| read_ready_acknowledgment(&answer));
         hang_up(&announcing);
+        if let Err(reason) = taken {
+            host.retire(Retirement::Unreachable);
+            return Err(format!("compiler worker readiness was not taken: {reason}"));
+        }
     }
     Ok(host)
 }

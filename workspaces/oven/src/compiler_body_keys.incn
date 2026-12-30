@@ -28,8 +28,8 @@ pub def project_declaration_slot(origin: str, module: str, name: str, identity: 
 
 
 def declaration_module_address(module: str) -> str:
-    """Keep the library-root slot spelling and preserve other checked module names."""
-    if module in [".", "main"]:
+    """Spell the library root's slot `lib`, as package reads name it; every other module keeps its name, `main` too."""
+    if module == ".":
         return "lib"
     return module
 

@@ -1,0 +1,8 @@
+pub def twice(value: int) -> int:
+    """Double a value for the modules that import this entry module."""
+    return value * 2
+
+
+def main() -> None:
+    """Run the project's second program."""
+    assert twice(3) == 6

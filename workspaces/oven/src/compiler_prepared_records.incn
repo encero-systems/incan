@@ -1,17 +1,22 @@
 """Stage and authenticate compiler facts in the current unpublished graph transaction."""
 
+from pub::internal_models.executable_items import EXECUTABLE_ITEM_FAMILY
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
-from pub::internal_models.overload_members import OVERLOAD_MEMBERS, read_method_members
 from std.encoding.hex import hexlify
 from std.fs import Path
 from rust::std::rc import Rc
+from rust::std::collections import HashMap, HashSet
 from std.primitives.hash import sha256
 from pub::internal_models import CompiledNamespaceValue, NamespaceOrder, ProducerRank, ProducerStage, checking_basis_key
 from pub::internal_models.namespace_order import encode_checking_basis
 from pub::incan_platform.store import Snapshot, Transaction, get, locate_value, stage_delete, stage_put
+from pub::incan_platform.store.segment_data import StagedValue
+from pub::incan_platform.store.pending_payloads import stage_pending_if_full
+from pub::incan_platform.store.staged_values import stage_value
 from pub::incan_mir_plan import CHECKED_MEMBER_INSTANCE, LoweringEvent, decode_plan_function_record
-from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
-from pub::internal_models.record_scope import MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request
+from pub::internal_models.record_scope import (
+    MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request, valid_key, valid_request,
+)
 from pub::internal_models.records import (
     AbsentFact,
     PreparationEvidence,
@@ -28,13 +33,13 @@ from pub::internal_models.records import (
     RecordRequest,
     RecordSelection,
     encode_record_key,
-    selected_record_bytes,
 )
+from compiler_prepared_inputs import PreparedBodyInput
 from compiler_body_keys import body_key, namespace_key
 from compiler_rust_witnesses import RustWitnessValues, prior_rust_absence, rust_evidence_key
 from compiler_source_projection import SourceFamily
 from compiler_body_fallbacks import member_event, member_namespace
-from compiler_graph_records import EditCutoff, evaluation_authority, prepare_evaluation
+from compiler_graph_records import EditCutoff, evaluation_authority, prepare_evaluation, prepare_staged_evaluation
 from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 pub from compiler_product_requests import prepared_product_request
 from compiler_lowering_order import LoweringOrder, LoweringOrders
@@ -50,6 +55,7 @@ from compiler_namespace_products import (
 )
 from unit import UnitDescription
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.path_components import place_below
 
 # Where a closed member product's record scalar inputs, as Lowering writes them, carry its body's source file and
 # checked witness.
@@ -69,7 +75,9 @@ pub class PreparedBodyRecordSource with RecordSource:
     """
 
     scope: ReadScope
-    values: Dict[str, bytes] = {}
+    values: Dict[str, PreparedBodyInput] = {}
+    # Imported suppliers belong to the selected authority; pending values belong to the transaction itself.
+    imported: set[str] = set()
     selected: Option[Snapshot] = None
     cutoff: EditCutoff = EditCutoff()
     absent: set[str] = set()
@@ -79,6 +87,8 @@ pub class PreparedBodyRecordSource with RecordSource:
     rust_replay: Rc[RustWitnessValues] = Rc.new(RustWitnessValues())
     rust_observed: RustWitnessValues = RustWitnessValues()
     rust_bound: set[str] = set()
+    # The Rust lookup and declaration records this publication stages with a value the selected graph does not hold.
+    pub rust_changed: list[RecordKey] = []
     rust_owner_reads: Dict[str, list[RecordKey]] = {}
     pub signature_documentation: Dict[str, list[RecordKey]] = {}
     positioned_bodies: Dict[str, RecordKey] = {}
@@ -89,6 +99,10 @@ pub class PreparedBodyRecordSource with RecordSource:
     compiler: Option[RecordKey] = None
     # Shared package slots, so a different consumer changing an interface retires this namespace too.
     interfaces: list[RecordKey] = []
+    # The graph this publication's transaction stages over; a source value it holds byte for byte is not staged.
+    pub staged_over: Option[Snapshot] = None
+    # Exact signatures selected from unchanged module censuses, shared by every fresh checker reader.
+    pub project_signatures: Dict[str, RecordKey] = {}
 
     @staticmethod
     pub def open(scope: ReadScope) -> PreparedBodyRecordSource:
@@ -97,6 +111,8 @@ pub class PreparedBodyRecordSource with RecordSource:
 
     pub def bind_selected(mut self, selected: Option[Snapshot], cutoff: EditCutoff) -> None:
         """Let fresh readers demand unaffected suppliers from the same selected graph; staged values take precedence."""
+        self.release_imported()
+        self.selected_namespace_digests = {}
         self.selected = selected
         self.cutoff = cutoff
 
@@ -106,8 +122,37 @@ pub class PreparedBodyRecordSource with RecordSource:
         self.interfaces = interfaces
 
     pub def add(mut self, key: str, value: bytes) -> None:
-        """Make one exact pending value available to later producers in the same transaction."""
+        """Replace a pending value's owner; later readers derive its logical projection and digests only once."""
+        self.add_prepared(key, PreparedBodyInput.open(value))
+
+    pub def add_staged(mut self, key: str, value: StagedValue) -> None:
+        """Share the staged supplier so append-only backing releases every alias of its encoded owner together."""
+        self.add_prepared(key, PreparedBodyInput.from_staged(value))
+
+    pub def stage_input(mut self, mut transaction: Transaction, key: str, value: bytes) -> Result[None, str]:
+        """Stage and retain one shared encoded input, spilling completed producer groups at the store's bound."""
+        staged = StagedValue.create(value)
+        stage_value(transaction, key, staged)
+        self.add_staged(key, staged)
+        return store_result(stage_pending_if_full(transaction))
+
+    pub def add_prepared(mut self, key: str, value: PreparedBodyInput) -> None:
+        """Transfer an already prepared input, sharing its physical owner and any logical projection across readers."""
+        _ = HashSet.remove(self.imported, key)
+        _ = HashMap.remove(self.selected_namespace_digests, key)
         self.values[key] = value
+
+    def release_import(mut self, key: str) -> None:
+        """Release one selected supplier this source imported; a value the transaction supplied stays."""
+        if key in self.imported:
+            _ = HashMap.remove(self.values, key)
+            _ = HashSet.remove(self.imported, key)
+
+    def release_imported(mut self) -> None:
+        """Release only selected suppliers before rebinding authority, preserving the transaction's pending values."""
+        for key in self.imported:
+            _ = HashMap.remove(self.values, key)
+        self.imported = set()
 
     pub def add_positioned_body(mut self, key: RecordKey, value: bytes) -> Result[None, str]:
         """Publish the current frame to the transaction and identify the owner whose demand may need rebinding."""
@@ -122,18 +167,37 @@ pub class PreparedBodyRecordSource with RecordSource:
         return None
 
     pub def add_verified_executable_scope(mut self, key: str, digest: str) -> None:
-        """Remember the complete digest checked before the transaction staged this scope."""
+        """Remember the complete digest checked before the transaction staged this scope or executable item."""
         self.executable_scope_digests[key] = digest
 
     pub def holds(self, key: str) -> bool:
-        """Whether a value is already available under one encoded record key."""
-        return key in self.values
+        """Whether the current transaction supplied this value, rather than importing a selected predecessor."""
+        return key in self.values and key not in self.imported
+
+    pub def staged_over_holds(self, key: str, value: bytes) -> Result[bool, str]:
+        """Whether the graph this transaction stages over holds exactly `value` at `key`, read from its index alone."""
+        return self.staged_over_has(key, hexlify(sha256.digest(value)))
+
+    pub def staged_over_value(self, key: str) -> Result[Option[bytes], str]:
+        """The value the graph this transaction stages over holds at `key`."""
+        if let Some(graph) = self.staged_over:
+            return store_result(get(graph, key))
+        return Ok(None)
+
+    pub def staged_over_has(self, key: str, digest: str) -> Result[bool, str]:
+        """Whether the graph this transaction stages over holds the value whose sha256 is `digest` at `key`."""
+        if let Some(graph) = self.staged_over:
+            match store_result(locate_value(graph, key))?:
+                Some(found) => return Ok(found.inline_value and not found.tombstone and hexlify(found.digest) == digest)
+                None => return Ok(false)
+        return Ok(false)
 
     pub def bind_rust_witnesses(
         mut self, selected: Option[Snapshot], origin: str,
         replay: Borrowed[Option[Rc[RustWitnessValues]]], observed: RustWitnessValues,
     ) -> None:
         """Hold the revalidated predecessor and the compiler's new witnesses for this transaction's readers."""
+        self.release_imported()
         self.rust_records = true
         self.rust_origin = origin
         match replay:
@@ -153,6 +217,8 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def bind_rust_read(mut self, mut prepared: Transaction, key: RecordKey, absent: bool) -> Result[None, str]:
         """Authenticate one actual read and stage its new witness once beside the reader that demands it."""
         encoded = encode_record_key(key)?
+        # A supplier imported before this binding may be the predecessor's value: the binding decides it from now on.
+        self.release_import(encoded)
         if absent:
             return self.bind_rust_absence(key, encoded)
         if encoded in self.absent or encoded in self.rust_observed.absent or encoded in self.rust_replay.as_ref().absent:
@@ -166,6 +232,7 @@ pub class PreparedBodyRecordSource with RecordSource:
             prior = self.rust_value(key, encoded)?
             if prior != Some(value):
                 stage_put(prepared, encoded, value)
+                self.rust_changed.append(key.clone())
         elif not self.has_rust_value(key, encoded)?:
             return Err(f"checked Rust selector {key.identity} has no admitted witness")
         self.rust_bound.add(encoded)
@@ -210,18 +277,24 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Transfer this transaction's staged values to its next producer phase after the previous phase finishes."""
         self.scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
 
+    pub def read_scope(self) -> ReadScope:
+        """The scope every activation of this source's current producer phase reads under."""
+        return self.scope.clone()
+
     pub def matches(self, key: str, value: bytes) -> bool:
         """Check whether two checked readers staged the same membership for their shared receiver."""
-        return key in self.values and self.values[key] == value
+        return key in self.values and self.values[key].matches(value)
 
     pub def for_profile(self, profile: str) -> PreparedBodyRecordSource:
         """Bind the same staged values to the next producer profile without weakening its read-scope check."""
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
-        return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
+        return PreparedBodyRecordSource(scope=scope, values=self.values, imported=self.imported,
+            absent=self.absent, compiler=self.compiler,
             selected=self.selected, cutoff=self.cutoff,
-            interfaces=self.interfaces,
+            interfaces=self.interfaces, staged_over=self.staged_over,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
+            rust_changed=self.rust_changed,
             rust_owner_reads=self.rust_owner_reads,
             positioned_bodies=self.positioned_bodies,
             executable_scope_digests=self.executable_scope_digests,
@@ -233,17 +306,20 @@ pub class PreparedBodyRecordSource with RecordSource:
     ) -> Result[None, str]:
         """Stage a checked phase and retain its standalone checking basis only when independently witnessed."""
         receipt = self.receipt(scope, key, reads, position.evidence)?
-        evaluation = prepare_evaluation(
+        staged = StagedValue.create(value)
+        evaluation = prepare_staged_evaluation(
             transaction, label,
             ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=dependency),
-            value, receipt,
+            staged, receipt,
         )?
         basis = checking_basis_key(key)?
         if independent:
-            stage_put(transaction, basis, encode_checking_basis(key, evaluation.receipt_root)?)
+            recorded = encode_checking_basis(key, evaluation.receipt_root)?
+            if not self.staged_over_holds(basis, recorded)?:
+                stage_put(transaction, basis, recorded)
         else:
             stage_delete(transaction, basis)
-        self.add(encode_record_key(key)?, value)
+        self.add_staged(encode_record_key(key)?, staged)
         return Ok(None)
 
     pub def stage_body_ir_value(
@@ -252,24 +328,25 @@ pub class PreparedBodyRecordSource with RecordSource:
     ) -> Result[None, str]:
         """Stage the positioned Body IR and carry its authenticated frame into lowering."""
         receipt = self.receipt(scope, key, reads, position.evidence)?
-        _ = prepare_evaluation(
+        staged = StagedValue.create(frame)
+        _ = prepare_staged_evaluation(
             transaction, label, ProducerRank(namespace=position.rank, stage=ProducerStage.BodyIr, dependency=0),
-            frame, receipt,
+            staged, receipt,
         )?
+        self.add_staged(encode_record_key(key)?, staged)
         if restored:
-            return self.add_positioned_body(key, frame)
-        self.add(encode_record_key(key)?, frame)
+            self.positioned_bodies[key.identity] = key
         return Ok(None)
 
     pub def receipt(
-        self,
+        mut self,
         scope: ReadScope,
         output: RecordKey,
         requests: list[RecordRequest],
         rank_certificate: str = "compiled-check",
         validated_plans: Dict[str, str] = {},
     ) -> Result[ReadReceipt, str]:
-        """Authenticate one producer's exact inputs from the caller-owned publication transaction."""
+        """Admit missing suppliers once, then authenticate this producer's exact selections and bounds."""
         preparation = PreparationEvidence(
             output=output,
             rank_certificate=rank_certificate,
@@ -289,8 +366,8 @@ pub class PreparedBodyRecordSource with RecordSource:
             encoded_key = encode_record_key(request.key)?
             mut item = request.clone()
             if request.byte_limit == MAX_CHECKER_ROW_BYTES and checked_row_family(request.key.family) and request.selection == RecordSelection.Field("value"):
-                if encoded_key in self.values:
-                    item = checked_row_request(request.key, len(self.values[encoded_key]))?
+                if self.holds(encoded_key):
+                    item = checked_row_request(request.key, self.values[encoded_key].length())?
             # The same selected field can appear at several checked source locations. One staged transaction
             # supplies it once. Other selections and byte limits on that key are independently authorized.
             if encoded_key not in positions:
@@ -305,14 +382,19 @@ pub class PreparedBodyRecordSource with RecordSource:
                 bounded.append(item)
         mut reads = RecordReads.start(scope, preparation, bounded)
         plans = AdmittedPlanDigests.open(scope, validated_plans)
+        # RecordReads owns refusal; an invalid envelope must not import a supplier before it returns that refusal.
+        can_admit = (
+            scope == self.scope and scope.snapshot != "" and scope.profile != ""
+            and rank_certificate != "" and valid_key(output)
+        )
         for item in bounded:
             mut retained = false
             if len(validated_plans) > 0 and plan_product(item.key):
                 written = encode_record_key(item.key)?
-                retained = written in validated_plans and written not in self.values
+                retained = written in validated_plans and not self.holds(written)
             result = match retained:
                 true => reads.read(plans, item)
-                false => reads.read(self, item)
+                false => self.admitted_read(reads, item, can_admit)
             match result:
                 RecordRead.Failed(fault) =>
                     written = encode_record_key(output)?
@@ -329,50 +411,49 @@ pub class PreparedBodyRecordSource with RecordSource:
             Ok(value) => value
             Err(_) => return RecordRead.Failed(ReadFault.InvalidEvidence)
 
-        if request.key.family == EXECUTABLE_SCOPE_FAMILY and key in self.executable_scope_digests:
+        content_addressed = request.key.family == EXECUTABLE_SCOPE_FAMILY or request.key.family == EXECUTABLE_ITEM_FAMILY
+        if content_addressed and key in self.executable_scope_digests:
             if request != prepared_product_request(request.key) or self.executable_scope_digests[key] != request.key.facet:
                 return RecordRead.Failed(ReadFault.InvalidEvidence)
             digest = self.executable_scope_digests[key]
             evidence = RevisionEvidence(scope=scope.clone(), request=request.clone(), revision=digest, semantic_digest=digest)
             return RecordRead.Found(SelectedFact(evidence=evidence, value=b"", selection_digest=digest))
-        physical = match self.physical_value(request, key):
-            Ok(Some(value)) => value
-            Ok(None) =>
-                if request.key.family == SourceFamily.DeclarationLookup.value() and key in self.absent:
-                    digest = hexlify(sha256.digest(key.encode("utf-8")))
-                    absence = AbsentFact(scope=scope.clone(), request=request.clone(), exclusion_digest=digest)
-                    return RecordRead.Absent(absence)
-                return RecordRead.Failed(ReadFault.UnfinishedSupplier)
+        if key in self.values:
+            return self.values[key].read(scope, request)
+        # A standalone RecordSource selection has no mutable receipt preparation to retain its input owner.
+        # It uses the same value admission as a receipt, with ownership ending after this one selection.
+        match self.physical_value(request, key):
+            Ok(Some(value)) => return PreparedBodyInput.open(value).read(scope, request)
             Err(_) => return RecordRead.Failed(ReadFault.DamagedRecord)
-        if request.key.family == OVERLOAD_MEMBERS:
-            return read_method_members(scope, request, physical)
-        if request.key.identity_profile != SOURCE_PROFILE:
-            return self.select_value(scope, request, physical, None)
-        value = match source_value(request.key, physical):
-            Ok(logical) => logical
-            Err(_) => return RecordRead.Failed(ReadFault.DamagedRecord)
-        return self.select_value(scope, request, value, Some(hexlify(sha256.digest(physical))))
+            Ok(None) => pass
+        if request.key.family == SourceFamily.DeclarationLookup.value() and key in self.absent:
+            digest = hexlify(sha256.digest(key.encode("utf-8")))
+            absence = AbsentFact(scope=scope.clone(), request=request.clone(), exclusion_digest=digest)
+            return RecordRead.Absent(absence)
+        return RecordRead.Failed(ReadFault.UnfinishedSupplier)
 
-    def select_value(
-        self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest], value: Borrowed[bytes],
-        revision: Option[str],
+    def admitted_read(
+        mut self, mut reads: BorrowedMut[RecordReads], item: RecordRequest, can_admit: bool,
     ) -> RecordRead:
-        """Hash the complete logical value in place and own only the selected bytes returned to the caller."""
-        selected = match selected_record_bytes(value, request):
-            Some(result) => result
-            None => return RecordRead.Failed(ReadFault.InvalidEvidence)
+        """Admit `item`'s supplier once when the receipt's envelope is valid, then select it for this receipt."""
+        if can_admit and valid_request(item):
+            if let Err(fault) = self.admit_input(item):
+                return RecordRead.Failed(fault)
+        return reads.read(self, item)
 
-        semantic = hexlify(sha256.digest(value))
-        physical = revision.unwrap_or(semantic.clone())
-        evidence = RevisionEvidence(
-            scope=scope.clone(), request=request.clone(), revision=physical, semantic_digest=semantic,
-        )
-        return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
+    def admit_input(mut self, request: Borrowed[RecordRequest]) -> Result[None, ReadFault]:
+        """Transfer an available selected supplier into this source before its immutable reader is invoked."""
+        key = encode_record_key(request.key).map_err((_) => ReadFault.InvalidEvidence)?
+        if key in self.values or key in self.absent or key in self.executable_scope_digests:
+            return Ok(None)
+        if let Some(value) = self.physical_value(request, key).map_err((_) => ReadFault.DamagedRecord)?:
+            self.values[key] = PreparedBodyInput.open(value)
+            self.imported.add(key)
+            return Ok(None)
+        return Err(ReadFault.UnfinishedSupplier)
 
     def physical_value(self, request: Borrowed[RecordRequest], key: str) -> Result[Option[bytes], str]:
-        """Read staged authority first, then an unaffected selected supplier or the admitted Rust witness."""
-        if key in self.values:
-            return Ok(Some(self.values[key]))
+        """Import an unaffected selected supplier or Rust witness only when the source has no value owner yet."""
         if key in self.absent:
             return Ok(None)
         if key in self.rust_bound and key in self.rust_observed.present:
@@ -437,8 +518,9 @@ pub class PreparedBodyRecordSource with RecordSource:
     ) -> Result[None, str]:
         """Bind an opaque compiler-authored semantic value to its own canonical store address and read receipt."""
         encoded = projection_value(key, semantic)?
-        _ = prepare_evaluation(transaction, key.family + "-" + key.identity, rank, encoded, receipt)?
-        self.add(encode_record_key(key)?, encoded)
+        staged = StagedValue.create(encoded)
+        _ = prepare_staged_evaluation(transaction, key.family + "-" + key.identity, rank, staged, receipt)?
+        self.add_staged(encode_record_key(key)?, staged)
         return Ok(None)
 
     pub def stage_call_contracts(
@@ -469,8 +551,10 @@ pub class PreparedBodyRecordSource with RecordSource:
                 key = contract_key(origin, contract.target)
                 slot = encode_record_key(key)?
                 encoded = projection_value(key, contract.digest.encode("utf-8"))?
-                stage_put(transaction, slot, encoded)
-                self.add(slot, encoded)
+                if self.holds(slot) or not self.staged_over_holds(slot, encoded)?:
+                    self.stage_input(transaction, slot, encoded)?
+                else:
+                    self.add(slot, encoded)
                 supplied[contract.target] = contract.digest
             mut targets: set[str] = set()
             mut module_reads: list[RecordKey] = []
@@ -535,11 +619,11 @@ pub class PreparedBodyRecordSource with RecordSource:
         encoded = encode_record_key(key)?
         if encoded not in self.selected_namespace_digests:
             if self.holds(encoded):
-                self.selected_namespace_digests[encoded] = hexlify(sha256.digest(self.values[encoded]))
+                self.selected_namespace_digests[encoded] = self.values[encoded].digest()
             else:
                 supplier = checked_member_input(graph, cutoff, key)?
-                self.selected_namespace_digests[encoded] = supplier.value_digest
                 self.add(encoded, supplier.value)
+                self.selected_namespace_digests[encoded] = supplier.value_digest
         if self.selected_namespace_digests[encoded] != expected:
             return Err(f"a retained namespace plan's checked supplier changed for {key.family} {key.identity}")
         return Ok(None)
@@ -570,11 +654,11 @@ pub class PreparedBodyRecordSource with RecordSource:
         marker: str = CHECKED_MEMBER_INSTANCE
         owner = last[len(marker):]
         # The existing scalar inputs carry the body source path and its checked witness.
-        root = io_result(Path(unit.project_root).resolve())?.0 + "/"
+        root = io_result(Path(unit.project_root).resolve())?.0
         file = io_result(Path(inputs[SOURCE_FILE_INPUT]).resolve())?.0
-        if not file.startswith(root):
-            return Err("closed member product names a source outside the selected project")
-        module = file[len(root):]
+        module = match place_below(file, root):
+            Some(place) => place
+            None => return Err("closed member product names a source outside the selected project")
         if member_namespace(unit, [module], event.identity)? != Some(module):
             return Err("closed member product names a different checked module")
         graph = match selected:

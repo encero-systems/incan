@@ -378,6 +378,8 @@ pub struct SymbolTable {
     /// modules so the identity embedded in its Rust symbols is exactly the package identity later hydrated by
     /// consumers from the `.incnlib` contract.
     package_identity: Option<String>,
+    /// Standard source capabilities keep their package owner even when this table checks an executable.
+    capability_package_identity: Option<&'static str>,
     /// True only while [`Self::add_builtins`] runs, so [`Self::define`] leaves identity assignment to the explicit
     /// registry identities that loop attaches (builtin aliases must carry the canonical registry spelling, which the
     /// generic mint cannot know).

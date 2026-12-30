@@ -8,7 +8,7 @@ use super::{
 mod host_authority;
 mod tables;
 
-pub use host_authority::HostCapability;
+pub use host_authority::{HOST_CAPABILITY_NAMESPACE, HostCapability};
 pub use tables::{STDLIB_NAMESPACES, STDLIB_TRAIT_METHOD_MODULES};
 
 /// Root stdlib namespace (e.g. `import std::...`).

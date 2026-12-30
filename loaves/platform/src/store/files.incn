@@ -9,6 +9,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import IndexError, unreadable_kind
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.segment_data import SegmentData
+from loaf.store.segment_io import write_segment
 
 static WORK: WorkObserver = WorkObserver()
 
@@ -28,9 +29,19 @@ pub def begin_work() -> Option[Clock]:
     return WORK.begin()
 
 
-pub def record_work(operation: Operation, key: str, clock: Option[Clock]) -> None:
-    """Complete a store operation without importing consumer policy."""
-    WORK.record(operation, key, clock, 0)
+pub def work_observed() -> bool:
+    """Whether the caller keeps store work records, before doing record-only preparation."""
+    return WORK.recording()
+
+
+pub def work_observer() -> WorkObserver:
+    """Share the caller's small callback policy with leaf accounting helpers that must not import the store."""
+    return WORK
+
+
+pub def record_work(operation: Operation, key: str, clock: Option[Clock], bytes: int = 0, records: int = 0) -> None:
+    """Complete a store operation, with the bytes and records it wrote, without importing consumer policy."""
+    WORK.record(operation, key, clock, bytes, records)
 
 
 pub model StoreError:
@@ -63,6 +74,16 @@ pub def index_failure(error: IndexError) -> StoreError:
 pub def unreadable_failure(object: Path, error: StoreIoError) -> StoreError:
     """A file the store names that could not be opened, mapped or read, with the kind `unreadable_kind` gives it."""
     return failure(unreadable_kind(object), object.value, error.message())
+
+
+pub def stat_failure(object: Path, error: StoreIoError) -> StoreError:
+    """
+    A file the store names whose metadata could not be read: damage, `integrity`, when the read itself found the file
+    gone, and `io` for any other cause, such as a link that loops, whatever a second existence probe would say.
+    """
+    if error.missing:
+        return failure(StoreFailure.Integrity, object.value, error.message())
+    return io_failure(object, error)
 
 
 pub def read_text(path: Path) -> Result[str, StoreError]:
@@ -152,7 +173,7 @@ def place_ordered(target: Path, data: bytes, order: FileOrder) -> Result[None, S
     temporary = target.at(f"{target.value}.{id()}.tmp")
     writing = begin_work()
     temporary.store_write_bytes(data).map_err((error) => io_failure(temporary, error))?
-    record_work(Operation.StoreFileWrite, target.value, writing)
+    record_work(Operation.StoreFileWrite, target.value, writing, bytes=len(data))
     return replace_synced(temporary, target, order)
 
 
@@ -161,8 +182,8 @@ pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError
     ensure_directory(target.parent())?
     temporary = target.at(f"{target.value}.{id()}.tmp")
     writing = begin_work()
-    name = temporary.store_write_segment(data).map_err((error) => io_failure(temporary, error))?
-    record_work(Operation.StoreFileWrite, target.value, writing)
+    name = write_segment(temporary, data).map_err((error) => io_failure(temporary, error))?
+    record_work(Operation.StoreFileWrite, target.value, writing, bytes=data.length)
     replace_synced(temporary, target, FileOrder.Contents)?
     return Ok(name)
 
@@ -205,7 +226,7 @@ pub def place_selection(
     pending = root.joinpath("PENDING")
     writing = begin_work()
     pending.store_write_bytes(selection).map_err((error) => io_failure(pending, error))?
-    record_work(Operation.StoreFileWrite, current.value, writing)
+    record_work(Operation.StoreFileWrite, current.value, writing, bytes=len(selection))
     publication_boundary("current-written")
     if not marker[0]:
         place_barriered(root.joinpath("FORMAT"), marker[1])?

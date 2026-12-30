@@ -1,12 +1,15 @@
 """Resolve, compare and atomically publish the one oven.lock owned by a root project."""
 
 from std.fs import Path
+from intake import registry_source_graph, registry_source_of
+from pub::incan_platform.path_places import relative_place
+from project_files import admitted_lock_file
 from std.json import JsonValue
 from c_interop import parse_c_targets
 from cli_help import refused_option
 from features import FeatureRequest
 from git_pins import GitSource
-from git_sources import GitRevisionKind
+from git_sources import GIT_ARCHIVE_PROFILE, GitRevisionKind
 from home_paths import TOOLCHAIN
 from intake import (
     ManifestReader,
@@ -18,6 +21,7 @@ from intake import (
     read_manifest_snapshot,
     read_project,
     project_lock_file,
+    release_registry_sources,
     remember_resolved_lock,
     restrict_git_pins,
 )
@@ -37,10 +41,10 @@ from lock_format import (
 )
 from json_fields import required_text
 from observation import file_digest, observe, trace
-from registry_units import RegistryDemand, RegistryUnit, RegistryUnits
+from registry_units import RegistryDemand, RegistryUnit, RegistryUnits, recorded_refusal
 from retained_reading_records import ReadingKind
 from retained_readings import recall, retain_content
-from rust_activation import DependencyDomain
+from rust_activation import DependencyDomain, TargetConfiguration
 from semver_req import (
     Version,
     compare_versions,
@@ -50,20 +54,24 @@ from semver_req import (
     requirement_matches,
     version_text,
 )
+from rust_build import support_producers
 from rust_registry import (
-    bind_installed_standard_registry, read_registry_units_with_admission, registry_selection, resolve_registry,
+    installed_source_registry, read_registry_units_with_admission, registry_selection, resolve_registry,
     standard_source_root,
 )
+from registry_freshness import stated_bounds
+from registry_revocation_record import recorded_revocations
 from store_path_conversion import ClientStoreAdmission
 from target_selection import cross_target
 from rust_target import target_configuration
 from toolchain import Toolchain, load_toolchain, rust_compiler
-from unit import discovered_project
+from unit import command_project
 from unit_freshness import compiler_fingerprint
+from withdrawn_pins import pin_key, released_pins, withdrawn_entries
 from error_text import intake_result
 
 # The selection under which a root lock's last no-change reconciliation is retained beside the lock.
-const SETTLED_LOCK: str = "incan.oven.settled-lock/2"
+const SETTLED_LOCK: str = "incan.oven.settled-lock/3"
 # A settled lock recorded by another compiler build of this version is retained under its own question, so a lock of
 # the active build is known settled without parsing it.
 const ANOTHER_BUILD: str = "\nanother-compiler-build"
@@ -132,8 +140,11 @@ pub model LockCommand:
     pub mode: str = ""
     pub check: bool = false
     # The Git revisions, keyed as `GitRequest.key` keys them, and the admitted local Loaves, keyed by `local_key`,
-    # that resolve or are admitted again instead of keeping their lock pins.
+    # that resolve or are admitted again instead of keeping their lock pins; and the registry Loaves, keyed by
+    # `registry_key`, whose withdrawn versions are selected again.
     pub moving: list[str] = []
+    # Whether no registry is read, so the lock gives up the sources it took from one.
+    pub compiled: bool = false
 
 
 pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
@@ -171,9 +182,11 @@ pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
         Some(root) =>
             reader = ManifestReader()
             restrict_git_pins(reader, false, command.moving)
+            if command.compiled:
+                release_registry_sources(reader)
             mut result = reconcile(
                 root, "debug", FeatureRequest(), {}, reader, command.mode, false, not command.check, admission,
-                check=command.check,
+                check=command.check, moving=command.moving,
             )?
             result.admitted = admission_lines(reader)
             return Ok(result)
@@ -230,22 +243,26 @@ pub def ensure_project_lock_with_admission(
         None => return Ok(None)
         Some(root) =>
             # 1. An edit to a source changes nothing a lock is resolved from.
+            # A lock whose name differs only by case is refused here, before a settled answer could skip the lock.
+            has_lock = admitted_lock_file(lock_path(root))?
             toolchain = load_toolchain()?
             identity = compiler_fingerprint(toolchain)?
             mut question = settled_question(toolchain, identity, profile, request, substitutes, locked)?
             mut lock = ""
-            if lock_path(root).is_file():
+            if has_lock:
                 lock = content_identity(lock_path(root))?
                 if standard_source_root(root)?:
                     question += "\ninstalled-standard-registry"
+            # A bound an operator states on a registry's age can pass with no input changed, so nothing settles it.
+            settles = len(stated_bounds()?) == 0
             # A lock of the active build is selected from its file by whoever reads it next, so it is not parsed here.
-            if settled(root, question, lock)?:
+            if settles and settled(root, question, lock)?:
                 return Ok(None)
-            if settled(root, question + ANOTHER_BUILD, lock)?:
+            if settles and settled(root, question + ANOTHER_BUILD, lock)?:
                 return select_active_build(root, identity, reader)
             # 2. Only a no-change result is retained, for the lock bytes it compared against.
             result = reconcile(root, profile, request, substitutes, reader, "", locked, false, admission)?
-            if not result.changed and result.interop == 0:
+            if settles and not result.changed and result.interop == 0:
                 if result.build_only:
                     question += ANOTHER_BUILD
                 remember_settled(root, question, reader, lock)
@@ -273,12 +290,16 @@ def settled_question(
 ) -> Result[str, str]:
     """
     Everything a root's lock is resolved from besides its own manifest and lock: the request, the toolchain with its
-    compiler build `identity` and the registry closure it ships, as one selection.
+    compiler build `identity` and the registry closure it ships, and the revocations this home has verified, as one
+    selection.
     """
     closure = observe(Path(toolchain.registry_units))?
     mut parts = [SETTLED_LOCK, TOOLCHAIN, identity, toolchain.registry_units_identity]
     parts.append(closure.stamp)
     parts.append(profile)
+    revocations = recorded_revocations()?
+    if revocations != "":
+        parts.append(f"revocations={revocations}")
     target = cross_target()
     if target != "":
         parts.append(f"target={target}")
@@ -373,9 +394,7 @@ def remember_settled(root: Path, question: str, reader: ManifestReader, lock: st
 
 pub def root_project(path: Path) -> Result[Option[Path], str]:
     """Resolve only the command's root project; dependency roots are never consulted for their own locks."""
-    if path.is_dir() and path.joinpath("loaf.toml").is_file():
-        return Ok(Some(path.resolve().map_err((error) => f"cannot {error.message()}")?))
-    match discovered_project(path)?:
+    match command_project(path, report_retired=true)?:
         None => return Ok(None)
         Some(root) => return Ok(Some(root.resolve().map_err((error) => f"cannot {error.message()}")?))
 
@@ -392,6 +411,7 @@ def reconcile(
     mut admission: BorrowedMut[ClientStoreAdmission],
     sources: bool = false,
     check: bool = false,
+    moving: list[str] = [],
 ) -> Result[LockResult, str]:
     """
     Resolve today's local and shipped-unit graph, retain valid pins, then compare or publish the generated lock.
@@ -433,10 +453,16 @@ def reconcile(
     registry.resolution_mode = mode
     if let Some(known) = existing:
         if keeps_existing(known, requested_mode, mode):
-            registry.recorded_bindings = retained_bindings(known, facets, registry.units)?
-    bind_installed_standard_registry(registry, facets, toolchain.native_closures)?
+            registry.recorded_bindings = retained_bindings(known, facets, registry, moving)?
+    registry = installed_source_registry(
+        registry,
+        facets,
+        toolchain.native_closures,
+        support_producers(facets, toolchain, reader)?,
+        reader,
+    )?
     selected = resolve_registry(registry, facets, profile, root.0)?
-    mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
+    mut generated = resolved_lock(root, mode, identity, configuration, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
     generated.interop = local_interop(root.0, projects, reader)?
     change, build_only = compare_resolution(existing, generated, identity, write or sources or check, check=check)?
@@ -568,28 +594,41 @@ pub def selected_mode(existing: Option[OvenLock], requested: str) -> str:
     return DEFAULT_MODE
 
 
-def keeps_existing(existing: OvenLock, requested: str, mode: str) -> bool:
+pub def keeps_existing(existing: OvenLock, requested: str, mode: str) -> bool:
     """Retain still-valid producers unless an explicit mode change requests another selection."""
     return requested == "" or existing.mode == mode
 
 
-def retained_bindings(
+pub def retained_bindings(
     lock: OvenLock,
     facets: list[LocalFacet],
-    units: list[RegistryUnit],
+    registry: RegistryUnits,
+    moving: list[str],
 ) -> Result[list[Tuple[str, str]], str]:
-    """Keep each prior root producer that exists and still satisfies the current requirement and feature demand."""
-    available = [unit.entry for unit in units]
+    """
+    Keep each prior root producer that exists and still satisfies the current requirement and feature demand. A
+    recorded version that satisfies the requirement but is withdrawn, or links a withdrawn one, is refused also when
+    the closure no longer has it or the lock took it from a registry's sources, unless `moving` releases it.
+    """
+    available = set([unit.entry for unit in registry.units])
+    withdrawn = withdrawn_entries(lock, registry)?
+    released = released_pins(lock, moving)
     mut bindings: list[Tuple[str, str]] = []
     for facet in facets:
         for request in facet.registry:
             selection = registry_selection(request)?
             for entry in lock.loaves:
-                if entry.origin != "toolchain" or entry.name != selection.loaf or entry.entry not in available:
+                if entry.origin not in ["registry", "toolchain"] or entry.name != selection.loaf:
                     continue
-                if (
-                    not requirement_matches(parse_requirement(selection.requirement)?, parse_version(entry.version)?)
-                    or not locked_features_cover(entry, facet.domain.value(), selection.features)
+                if not requirement_matches(parse_requirement(selection.requirement)?, parse_version(entry.version)?):
+                    continue
+                key = pin_key(entry.name, entry.version, entry.entry)
+                if let Some(refusal) = withdrawn.get(key):
+                    if key in released:
+                        continue
+                    return Err(recorded_refusal(refusal))
+                if entry.entry not in available or not locked_features_cover(
+                    entry, facet.domain.value(), selection.features,
                 ):
                     continue
                 binding = (facet.domain.value(), entry.entry)
@@ -610,36 +649,21 @@ def resolved_lock(
     root: Path,
     mode: str,
     identity: str,
-    target: str,
+    configuration: TargetConfiguration,
     facets: list[LocalFacet],
     registry: RegistryUnits,
     reader: ManifestReader,
 ) -> Result[OvenLock, str]:
     """Project the selected local and compiled registry graph into format 1, before adding interop facts and sealing its semantic identity."""
-    placement = editor_placement(reader)
-    original = match placement:
-        Some(overlay) => overlay.original_path(root)
-        None => root
     mut loaves: list[LockLoaf] = []
     for facet in facets:
-        mut entry = local_entry(root, facet, facets, registry, target)?
+        mut entry = local_entry(root, facet, facets, registry, configuration, registry_source_graph(reader))?
         if entry.origin == "path":
-            # A Loaf from a Git tree is pinned by its commit; a local Loaf admitted by copy, by its copy's digest at
-            # the directory it was admitted from, never the store's.
-            match git_source_of(reader, facet.project):
-                Some(source) => entry = git_entry(entry, source)
-                None =>
-                    mut selected = Path(facet.project)
-                    if let Some(pin) = admitted_source(reader, facet.project):
-                        selected = Path(pin.directory)
-                        entry.checksum = pin.digest
-                    if let Some(overlay) = placement:
-                        selected = overlay.original_path(selected)
-                    entry.path = relative_path(original, selected)
+            entry = placed_local(entry, facet.project, root, reader)?
         loaves.append(entry)
     refuse_two_commits(loaves)?
     for unit in registry.units:
-        loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, target)?)
+        loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, configuration.triple)?)
     return Ok(
         OvenLock(
             format=1,
@@ -651,19 +675,56 @@ def resolved_lock(
     )
 
 
+pub def placed_local(entry: LockLoaf, project: str, root: Path, reader: ManifestReader) -> Result[LockLoaf, str]:
+    """
+    Record a source facet's provenance. A published Loaf keeps its registry pin; a Git Loaf keeps its commit; a local
+    Loaf admitted by copy, by its copy's digest at the directory it was admitted from, never the store's.
+    """
+    if let Some(source) = registry_source_of(reader, project):
+        mut placed = entry.clone()
+        placed.origin = "registry"
+        placed.path = ""
+        placed.registry = source.issuer
+        placed.checksum = source.checksum
+        placed.revision = source.revision
+        placed.adopted = source.revision > 0
+        return Ok(placed)
+    match git_source_of(reader, project):
+        Some(source) => return Ok(git_entry(entry, source))
+        None => pass
+    mut placed = entry.clone()
+    mut original = root.clone()
+    mut selected = Path(project)
+    if let Some(pin) = admitted_source(reader, project):
+        selected = Path(pin.directory)
+        placed.checksum = pin.digest
+    if let Some(overlay) = editor_placement(reader):
+        original = overlay.original_path(root)
+        selected = overlay.original_path(selected)
+    placed.path = relative_path(original, selected)?
+    return Ok(placed)
+
+
 def local_entry(
     root: Path,
     facet: LocalFacet,
     facets: list[LocalFacet],
     registry: RegistryUnits,
-    target: str,
+    configuration: TargetConfiguration,
+    source_graph: bool,
 ) -> Result[LockLoaf, str]:
     """Record one root or path facet and its active edges before the caller places its source."""
     mut dependencies: list[LockDependency] = []
     for edge in facet.local:
         child = facet_for(edge.project, edge.domain, facets)?
+        mut selected_target = ""
+        if source_graph:
+            selected_target = configuration.domain_triple(edge.domain)
         dependencies.append(
-            LockDependency(key=edge.alias, loaf=child.package, version=child.version, domain=edge.domain.value()),
+            LockDependency(
+                key=edge.alias, loaf=child.package, version=child.version, domain=edge.domain.value(),
+                target=selected_target,
+            ),
         )
     for index in range(len(facet.registry)):
         selection = registry_selection(facet.registry[index])?
@@ -691,7 +752,7 @@ def local_entry(
             dependencies=dependencies,
             features=[
                 LockFeatures(
-                    target=lock_target(facet, target),
+                    target=lock_target(facet, configuration.domain_triple(facet.domain)),
                     domain=facet.domain.value(),
                     requested=facet.requested,
                     enabled=facet.features,
@@ -727,6 +788,8 @@ def git_entry(local: LockLoaf, source: GitSource) -> LockLoaf:
     entry.path = source.location
     entry.source = pin.repository
     entry.checksum = pin.digest
+    entry.git_archive = GIT_ARCHIVE_PROFILE
+    entry.git_loaf = pin.loaf.unwrap_or("")
     entry.commit = pin.commit
     if pin.kind == GitRevisionKind.Rev:
         entry.rev = pin.revision
@@ -737,7 +800,7 @@ def git_entry(local: LockLoaf, source: GitSource) -> LockLoaf:
     return entry
 
 
-def refuse_two_commits(loaves: list[LockLoaf]) -> Result[None, str]:
+pub def refuse_two_commits(loaves: list[LockLoaf]) -> Result[None, str]:
     """
     One Loaf of one repository has one commit in a graph (RFC 117): two requirements that select two commits of it are
     refused, naming both.
@@ -848,17 +911,9 @@ def dependency_key(unit: RegistryUnit) -> str:
     return unit.loaf.split("/")[-1].replace("-", "_")
 
 
-pub def relative_path(root: Path, selected: Path) -> str:
+pub def relative_path(root: Path, selected: Path) -> Result[str, str]:
     """Spell a local Loaf relative to the lock directory without retaining an absolute checkout path."""
-    base = root.0.split("/")
-    target = selected.0.split("/")
-    mut common = 0
-    while common < len(base) and common < len(target) and base[common] == target[common]:
-        common += 1
-    parts = [".." for _ in range(len(base) - common)] + target[common:]
-    if len(parts) == 0:
-        return "."
-    return "/".join(parts)
+    return relative_place(root.0, selected.0).map_err((reason) => f"cannot lock the local Loaf: {reason}")
 
 
 def root_loaf(lock: OvenLock) -> Result[LockLoaf, str]:

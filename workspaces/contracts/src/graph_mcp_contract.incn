@@ -194,8 +194,8 @@ def check_graph_task_schema(reply: JsonValue) -> Result[None, str]:
 
 
 def check_workspace_definition(reply: JsonValue, project: Path) -> Result[None, str]:
-    """Preserve the existing plain definition display and require its matched structured author."""
-    expected = "declaration provider::helper src/provider.incn:1"
+    """Require the project library's definition display and its matched structured author."""
+    expected = "declaration relationships::provider::helper src/provider.incn:1"
     if expected not in content(reply)?.split("\n"):
         return Err("MCP workspace definitions changed the ordinary display")
     response = result(reply)?
@@ -246,13 +246,13 @@ def check_authored_relationships(incan: str, project: Path, module_id: str) -> R
 def check_authored_answers(
     incan: str, project: Path, module_id: str, root: Path, bakery: Path, traces: Path,
 ) -> Result[None, str]:
-    """The four authored relationships, answered cold and then replayed warm from `bakery`."""
+    """The project library's four authored relationships, answered cold and replayed warm from `bakery`."""
     protocol = root.joinpath("queries")
     queries = [
-        ("refs", "helper", "reference \"provider::helper\" [author=workspace] \"src/main.incn:29\""),
-        ("callers", "helper", "call \"main\" [author=workspace] \"src/main.incn:29\""),
-        ("callees", "main", "call \"provider::helper\" [author=workspace] \"src/main.incn:29\""),
-        ("imports", module_id, "import \"provider::helper\" [author=workspace] \"src/main.incn:23\""),
+        ("refs", "helper", "reference \"relationships::provider::helper\" [author=workspace] \"src/main.incn:29\""),
+        ("callers", "helper", "call \"relationships::main\" [author=workspace] \"src/main.incn:29\""),
+        ("callees", "main", "call \"relationships::provider::helper\" [author=workspace] \"src/main.incn:29\""),
+        ("imports", module_id, "import \"relationships::provider::helper\" [author=workspace] \"src/main.incn:23\""),
     ]
     mut calls = [request(1, "server/discover", JsonValue.object({}))]
     for index in range(len(queries)):
@@ -412,7 +412,7 @@ def check_boundary_reference(reply: JsonValue, shown: str, author: str) -> Resul
 def check_boundary_call(reply: JsonValue, shown: str) -> Result[None, str]:
     """Attribute the consumer's call to the consumer even when the chosen callee belongs to a dependency."""
     anchor = json_text(JsonValue.string(shown))?
-    expected = f"call \"graph_checked::main::checked_helper\" [author=workspace] {anchor}"
+    expected = f"call \"graph_checked::lib::checked_helper\" [author=workspace] {anchor}"
     return check_authored_relationship(reply, 4, "callees", expected)
 
 
@@ -438,7 +438,7 @@ def check_boundary_author(
     identity: str,
 ) -> Result[None, str]:
     """Match the selected provider span in both the display and its typed authority."""
-    label = "graph_checked::main::checked_helper"
+    label = "graph_checked::lib::checked_helper"
     if f"declaration {label} {shown_span}" not in content(reply)?.split("\n"):
         return Err("MCP definitions displayed the provider under a different repository root")
     response = result(reply)?
@@ -468,7 +468,7 @@ def check_external_definition(
     external_anchor: str,
 ) -> Result[None, str]:
     """Match one external definition's display span and canonical author to the same-session context."""
-    label = "graph_checked::main::checked_helper"
+    label = "graph_checked::lib::checked_helper"
     context = content(context_reply)?
     author = "author=dependency:\"graph_checked@0.1.0\""
     authored = [line for line in context.split("\n") if label in line and external_anchor in line and author in line]

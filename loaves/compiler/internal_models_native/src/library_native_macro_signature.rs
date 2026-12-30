@@ -20,7 +20,7 @@ const PATH: &[u8] = b"path__";
 const DERIVE_LAYOUT: &str = "list<tuple<string,list<tuple<string,string>>>>";
 pub(crate) const MACRO_LAYOUT: &str = "tuple<list<u8>,list<tuple<string,list<tuple<string,string>>>>>";
 
-static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
+pub(crate) static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
         ROOT,
         "compiler.library.rust-macro-signature/1",

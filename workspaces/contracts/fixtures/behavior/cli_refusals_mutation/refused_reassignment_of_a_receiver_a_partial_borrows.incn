@@ -1,0 +1,15 @@
+# behavior: a local partial of a method borrows its receiver until its last call, so assigning the receiver's local a new value while the partial may still be called is refused at check time
+# expect-diagnostic: INCAN-T0126
+
+model User:
+    name: str
+
+    def label(self, prefix: str, suffix: str) -> str:
+        return prefix + self.name + suffix
+
+
+def main() -> None:
+    mut user = User(name="ann")
+    tag = partial user.label(prefix="x")
+    user = User(name="bob")
+    println(tag(suffix="!"))

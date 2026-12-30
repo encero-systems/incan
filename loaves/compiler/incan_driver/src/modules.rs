@@ -5,7 +5,6 @@
 //! Dependencies are sorted before dependents so typechecking sees imported types resolved.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use incan_lang::lang::conventions::{ENTRYPOINT_NAME, RESERVED_COMPILER_NAME_PREFIX};
@@ -13,7 +12,7 @@ use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_lang::lang::stdlib;
 
 use crate::diagnostics::{CliDiagnosticFailure, render_module_warnings};
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
 use crate::sources::{read_captured_source, read_source_for_diagnostics};
 use crate::unit::UnitKind;
@@ -24,9 +23,16 @@ use incan_frontend::module::{
     resolve_source_module_import_from_source_file, resolve_standard_source_module, self_import_diagnostic_message,
 };
 use incan_frontend::parsed_module::ParsedModule;
+use incan_frontend::registry_metadata::LIBRARY_REGISTRY_ENTRY_MODULE;
 use incan_frontend::{diagnostics, typechecker};
+use incan_loaf_names::{is_unaddressable, physical, physical_or_unresolved, portable};
+use incan_semantics_core::source_modules::source_module_candidates;
 
+mod host_declarations;
 mod library_seeds;
+mod source_import_edges;
+
+use source_import_edges::direct_local_dep_indexes;
 
 pub use library_seeds::library_source_seeds;
 
@@ -191,6 +197,7 @@ pub fn source_file_surface(
     let module_name = path_segments.join("_");
     let file_path = path.to_string_lossy().to_string();
     let base_dir = path.parent().unwrap_or(Path::new("."));
+    let provider_entry = project_library_entry(session).map_err(|error| unaddressable_source(&path, &error))?;
     let collected = collect_file(
         &file_path,
         module_name,
@@ -198,6 +205,7 @@ pub fn source_file_surface(
         session,
         base_dir,
         &HashMap::new(),
+        provider_entry.as_deref(),
         None,
     )?;
     Ok((collected.surface, collected.module))
@@ -220,6 +228,18 @@ pub fn collect_library_modules_detailed_with_vocabulary_source(
     selected_vocabulary_source: Option<&Path>,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let seeds = library_source_seeds(&path, session, selected_vocabulary_source).map_err(CliDiagnosticFailure::from)?;
+    collect_seeded_library(path, session, seeds, &mut SourceGraphReads::default())
+}
+
+/// Check the same source set for metadata with its authored entry identity, before checking fixes declaration paths.
+/// Ordinary library publication keeps its canonical package root; inspection retains a selected `main` as `main`.
+pub fn collect_source_metadata_modules(
+    path: PathBuf,
+    session: &CompilationSession,
+    selected_vocabulary_source: Option<&Path>,
+) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
+    let seeds = library_seeds::metadata_source_seeds(&path, session, selected_vocabulary_source)
+        .map_err(CliDiagnosticFailure::from)?;
     collect_seeded_library(path, session, seeds, &mut SourceGraphReads::default())
 }
 
@@ -251,41 +271,44 @@ fn collect_seeded_library(
     seeds: Vec<(PathBuf, String, Vec<String>)>,
     reads: &mut SourceGraphReads,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
-    let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let entry_path = physical_or_unresolved(&path).map_err(|error| unaddressable_source(&path, &error))?;
     let seeds = seeds
         .into_iter()
         .map(|(file, module_name, path_segments)| (file.to_string_lossy().into_owned(), module_name, path_segments))
         .collect();
-    collect_modules_detailed_from_seeds(path, session, seeds, &HashMap::new(), reads)
-        .map(|modules| entry_last(modules, &entry_path))
+    let modules = collect_modules_detailed_from_seeds(path, session, seeds, &HashMap::new(), reads)?;
+    entry_last(modules, &entry_path).map_err(|error| unaddressable_source(&entry_path, &error))
 }
 
 /// Keep the selected library entry last, as checked library publication expects.
-fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> Vec<ParsedModule> {
-    if let Some(entry_index) = modules.iter().position(|module| {
-        module
-            .file_path
-            .canonicalize()
-            .unwrap_or_else(|_| module.file_path.clone())
-            == entry_path
-    }) {
+fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> std::io::Result<Vec<ParsedModule>> {
+    let mut entry_index = None;
+    for (index, module) in modules.iter().enumerate() {
+        if physical_or_unresolved(&module.file_path)? == entry_path {
+            entry_index = Some(index);
+            break;
+        }
+    }
+    if let Some(entry_index) = entry_index {
         let entry = modules.remove(entry_index);
         modules.push(entry);
     }
-    modules
+    Ok(modules)
 }
 
-/// Return whether a root `main.incn` or `lib.incn` is the package entrypoint not selected by this build.
-fn is_unselected_package_entrypoint(source_root: &Path, source_file: &Path, selected_entrypoint: &Path) -> bool {
-    let canonical_source_root = source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf());
-    let canonical_source_file = source_file.canonicalize().unwrap_or_else(|_| source_file.to_path_buf());
-    if canonical_source_file == selected_entrypoint || canonical_source_file.parent() != Some(&canonical_source_root) {
-        return false;
+/// Locate the shared provider's authored entry through the same candidate order Oven uses to select it.
+///
+/// Publication puts that physical entry in the package namespace, while other files keep their source-module paths.
+/// Resolve it once per collection so every importing module borrows the same file identity, never an import spelling.
+fn project_library_entry(session: &CompilationSession) -> std::io::Result<Option<PathBuf>> {
+    if session.unit().project_library.is_none() {
+        return Ok(None);
     }
-    canonical_source_file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| matches!(stem, "lib" | "main"))
+    source_module_candidates(&session.source_root.join(LIBRARY_REGISTRY_ENTRY_MODULE))
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|entry| physical_or_unresolved(&entry))
+        .transpose()
 }
 
 /// Key one source file by identity rather than by the spelling used to reach it.
@@ -298,8 +321,8 @@ fn is_unselected_package_entrypoint(source_root: &Path, source_file: &Path, sele
 /// and reports the real failure. A module's [`ParsedModule::file_path`] keeps the spelling it was reached by, so
 /// callers that located the entry themselves can still find it by the path they passed in. The test runner's
 /// collector keys its edges with this function, which uses the same physical observation as module collection.
-pub(crate) fn source_identity_key(path: &str) -> String {
-    canonical_source_identity(path).unwrap_or_else(|| path.to_owned())
+pub(crate) fn source_identity_key(path: &str) -> std::io::Result<String> {
+    Ok(canonical_source_identity(path)?.unwrap_or_else(|| path.to_owned()))
 }
 
 #[cfg(test)]
@@ -308,27 +331,30 @@ thread_local! {
     static SOURCE_IDENTITY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Make one physical observation. Callers can preserve the authored spelling when no canonical path is available.
-fn canonical_source_identity(path: &str) -> Option<String> {
+/// Make one physical observation. Callers can preserve the authored spelling when no canonical path is available;
+/// a path Windows cannot address plainly is refused, never kept.
+fn canonical_source_identity(path: &str) -> std::io::Result<Option<String>> {
     #[cfg(test)]
     SOURCE_IDENTITY_QUERIES.with(|queries| queries.set(queries.get() + 1));
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::source_identity_key", input = path).entered();
-    fs::canonicalize(path)
-        .ok()
-        .map(|canonical| canonical.to_string_lossy().into_owned())
+    match physical(Path::new(path)) {
+        Ok(canonical) => Ok(Some(canonical.to_string_lossy().into_owned())),
+        Err(error) if is_unaddressable(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Reuse an observed import target or record the physical identity of an explicit seed.
-fn observe_source_identity(path: &str, observed: &mut HashMap<String, String>) -> (String, bool) {
+fn observe_source_identity(path: &str, observed: &mut HashMap<String, String>) -> std::io::Result<(String, bool)> {
     if let Some(identity) = observed.get(path) {
-        return (identity.clone(), true);
+        return Ok((identity.clone(), true));
     }
-    let Some(identity) = canonical_source_identity(path) else {
-        return (path.to_owned(), false);
+    let Some(identity) = canonical_source_identity(path)? else {
+        return Ok((path.to_owned(), false));
     };
     observed.insert(path.to_owned(), identity.clone());
-    (identity, false)
+    Ok((identity, false))
 }
 
 /// Collect one source graph from explicit seed modules through an already-resolved compilation session.
@@ -345,14 +371,22 @@ fn collect_modules_detailed_from_seeds(
     reads: &mut SourceGraphReads,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let base_dir = path.parent().unwrap_or(Path::new("."));
+    let provider_entry = project_library_entry(session).map_err(|error| unaddressable_source(&path, &error))?;
     let mut modules = Vec::new();
     let mut observed_identities = HashMap::new();
     let mut absent = AbsentSourcePaths::new(&mut reads.absent);
+    // The host declarations are collected after the seeds' own graphs, so their discovery keeps its order.
+    let mut host_probes = Vec::new();
+    let host_seeds = host_declarations::host_declaration_seeds(session, &mut host_probes)
+        .map_err(|error| unaddressable_source(&path, &error))?;
+    host_probes.iter().for_each(|probe| absent.observe(probe));
+    to_process.splice(0..0, host_seeds);
     // Each admitted identity keeps its module's discovery position for ordering.
     let mut id_by_key = HashMap::new();
     let mut dependency_edges: HashMap<String, HashSet<String>> = HashMap::new();
     while let Some((file_path, module_name, path_segments)) = to_process.pop() {
-        let (file_key, observed_import) = observe_source_identity(&file_path, &mut observed_identities);
+        let (file_key, observed_import) = observe_source_identity(&file_path, &mut observed_identities)
+            .map_err(|error| unaddressable_source(Path::new(&file_path), &error))?;
         let std::collections::hash_map::Entry::Vacant(discovery) = id_by_key.entry(file_key.clone()) else {
             continue;
         };
@@ -360,6 +394,10 @@ fn collect_modules_detailed_from_seeds(
         let physical_import_path = (observed_import && file_key != file_path).then(|| PathBuf::from(&file_key));
         let dependencies = dependency_edges.entry(file_key).or_default();
 
+        if let Some(root) = library_entry_root(&file_path, &module_name, &path_segments, session) {
+            modules.push(root);
+            continue;
+        }
         reads.read.push(PathBuf::from(&file_path));
         let mut collected = collect_file(
             &file_path,
@@ -368,6 +406,7 @@ fn collect_modules_detailed_from_seeds(
             session,
             base_dir,
             open_sources,
+            provider_entry.as_deref(),
             Some(&mut absent),
         )?;
         collected.module.physical_import_path = physical_import_path;
@@ -437,6 +476,7 @@ fn collect_file(
     session: &CompilationSession,
     base_dir: &Path,
     open_sources: &HashMap<PathBuf, String>,
+    provider_entry: Option<&Path>,
     mut absent: Option<&mut AbsentSourcePaths<'_>>,
 ) -> Result<CollectedFile, CliDiagnosticFailure> {
     let ParsedSource {
@@ -449,7 +489,8 @@ fn collect_file(
     let file_path_obj = Path::new(&file_path);
 
     let current_base = file_path_obj.parent().unwrap_or(base_dir);
-    respell_project_library_imports(&mut ast, current_base, session);
+    respell_project_library_imports(&mut ast, current_base, session, provider_entry)
+        .map_err(|error| unaddressable_source(file_path_obj, &error))?;
     let mut surface = SourceFileSurface {
         path: PathBuf::from(file_path),
         modules: Vec::new(),
@@ -463,9 +504,14 @@ fn collect_file(
     for mut resolved in resolve_program_source_imports(&ast, current_base, Some(import_root)) {
         let span = resolved.span;
         if let SourceModuleImportResolution::Stdlib { module_path } = &resolved.resolution
-            && let Some(module_ref) = own_standard_module(session, module_path, &mut resolved.probed)
+            && let Some(found) = own_standard_module(session, module_path, &mut resolved.probed)
         {
-            resolved.resolution = SourceModuleImportResolution::Local(module_ref);
+            resolved.resolution = match found {
+                Ok(module_ref) => SourceModuleImportResolution::Local(module_ref),
+                Err(error) => SourceModuleImportResolution::Unaddressable {
+                    message: error.to_string(),
+                },
+            };
         }
         for probe in resolved.probed {
             if let Some(paths) = absent.as_deref_mut() {
@@ -496,6 +542,10 @@ fn collect_file(
             }
             SourceModuleImportResolution::OutsideSourceRoot { spelling } => {
                 missing_modules.push(diagnostics::errors::source_module_outside_root(&spelling, span));
+                continue;
+            }
+            SourceModuleImportResolution::Unaddressable { message } => {
+                missing_modules.push(diagnostics::CompileError::new(message, span));
                 continue;
             }
             SourceModuleImportResolution::Stdlib { .. } | SourceModuleImportResolution::External => continue,
@@ -600,23 +650,72 @@ fn source_import_root<'a>(session: &'a CompilationSession, source: &Path) -> &'a
     &session.source_root
 }
 
+/// The generated root of a program whose entry module the project's shared library provides: one import of the
+/// entry's `main` from that library module, so the program compiles none of its own source and links the entry the
+/// library compiled. The entry file is not read, so an edit of it reaches the program only through the library.
+/// [`UnitDescription::library_entry_module`](crate::unit::UnitDescription::library_entry_module) decides which
+/// entry qualifies; a unit that selects explicit program entries keeps collecting them.
+fn library_entry_root(
+    file_path: &str,
+    module_name: &str,
+    path_segments: &[String],
+    session: &CompilationSession,
+) -> Option<ParsedModule> {
+    let unit = session.unit();
+    let path = unit.library_entry_module(Path::new(file_path))?;
+    let library = unit.project_library.as_ref()?;
+    let import = incan_frontend::ast::ImportDecl {
+        visibility: incan_frontend::ast::Visibility::Private,
+        kind: ImportKind::PubFrom {
+            library: library.clone(),
+            path,
+            items: vec![incan_frontend::ast::ImportItem {
+                name: ENTRYPOINT_NAME.to_string(),
+                alias: None,
+            }],
+        },
+        alias: None,
+    };
+    let span = incan_frontend::ast::Span::default();
+    Some(ParsedModule {
+        name: module_name.to_owned(),
+        path_segments: path_segments.to_vec(),
+        file_path: PathBuf::from(file_path),
+        physical_import_path: None,
+        source_positions: diagnostics::SourcePositionIndex::new(""),
+        document_tokens: None,
+        native_trivia: Vec::new(),
+        source: String::new(),
+        ast: Program {
+            declarations: vec![incan_frontend::ast::Spanned::new(Declaration::Import(import), span)],
+            source_path: Some(file_path.to_owned()),
+            ..Program::default()
+        },
+        gated_exports: Vec::new(),
+    })
+}
+
 /// Respell each project-local import of a module the project's shared library provides as an import of that
 /// library, so the module is linked rather than compiled again. The library provides every source-root module but
-/// the excluded ones and the root entry files, as [`library_source_seeds`] selects them. Only the import's kind
-/// changes: its span, alias and items stay, so diagnostics and panic locations still name the authored file and line.
-fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: &CompilationSession) {
+/// the excluded ones, library and program entries included, as [`library_source_seeds`] selects them. The items and
+/// authored span stay. An entry-module import retains its written binding name when the published package-root path
+/// would otherwise use the dependency key.
+fn respell_project_library_imports(
+    ast: &mut Program,
+    base_dir: &Path,
+    session: &CompilationSession,
+    provider_entry: Option<&Path>,
+) -> std::io::Result<()> {
     let unit = session.unit();
     let Some(library) = &unit.project_library else {
-        return;
+        return Ok(());
     };
-    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let root = canonical(&session.source_root);
-    let entry = canonical(&unit.source);
+    let root = physical_or_unresolved(&session.source_root)?;
     let excluded = unit
         .excluded_sources
         .iter()
-        .map(|source| canonical(source))
-        .collect::<BTreeSet<_>>();
+        .map(|source| physical_or_unresolved(source))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
     let current_source_file = ast.source_path.clone().map(PathBuf::from);
     for declaration in &mut ast.declarations {
         let Declaration::Import(import) = &mut declaration.node else {
@@ -634,15 +733,21 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
             continue;
         };
         let file = module_ref.physical_path;
-        if !file.starts_with(&root)
-            || excluded.contains(&file)
-            || is_unselected_package_entrypoint(&root, &file, &entry)
-        {
+        if !file.starts_with(&root) || excluded.contains(&file) {
             continue;
         }
-        let Some(path) = logical_module_segments_from_file(&root, &file) else {
+        let Some(mut path) = logical_module_segments_from_file(&root, &file) else {
             continue;
         };
+        // The provider publishes its entry at the package root, regardless of the authored file layout.
+        if provider_entry == Some(file.as_path()) {
+            if import.alias.is_none() {
+                if let ImportKind::Module(imported) = &import.kind {
+                    import.alias = imported.segments.last().cloned();
+                }
+            }
+            path.clear();
+        }
         let kind = std::mem::replace(&mut import.kind, ImportKind::Python(String::new()));
         import.kind = match kind {
             ImportKind::From { items, .. } => ImportKind::PubFrom {
@@ -656,6 +761,7 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
             },
         };
     }
+    Ok(())
 }
 
 /// The physical source module a standard package's own `std.<root>.…` import names, when the session is that
@@ -664,7 +770,7 @@ fn own_standard_module(
     session: &CompilationSession,
     module_path: &[String],
     probes: &mut Vec<PathBuf>,
-) -> Option<SourceModuleRef> {
+) -> Option<std::io::Result<SourceModuleRef>> {
     let policy = session.own_standard_package()?;
     let root = module_path.get(1)?;
     if !policy.namespace_roots.contains(&root.as_str()) {
@@ -681,15 +787,15 @@ fn missing_module_error(
     span: incan_frontend::ast::Span,
 ) -> diagnostics::CompileError {
     let project_root = &session.unit().project_root;
-    let project_root = project_root.canonicalize().unwrap_or_else(|_| project_root.clone());
+    // The root only shortens the file names this refusal shows; a root Windows cannot address plainly shortens
+    // nothing, so each file is shown whole.
+    let project_root = physical_or_unresolved(project_root).ok();
     let module_files = missing
         .module_files
         .iter()
         .map(|file| {
-            file.strip_prefix(&project_root)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .into_owned()
+            let relative = project_root.as_deref().and_then(|root| file.strip_prefix(root).ok());
+            portable(relative.unwrap_or(file))
         })
         .collect::<Vec<_>>();
     diagnostics::errors::source_module_not_found(
@@ -697,6 +803,16 @@ fn missing_module_error(
         missing.standard_module.as_deref(),
         &module_files,
         span,
+    )
+}
+
+/// Refuse a source whose path Windows cannot address without the verbatim prefix, naming the component and why.
+fn unaddressable_source(path: &Path, error: &std::io::Error) -> CliDiagnosticFailure {
+    CliDiagnosticFailure::single(
+        path.to_string_lossy(),
+        "",
+        diagnostics::CompileError::new(error.to_string(), incan_frontend::ast::Span::default()),
+        diagnostics::DiagnosticPhase::Import,
     )
 }
 
@@ -719,8 +835,9 @@ pub fn topologically_sort_modules(
     let id_by_key = modules
         .iter()
         .enumerate()
-        .map(|(id, module)| (source_identity_key(&module.file_path.to_string_lossy()), id))
-        .collect();
+        .map(|(id, module)| Ok((source_identity_key(&module.file_path.to_string_lossy())?, id)))
+        .collect::<std::io::Result<_>>()
+        .map_err(|error| CliError::failure(error.to_string()))?;
     Ok(order_source_modules(modules, dependency_edges, &id_by_key))
 }
 
@@ -1026,117 +1143,6 @@ fn reachable_imports<I: Iterator<Item = usize>>(
         .collect()
 }
 
-/// Collect immediate local source dependencies for one collected module from bare and absolute `loaf.*` imports.
-/// The owning closure walk supplies the same collected-module index and filters its own back edges.
-fn direct_local_dep_indexes(
-    modules: &[ParsedModule],
-    module_index: usize,
-    module_idx_by_key: &HashMap<String, usize>,
-    own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
-) -> BTreeSet<usize> {
-    let mut dep_indexes: BTreeSet<usize> = BTreeSet::new();
-    for decl in &modules[module_index].ast.declarations {
-        let incan_frontend::ast::Declaration::Import(import) = &decl.node else {
-            continue;
-        };
-        match &import.kind {
-            ImportKind::From { module, .. } => {
-                if let Some(dep_idx) = resolve_local_dep_index(
-                    &modules[module_index].path_segments,
-                    module,
-                    module_idx_by_key,
-                    own_standard_package,
-                ) && dep_idx != module_index
-                {
-                    dep_indexes.insert(dep_idx);
-                }
-            }
-            ImportKind::Module(path) => {
-                let dep_idx = resolve_local_dep_index(
-                    &modules[module_index].path_segments,
-                    path,
-                    module_idx_by_key,
-                    own_standard_package,
-                )
-                .or_else(|| {
-                    let mut parent_path = path.clone();
-                    parent_path.segments.pop();
-                    resolve_local_dep_index(
-                        &modules[module_index].path_segments,
-                        &parent_path,
-                        module_idx_by_key,
-                        own_standard_package,
-                    )
-                });
-                if let Some(dep_idx) = dep_idx
-                    && dep_idx != module_index
-                {
-                    dep_indexes.insert(dep_idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    dep_indexes
-}
-
-/// Resolve one import path to the exact collected source module, including a safe nested-entry fallback.
-fn resolve_local_dep_index(
-    current_module_path: &[String],
-    path: &ImportPath,
-    module_idx_by_key: &HashMap<String, usize>,
-    own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
-) -> Option<usize> {
-    let exact = logical_source_import_candidates(current_module_path, path)
-        .into_iter()
-        .find_map(|candidate| {
-            let key = canonicalize_source_module_segments(&candidate).join("_");
-            module_idx_by_key.get(&key).copied()
-        });
-    if exact.is_some() {
-        return exact;
-    }
-
-    // A standard package writes its public spelling (`std.registry`) for its own physical source module
-    // (`registry`); only a root its policy assigns it makes this a source-graph edge.
-    if path.parent_levels == 0
-        && !path.is_absolute
-        && path.segments.first().map(String::as_str) == Some(stdlib::STDLIB_ROOT)
-        && own_standard_package.is_some_and(|policy| {
-            path.segments
-                .get(1)
-                .is_some_and(|root| policy.namespace_roots.contains(&root.as_str()))
-        })
-    {
-        let physical_key = canonicalize_source_module_segments(&path.segments[1..]).join("_");
-        if let Some(index) = module_idx_by_key.get(&physical_key).copied() {
-            return Some(index);
-        }
-    }
-    if path.is_absolute || path.parent_levels > 0 {
-        return None;
-    }
-
-    // CLI entrypoints retain the synthetic logical name `main` even when their file lives in a nested source
-    // directory. The on-disk resolver has already admitted the sibling into this module set; recover that
-    // canonical identity only when the bare import suffix identifies exactly one collected module.
-    let suffix = canonicalize_source_module_segments(&path.segments).join("_");
-    if suffix.is_empty() {
-        return None;
-    }
-    let suffix = format!("_{suffix}");
-    let mut matches = module_idx_by_key
-        .iter()
-        .filter_map(|(key, index)| key.ends_with(&suffix).then_some(*index))
-        .collect::<Vec<_>>();
-    matches.sort_unstable();
-    matches.dedup();
-    match matches.as_slice() {
-        [index] => Some(*index),
-        _ => None,
-    }
-}
-
 /// Register every collected module's real path segments with a checker before typechecking.
 ///
 /// The dependency cache is keyed by the flattened, underscore-joined module name, which also names the native Rust
@@ -1177,3 +1183,6 @@ mod retained_namespace_tests {
 
 #[cfg(test)]
 pub(crate) mod source_surface_tests;
+
+#[cfg(test)]
+mod host_declarations_tests;

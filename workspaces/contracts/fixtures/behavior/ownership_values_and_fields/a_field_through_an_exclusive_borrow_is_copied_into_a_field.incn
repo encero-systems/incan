@@ -1,0 +1,25 @@
+# behavior: a field read through a BorrowedMut input is a read of a place the caller sees, so a plain owned field of an owned result receives a copy of it (RFC 164)
+# expect-stdout:
+#   h
+
+model Selected:
+    pub home: str
+
+
+model Pending:
+    pub selected: Selected
+
+
+model Kept:
+    pub selected: Selected
+
+
+def keep(mut pending: BorrowedMut[Pending]) -> Owned[Kept]:
+    return Kept(selected=pending.selected)
+
+
+def main() -> None:
+    mut pending = Pending(selected=Selected(home="h"))
+    kept = keep(pending)
+    pending.selected.home = "g"
+    println(kept.selected.home)

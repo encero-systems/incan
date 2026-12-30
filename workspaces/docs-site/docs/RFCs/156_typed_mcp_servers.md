@@ -142,7 +142,7 @@ That is the whole server. The AI client sees two tools, `search_tickets` and `cl
 
 Some things a handler needs do not come from the AI. `ToolContext.current()` gives the running call's cancel signal, deadline, caller identity and a way to report progress, as `telemetry.current_span()` gives the current span. Outside a call it returns an empty context, so a direct test still works.
 
-### What the return type means
+### What a tool's return type means
 
 The return type decides the reply, so most tools need no wrapper:
 
@@ -156,13 +156,15 @@ The return type decides the reply, so most tools need no wrapper:
 
 ### When a call fails
 
-A request that breaks the protocol, such as one naming an unknown tool, gets a protocol error. Bad arguments and handler errors come back as an ordinary `isError` reply, because that is what a model can read and correct. RFC 146's complete reporting means one reply lists every bad input:
+A request that breaks the protocol, such as one naming an unknown tool, gets a protocol error. For `tools/call`, bad arguments and handler errors come back as an ordinary `isError` reply, because that is what a model can read and correct. RFC 146's complete reporting means one reply lists every bad input:
 
 ```text
 isError: true
 - limit: expected an integer
 - query: this field is required
 ```
+
+`resources/read` and `prompts/get` use JSON-RPC errors instead; their results have no `isError` field. A missing resource or an invalid prompt argument is `-32602`, and an unexpected internal failure is `-32603`.
 
 The typed error keeps its identity on the server, in the receipt and the telemetry span, and is never reconstructed from text. Secrets are redacted from everything a client sees. A failing handler never ends the server.
 
@@ -227,7 +229,7 @@ In stdio mode the AI client starts your program and reads its messages from stan
 
 ### Test a server
 
-`std.mcp.testing` provides an `mcp_client` fixture, as `std.http.testing` provides `http_mock`. It drives a `Server` in-process through real protocol messages, without a transport.
+`std.mcp.testing` provides an `mcp_client` fixture, as `std.http.testing` provides `http_mock`. It drives a `Server` in-process through real protocol messages, without a transport. Separate stdio fixtures exercise framing, standard-output isolation and cancellation through a process and its pipes. The official conformance suite exercises the HTTP mount.
 
 ## Reference-level explanation
 
@@ -273,14 +275,14 @@ In stdio mode the AI client starts your program and reads its messages from stan
 ### Handlers and context
 
 16. A handler may be synchronous or async, and a synchronous handler must not prevent other requests from running.
-17. `ToolContext.current()` must return the running call's context, and an empty context outside a call. It must provide `cancel`, an RFC 142 `CancellationToken` that fires on `notifications/cancelled` or a closed stream; `deadline: Option[Instant]`, from `timeout=`; `principal: Option[Principal]`; `client`, for display only; `client_capabilities`; `progress(done, total)`, which reports when the request carries a progress token; and `log`, which honors the requested log level.
-18. Cancellation must drop the pending await under RFC 142 and RFC 094, with no retry and no rollback.
+17. `ToolContext.current()` must return the running call's context, and an empty context outside a call. It must provide `cancel`, an RFC 142 `CancellationToken` that fires on `notifications/cancelled` or a closed stream; `deadline: Option[Instant]`, from `timeout=`; `principal: Option[Principal]`; `client`, for display only; `client_capabilities`, from this request; and `progress(done, total)`, which reports only while the request is running and carries a progress token. A progress notification must echo the token with its JSON type, and its `progress` value must increase. Application logs use stderr or RFC 095 telemetry, not MCP log notifications.
+18. Cancellation must drop the pending await under RFC 142 and RFC 094, with no retry and no rollback. After a client cancels a stdio request, the server must send nothing further for that request: no result, error or progress notification. An unknown, finished or malformed cancellation must be ignored without a reply; a response already sent before cancellation is not retracted.
 
 ### Results and failures
 
-19. Replies must follow the table in the guide. Successful structured output must satisfy the advertised output schema.
-20. Protocol failures must be JSON-RPC errors: an unknown tool, missing required `_meta` or a malformed call shape is `-32602`; malformed JSON or JSON nested beyond `max_depth` is `-32700`; an oversized message is `-32600`; an unsupported protocol version is `-32022`; a handler panic is `-32603`.
-21. Argument decoding failures and handler `Err` values must be tool execution errors with `isError: true`. `content` must hold the RFC 131 message chain, redacted under RFC 103. Structured detail, with paths and case identities, must go under an Incan-owned reverse-DNS `_meta` key, not in `structuredContent`, which must match the output schema.
+19. Tool replies must follow the table in the guide. Every result must carry `resultType: "complete"` or, for the permitted multi round-trip methods, `resultType: "input_required"`. Every result should carry the server's name and version under `_meta["io.modelcontextprotocol/serverInfo"]`, unless the server is configured to omit that identity. Successful structured output must satisfy the advertised output schema. A complete tool result must carry `content` even when it also carries `structuredContent`; an explicit structured `null` must remain distinct from an absent member.
+20. Protocol failures must be JSON-RPC errors: an unknown method, or one whose server capability is not advertised, is `-32601`; an unknown tool, missing required `_meta` or a malformed call shape is `-32602`; malformed JSON or JSON nested beyond `max_depth` is `-32700`; an oversized message is `-32600`; an unsupported protocol version is `-32022`, with `error.data.supported` and `error.data.requested`; a required client capability that is absent is `-32021`, with `error.data.requiredCapabilities` as a client-capabilities object; a handler panic is `-32603`. Readable request ids must be echoed with their JSON type; when the id cannot be read, it must be omitted, never replaced with `null`. The depth and size codes are this server's policy for limits the protocol does not assign a code to.
+21. For `tools/call`, argument decoding failures and handler `Err` values must be tool execution errors with `isError: true`. `content` must hold the RFC 131 message chain, redacted under RFC 103. Structured error detail, with paths and case identities, must go under an Incan-owned reverse-DNS `_meta` key; it must not replace the successful value in `structuredContent`, whose presence requires conformance to the output schema. For `resources/read` and `prompts/get`, decoding failures and handler errors must be JSON-RPC errors, never `isError` results. A missing resource, unknown prompt or missing or invalid prompt argument must be `-32602`; an unexpected internal failure must be `-32603`. A missing resource must not be represented by an empty `contents` array. Any structured error detail must be redacted under RFC 103 and carried in `error.data`.
 22. A typed failure must keep its identity locally in the receipt and the span. Secrets must not leak through argument echoes, defaults, cache keys, tracebacks or protocol errors.
 23. `serve_stdio` must return `Ok(None)` on stdin's end and `Err(McpError.Transport(cause))` on a transport failure. A handler failure must never end the server.
 
@@ -293,39 +295,41 @@ In stdio mode the AI client starts your program and reads its messages from stan
 
 ### Protocol
 
-28. A server must implement MCP 2026-07-28 and list it in `supportedVersions`. It must answer `initialize` with the error that names its supported versions, and must implement `server/discover`.
-29. The server must implement the protocol's message patterns: multi round-trip requests, `subscriptions/listen` acknowledgment, cancellation, progress and logging. Elicitation, sampling and resource-update subscriptions must be advertised only when the catalog uses them.
-30. The server must never send an input request of a kind the client did not declare. It must integrity-protect `requestState`, which the protocol treats as attacker-controlled, binding it to the principal, a time limit and a digest of the request with a key the server holds.
+28. A server must implement MCP 2026-07-28 and list it in `supportedVersions`. It must implement `server/discover`, and validate the protocol version and client capabilities in every request's `_meta`, without taking either from earlier messages or requiring discovery first. It must answer `initialize` with an error naming its supported versions. On stdio that is `-32022` when the legacy requested version is a readable string, and otherwise `-32602` because the required requested-version value is unavailable. Over HTTP, an `initialize` without the required headers is rejected as requirement 38 says, with HTTP 400 and `-32020`, and the message names the supported versions.
+29. The server must implement multi round-trip requests, `subscriptions/listen` acknowledgment, cancellation and progress. Only `tools/call`, `resources/read` and `prompts/get` may return `input_required`, with `inputRequests`, `requestState` or both present. Elicitation is a client capability declared on each request, never a server capability; the server must request only an elicitation mode that this client request permits. Roots, logging and sampling are deprecated and must not be adopted or advertised by this surface. Resource-update subscriptions must be advertised through the server's `resources.subscribe` capability only when the catalog uses them. A listen stream must acknowledge the supported portion of the requested filter with `notifications/subscriptions/acknowledged` before delivering updates, and every stream notification must identify the listen request under `_meta["io.modelcontextprotocol/subscriptionId"]` with its JSON type. When the client cancels the listen request, the stream must become silent. When the server ends it, the server must send a complete result carrying the same subscription id in `_meta`, unless the transport is already closed; on stdio it must precede that result with `notifications/cancelled`.
+30. The server must never send an input request of a kind the client did not declare on this request. If the call cannot complete without a missing capability, it must answer `-32021` with `error.data.requiredCapabilities` naming the missing capabilities, rather than emitting the input request. It must integrity-protect `requestState`, which the protocol treats as attacker-controlled, binding it to the principal, a time limit and a digest of the request with a key the server holds.
 31. Resource updates must flow through an RFC 142 `broadcast`. A lagged subscriber must receive `resources/updated` again rather than invented values.
 32. `listChanged` must be `false`, because a server's lists cannot change within a process.
-33. `tools/list`, `prompts/list` and template lists must carry `cacheScope: "public"` and `ttlMs: 3_600_000`, or `"private"` when any declaration has an authorization guard. `resources/read` must default to `"private"` with `ttlMs: 0` unless the resource declares `ttl=`. Authorization-sensitive results must never be cached as public.
+33. Every complete result of `server/discover`, `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` and `resources/read` must carry `cacheScope` and a nonnegative integer `ttlMs`. The discovery and four list methods must use `cacheScope: "public"` and `ttlMs: 3_600_000`, or `"private"` when any declaration has an authorization guard; all pages of one list must have the same scope. `resources/read` must default to `"private"` with `ttlMs: 0` unless the resource declares `ttl=`, and must use that private, zero-TTL policy after a retry with `inputResponses` or `requestState`. Authorization-sensitive results must never be cached as public. Input-required results and results of `tools/call`, `prompts/get` and `subscriptions/listen` must not carry these caching fields.
 
 ### Transports and limits
 
 34. `serve_stdio(max_message_bytes=4_194_304, max_depth=128, max_concurrent=16)` must read newline-delimited JSON through RFC 146's reader over `std.io.stdin()`. An oversized line must be skipped and answered with `-32600`, after which reading must continue. `max_depth` must follow RFC 152.
-35. In-flight requests must run through RFC 142's `for_each_concurrent` with `limit=max_concurrent`, with no scheduler of its own.
+35. In-flight handler work must run through RFC 142's `for_each_concurrent` with `limit=max_concurrent`, with no scheduler of its own. An open `subscriptions/listen` stream must not occupy a request place for its lifetime. The reader must keep reading when all request places are occupied, so cancellation and other control messages can still reach running work; admission must remain bounded. Tool invocations must be rate limited independently of this concurrency limit.
 36. While `serve_stdio` runs, everything the process and its children write to standard output, including through native libraries, must reach stderr, and only the server must write to the protocol stream.
 37. `std.io` must provide `stdin()` as a `BinaryReader` with an async form, and `stdout()`.
-38. `server.mount(path, ...)` must return a group that serves Streamable HTTP on an RFC 037 `App`, taking the same limits. Authentication must come from the application's RFC 037 `Authenticated` types and guards into `ToolContext.current().principal`, and must not be reimplemented by `std.mcp`.
+38. `server.mount(path, ...)` must return a group that serves Streamable HTTP on an RFC 037 `App`, taking the same limits. Authentication must come from the application's RFC 037 `Authenticated` types and guards into `ToolContext.current().principal`, and must not be reimplemented by `std.mcp`. Each POST must carry one message and the `MCP-Protocol-Version` and `Mcp-Method` headers, plus `Mcp-Name` for `tools/call`, `resources/read` and `prompts/get`. An `Mcp-Name` in the encoded form `=?base64?...?=` must be decoded before it is compared. A missing or mismatched required header must be HTTP 400 with `-32020`; an unknown method must be HTTP 404 with `-32601`; missing required `_meta`, `-32021` and `-32022` must be HTTP 400. An accepted notification must receive HTTP 202 without a body. GET and DELETE should receive HTTP 405. Closing the response stream must cancel its request.
 39. `mount` and its `std.web` dependency must be separately selectable, so a server that only uses stdio, such as `incan mcp`, does not carry the web stack.
-40. A mount on a loopback-bound `App` keeps RFC 037's `Host` check. `server.mount` on an application that listens beyond loopback must be refused at startup unless the group requires an `Authenticated` principal.
+40. A mount on a loopback-bound `App` keeps RFC 037's `Host` check. Every present `Origin` header must be validated against the application's allowed origins, with HTTP 403 for an invalid origin; the mount must retain RFC 037's cross-site protection and must not disable it through `cross_site=True`. `server.mount` on an application that listens beyond loopback must be refused at startup unless the group requires an `Authenticated` principal.
 41. A Loaf that provides tools must publish a digest over each tool's name, description and input and output schemas in its library metadata. `oven.lock` must record the digests of the tools a project serves from its dependencies, so a dependency update that rewrites a tool's description or schema shows as a lock change.
 
 ### Conformance workloads
 
 | Workload | Required evidence |
 | --- | --- |
-| Official suite | The official `modelcontextprotocol/conformance` server suite passes against a mounted server in CI. |
+| Official HTTP suite | The official `modelcontextprotocol/conformance` server suite passes against a mounted server by URL in CI; this is HTTP evidence, not stdio evidence. |
+| Stdio fixtures | Stdio process fixtures drive the server process through its pipes, proving framing, result envelopes, interleaved calls and subscriptions, progress, cancellation silence and shutdown. |
 | One contract | Every declared input and output has a schema matching what decoding accepts, across every type in the mapping; unsupported shapes fail at compile time. |
 | Descriptions | A server with a missing or misnamed `Args:` entry refuses to start, and `incan docs check` reports the same entry. |
 | Library code | `std.mcp` builds using only documented language facilities, with no compiler knowledge of MCP. |
 | Mixed lists | One list holds plain functions, async functions and bound methods of different classes, and a decorated function remains directly callable. |
-| Failure mapping | Each protocol failure has its code; bad arguments list every bad input; a panic does not end the server. |
+| Failure mapping | Each protocol failure has its code; tools report bad arguments and handler errors with `isError`, while resources and prompts use JSON-RPC errors; missing client capabilities carry `requiredCapabilities`; a panic does not end the server. |
 | Stream safety | A handler that prints, a native library that writes to standard output and a child process do not corrupt the stdio stream. |
-| Limits | An oversized line, deep JSON and more than `max_concurrent` requests behave as specified, and the next message is read. |
+| Limits | An oversized line, deep JSON and more than `max_concurrent` requests behave as specified; an open subscription takes no request place, cancellation is read at capacity, and tool invocation rate limits hold independently of concurrency. |
+| Caching and identity | All six cacheable methods carry their required fields, input-required results do not, and complete and input-required results carry the specified result type and server identity policy. |
 | Authority | A call without its capability is refused with a receipt; hints grant nothing; tampered `requestState` is refused. |
 | Secrets | A secret never appears in a schema, a result, an error, a log or a cache key. |
-| Toolchain | The toolchain's MCP commands are `std.mcp` servers passing the same suite. |
+| Toolchain | The toolchain's MCP commands are `std.mcp` servers passing the stdio process fixtures; HTTP mounts or test bridges additionally pass the official URL-based suite. |
 
 ## Design details
 
@@ -364,6 +368,7 @@ The Python SDK derives schemas from type hints and takes descriptions from docst
 - **Schemas through a general adapter layer:** the JSON type mapping already exists, and `std.web` needs the same projection.
 - **Refusing `print` at compile time:** cannot see native libraries or child processes, so it would still let the stream be corrupted.
 - **Supporting legacy `initialize` with sessions:** brings back the session state the 2026-07-28 revision removed.
+- **Adopting protocol roots, logging and sampling:** all three are deprecated in MCP 2026-07-28. Logs use stderr or RFC 095 telemetry; this surface makes no roots or sampling input requests. Elicitation remains available when the client declares it on the request.
 - **Separate MCP implementations for programs and the toolchain:** two conformance targets for one protocol.
 
 ## Drawbacks
@@ -444,13 +449,13 @@ Three general language facilities make this possible, and none of them knows abo
 - **Context:** `ToolContext.current()` gives the running call's cancellation, deadline, identity and progress, and an empty context outside a call.
 - **Declaration errors:** types with no JSON form fail at compile time as ordinary bounds. A missing description or bad resource template stops the server before it reads a message, and `incan docs check` reports stale docstrings earlier.
 - **Replies:** the return type decides, with `R`, `Result[R, E]`, `Option[R]`, `Content` and `Answer[R]`.
-- **Failures:** protocol errors for broken requests; `isError` for bad arguments and handler errors. Identity stays on the server.
+- **Failures:** protocol errors for broken requests; tools use `isError` for bad arguments and handler errors, while resources and prompts use JSON-RPC errors. Typed failure identity stays on the server.
 - **Schemas:** a projection of the JSON type mapping from `std.json`, shared with `std.web`. Validators are described, not faked, and unsupported shapes are compile errors.
 - **Standard output:** while `serve_stdio` runs, all of the process's standard output goes to stderr.
 - **Protocol:** MCP 2026-07-28 only, with `initialize` answered by the error naming supported versions.
 - **Transports:** stdio, and Streamable HTTP mounted on `std.web`, which owns authentication.
 - **Limits:** `max_message_bytes` of 4 MiB, `max_depth` of 128 and `max_concurrent` of 16, as keyword arguments.
 - **Caching:** public for a fixed catalog unless authorization applies; private and uncached for resource reads unless declared.
-- **Multi round-trip:** the framework implements the message patterns and protects `requestState`. Handler-facing features are advertised only when used.
+- **Multi round-trip:** the framework implements the message patterns and protects `requestState`. Client-declared elicitation is checked on each request; resource subscriptions are advertised only when used. Deprecated roots, logging and sampling are excluded.
 - **One implementation:** the toolchain's MCP commands are `std.mcp` servers, and the compiler's analysis libraries do not import it.
-- **Evidence:** the official conformance suite and an `mcp_client` test fixture.
+- **Evidence:** the official conformance suite for HTTP mounts, process fixtures for stdio, and an `mcp_client` test fixture for shared dispatch.

@@ -15,6 +15,16 @@ pub(crate) struct SlotCall {
     pub caller: CanonicalSymbolId,
     pub span: Span,
     pub mutable_reach: bool,
+    /// The binding the call reaches the stored value through, named in the hint of a refused read-only call.
+    pub root: Option<String>,
+}
+
+impl SlotCall {
+    /// Whether the calling body sits in the module that declares the slot, which votes on its own slots.
+    fn declared_beside_slot(&self) -> bool {
+        let owner = incan_semantics_core::canonical_module_identity(&self.slot);
+        owner.is_some() && owner == incan_semantics_core::canonical_module_identity(&self.caller)
+    }
 }
 
 /// The settled receiver and the checked call which determines that guarantee.
@@ -159,19 +169,36 @@ pub struct StoredCallableContracts {
 
 impl StoredCallableContracts {
     /// Combine the checked call sites and report state-changing suppliers to read-only slots.
+    ///
+    /// Each module's evidence comes with whether it votes. The calls of voting modules settle each slot's guarantee;
+    /// a consumer module (a program's entry module or a test module) votes only on the slots it declares itself, so
+    /// no program or test changes what the library guarantees to the others. A consumer's read-only call of another
+    /// module's slot settled mutable is refused, citing the call that fixes the guarantee, and every module's supplies
+    /// are checked against the settled guarantee.
     pub fn settle<'a>(
-        infos: impl IntoIterator<Item = &'a StoredCallableEvidence>,
+        infos: impl IntoIterator<Item = (&'a StoredCallableEvidence, bool)>,
     ) -> (Self, Vec<(usize, CompileError)>) {
-        let infos = infos.into_iter().collect::<Vec<_>>();
+        let (infos, votes): (Vec<_>, Vec<_>) = infos.into_iter().unzip();
         let mut contracts = Self::default();
-        for info in &infos {
-            for call in &info.calls {
+        for (info, votes) in infos.iter().zip(&votes) {
+            for call in info.calls.iter().filter(|call| *votes || call.declared_beside_slot()) {
                 contracts.slots.entry(call.slot.clone()).or_default().observe(call);
             }
         }
         contracts.settle_returns(infos.iter().flat_map(|info| &info.returns));
         let mut diagnostics = Vec::new();
         for (index, info) in infos.iter().enumerate() {
+            if !votes[index] {
+                for call in info
+                    .calls
+                    .iter()
+                    .filter(|call| !call.mutable_reach && !call.declared_beside_slot())
+                {
+                    if let Some(error) = contracts.consumer_call_refusal(call) {
+                        diagnostics.push((index, error));
+                    }
+                }
+            }
             for use_site in &info.return_invocations {
                 if let Some(returned) = contracts
                     .returns
@@ -209,6 +236,34 @@ impl StoredCallableContracts {
             }
         }
         (contracts, diagnostics)
+    }
+
+    /// Refuse a consumer's read-only call of a slot whose voting calls settled it mutable, as a separately compiled
+    /// consumer of the published guarantee is refused.
+    fn consumer_call_refusal(&self, call: &SlotCall) -> Option<CompileError> {
+        let guarantee = self.slots.get(&call.slot)?;
+        if guarantee.receiver() != CallableReceiver::Mutable {
+            return None;
+        }
+        let error = CompileError::type_error(
+            "This stored callable may change its state when called".into(),
+            call.span,
+        );
+        let error = match &call.root {
+            Some(name) => error.with_hint(format!("Use a mutable binding such as 'mut {name}'")),
+            None => error.with_hint("Store the callable in a mutable binding before calling it"),
+        };
+        let Some(witness) = guarantee.witness() else {
+            return Some(error);
+        };
+        Some(error.with_related_declaration_at(
+            witness.caller.clone(),
+            witness.span,
+            format!(
+                "The call in '{}' fixes the mutable guarantee",
+                witness.caller.declaration_name
+            ),
+        ))
     }
 
     /// Propagate owned return guarantees along checked forwarding edges. Mutable suppliers take precedence.
@@ -438,3 +493,7 @@ impl StoredCallableContracts {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "stored_callable_contracts_tests.rs"]
+mod tests;

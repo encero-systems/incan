@@ -1,5 +1,6 @@
 """Read a Loaf's Rust facet declaration: its library crate, its binaries and what they ask of the toolchain."""
 
+from rust::incan_semantics_core::generated_names import require_file_name
 from std.toml import TomlValue
 from std.fs import Path
 from json_fields import field
@@ -80,6 +81,8 @@ pub def rust_facet(
         _ => source_root
     mut library = Path(base).joinpath("src").joinpath("lib.rs")
     mut kind = library_type(document, library)?
+    if kind != "":
+        _ = require_file_name(f"{crate_name}.incngraph.oven-unit").map_err((error) => error.to_string())?
     # 3. Each `[[rust.bin]]` is a crate of its own, and may need unstable features or the toolchain's libraries.
     binaries = read_binaries(document, root)?
     # 4. An Incan library supplies its compiled Rust crate; a project with neither language's crate is refused.
@@ -90,7 +93,7 @@ pub def rust_facet(
             library = source
         elif len(binaries) == 0:
             return Err(f"{project} declares no Rust crate: no {library.0} and no [[rust.bin]]")
-    version = required_string(document, "project.version")?
+    version = project_intent.intent.version
     mut library_path = ""
     if library.is_file():
         library_path = library.0
@@ -138,8 +141,12 @@ def declared_library_features(document: TomlValue) -> Result[list[str], str]:
     return Ok(optional_strings(facet["lib"], "unstable_features")?.unwrap_or([]))
 
 
-def read_binaries(document: TomlValue, root: Path) -> Result[list[RustBinary], str]:
-    """Read each binary and validate the access declared in that binary's manifest table."""
+pub def read_binaries(document: TomlValue, root: Path) -> Result[list[RustBinary], str]:
+    """
+    Return the manifest's binary crates with owner-relative source paths and validated toolchain access.
+
+    Build and archive selection share this reader, so an invalid binary declaration cannot enter either route.
+    """
     manifest = root.joinpath("loaf.toml").0
     mut crates: list[RustBinary] = []
     binaries = declared_binaries(document)?
@@ -168,7 +175,8 @@ def declared_binaries(document: TomlValue) -> Result[list[TomlValue], str]:
 pub def package_environment(project: str, declared: RustFacet, crate_name: str) -> Dict[str, str]:
     """The package environment Rust code reads at compile time (`env!`), under the names the Rust ecosystem uses."""
     mut environment: Dict[str, str] = {"CARGO_PKG_NAME": declared.crate_name, "CARGO_PKG_VERSION": declared.version, "CARGO_MANIFEST_DIR": project, "CARGO_CRATE_NAME": crate_name, "CARGO_PKG_AUTHORS": "", "CARGO_PKG_DESCRIPTION": ""}
-    release = declared.version.split("-")
+    # Build metadata stays in the full version, but is part of neither the release numbers nor the prerelease.
+    release = declared.version.split("+")[0].split("-")
     mut pre = ""
     if len(release) > 1:
         pre = "-".join(release[1:])

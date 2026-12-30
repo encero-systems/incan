@@ -5,7 +5,9 @@
 | `str` | Unicode text |
 | `bytes` | A sequence of bytes |
 
-Both have frozen forms for constants, `FrozenStr` and `FrozenBytes`. `FrozenStr` has every `str` method and also `is_empty() -> bool`; `FrozenBytes` has `decode` and also `len() -> int` and `is_empty() -> bool`.
+Both have frozen forms for constants, `FrozenStr` and `FrozenBytes`. `FrozenStr` has every `str` method and also `is_empty() -> bool`; `FrozenBytes` has `decode` and `len() -> int`, and also `is_empty() -> bool`.
+
+A bytes literal (`b"..."`) is a `bytes`. Where `FrozenBytes` is expected it is a `FrozenBytes`, and so it is at a union or `Option` destination whose only bytes type is `FrozenBytes` (`FrozenBytes | int`, `Option[FrozenBytes]`).
 
 ## `str` and `FrozenStr` destinations
 
@@ -40,7 +42,7 @@ def frozen(value: str) -> FrozenStr:
 | Literal | Value |
 | --- | --- |
 | `"text"`, `'text'` | A `str`; the quote style does not change the value. The literal ends on its line. |
-| `"""text"""`, `'''text'''` | A `str` that may span lines; line breaks inside the quotes are part of the value. |
+| `"""text"""`, `'''text'''` | A `str` that may span lines; line breaks inside the quotes are part of the value, each as one `\n`, also in a file with CRLF line breaks. |
 | `f"…{expr}…"`, `f'…{expr}…'` | An f-string: a `str` with each `{expr}` replaced by the formatted value of `expr` (see [F-strings](#f-strings)). `{{` and `}}` are a literal `{` and `}`. The literal ends on its line. |
 | `b"…"`, `b'…'` | A `bytes` literal of ASCII characters and the escapes below. The literal ends on its line. |
 
@@ -136,15 +138,44 @@ def main() -> None:
 
 | Signature | Contract |
 | --- | --- |
+| `len() -> int` | The number of bytes; `len(b)` is the same value. |
 | `decode(encoding: str = "utf-8", errors: str = "strict") -> Result[str, ValidationError]` | `Ok` of the bytes read as UTF-8 text. `encoding` follows the same rule as `str.encode`, except that a run-time label naming another codec returns `Err` with `code` `unknown-encoding`. `errors` is `"strict"`, which returns `Err` with `code` `invalid-utf8` at the first malformed sequence (the message names its byte offset), or `"replace"`, which substitutes U+FFFD for each malformed sequence and always returns `Ok`; any other literal policy is refused (`INCAN-T0001`), and any other run-time policy returns `Err` with `code` `unknown-errors-policy`. |
 
 `encoding` and `errors` may be passed by position or by name.
 
 `decode` evaluates and validates the encoding label first, then the error policy, then the receiver, regardless of the written order of named arguments. Each expression runs once. A rejected encoding skips the policy and receiver; a rejected policy skips the receiver. These rules also apply to `FrozenBytes`.
 
+## `bytes` operators
+
+| Expression | Operands | Result |
+| --- | --- | --- |
+| `a + b` | Two `bytes` or `FrozenBytes` values | A new `bytes`: `a` followed by `b`; in a `const`, a `FrozenBytes` |
+| `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | Two `bytes` or `FrozenBytes` values | `bool`; ordering compares the bytes by value, byte by byte |
+| `needle in b`, `needle not in b` | A `bytes` or `FrozenBytes` needle and receiver | `bool`: whether `needle` occurs in `b` as one contiguous run of bytes; the empty needle occurs in every value |
+| `b += c` | A `bytes` target and a `bytes` or `FrozenBytes` value | Writes `b + c` to the target (see [Compound assignment](numeric_semantics.md#compound-assignment)) |
+
+Bytes and text never convert into each other implicitly. Refused (`INCAN-T0001`): `+`, `+=`, a comparison, `in` or `not in` with one bytes operand and one text operand, in either order, with a hint to encode the text with `encode()` or decode the bytes with `decode()`; `+` with one bytes operand and one of another type; `*` with a bytes operand; and `in` or `not in` with a bytes receiver and a needle of another type, an `int` included, as text has no single-scalar probe either.
+
+```incan
+const MAGIC: FrozenBytes = b"\x89PNG"
+
+def main() -> None:
+    header = MAGIC + b"\r\n"                # accepted: a new bytes
+    mut packet = header + b"body"           # accepted
+    packet += MAGIC                         # accepted
+    found = MAGIC in packet                 # accepted: true
+    ordered = header < packet               # accepted: true
+    labeled = packet + "end"                # refused: encode the text with "end".encode()
+    same = packet == "body"                 # refused: encode the text or decode the bytes
+```
+
 ## F-strings
 
 An f-string interpolates any expression between `{` and `}`; the value is formatted through `Display`. The only supported format spec is `?`, which selects `Debug`. Any other format spec is refused with `INCAN-T0001`.
+
+The braces hold exactly one expression, optionally followed by `:` and a format spec. Spaces around the expression are allowed, and a string literal or a nested f-string in it may hold `{` and `}`. A line break inside an interpolation is allowed only within an open bracket of its expression, as in a call wrapped over several lines.
+
+Refused (`INCAN-P0001`), at the first token that does not belong: empty braces; text that is not an expression, such as `{a +}` or `{g(a}`; anything after the expression, such as a second expression (`{a b}`, `{a, b}`), a keyword (`{1 if c else 0}`), `=` or a comment; and text after the `?` spec. Incan has no conditional expression of the form `a if condition else b`: choose the value with a [`match` expression](match_patterns.md#match-values) before the f-string and interpolate its name.
 
 | Spec | Formatting |
 | --- | --- |

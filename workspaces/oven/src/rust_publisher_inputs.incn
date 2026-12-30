@@ -1,19 +1,28 @@
 """Bind publisher-selected Rust arguments and published native inputs to one ordinary local compile."""
 
 from std.fs import Path
+from pub::incan_platform.target_names import TargetNames
+from pub::incan_registry_contract import NativeOwner
 from bakery_views import read_view
 from rust_fact_out import PreparedOut
 from toolchain_types import NativeCrate
 from unit_publication import publication
+from observation import Ledger
+from source_identity import source_inputs
+from pub::incan_platform.path_components import place_below
 
 
 pub model PublisherArchive:
     """A static link alias and the actual complete archive publication selected for it."""
 
     pub alias: str
+    # The target the archive was made for, whose name rule spells its file.
+    pub target: str
     pub path: Path
     pub unit: str
     pub digest: str
+    # The compiler owner that produced its C objects.
+    pub owner: NativeOwner
 
 
 pub model PublisherRustInputs:
@@ -32,7 +41,8 @@ pub def publisher_arguments(arguments: list[str], selected: PublisherRustInputs)
     mut directories: set[str] = set()
     mut names: set[str] = set()
     for archive in selected.archives:
-        if archive.alias in names or archive.path.name() != f"lib{archive.alias}.a":
+        expected = TargetNames(triple=archive.target).static_library(archive.alias)
+        if archive.alias in names or archive.path.name() != expected:
             return Err(f"{archive.path.0}: unexpected or repeated publisher archive alias {archive.alias}")
         names.add(archive.alias)
         unit, digest = publication(archive.path)?
@@ -69,3 +79,31 @@ pub def observed_publisher_externs(arguments: list[str], publisher: Option[Publi
             fields = arguments[position].split("=")
             bindings.append(NativeCrate(name=fields[0], path="=".join(fields[1:])))
     return bindings
+
+
+pub def published_input(path: str, out: Option[PreparedOut]) -> bool:
+    """Recognize only the exact fact-verified output files, never all files below an output directory."""
+    if let Some(selected) = out:
+        if let Some(relative) = place_below(path, selected.root.0):
+            return relative in selected.files
+    return false
+
+
+pub def publisher_source_inputs(
+    paths: list[str], project: Path, mut ledger: Ledger, out: Option[PreparedOut],
+) -> Result[list[str], str]:
+    """Keep generated input names relative to their verified owner, independent of source and output placement."""
+    if let Some(selected) = out:
+        mut authored: list[str] = []
+        mut generated: list[str] = []
+        for path in paths:
+            if place_below(path, project.0) is None and published_input(path, out):
+                generated.append(path)
+            else:
+                authored.append(path)
+        # A single colon cannot be an admitted path component or its double-colon separator.
+        return Ok(
+            source_inputs(authored, project, ledger)?
+            + ["issued-out:" + item for item in source_inputs(generated, selected.root, ledger)?],
+        )
+    return source_inputs(paths, project, ledger)

@@ -1,0 +1,18 @@
+"""An awaited main returns its Result to ordinary callers."""
+
+async def main() -> Result[int, str]:
+    """Return an error without using the program's executor wrapper."""
+    return Err("async return")
+
+
+async def test_async_entry_call() -> None:
+    """Await the entry directly and through its function item."""
+    result = await main()
+    match result:
+        Err(message) => assert message == "async return"
+        Ok(_) => assert false
+    entry = main
+    result = await entry()
+    match result:
+        Err(message) => assert message == "async return"
+        Ok(_) => assert false

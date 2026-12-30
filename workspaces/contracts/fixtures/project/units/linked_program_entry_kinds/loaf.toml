@@ -1,0 +1,9 @@
+[project]
+name = "linked_program_entry_kinds"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+count = "src/count.incn"
+result = "src/result.incn"
+async_result = "src/async_result.incn"

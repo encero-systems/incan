@@ -13,7 +13,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from api_markdown import api_markdown
 from features import FeatureRequest
-from files import parse_json, read, read_json
+from files import parse_json, read
 from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
@@ -25,7 +25,10 @@ from loaf_local_graph import LocalDemand, local_facets
 from registry_inspection import inspect_registry
 from retained_readings import file_reading
 from rust_activation import DependencyDomain
-from rust_caller_graph import CallerIntake, caller_driver, can_supply_caller
+from pub::internal_models.caller_eligibility import CallerEligibility
+from caller_readings import recalled_eligibility, retain_eligibility
+from caller_eligibility_report import eligibility_document
+from rust_caller_graph import CallerIntake, caller_driver_bytes, can_supply_caller
 from rust_metadata_admission import write_metadata_unit
 from rust_target import target_configuration
 from toolchain import Toolchain, load_toolchain, rust_compiler
@@ -231,20 +234,32 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
     """
     Inspect the checked source interface at or around `path`, including readable API types and the source's registries.
 
-    1. Describe the source as a library unit and bind its exact dependencies.
-    2. Read the checked source interface from this invocation's private directory.
-    3. Read the selected producer's descriptors from the resulting manifest.
+    1. Prepare the library's checked interface with its exact dependencies in a private directory.
+    2. Read the public metadata report from those typed records without retaining another document.
+    3. Select the checked metadata and registrations together with their producing unit.
     """
+    # 1. Bind the selected library's dependencies while the temporary interface stays owned here.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
     ready = checked_interface(path, include_vocabulary, directory)?
-    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.metadata.json")
-    manifest = read_json(manifest_path)?
+    # 2. Read the public view of the admitted typed interface without retaining another document.
+    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
+    manifest = source_metadata_report(ready, manifest_path)?
+    # 3. Expose only the checked public metadata and registrations with their producing unit.
     return Ok(CheckedSource(
         metadata=contract_metadata(manifest, manifest_path)?,
         unit=ready,
         registration=manifest.get("vocab"),
     ))
+
+
+def source_metadata_report(unit: UnitDescription, manifest: Path) -> Result[JsonValue, str]:
+    """Adapt admitted typed records to the established transient public JSON view, without a private JSON sidecar."""
+    report = caller_driver_bytes(toolchain_for(unit)?, ["--source-metadata-report", manifest.0])?
+    text = report.decode("utf-8", "strict").map_err(
+        (_) => f"{manifest.0}: source metadata report is not UTF-8; rebuild the toolchain and retry",
+    )?
+    return parse_json(text)
 
 
 pub def inspect_caller(arguments: list[str]) -> Result[i32, str]:
@@ -301,14 +316,12 @@ def caller_document(path: Path, profile: str) -> Result[JsonValue, str]:
 def checked_caller_facts(manifest: Path, toolchain: Toolchain) -> Result[JsonValue, str]:
     """Reuse the caller eligibility projection for the checked semantic-facts generation."""
     mut reading = file_reading(manifest, f"caller-eligibility/1:{toolchain.driver_observation}")?
-    if let Some(value) = reading.recalled():
-        if let Some(encoded) = value.as_str():
-            return parse_json(encoded)
+    if let Some(facts) = recalled_eligibility(reading):
+        return Ok(eligibility_document(facts))
     reading.before_read()
-    output = caller_driver(toolchain, ["--rust-caller-eligibility", manifest.0])?
-    eligible = parse_json(output)?
-    reading.retain(JsonValue.string(output))
-    return Ok(eligible)
+    facts = CallerEligibility.decode(caller_driver_bytes(toolchain, ["--rust-caller-eligibility", manifest.0])?)?
+    retain_eligibility(reading, facts)
+    return Ok(eligibility_document(facts))
 
 
 def checked_interface(

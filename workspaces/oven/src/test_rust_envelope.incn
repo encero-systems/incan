@@ -1,0 +1,349 @@
+"""Conformance of the local Rust facet envelope and its explicit exclusions."""
+
+from std.fs import Path
+from std.encoding.base64 import b64encode
+from std.encoding.hex import hexlify, unhexlify
+from std.hash import sha256
+from std.tempfile import TemporaryDirectory
+from std.testing import fail
+from rust::std::process import Command, Output
+from files import make_directory, read, write as write_file
+from error_text import encoding_result
+from home_paths import home
+from registry_configuration import read_registries
+from pub::registry_fixtures.ed25519_vectors import KEY_1, octets
+from rust_build import rust_compiler_command
+from toolchain import load_toolchain, rust_compiler
+from request_environment import get_or
+from manifest_intent import parse_intent
+from rust_target import decoded
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+const PROJECT: str = "[project]\nname='envelope'\nversion='1.0.0'\n"
+const BINARY: str = "[[rust.bin]]\nname='envelope'\npath='src/main.rs'\n"
+const LIBRARY: str = """/// Return the value selected by the Loaf's features.
+pub fn value() -> Result<u32, serde_json::Error> {
+    serde_json::from_str(if cfg!(feature = "chosen") { "42" } else { "7" })
+}
+"""
+const DEPENDENCY: str = """[dependencies]
+serde_json = { loaf = "crates-io/serde_json", version = "=1.0.151", features = ["raw_value", "unbounded_depth"] }
+"""
+const UNAVAILABLE: str = "https://127.0.0.1:0/missing-index"
+const PROGRAM: str = """/// Report the selected library's feature-dependent value.
+fn main() -> Result<(), serde_json::Error> {
+    println!("{}", envelope::value()?);
+    Ok(())
+}
+"""
+
+
+pub def test_rust_facet_exclusions_name_the_value_and_alternative() -> Result[None, str]:
+    """
+    1. Refuse an rlib alias and Rust's unstable dynamic-library format with their alternatives.
+    2. Name the currently unsupported standalone carrier products and an unknown type.
+    3. Admit the library kinds, conventional library declaration and binary role; refuse other source selections.
+    4. Require the selected Oven's public build command to emit the same rlib replacement.
+    """
+    # 1. These exclusions are distinct: a spelling alias and an unsupported compiler ABI.
+    refused("[rust]\ntype='rlib'\n", ["rust", "type"], ["rlib", "write rust.type = 'lib'"])
+    refused("[rust]\ntype='dylib'\n", ["rust", "type"], ["dylib", "no stable interface", "lib"])
+    # 2. Carrier products are not Rust dependency libraries in the current envelope.
+    for kind in ["cdylib", "staticlib"]:
+        refused(
+            f"[rust]\ntype='{kind}'\n", ["rust", "type"],
+            [kind, "not supported in 0.6", "lib", "proc-macro", "rust.bin"],
+        )
+    refused("[rust]\ntype='unknown'\n", ["rust", "type"], ["unknown", "lib", "proc-macro", "rust.bin"])
+    # 3. Binaries are declared separately, rather than as the library's type.
+    for kind in ["lib", "proc-macro"]:
+        assert parse_intent(PROJECT + f"[rust]\ntype='{kind}'\n", "loaf.toml").is_ok()
+    assert parse_intent(PROJECT + BINARY, "loaf.toml").is_ok()
+    refused("[rust.lib]\npath='elsewhere.rs'\n", ["rust", "lib", "path"], ["outside local intake"])
+    refused("[rust]\nlib='elsewhere.rs'\n", ["rust", "lib"], [])
+    assert parse_intent(PROJECT + "[[rust.lib]]\npath='src/lib.rs'\n", "loaf.toml").is_ok()
+    # Array members retain their field path even when TOML's literal-key locator cannot span it.
+    for declaration, field, fragment in [
+        ("[[rust.lib]]\npath='elsewhere.rs'\n", ["rust", "lib", "path"], "src/lib.rs"),
+        ("[rust]\nlib=[]\n", ["rust", "lib"], "one"),
+        ("[[rust.lib]]\npath='src/lib.rs'\n[[rust.lib]]\npath='src/lib.rs'\n", ["rust", "lib"], "one"),
+        ("[rust]\nlib=[7]\n", ["rust", "lib"], "table"),
+        ("[rust]\nlib=[{}]\n", ["rust", "lib", "path"], "required"),
+        ("[[rust.lib]]\npath=7\n", ["rust", "lib", "path"], "string"),
+        ("[[rust.lib]]\npath='src/lib.rs'\nextra=true\n", ["rust", "lib", "extra"], "outside"),
+    ]:
+        match parse_intent(PROJECT + declaration, "loaf.toml"):
+            Ok(_) => fail(f"accepted invalid library declaration: {declaration}")
+            Err(error) =>
+                assert error.field == field, error.message()
+                assert fragment in error.detail, error.message()
+
+    # 4. This verifies the actual Oven executable, not just the parser linked into this test harness.
+    sample = fixture()?
+    sample.write("loaf.toml", PROJECT + "[rust]\ntype='rlib'\n" + BINARY)?
+    failed = sample.invoke([])?
+    diagnostic = decoded(failed.stdout) + decoded(failed.stderr)
+    assert not failed.status.success(), diagnostic
+    assert "write rust.type = 'lib'" in diagnostic, diagnostic
+    return Ok(None)
+
+
+pub def test_rust_facet_build_dependency_role() -> None:
+    """
+    1. Refuse build dependencies under either spelling because Oven never executes build scripts.
+    2. Keep the existing test overlay as the development role and refuse local script execution.
+    """
+    # 1. A dependency is never silently linked into the target as a substitute for a host build-script role.
+    entry = "helper={loaf='helper',path='../helper'}\n"
+    for key in ["build-dependencies", "rust.build-dependencies"]:
+        refused(
+            f"[{key}]\n" + entry, key.split(".") + ["helper"],
+            ["helper", "not supported in 0.6", "inert", "recorded build facts"],
+        )
+        refused(f"[{key}]\n", key.split("."), [key, "not supported in 0.6", "inert", "recorded build facts"])
+    # 2. Test requirements remain available without introducing another dependency grammar.
+    assert parse_intent(PROJECT + "[envs.test.dependencies]\n" + entry, "loaf.toml").is_ok()
+    refused("[rust]\nbuild-script=true\n", ["rust", "build-script"], ["true", "recorded build fact", "registry"])
+
+
+pub def test_rust_facet_local_native_linkage_names_the_supported_boundary() -> None:
+    """A local native-link declaration is refused with its link name, kind and authenticated alternative."""
+    for kind in ["static", "dynamic", "framework"]:
+        refused(
+            f"[[rust.link]]\nname='helper'\nkind='{kind}'\n",
+            ["rust", "link"],
+            ["helper", kind, "not supported in 0.6", "registry", "recorded link fact"],
+        )
+    refused("[rust]\nlink=[]\n", ["rust", "link"], ["not supported in 0.6", "registry", "recorded link fact"])
+
+
+pub def test_rust_facet_core_host_and_feature_selection() -> Result[None, str]:
+    """
+    1. Require plain and scoped compile requests to name only the pinned rustc or driver.
+    2. Lock, build and run with a registry dependency while the configured registry route is unreachable.
+    3. Refuse a stale locked selection, then select features without rewriting the existing lock.
+    4. Refuse an unavailable dependency by name without consulting the configured registry.
+    """
+    # 1. The launcher exposes command requests, not a persisted child-program inventory.
+    require_direct_compilers()?
+    mut sample = fixture()?
+    sample.configure_unavailable_registry()?
+    # 2. Locked builds require a lock; creating it uses the admitted supply, not the unreachable endpoint.
+    missing = sample.invoke(["--locked"])?
+    missing_diagnostic = decoded(missing.stdout) + decoded(missing.stderr)
+    assert not missing.status.success(), missing_diagnostic
+    assert "oven.lock" in missing_diagnostic and "oven lock" in missing_diagnostic, missing_diagnostic
+    assert not sample.project.joinpath("oven.lock").exists(), "a build wrote the missing lock"
+    locked = sample.invoke([], "lock")?
+    assert locked.status.success(), decoded(locked.stdout) + decoded(locked.stderr)
+    lock = read(sample.project.joinpath("oven.lock"))?
+    sample.build(["--locked"])?
+    sample.require_value("42")?
+    assert read(sample.project.joinpath("oven.lock"))? == lock, "a locked build rewrote the lock"
+    # 3. A changed selection needs a new lock; ordinary feature selections leave the old lock intact.
+    stale = sample.invoke(["--locked", "--no-default-features"])?
+    stale_diagnostic = decoded(stale.stdout) + decoded(stale.stderr)
+    assert not stale.status.success(), stale_diagnostic
+    assert "would change" in stale_diagnostic and "oven lock" in stale_diagnostic, stale_diagnostic
+    sample.build(["--no-default-features"])?
+    sample.require_value("7")?
+    sample.build(["--no-default-features", "--features", "chosen"])?
+    sample.require_value("42")?
+    assert read(sample.project.joinpath("oven.lock"))? == lock, "feature selection rewrote the lock"
+    # 4. A registry miss must stay a named refusal rather than attempting an online fallback.
+    manifest = PROJECT + BINARY + DEPENDENCY.replace("=1.0.151", "=999.0.0")
+    sample.write("loaf.toml", manifest)?
+    refused = sample.invoke([])?
+    diagnostic = decoded(refused.stdout) + decoded(refused.stderr)
+    assert not refused.status.success(), diagnostic
+    assert "crates-io/serde_json" in diagnostic and "999.0.0" in diagnostic, diagnostic
+    assert "registry was not consulted" in diagnostic, diagnostic
+    return Ok(None)
+
+
+pub def test_rust_facet_core_cache_reuse() -> Result[None, str]:
+    """
+    1. Give fresh owners distinct cold source bytes; reuse a Loaf after inert Cargo files and build scripts change.
+    2. Recompile an edited library and run its new value, then reuse the original result when its source returns.
+    """
+    mut sample = fixture()?
+    # 1. Fresh owners need distinct cold sources; inert Cargo files must not invalidate an admitted compile.
+    other = fixture()?
+    original = read(sample.project.joinpath("src/lib.rs"))?
+    assert original != read(other.project.joinpath("src/lib.rs"))?, "fresh Rust owners shared the same cold source"
+    cold = sample.build([])?
+    assert "compiled envelope" in cold, cold
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    sample.write("Cargo.toml", "this is not valid TOML or a Loaf manifest\n")?
+    sample.write("Cargo.lock", "this is not a Cargo lock\n")?
+    sample.write("build.rs", "compile_error!(\"Oven must not compile a build script\");\n")?
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    # 2. Unlike those inert files, an authored library edit changes the compilation and runnable result.
+    sample.write("src/lib.rs", original.replace('"42"', '"43"'))?
+    edited = sample.build([])?
+    assert "compiled envelope" in edited, edited
+    sample.require_value("43")?
+    sample.require_reuse([])?
+    sample.write("src/lib.rs", original)?
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    return Ok(None)
+
+
+pub def test_rust_facet_core_relocation() -> Result[None, str]:
+    """
+    1. Lock and build the Loaf and move its complete source, lock and view to a different directory.
+    2. Rebuild in locked mode and require reuse, unchanged lock bytes and the same runnable result.
+    """
+    mut sample = fixture()?
+    # 1. Rename the whole owner, including its view, without changing its authored inputs.
+    locked = sample.invoke([], "lock")?
+    assert locked.status.success(), decoded(locked.stdout) + decoded(locked.stderr)
+    lock = read(sample.project.joinpath("oven.lock"))?
+    sample.build(["--locked"])?
+    moved = sample.scratch.path().joinpath("moved")
+    io_result(sample.project.rename(moved))?
+    sample.project = moved
+    # 2. The physical checkout path is not a compilation input.
+    sample.require_reuse(["--locked"])?
+    sample.require_value("42")?
+    assert read(sample.project.joinpath("oven.lock"))? == lock, "relocation rewrote the lock"
+    return Ok(None)
+
+
+pub def test_rust_facet_core_failure_reports_file_and_line() -> Result[None, str]:
+    """A failed Rust compile reports the authored file, line and diagnostic through the normal build command."""
+    mut sample = fixture()?
+    sample.write("src/main.rs", "fn main() {\n    missing_function();\n}\n")?
+    failed = sample.invoke([])?
+    diagnostic = decoded(failed.stdout) + decoded(failed.stderr)
+    assert not failed.status.success(), diagnostic
+    assert "main.rs:2:" in diagnostic and "E0425" in diagnostic, diagnostic
+    return Ok(None)
+
+
+model RustExample:
+    """Own one temporary Loaf and the product reported by its ordinary build command."""
+
+    scratch: TemporaryDirectory
+    project: Path
+    product: Option[str] = None
+    configured_home: Option[Path] = None
+
+    def invoke(self, arguments: list[str], action: str = "build") -> Result[Output, str]:
+        """Run the selected Oven with the fixture's owner and inherit its clone-only home and tools."""
+        oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
+        mut command = Command.new(oven)
+        command.args([action, self.project.0] + arguments).current_dir(self.project.0).env("OVEN_OWNER", "off")
+        # This standalone Rust Loaf uses installed standard artifacts, not the test harness's checkout overlay.
+        command.env_remove("INCAN_STDLIB")
+        if let Some(selected) = self.configured_home:
+            command.env("INCAN_HOME", selected.0)
+        return command.output()
+            .map_err((error) => f"cannot {action} Rust envelope fixture: {error}")
+
+    def configure_unavailable_registry(mut self) -> Result[None, str]:
+        """Give this fixture its own operator config while sharing the selected installation's admitted units."""
+        selected = self.scratch.path().joinpath("configured-home")
+        make_directory(selected)?
+        installed = home()?
+        io_result(selected.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+        # The public key identifies this test registration; no remote publication is read or authenticated.
+        public = octets(KEY_1)?
+        header = encoding_result(unhexlify("302a300506032b6570032100"))?
+        key = b64encode(header + public)
+        registry = "sha256:" + hexlify(sha256.digest(public))
+        mut config = f"[registries.unavailable]\nkind='loaf'\ntrust='require-signature'\nid='{registry}'\n"
+        config += f"root-keys=['ed25519:{key}']\nendpoints=['{UNAVAILABLE}']\n"
+        # The view shares storage too; it does not clone or silently rebuild the installed registry supply.
+        config += f"[storage]\nroot='{get_or('INCAN_BAKERY', installed.joinpath('bakery').0)}'\n"
+        path = selected.joinpath("config.toml")
+        write_file(path, config)?
+        registrations = read_registries(path, None, self.project)?
+        assert len(registrations) == 1, "the offline fixture did not register its unreachable registry"
+        assert registrations[0].audit_urls == [UNAVAILABLE + "/audit/v2/head.comic"]
+        self.configured_home = Some(selected)
+        return Ok(None)
+
+    def build(mut self, arguments: list[str]) -> Result[str, str]:
+        """Build successfully and retain the one reported product rather than guessing a platform file name."""
+        output = self.invoke(arguments)?
+        text = decoded(output.stdout)
+        assert output.status.success(), text + decoded(output.stderr)
+        products = [line[8:] for line in text.split("\n") if line.startswith("binary: ")]
+        assert len(products) == 1, text
+        self.product = Some(products[0])
+        return Ok(text)
+
+    def require_reuse(mut self, arguments: list[str]) -> Result[None, str]:
+        """Require the command's unit outcomes to contain reuse and no compilation."""
+        text = self.build(arguments)?
+        assert "reused envelope" in text and "compiled " not in text, text
+        return Ok(None)
+
+    def write(self, relative: str, source: str) -> Result[None, str]:
+        """Write one fixture input below this Loaf, creating its parent directory."""
+        path = self.project.joinpath(relative)
+        make_directory(path.parent())?
+        return write_file(path, source)
+
+    def require_value(self, expected: str) -> Result[None, str]:
+        """Execute the exact product Oven returned and check its feature-dependent result."""
+        product = match self.product:
+            Some(path) => path
+            None => return Err("the Rust fixture has no built product")
+        output = Command.new(product).output().map_err((error) => f"cannot run Rust fixture: {error}")?
+        assert output.status.success(), decoded(output.stderr)
+        assert decoded(output.stdout).strip() == expected, decoded(output.stdout)
+        return Ok(None)
+
+
+def fixture() -> Result[RustExample, str]:
+    """Create a fresh Rust Loaf with a default feature, installed registry dependency and inert Cargo files."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("original")
+    features = "[project.features]\ndefault=['chosen']\nchosen=[]\n"
+    example = RustExample(scratch=scratch, project=project)
+    example.write("loaf.toml", PROJECT + features + BINARY + DEPENDENCY)?
+    # Each fresh scratch owner supplies new source bytes, including for fixtures in the same process.
+    example.write("src/lib.rs", f"// fixture instance {example.scratch.path().name()}\n" + LIBRARY)?
+    example.write("src/main.rs", PROGRAM)?
+    # Even a cold build must ignore neighboring Cargo metadata and never compile this script.
+    example.write("Cargo.toml", "[this is invalid Cargo metadata\n")?
+    example.write("Cargo.lock", "[this is not a Cargo lock\n")?
+    example.write("build.rs", "compile_error!(\"a build script is not an Oven unit\");\n")?
+    return Ok(example)
+
+
+def refused(declaration: str, field: list[str], fragments: list[str]) -> None:
+    """Check a located intake refusal and every promised value or replacement in its message."""
+    match parse_intent(PROJECT + declaration, "loaf.toml"):
+        Ok(_) => fail(f"accepted outside the Rust envelope: {declaration}")
+        Err(error) =>
+            assert error.field == field, error.message()
+            assert error.location is not None, error.message()
+            for fragment in fragments:
+                assert fragment in error.detail, error.message()
+
+
+def require_direct_compilers() -> Result[None, str]:
+    """Assert the real compiler launch seam's complete program and argv for plain and source-scoped units."""
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    arguments = ["--crate-name", "envelope", "--crate-type", "lib", "src/lib.rs"]
+    plain = rust_compiler_command(rustc, arguments, {}, false)?
+    require_compiler_request(plain, rustc, arguments)
+    scoped_arguments = ["--rust-scoped", "project", "source"] + arguments
+    scoped = rust_compiler_command(toolchain.driver, scoped_arguments, {}, false, Some(toolchain))?
+    require_compiler_request(scoped, toolchain.driver, scoped_arguments)
+    return Ok(None)
+
+
+def require_compiler_request(request: Borrowed[Command], program: str, expected: list[str]) -> None:
+    """Inspect one owned compiler request in place; a process command has no Clone implementation."""
+    assert str(request.get_program().to_string_lossy()) == program, "compiler request selected another program"
+    actual = [str(argument.to_string_lossy()) for argument in request.get_args()]
+    assert actual == expected, f"compiler request changed argv: {actual}"

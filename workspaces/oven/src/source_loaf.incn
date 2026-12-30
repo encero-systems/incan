@@ -1,22 +1,22 @@
-"""Deterministic source-Loaf archives whose optional published lock is checked data, never a resolver input."""
+"""Canonical source Loaves share admission's selection, tar codec and checked closure lock."""
 
 from rust::std::string import String as RustString
-from std.encoding.hex import hexlify
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
-from std.hash import sha256
-from std.io import BytesIO, Endian, IoError, _BytesIO
-from pub::incan_platform.path_components import names_no_entry
 from files import make_directory
-from intake import read_project
-from lock_format import OvenLock, lock_text, published_lock, read_lock, read_lock_text
+from lock_format import OvenLock, read_lock_text
+from loaf_source_manifest import archive_manifest, selection_of
+from loaf_sources import LoafSelection, SourceArchiveKind, loaf_archive_entries, loaf_sources
+from manifest_intent import decoded_manifest
+from manifest_models import ManifestSnapshot
 from publication import publish_binary
+from source_archive_codec import TarEntry, encoded_archive_digest, read_archive, write_archive
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
-const ARCHIVE_MAGIC: bytes = b"incan.source-loaf/1\x00"
-const MANIFEST: str = "loaf.toml"
-const PUBLISHED_LOCK: str = "oven.lock"
 
+# The publication product beside a source library, shared by its producer and source archive admission.
+pub const REPRESENTATION_SUFFIX: str = ".incnbody"
 
 @derive(Clone, Eq)
 pub model SourceLoaf:
@@ -28,165 +28,127 @@ pub model SourceLoaf:
     pub lock: Option[OvenLock]
 
 
+pub model CheckedSourceArchive:
+    """One verified canonical archive's entries and parsed source facts, shared until its admission finishes."""
+
+    pub entries: list[TarEntry]
+    pub source: SourceLoaf
+
+
+pub model SelectedArchive:
+    """One Loaf's checked archive entries, the manifest bytes they carry and the closure lock among them."""
+
+    pub selection: LoafSelection
+    pub snapshot: ManifestSnapshot
+    pub entries: list[TarEntry]
+    pub manifest: bytes
+    pub lock: Option[OvenLock]
+    # The canonical source selection found a Rust library or binary entry.
+    pub has_rust_crates: bool = false
+
+
+pub def source_representation_name(name: str) -> str:
+    """The sole root member a publication may add for its Incan library's executable representation."""
+    return artifact_stem(name) + REPRESENTATION_SUFFIX
+
+
+pub def select_source_loaf(
+    project: Path, workspace_lock: Option[Path], kind: SourceArchiveKind,
+) -> Result[SelectedArchive, str]:
+    """
+    Select the files admission selects, with the selected Loaf's closure lock, as checked archive entries.
+
+    1. Select the manifest and facet files through admission's shared selection boundary.
+    2. Retain the checked closure; adopted sources resolve nothing and carry no lock. Without a named lock file the
+       lock is the one the Loaf's workspace or project owns.
+    """
+    # 1. The manifest's one byte snapshot also supplies inherited identity normalization.
+    root = io_result(project.resolve())?
+    path = root.joinpath("loaf.toml")
+    raw = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
+    snapshot = intake_result(decoded_manifest(raw, path.0))?
+    mut selection = selection_of(root, snapshot)?
+    selection.lock_source = workspace_lock
+    selection.kind = kind
+    manifest = archive_manifest(snapshot, selection.intent.version)?
+    sources = loaf_sources(selection)?
+    # 2. Selection checked registry policy before erasing the selected root's original provenance.
+    mut carried: Option[OvenLock] = None
+    if let Some(selected) = sources.lock:
+        carried = Some(selected.closure)
+    entries = loaf_archive_entries(
+        root, sources.files, manifest, sources.lock, names=Some(sources.names),
+        crate_roots=sources.crate_roots, c_files=sources.c_files,
+    )?
+    return Ok(SelectedArchive(
+        selection=selection, snapshot=snapshot, entries=entries, manifest=manifest, lock=carried,
+        has_rust_crates=len(sources.crate_roots.files) > 0,
+    ))
+
+
 pub def create_source_loaf(
-    project: Path,
-    workspace_lock: Path,
-    output: Path,
-    selected: list[str],
-    adopted: bool,
+    project: Path, workspace_lock: Path, output: Path, adopted: bool,
 ) -> Result[SourceLoaf, str]:
     """
-    Publish selected source files with the project's own resolved lock inside the archive digest:
+    Publish the same files admission selects, with the selected Loaf's closure inside its archive digest.
 
-    1. Validate and read the caller-selected publish facet inside the project boundary.
-    2. Carry only the selected member's reachable lock slice, unless the source Loaf is adopted.
-    3. Encode and atomically publish canonical archive bytes, then return their checked view.
+    1. Select the checked entries through the shared selection (`select_source_loaf`).
+    2. Publish one canonical tar and return the already checked facts without decoding them again.
     """
-    # 1. Read only canonical selected files that remain inside the project.
-    local = intake_result(read_project(project))?
-    mut contents: Dict[str, bytes] = {}
-    for relative in selected:
-        validate_member(relative)?
-        if relative == PUBLISHED_LOCK:
-            return Err(f"{PUBLISHED_LOCK} is generated from the selected Loaf's resolved closure")
-        if relative in contents:
-            return Err(f"source Loaf selects `{relative}` more than once")
-        source = checked_source(project, relative)?
-        contents[relative] = source.read_bytes().map_err((error) => f"{source.0}: {error.message()}")?
-    if "loaf.toml" not in contents:
-        return Err(f"source Loaf must contain {MANIFEST}")
+    # 1. An adopted archive carries no lock; a published one carries the named workspace lock's closure.
+    kind = match adopted:
+        true => SourceArchiveKind.Adopted
+        false => SourceArchiveKind.Published
+    selected = select_source_loaf(project, Some(workspace_lock), kind)?
+    # 2. Both producers use the codec's canonical bytes and digest; no other archive layout is accepted.
+    return write_source_loaf(
+        output, write_archive(selected.entries)?, selected.entries, selected.manifest, selected.lock,
+    )
 
-    # 2. Add the selected member's exact resolved closure when publication owns that lock.
-    if not adopted:
-        complete = read_lock(workspace_lock)?
-        carried = published_lock(complete, local.intent.name, local.intent.version)?
-        contents["oven.lock"] = lock_text(carried)?.encode("utf-8")
 
-    # 3. Publish canonical bytes and decode the same bytes returned to the caller.
-    archive = archive_bytes(contents)?
+def write_source_loaf(
+    output: Path, archive: bytes, entries: list[TarEntry], manifest: bytes, lock: Option[OvenLock],
+) -> Result[SourceLoaf, str]:
+    """Write `archive`, the canonical RFC 125 tar of `entries`, at `output` and return its digest and members."""
+    digest = encoded_archive_digest(archive)
     make_directory(output.parent())?
     publish_binary(output, archive)?
-    digest = digest_bytes(archive)
-    return decode_archive(archive, digest, output.0)
+    return Ok(SourceLoaf(
+        digest=digest, members=sorted([entry.path for entry in entries]), manifest=manifest, lock=lock,
+    ))
 
 
 pub def read_source_loaf(path: Path, expected_digest: str) -> Result[SourceLoaf, str]:
     """Verify the complete archive digest before exposing its manifest or optional published lock."""
+    return Ok(read_source_archive(path, expected_digest)?.source)
+
+
+pub def read_source_archive(path: Path, expected_digest: str) -> Result[CheckedSourceArchive, str]:
+    """Verify wire identity before decoding, retaining admitted entries for one subsequent tree placement."""
     archive = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
-    actual = digest_bytes(archive)
+    actual = encoded_archive_digest(archive)
     if actual != expected_digest:
         return Err(f"{path.0}: source-Loaf digest is {actual}, expected {expected_digest}")
-    return decode_archive(archive, actual, path.0)
+    entries = read_archive(archive).map_err((reason) => f"{path.0}: {reason}")?
+    if write_archive(entries)? != archive:
+        return Err(f"{path.0}: source Loaf does not use the canonical RFC 125 archive encoding")
+    source = checked_contents(entries, actual, path.0)?
+    return Ok(CheckedSourceArchive(entries=entries, source=source))
 
 
-def checked_source(project: Path, relative: str) -> Result[Path, str]:
-    """Resolve one selected member and refuse symlink or traversal escapes from the project boundary."""
-    root = project.resolve().map_err((error) => f"{project.0}: {error.message()}")?
-    source = project.joinpath(relative).resolve().map_err((error) => f"{project.0}/{relative}: {error.message()}")?
-    if source.0 != root.0 and not source.0.startswith(root.0 + "/"):
-        return Err(f"source-Loaf member `{relative}` leaves project {root.0}")
-    if not source.is_file():
-        return Err(f"source-Loaf member `{relative}` is not a regular file")
-    return Ok(source)
-
-
-def validate_member(relative: str) -> Result[None, str]:
-    """Admit only canonical forward-slash archive member names."""
-    if relative == "" or relative.startswith("/") or "\\" in relative:
-        return Err(f"invalid source-Loaf member `{relative}`")
-    for part in relative.split("/"):
-        if names_no_entry(part):
-            return Err(f"invalid source-Loaf member `{relative}`")
-    return Ok(None)
-
-
-def archive_bytes(contents: Dict[str, bytes]) -> Result[bytes, str]:
-    """Encode members in canonical name order with checked lengths and no filesystem metadata."""
-    buffer = BytesIO(b"")
-    io_result(buffer.write_bytes(ARCHIVE_MAGIC))?
-    put_number(buffer, len(contents))?
-    for name in sorted([name for name in contents.keys()]):
-        put_bytes(buffer, name.encode("utf-8"))?
-        put_bytes(buffer, contents[name])?
-    return Ok(buffer.getvalue())
-
-
-def decode_archive(archive: bytes, digest: str, provenance: str) -> Result[SourceLoaf, str]:
-    """Decode the closed archive format and validate member names, uniqueness and the carried lock."""
-    reader = BytesIO(archive)
-    magic = reader.read_exact(len(ARCHIVE_MAGIC)).map_err((error) => f"{provenance}: {error.message()}")?
-    if hexlify(magic) != hexlify(ARCHIVE_MAGIC):
-        return Err(f"{provenance}: unsupported source-Loaf archive format")
-    count = read_number(reader, provenance)?
-    if count > reader.remaining() // 16:
-        return Err(f"{provenance}: source-Loaf member count exceeds the archive")
-    mut contents: Dict[str, bytes] = {}
-    mut members: list[str] = []
-    for _index in range(count):
-        name = read_text(reader, provenance)?
-        validate_member(name)?
-        if name in contents:
-            return Err(f"{provenance}: source-Loaf repeats member `{name}`")
-        contents[name] = read_bytes(reader, provenance)?
-        members.append(name)
-    if reader.remaining() != 0:
-        return Err(f"{provenance}: source-Loaf has trailing bytes")
-    if members != sorted(members):
-        return Err(f"{provenance}: source-Loaf members are not in canonical order")
-    if "loaf.toml" not in contents:
-        return Err(f"{provenance}: source-Loaf has no {MANIFEST}")
+def checked_contents(entries: list[TarEntry], digest: str, provenance: str) -> Result[SourceLoaf, str]:
+    """Read the selected manifest and carried lock once while the admission owner retains the entry payloads."""
+    mut manifest: Option[bytes] = None
     mut carried: Option[OvenLock] = None
-    if "oven.lock" in contents:
-        lock_source = RustString.from_utf8(contents["oven.lock"]).map_err(
-            (_) => f"{provenance}: carried {PUBLISHED_LOCK} is not UTF-8",
-        )?
-        carried = Some(read_lock_text(str(lock_source), f"{provenance}:{PUBLISHED_LOCK}")?)
-    return Ok(SourceLoaf(digest=digest, members=members, manifest=contents["loaf.toml"], lock=carried))
-
-
-def put_bytes(buffer: _BytesIO, data: bytes) -> Result[None, str]:
-    """Write one length-prefixed archive field."""
-    put_number(buffer, len(data))?
-    io_result(buffer.write_bytes(data))?
-    return Ok(None)
-
-
-def put_number(buffer: _BytesIO, value: int) -> Result[None, str]:
-    """Write one nonnegative portable archive length."""
-    converted: Option[u64] = value.try_resize()
-    match converted:
-        None => return Err("source-Loaf field is too large")
-        Some(number) =>
-            io_result(buffer.write(number, Endian.Little))?
-            return Ok(None)
-
-
-def read_number(reader: _BytesIO, provenance: str) -> Result[int, str]:
-    """Read one portable archive length into the host's checked integer range."""
-    result: Result[u64, IoError] = reader.read(Endian.Little)
-    number = result.map_err((error) => f"{provenance}: {error.message()}")?
-    converted: Option[int] = number.try_resize()
-    match converted:
-        None => return Err(f"{provenance}: source-Loaf field is too large")
-        Some(value) => return Ok(value)
-
-
-def read_bytes(reader: _BytesIO, provenance: str) -> Result[bytes, str]:
-    """Read one bounded length-prefixed archive field."""
-    size = read_number(reader, provenance)?
-    if size > reader.remaining():
-        return Err(f"{provenance}: source-Loaf field runs past the archive")
-    return reader.read_exact(size).map_err((error) => f"{provenance}: {error.message()}")
-
-
-def read_text(reader: _BytesIO, provenance: str) -> Result[str, str]:
-    """Read one strict UTF-8 member name."""
-    data = read_bytes(reader, provenance)?
-    return RustString.from_utf8(data).map((value) => str(value)).map_err(
-        (_) => f"{provenance}: member name is not UTF-8",
-    )
-
-
-def digest_bytes(archive: bytes) -> str:
-    """Name the complete source archive by its SHA-256 digest."""
-    return "sha256:" + hexlify(sha256.digest(archive))
+    mut members: list[str] = []
+    for entry in entries:
+        members.append(entry.path)
+        if entry.path == "loaf.toml":
+            manifest = Some(entry.data)
+        elif entry.path == "oven.lock":
+            text = RustString.from_utf8(entry.data).map_err((_) => f"{provenance}: carried oven.lock is not UTF-8")?
+            carried = Some(read_lock_text(str(text), f"{provenance}:oven.lock")?)
+    match manifest:
+        None => return Err(f"{provenance}: source-Loaf has no loaf.toml")
+        Some(selected) =>
+            return Ok(SourceLoaf(digest=digest, members=members, manifest=selected, lock=carried))

@@ -19,4 +19,6 @@ pub from rust::incan_worker_host_native import (
     read_completion,
     ready_frame,
     read_ready,
+    ready_acknowledgment,
+    read_ready_acknowledgment,
 )

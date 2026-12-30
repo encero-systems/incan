@@ -1,0 +1,113 @@
+"""Event file routing preserves kind, nominal identity and the subject's publication scope."""
+
+from pub::records import EventFile, EventReader, RecordCodec
+from pub::records.events import Event
+from pub::records.event_yank import UnyankEvent
+from samples import (
+    sample_yank_event, sample_publish_event, sample_authored_publish_event, sample_adopt_event,
+    sample_clove_adopt_event, sample_fact_event,
+)
+from cases import event_cases
+from pub::records.event_publish import PublishEvent, AuthoredPublishEvent
+from pub::records.event_adopt import AdoptEvent, CloveAdoptEvent
+from pub::records.event_fact import FactEvent
+
+
+pub def verify_event_files() -> Result[None, str]:
+    """
+    1. Distinguish opposite events and check every kind's typed round trip and wrong-kind refusal.
+    2. Require publication/adoption scope agreement and exactly one event root.
+    3. Admit large records and refuse oversized input before decoding it.
+    """
+    # 1. One actor, version and instant must still produce distinct yank and unyank bytes.
+    yank = sample_yank_event()
+    unyank = UnyankEvent(header=yank.header, reason=yank.reason, request=yank.request)
+    withdrawn = EventFile.comic(Event.Yank(yank))?
+    restored = EventFile.comic(Event.Unyank(unyank))?
+    assert withdrawn != restored
+    assert EventFile.comic(EventFile.read("yank", withdrawn)?)? == withdrawn
+    assert EventFile.comic(EventFile.read("unyank", restored)?)? == restored
+    match EventFile.read("yank", restored):
+        Ok(_) => return Err("an unyank was read as a yank")
+        Err(error) =>
+            assert "YankEvent" in error and "UnyankEvent" in error, error
+    mut reader = EventReader.create()
+    for kind, event in event_cases():
+        body = EventFile.comic(event)?
+        decoded = reader.read(kind, body)?
+        assert EventFile.comic(reader.read(kind, body)?)? == body, kind + ": held repeat differs"
+        assert EventFile.comic(decoded)? == body, kind + ": event file round trip differs"
+        mut wrong_kind = "yank"
+        if kind == "yank":
+            wrong_kind = "unyank"
+        match reader.read(wrong_kind, body):
+            Ok(_) => return Err(kind + ": an event was accepted under a different file kind")
+            Err(error) => assert "expected registry root " in error and "; found " in error, error
+        match reader.read("unknown", body):
+            Ok(_) => return Err("an unknown event kind was accepted")
+            Err(_) => pass
+    # 2. The model and subject scope must agree even when generic encoding permits either independently.
+    verify_scopes()?
+    # 3. The allowance covers representative large records and bounds work before text admission.
+    verify_allowances()?
+    return Ok(None)
+
+
+def verify_scopes() -> Result[None, str]:
+    """Both publication/adoption alternatives enforce scopes on reading and writing, including empty scopes."""
+    mut publish = sample_publish_event()
+    mut authored = sample_authored_publish_event()
+    mut adopt = sample_adopt_event()
+    mut clove = sample_clove_adopt_event()
+    for scope in ["", "c", "fixture"]:
+        publish.header.subject.scope = scope
+        adopt.header.subject.scope = scope
+        refuse_scope("publish", Event.Publish(publish), RecordCodec.comic[PublishEvent]([publish])?)?
+        refuse_scope("adopt", Event.Adopt(adopt), RecordCodec.comic[AdoptEvent]([adopt])?)?
+    for scope in ["", "crates-io", "c"]:
+        authored.header.subject.scope = scope
+        refuse_scope(
+            "publish", Event.AuthoredPublish(authored), RecordCodec.comic[AuthoredPublishEvent]([authored])?,
+        )?
+    for scope in ["", "crates-io", "fixture"]:
+        clove.header.subject.scope = scope
+        refuse_scope("adopt", Event.CloveAdopt(clove), RecordCodec.comic[CloveAdoptEvent]([clove])?)?
+    for values in [[], [sample_yank_event(), sample_yank_event()]]:
+        match EventFile.read("yank", RecordCodec.comic(values)?):
+            Ok(_) => return Err("an event file with other than one root was accepted")
+            Err(_) => pass
+    return Ok(None)
+
+
+def refuse_scope(kind: str, event: Event, body: bytes) -> Result[None, str]:
+    """Raw typed encoding makes a malformed document without bypassing the event reader under test."""
+    match EventFile.comic(event):
+        Ok(_) => return Err("an event was written with the wrong subject scope")
+        Err(_) => pass
+    match EventFile.read(kind, body):
+        Ok(_) => return Err("an event was read with the wrong subject scope")
+        Err(_) => pass
+    return Ok(None)
+
+
+def verify_allowances() -> Result[None, str]:
+    """Large real-shaped records fit; a larger-than-budget body fails before even invalid UTF-8 is decoded."""
+    mut adopt = sample_adopt_event()
+    adopt.features = {}
+    for index in range(1500):
+        adopt.features["feature_" + str(index)] = ["dep:a", "dep:b", "a/member", "b/member", "other"]
+    adoption = EventFile.comic(Event.Adopt(adopt))?
+    assert EventFile.comic(EventFile.read("adopt", adoption)?)? == adoption
+    mut fact = sample_fact_event()
+    fact.fact.cfg = ["".join(list.repeat("x", 300 * 1024))]
+    body = EventFile.comic(Event.Fact(fact))?
+    assert len(body) > 300 * 1024
+    assert EventFile.comic(EventFile.read("fact", body)?)? == body
+    oversized: bytes = list.repeat(255u8, 64 * 1024 * 1024 + 1)
+    match EventFile.read("fact", oversized):
+        Ok(_) => return Err("an oversized event was materialized")
+        Err(error) => assert "byte allowance exceeded before materialization" in error, error
+    match RecordCodec.read[FactEvent](oversized):
+        Ok(_) => return Err("an oversized generic document was materialized")
+        Err(error) => assert "byte allowance exceeded before materialization" in error, error
+    return Ok(None)

@@ -1,11 +1,15 @@
 """Request capture contracts: frozen inputs are never touched, and an editable one is read only when it changed."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::env::consts import OS
+from rust::std::sync import Arc, Mutex
+from rust::std::ops import Deref, DerefMut
 from rust::std::fs import File, FileTimes, hard_link, remove_file
 from rust::std::time import Duration, SystemTime
 from std.fs import Path
 from std.json import JsonValue
-from files import json_text, make_directory, parse_json, read, read_bytes, remove, write
+from files import make_directory, parse_json, read, read_bytes, remove, write
 from home_paths import TOOLCHAIN
 from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from engine_capture import (
@@ -15,8 +19,10 @@ from engine_capture import (
     CaptureCounters,
     CaptureRequest,
     CaptureResult,
+    CapturedInput,
     CapturedListing,
     InputClass,
+    InputPath,
     InputRole,
     InputSelection,
     LookupWitness,
@@ -26,7 +32,8 @@ from engine_capture import (
     read_file,
 )
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
-from engine_epochs import capture_submit, prepare_submit, after_projection
+from captured_source_fixtures import prove_source_reuse
+from engine_epochs import CapturedRequest, capture_submit, prepare_submit, after_projection
 from pub::incan_platform.store import FrameRead, begin, commit, fork, get, keys_with_prefix, put
 from store_path_conversion import snapshot
 from graph_read_demands import GraphDemand
@@ -41,13 +48,26 @@ from pub::incan_platform.store.history_policy import HistoryPolicy
 from pub::incan_platform.store.memory import root as memory_store
 from pub::incan_platform.store import snapshot as platform_snapshot
 from std.datetime.runtime import Duration as HistoryDuration
-from record_pages import PAGE_ROWS
-from observation import file_metadata, observe
+from record_pages import PAGE_ROWS, write_paged_record
+from observation import FileMetadata, file_metadata, observe
 from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting, worker_retired, worker_waited
 from unit_sources import SourceGraph
 from error_text import json_result
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row, integer as signed
+from std.primitives.crumb.values import Value, ValueField
 from json_fields import required_int, required_items, required_text
 from pub::incan_platform.error_text import io_result, store_result
+from rust::incan_std_testing import TestEnv
+from authority_config import organization_config
+from closure_sources import LockedSource
+from git_store import GitStore
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
+from observation import ObservationClock
+from registry_source_store import admit_registry_source
+from source_archive_codec import TarEntry, encoded_archive_digest, write_archive
 
 const PIN: str = """{"schema": "incan.toolchain/1", "driver": "bin/driver", "sysroot": "sysroot",
 "rust_abi": ["rust-abi/std.rustabi"], "externs": [{"name": "runtime", "path": "native/runtime-1/libruntime.rlib"}],
@@ -65,7 +85,7 @@ def installed_home(scratch: Path) -> Result[AdmittedHome, str]:
     write(toolchain.joinpath("native/runtime-1/libruntime.rlib"), "rlib")?
     make_directory(root.joinpath("store").joinpath("sha256"))?
     write(root.joinpath("store").joinpath("sha256").joinpath("object"), "object")?
-    standard = scratch.joinpath("stdlib")
+    standard = toolchain.joinpath("stdlib")
     make_directory(standard.joinpath("core").joinpath("src"))?
     write(standard.joinpath("core").joinpath("src").joinpath("fs.incn"), "pub def f() -> None:\n    pass\n")?
     return Ok(
@@ -140,8 +160,8 @@ def touched(epoch: BuildEpoch, path: Path) -> bool:
     return epoch.input(path.0) is not None or path.0 in [item.path for item in epoch.absent]
 
 
-pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[None, str]:
-    """A repeated `run` with nothing changed reads and hashes nothing, and gets back the very epoch it had."""
+pub def test_capture_reuses_only_available_source_custody() -> Result[None, str]:
+    """A capture reuses retained bytes; an epoch-only publication readmits modules without rewriting the epoch."""
     scratch = scratch_directory()?
     admitted = installed_home(scratch.path())?
     app = project(scratch.path().joinpath("app"))?
@@ -184,9 +204,10 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
     assert repeated.encodings == 0 and repeated.commits == 0
     assert repeated.identity_encodings == 0
     assert repeated.revision == persisted.revision and repeated.epoch == persisted.epoch
+    prove_retired_captures(store, submit, persisted)?
     # The submission boundary resolves a symlinked spelling once, so capture and later source identities share one root.
     alias = scratch.path().joinpath("linked-app")
-    io_result(alias.symlink_to(app))?
+    folder_name(app.0, alias.0)?
     submit.requested_roots = alias.joinpath("src/main.incn").0
     linked = capture_submit(scratch.path().joinpath("linked-store"), submit)?
     canonical_source = io_result(app.joinpath("src/main.incn").resolve())?
@@ -208,10 +229,12 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
         None => return Err("first capture did not prepare its records")
     first_rerun = prepare_submit(store, submit)?
     assert first_rerun.counters.in_reach.listings == 0, "an unchanged capture relisted the projected source directory"
-    assert first_rerun.counters.in_reach.reads == 0 and first_rerun.counters.in_reach.hashes == 0
+    # Capture alone published no raw source records: admit the two compiler modules again, with the same digests.
+    assert first_rerun.counters.in_reach.reads == 2 and first_rerun.counters.in_reach.hashes == 2
     assert first_rerun.encodings == 0 and first_rerun.commits == 0
     assert first_rerun.identity_encodings == 0
-    return Ok(None)
+    workspace_version_capture(scratch.path(), admitted)?
+    return prove_source_reuse(scratch.path().joinpath("source-reuse"), admitted)
 
 
 def hold_projection_tick(directory: Path) -> Result[None, str]:
@@ -234,6 +257,7 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
         toolchain.joinpath("native/runtime-1/libruntime.rlib"),
         Path(admitted.home).joinpath("store/sha256/object"),
         Path(admitted.standard_library).joinpath("core/src/absent.incn"),
+        toolchain.joinpath("platform/src/store.incn"),
     ]
     witnesses = [LookupWitness(path=path.0, resolved=true) for path in frozen]
     mut result = capture(run_request(app.joinpath("src/main.incn"), witnesses), None, admitted)?
@@ -243,6 +267,7 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     assert result.counters.frozen.hashes == 0 and result.counters.frozen.listings == 0
     for path in frozen:
         assert not touched(epoch, path)
+    verify_selected_standard_capture(scratch.path(), admitted, app)?
     # The admitted page identity names them; its frozen pin is never an editable capture input.
     assert epoch.input(admitted.pin) is None
     assert f"installation:{admitted.admission}" in epoch.admitted
@@ -323,6 +348,52 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     assert json_result(proof.require("artifact_refusals"))?.equals(expected_refusals)
     assert required_int(proof, "frozen_stats")? == 1
     return verify_legacy_proof_expiry()
+
+
+def verify_selected_standard_capture(scratch: Path, admitted: AdmittedHome, app: Path) -> Result[None, str]:
+    """
+    Keep the installed observation unchanged under an override, but observe an external standard checkout by reach.
+
+    A symlinked spelling resolves before classification. A body edit changes the importing request, leaves an
+    independent request reusable, and reads only the edited file. Unreached siblings are never captured.
+    """
+    standard = scratch.joinpath("checkout/stdlib")
+    selected_app = project(standard.joinpath("core/tests/consumer"))?
+    alias = scratch.joinpath("selected-standard")
+    folder_name(standard.0, alias.0)?
+    mut selected = admitted.clone()
+    selected.standard_library = io_result(alias.resolve())?.0
+    assert selected.frozen_roots() == admitted.frozen_roots(), "source selection changed installation ownership"
+    request = run_request(app.joinpath("src/main.incn"), [])
+    baseline = capture(request, None, admitted)?
+    override = capture(request, None, selected)?
+    assert epoch_of(override)? == epoch_of(baseline)?, "an override changed an installed-only observation"
+    for kind in [InputClass.Frozen, InputClass.InReach, InputClass.OutOfReach]:
+        before = baseline.counters.of(kind)
+        after = override.counters.of(kind)
+        assert (after.inputs, after.stats, after.reads, after.hashes, after.listings) == (
+            before.inputs, before.stats, before.reads, before.hashes, before.listings,
+        ), "an override added work outside its reach"
+    assert override.counters.retries == baseline.counters.retries
+
+    helper = selected_app.joinpath("src/helper.incn")
+    reached = run_request(selected_app.joinpath("src/main.incn"), [LookupWitness(path=helper.0, resolved=true)])
+    cold = epoch_of(capture(reached, None, selected)?)?
+    assert touched(cold, helper) and touched(cold, selected_app.joinpath("loaf.toml"))
+    assert not touched(cold, selected_app.joinpath("tests/fixture.incn"))
+    unchanged = capture(reached, Some(cold), selected)?
+    assert unchanged.outcome == CaptureOutcome.Unchanged
+    assert unchanged.counters.in_reach.reads == 0 and unchanged.counters.in_reach.hashes == 0
+    wait_past_tick(helper)?
+    write(helper, "pub def greet() -> None:\n    println(\"changed standard source\")\n")?
+    edited = capture(reached, Some(cold), selected)?
+    assert edited.outcome == CaptureOutcome.Changed
+    assert edited.counters.in_reach.reads == 1 and edited.counters.in_reach.hashes == 1
+    assert digest_of(epoch_of(edited)?, helper) != digest_of(cold, helper)
+    independent = capture(request, Some(epoch_of(baseline)?), selected)?
+    assert independent.outcome == CaptureOutcome.Unchanged
+    assert independent.counters.in_reach.reads == 0 and independent.counters.in_reach.hashes == 0
+    return Ok(None)
 
 
 def verify_legacy_proof_expiry() -> Result[None, str]:
@@ -643,22 +714,15 @@ def previous_tick(directory: Path, names: list[str]) -> Result[list[CapturedList
     match file_metadata(directory)?:
         None => return Err(f"missing membership directory {directory.0}")
         Some(info) =>
-            stamp = [info.device, info.inode, info.size, info.mode, info.modified_ns, info.changed_ns]
-            listing = JsonValue.array([
-                JsonValue.string(directory.0), JsonValue.array([JsonValue.int(field) for field in stamp]),
-                JsonValue.bool(true), JsonValue.array([JsonValue.string(name) for name in names]), JsonValue.array([]),
-            ])
-            none = JsonValue.array([])
-            legacy = JsonValue.array([
-                JsonValue.string("incan.engine.build-epoch/2"), none,
-                JsonValue.array([JsonValue.string("run"), JsonValue.string("debug"), none]),
-                none, none, JsonValue.array([listing]), none, none,
-            ])
-            return Ok(read_epoch(json_text(legacy)?.encode("utf-8"))?.listings)
+            stamp = FileMetadata(
+                device=info.device, inode=info.inode, size=info.size, mode=info.mode,
+                modified_ns=info.modified_ns, changed_ns=info.changed_ns,
+            )
+            return Ok([CapturedListing(path=directory.0, metadata=stamp, settled=true, files=names, directories=[])])
 
 
-pub def test_build_captures_the_package_membership_without_its_fixtures() -> Result[None, str]:
-    """`build` checks root and editable-package manifests, locks and source members without either package's tests."""
+pub def test_build_captures_the_package_membership_without_its_fixtures(mut env: TestEnv) -> Result[None, str]:
+    """Capture editable members and pinned registry native/policy reach without opening frozen source files."""
     scratch = scratch_directory()?
     admitted = installed_home(scratch.path())?
     app = project(scratch.path().joinpath("app"))?
@@ -733,6 +797,143 @@ pub def test_build_captures_the_package_membership_without_its_fixtures() -> Res
     assert changed_unit.counters.in_reach.reads == 1
     # A command whose roots capture does not know is refused, not guessed at.
     assert refused(capture(CaptureRequest(roots=[app.0], selection=InputSelection(command="check")), None, admitted))
+    verify_registry_capture(scratch.path(), admitted, env)?
+    return Ok(None)
+
+
+def verify_registry_capture(root: Path, admitted: AdmittedHome, mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """
+    1. Admit a registry-only Rust tree and remove the archive to leave only its shared source receipt.
+    2. Capture native reach and authority inputs without reading Rust source, then reuse the unchanged epoch.
+    3. Edit the trust policy and require the next capture to change.
+    """
+    # 1. Only the exact root lock and admitted tree remain available to capture.
+    env.set("INCAN_BAKERY", root.joinpath("registry-bakery").0)
+    project = root.joinpath("registry-app")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+    write(project.joinpath("loaf.toml"), (
+        '[project]\nname = "registry-app"\nversion = "1.0.0"\n\n'
+        + '[dependencies]\ncaptured = { loaf = "acme/captured", version = "1.0.0" }\n'
+    ))?
+    manifest = ('[project]\nname = "acme/captured"\nversion = "1.0.0"\n\n'
+        + '[rust]\nname = "captured"\ntype = "lib"\nedition = "2024"\n')
+    wire = write_archive([
+        TarEntry(path="loaf.toml", executable=false, data=manifest.encode("utf-8")),
+        TarEntry(path="src/lib.rs", executable=false, data=b"pub fn value() -> i64 { 21 }\n"),
+    ])?
+    archive = root.joinpath("captured.tar")
+    io_result(archive.write_bytes(wire))?
+    source = LockedSource(loaf="acme/captured", version="1.0.0", issuer="sha256:" + "".join(list.repeat("a", 64)),
+        revision=1, checksum=encoded_archive_digest(wire))
+    mut clock = ObservationClock()
+    tree = admit_registry_source(source, archive, clock)?
+    io_result(archive.unlink())?
+    mut lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+        LockLoaf(name="registry-app", version="1.0.0", origin="root", dependencies=[
+            LockDependency(key="captured", loaf=source.loaf, version=source.version),
+        ]),
+        LockLoaf(name=source.loaf, version=source.version, origin="registry", registry=source.issuer,
+            revision=source.revision, adopted=true, checksum=source.checksum),
+    ])
+    lock.graph = graph_identity(lock)?
+    write_lock(project.joinpath("oven.lock"), lock)?
+    pin = match GitStore.selected()?.pinned_root(tree.0):
+        Some((_, record)) => record
+        None => return Err("the registry tree had no shared source receipt")
+    wait_past_ticks([project.joinpath("loaf.toml"), project.joinpath("oven.lock"),
+        project.joinpath("src"), project.joinpath("src/main.incn"), Path(pin)])?
+    # 2. The receipt contributes native reach without reading the archive or Rust source.
+    request = CaptureRequest(roots=[project.0], selection=InputSelection(command="build"))
+    first = capture_with(request, None, admitted, (path) => read_without_rust(path))?
+    assert first.rust_reach, "a registry-only Rust facet was absent from native reach"
+    epoch = epoch_of(first)?
+    assert touched(epoch, Path(pin)), "capture omitted the registry source receipt"
+    assert not touched(epoch, tree.joinpath("src/lib.rs"))
+    policy = Path(admitted.home).joinpath("config.toml")
+    authorities = [item.path for item in epoch.inputs if item.role == InputRole.Authority] + [
+        item.path for item in epoch.absent if item.role == InputRole.Authority
+    ]
+    assert policy.0 in authorities and organization_config()?.0 in authorities
+    repeated = capture_with(request, Some(epoch), admitted, (path) => read_without_rust(path))?
+    assert repeated.outcome == CaptureOutcome.Unchanged and repeated.rust_reach
+    assert repeated.counters.in_reach.reads == 0 and repeated.counters.in_reach.listings == 0
+    # 3. Policy edits invalidate editor preparation while sources stay equal.
+    write(policy, '[trust]\nloaves = ["acme/captured@1.0.0"]\n')?
+    changed = capture_with(request, Some(epoch), admitted, (path) => read_without_rust(path))?
+    assert changed.outcome == CaptureOutcome.Changed and changed.rust_reach
+    assert touched(epoch_of(changed)?, policy), "a policy edit failed to invalidate the registry capture"
+    return Ok(None)
+
+
+def read_without_rust(path: Path) -> Result[bytes, str]:
+    """Refuse native source reads so a registry receipt cannot silently turn into editable membership capture."""
+    if path.0.endswith(".rs"):
+        return Err(f"capture opened frozen Rust source {path.0}")
+    return read_file(path)
+
+
+pub def test_older_capture_is_absent_and_target_modules_are_recaptured() -> Result[None, str]:
+    """
+    1. Capture both source families and store the older incomplete inventory under its selection head.
+    2. Treat that capture as absent and recapture every reached source and directory once.
+    3. Reuse the current capture on the next request without reads, hashes or listings.
+    """
+    scratch = scratch_directory()?
+    app = project(scratch.path().joinpath("app"))?
+    write(app.joinpath("loaf.toml"), read(app.joinpath("loaf.toml"))? +
+        '\n[rust]\nname="app_native"\ntype="lib"\nedition="2024"\n[rust.source]\nroot="native"\n')?
+    make_directory(app.joinpath("native/src"))?
+    write(app.joinpath("native/src/lib.rs"), "pub mod target;\n")?
+    targets = [app.joinpath("src/target/module.incn"), app.joinpath("native/src/target/module.rs")]
+    for source in targets:
+        make_directory(source.parent())?
+        write(source, "")?
+    output = app.joinpath("target/module.incn")
+    make_directory(output.parent())?
+    write(output, "")?
+    wait_past_ticks([app.joinpath("loaf.toml"), app.joinpath("native"), app.joinpath("native/src"),
+        app.joinpath("native/src/lib.rs"), app.joinpath("src"),
+        targets[0], targets[0].parent(), targets[1], targets[1].parent()])?
+    store = scratch.path().joinpath("engine-store")
+    submit = Submit(
+        command="build", view="project", input_selection="debug", requested_roots=app.joinpath("src/main.incn").0,
+        options="", observation_policy="",
+    )
+    # 1. The retired fixture omits target modules while retaining every other file proof.
+    current = capture_submit(store, submit)?
+    for source in targets:
+        assert touched(current.epoch, source)
+    assert not touched(current.epoch, output)
+    mut incomplete = current.epoch.clone()
+    omitted = set([source.0 for source in targets])
+    folders = set([source.parent().0 for source in targets])
+    incomplete.inputs = [item for item in incomplete.inputs if item.path not in omitted]
+    incomplete.listings = [listing for listing in incomplete.listings if listing.path not in folders]
+    for index in range(len(incomplete.listings)):
+        incomplete.listings[index].directories = [name for name in incomplete.listings[index].directories
+            if name != "target"]
+    encoded = retired_epoch(9, Some(incomplete))?
+    assert read_epoch(encoded)? is None
+    revision = hexlify(sha256.digest(encoded))
+    selected = store_result(snapshot(store, submit.view))?
+    mut transaction = put(begin(selected), "incan.engine.build-epoch\t" + revision, encoded)
+    transaction = put(transaction, current.head, encode_head(revision, incomplete.identity()?)?)
+    _ = store_result(commit(transaction))?
+    # 2. The normal missing-record path rebuilds the entire capture, rather than upgrading part of it.
+    recaptured = capture_submit(store, submit)?
+    assert recaptured.first and recaptured.encodings == 1 and recaptured.commits == 1
+    assert recaptured.epoch == current.epoch
+    assert recaptured.counters.in_reach.reads == current.counters.in_reach.reads
+    assert recaptured.counters.in_reach.hashes == current.counters.in_reach.hashes
+    assert recaptured.counters.in_reach.listings == current.counters.in_reach.listings
+    assert recaptured.counters.in_reach.reads == len(recaptured.epoch.inputs)
+    assert recaptured.counters.in_reach.listings == len(recaptured.epoch.listings)
+    # 3. The new record immediately restores ordinary unchanged reuse.
+    warm = capture_submit(store, submit)?
+    assert not warm.first and warm.epoch == recaptured.epoch
+    assert warm.counters.in_reach.reads == 0 and warm.counters.in_reach.hashes == 0
+    assert warm.counters.in_reach.listings == 0
     return Ok(None)
 
 
@@ -749,30 +950,295 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     again = capture(request, Some(epoch), admitted)?
     assert again.counters.in_reach.reads == first.counters.in_reach.reads
     assert epoch_of(again)?.identity()? == epoch.identity()?
+    # A synthetic birth time keeps this round trip meaningful on filesystems that report no creation time.
+    epoch.inputs[0].metadata.created = 41
     encoded = encode_epoch(epoch)?
     assert encoded[:4] == b"CRMB"
-    mut decoded = read_epoch(encoded)?
+    mut decoded = current_fixture_epoch(encoded)?
     assert decoded == epoch
     assert encode_epoch(decoded)? == encoded
     mut scripted = decoded.clone()
     scripted.declarations[0].scripts = ["src/main.incn", "src/second.incn"]
     scripted_bytes = encode_epoch(scripted)?
-    assert read_epoch(scripted_bytes)? == scripted
-    assert encode_epoch(read_epoch(scripted_bytes)?)? == scripted_bytes
+    scripted_decoded = current_fixture_epoch(scripted_bytes)?
+    assert scripted_decoded == scripted
+    assert encode_epoch(scripted_decoded)? == scripted_bytes
     mut witnessed = scripted
     witnessed.compiler_environment = Some([("COMPILER_READING", "unset")])
     assert witnessed.identity()? != epoch.identity()?
     witnessed_bytes = encode_epoch(witnessed)?
-    assert read_epoch(witnessed_bytes)? == witnessed
-    assert encode_epoch(read_epoch(witnessed_bytes)?)? == witnessed_bytes
+    witnessed_decoded = current_fixture_epoch(witnessed_bytes)?
+    assert witnessed_decoded == witnessed
+    assert encode_epoch(witnessed_decoded)? == witnessed_bytes
+    prove_creation_time_pages(witnessed)?
     legacy = b'["incan.engine.build-epoch/2",["/app"],["check","release",[]],[],[],[],[],[]]'
-    previous = read_epoch(legacy)?
-    assert previous.roots == ["/app"] and previous.selection.command == "check"
+    assert read_epoch(legacy)? is None
+    for version in range(3, 10):
+        retired = retired_epoch(version)?
+        assert read_epoch(retired)? is None
+        if version >= 7:
+            assert read_epoch(write_paged_record(retired, [])?)? is None
     assert read_epoch(encoded[:len(encoded) - 1]).is_err()
     identity = epoch.identity()?
     head = encode_head(identity, identity)?
-    assert read_head(head)? == (identity, identity)
-    assert read_head(identity.encode("utf-8"))? == (identity, "")
-    assert read_head(f"{identity} {identity}".encode("utf-8"))? == (identity, "")
-    assert read_head(b"invalid").is_err()
+    assert read_head(head)? == Some((identity, identity))
+    assert read_head(identity.encode("utf-8"))? is None
+    assert read_head(f"{identity} {identity}".encode("utf-8"))? is None
+    assert read_head(head[:len(head) - 1]).is_err()
+    assert read_head(encode_head("invalid", identity)?).is_err()
+    old_head = model_description(b"bldhea\x00", "incan.engine.capture-head/2", [
+        ModelField(identity=b"ident_", name="identity", storage="string"),
+        ModelField(identity=b"revisi", name="revision", storage="string"),
+    ])
+    old = encode_graph_row(b"bldhea\x00", old_head, [
+        required_value(b"ident_", Value.Text(identity)), required_value(b"revisi", Value.Text(identity)),
+    ])?
+    assert read_head(old)? is None
     return Ok(None)
+
+
+def workspace_version_capture(scratch: Path, admitted: AdmittedHome) -> Result[None, str]:
+    """A root edit invalidates inheritors, preserves independent captures and reads each root generation once."""
+    root = scratch.joinpath("version-workspace")
+    app = project(root.joinpath("app"))?
+    independent = project(root.joinpath("independent"))?
+    manifest = root.joinpath("loaf.toml")
+    source = "[workspace]\nmembers = ['app', 'independent']\n[workspace.project]\nversion = '1.2.3'\n"
+    write(manifest, source)?
+    local = app.joinpath("loaf.toml")
+    write(local, read(local)?.replace('version = "0.1.0"', 'version = { workspace = true }'))?
+    wait_past_ticks([manifest, local])?
+    request = run_request(app.joinpath("src/main.incn"), [])
+    reads = VersionReads()
+    first = capture_with(request, None, admitted, (path) => reads.read(path))?
+    epoch = epoch_of(first)?
+    assert touched(epoch, manifest), "the workspace version was outside the request's evidence"
+    assert reads.count(manifest.0)? == 1, "the shared manifest was read twice"
+    warm = capture(request, Some(epoch), admitted)?
+    assert warm.outcome == CaptureOutcome.Unchanged
+    assert warm.counters.in_reach.reads == 0 and warm.counters.in_reach.hashes == 0
+    independent_request = run_request(independent.joinpath("src/main.incn"), [])
+    independent_epoch = epoch_of(capture(independent_request, None, admitted)?)?
+    assert not touched(independent_epoch, manifest), "a literal version took a workspace-version dependency"
+    write(manifest, source.replace("1.2.3", "1.2.4"))?
+    wait_past_tick(manifest)?
+    edited = capture(request, Some(epoch), admitted)?
+    assert edited.outcome == CaptureOutcome.Changed
+    changed = epoch_of(edited)?
+    assert digest_of(changed, manifest) != digest_of(epoch, manifest)
+    fresh = epoch_of(capture(request, None, admitted)?)?
+    assert changed.identity()? == fresh.identity()?, "edited warm and fresh inherited captures disagree"
+    unchanged = capture(independent_request, Some(independent_epoch), admitted)?
+    assert unchanged.outcome == CaptureOutcome.Unchanged
+    assert unchanged.counters.in_reach.reads == 0 and unchanged.counters.in_reach.hashes == 0
+    fresh_independent = epoch_of(capture(independent_request, None, admitted)?)?
+    assert independent_epoch.identity()? == fresh_independent.identity()?
+    # Invalid root declarations still remain inputs, so correcting one cannot replay an old refusal.
+    write(manifest, source.replace("1.2.3", "invalid"))?
+    wait_past_tick(manifest)?
+    invalid = epoch_of(capture(request, Some(changed), admitted)?)?
+    assert touched(invalid, manifest)
+    return Ok(None)
+
+
+model VersionReads:
+    """A Send content-reader handle for capture's stored callback; the test alone owns and releases its counts."""
+
+    state: Arc[Mutex[VersionReadCounts]] = Arc.new(Mutex.new(VersionReadCounts()))
+
+    pub def read(self, path: Path) -> Result[bytes, str]:
+        """Count and read through capture's existing seam, with no production-only instrumentation."""
+        mut held = self.state.lock().map_err((error) => str(error))?
+        return held.deref_mut().read(path)
+
+    pub def count(self, path: str) -> Result[int, str]:
+        """The number of content reads for one input during this capture."""
+        held = self.state.lock().map_err((error) => str(error))?
+        return Ok(held.deref().counts.get(path).unwrap_or(0))
+
+
+model VersionReadCounts:
+    """The small mutable count map behind the test's shared reader handle."""
+
+    pub counts: Dict[str, int] = {}
+
+    pub def read(mut self, path: Path) -> Result[bytes, str]:
+        """Read a real file and count its source lookup for the current capture."""
+        self.counts[path.0] = self.counts.get(path.0).unwrap_or(0) + 1
+        return read_file(path)
+
+
+def prove_creation_time_pages(epoch: BuildEpoch) -> Result[None, str]:
+    """Creation-time inventories cross page boundaries and remain aligned with files and fragmented listings."""
+    mut paged = epoch.clone()
+    stamp = FileMetadata(
+        device=2, inode=7, inode_high=3, created=41, size=1, mode=33188, modified_ns=9, changed_ns=10,
+    )
+    mut directory = stamp.clone()
+    directory.mode = 16877
+    directory.created = 1041
+    paths = sorted([f"/app/source-{index}.incn" for index in range(PAGE_ROWS * 2 + 1)])
+    paged.inputs = [
+        CapturedInput(
+            path=path, role=InputRole.Member, metadata=creation_metadata(stamp, index), digest="digest", settled=true,
+        )
+        for index, path in enumerate(paths)
+    ]
+    paged.listings = [
+        CapturedListing(
+            path=path + "-folder", metadata=creation_metadata(directory, index), settled=true, files=[], directories=[],
+        )
+        for index, path in enumerate(paths)
+    ]
+    paged.listings[0].files = paths
+    encoded = encode_epoch(paged)?
+    restored = current_fixture_epoch(encoded)?
+    assert restored == paged
+    assert encode_epoch(restored)? == encoded
+    return Ok(None)
+
+
+def creation_metadata(stamp: FileMetadata, index: int) -> FileMetadata:
+    """Give each small fixture stamp its own creation time so reordered pages cannot pass the round trip."""
+    mut selected = stamp.clone()
+    selected.created += index
+    return selected
+
+
+def retired_epoch(version: int, captured: Option[BuildEpoch] = None) -> Result[bytes, str]:
+    """Write a captured program under a retired schema, or an empty codec fixture when no program is supplied."""
+    epoch = match captured:
+        Some(found) => found
+        None => BuildEpoch(roots=[], selection=InputSelection(command="run", profile="debug"), inputs=[], absent=[])
+    mut stamp = "tuple<i64,i64,i64,i64,i64,i64>"
+    if version == 7:
+        stamp = "tuple<i64,i64,i64,i64,i64,i64,string>"
+    elif version >= 8:
+        stamp = "tuple<i64,i64,i64,i64,i64,i64,string,i64>"
+    mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
+    if version >= 4:
+        declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>,list<string>>>"
+    mut descriptions = [
+        ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
+        ModelField(identity=b"declar", name="declarations", storage=declarations),
+        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{stamp},string,boolean>>"),
+        ModelField(
+            identity=b"listin", name="listings",
+            storage=f"list<tuple<string,{stamp},boolean,list<string>,list<string>>>",
+        ),
+        ModelField(identity=b"roots_", name="roots", storage="list<string>"),
+        ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
+    ]
+    if version >= 5:
+        descriptions.append(ModelField(
+            identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>",
+        ))
+    if version >= 6:
+        descriptions.append(ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"))
+    if version >= 9:
+        descriptions.extend([
+            ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
+            ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
+        ])
+    description = model_description(b"bldepo\x00", f"incan.engine.build-epoch/{version}", descriptions)
+    return encode_graph_row(b"bldepo\x00", description, retired_inventory_fields(epoch, version))
+
+
+def retired_inventory_fields(epoch: BuildEpoch, version: int) -> list[ValueField]:
+    """Preserve the selected program's old-format facts while leaving creation times out of those layouts."""
+    mut declarations: list[Value] = []
+    for declaration in epoch.declarations:
+        mut parts = [
+            Value.Text(declaration.manifest), retired_paths(declaration.files), Value.Text(declaration.source_root),
+            Value.Text(declaration.rust_source_root), retired_texts(declaration.dependencies),
+        ]
+        if version >= 4:
+            parts.append(retired_texts(declaration.scripts))
+        declarations.append(Value.Tuple(parts))
+    inputs = [Value.Tuple([
+        Value.Text(item.path), Value.Text(item.role.value()), retired_metadata(item.metadata, version),
+        Value.Text(item.digest), Value.Boolean(item.settled),
+    ]) for item in epoch.inputs]
+    listings = [Value.Tuple([
+        Value.Text(item.path), retired_metadata(item.metadata, version), Value.Boolean(item.settled),
+        retired_texts(item.files), retired_texts(item.directories),
+    ]) for item in epoch.listings]
+    mut fields = [
+        required_value(b"absent", retired_paths(epoch.absent)),
+        required_value(b"admitt", retired_texts(epoch.admitted)),
+        required_value(b"declar", Value.List(declarations)),
+        required_value(b"inputs", Value.List(inputs)),
+        required_value(b"listin", Value.List(listings)),
+        required_value(b"roots_", retired_texts(epoch.roots)),
+        required_value(b"select", Value.Tuple([
+            Value.Text(epoch.selection.command), Value.Text(epoch.selection.profile),
+            retired_texts(sorted(epoch.selection.features)),
+        ])),
+    ]
+    if version >= 5:
+        entries = match epoch.compiler_environment:
+            Some(found) => [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in found]
+            None => []
+        fields.append(required_value(b"witenv", Value.List(entries)))
+    if version >= 6:
+        fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
+    if version >= 9:
+        fields.extend([
+            required_value(b"birthi", Value.List([signed(item.metadata.created) for item in epoch.inputs])),
+            required_value(b"birthl", Value.List([signed(item.metadata.created) for item in epoch.listings])),
+        ])
+    return fields
+
+
+def retired_metadata(stamp: FileMetadata, version: int) -> Value:
+    """Write the observed physical tuple at its retired width without changing any selected file or digest."""
+    mut values = [
+        signed(stamp.device), signed(stamp.inode), signed(stamp.size), signed(stamp.mode),
+        signed(stamp.modified_ns), signed(stamp.changed_ns),
+    ]
+    if version >= 7:
+        values.append(Value.Text(stamp.volume))
+    if version >= 8:
+        values.append(signed(stamp.inode_high))
+    return Value.Tuple(values)
+
+
+def retired_texts(values: list[str]) -> Value:
+    """Retain an ordered text inventory in a retired fixture."""
+    return Value.List([Value.Text(value) for value in values])
+
+
+def retired_paths(values: list[InputPath]) -> Value:
+    """Retain the original path and role of every selected fixture input."""
+    return Value.List([Value.Tuple([Value.Text(value.path), Value.Text(value.role.value())]) for value in values])
+
+
+def prove_retired_captures(store: Path, submit: Submit, current: CapturedRequest) -> Result[None, str]:
+    """Recapture obsolete epochs once; capture-only repeats admit source bytes until a compiler retains them."""
+    for version in [7, 8, 10]:
+        encoded = retired_epoch(version, Some(current.epoch))?
+        revision = hexlify(sha256.digest(encoded))
+        selected = store_result(snapshot(store, submit.view))?
+        mut transaction = begin(selected)
+        transaction = put(transaction, "incan.engine.build-epoch\t" + revision, encoded)
+        transaction = put(transaction, current.head, encode_head(revision, current.identity)?)
+        _ = store_result(commit(transaction))?
+        refreshed = capture_submit(store, submit)?
+        assert refreshed.first and refreshed.encodings == 1 and refreshed.commits == 1
+        assert refreshed.revision != revision and refreshed.epoch == current.epoch
+        assert refreshed.counters.in_reach.reads > 0
+        repeated = capture_submit(store, submit)?
+        assert repeated.encodings == 0 and repeated.commits == 0
+        assert repeated.counters.in_reach.reads == 2 and repeated.counters.in_reach.hashes == 2
+    selected = store_result(snapshot(store, submit.view))?
+    _ = store_result(commit(put(begin(selected), current.head, current.revision.encode("utf-8"))))?
+    assert capture_submit(store, submit)?.first
+    return Ok(None)
+
+
+def current_fixture_epoch(data: bytes) -> Result[BuildEpoch, str]:
+    """Require a current fixture capture once so equality and deterministic re-encoding share that decoded value."""
+    match read_epoch(data)?:
+        Some(found) => return Ok(found)
+        None => return Err("current fixture capture was absent")

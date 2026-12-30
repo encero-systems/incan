@@ -1,18 +1,500 @@
 """Verify exact same-view publication when staged writes overlap or compare different bases."""
 
-from rust::std::mem import drop
+from rust::std::mem import drop, take
+from rust::std::rc import Rc
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
-    EXPECT_ABSENT, begin, begin_compared, commit, commit_group, commit_pinned, get, put, snapshot, stage_put,
+    EXPECT_ABSENT, PreparedPayload, PublicationOrder, Snapshot, SnapshotAdmission, begin, begin_compared, commit,
+    commit_group,
+    commit_pinned,
+    get, put, snapshot, stage_put,
 )
-from loaf.store.collection import collect_layouts
+from loaf.store.collection import collect_layouts, collect_records
+from loaf.store.public_views import ensure_view
+from loaf.store.view_layers import layered_view, register_layer
+from loaf.store.codec import EXPECT_ANY, EXPECT_REPAIR, KIND_TOMBSTONE, KIND_VALUE, Write
+from loaf.store.pending import stage_remove_binding
+from loaf.store.pending_payloads import (
+    PENDING_GROUP_BYTES, accept_pending_target, held_pending_bytes, stage_pending, stage_pending_if_full,
+)
+from loaf.store.segment_data import PENDING_PAYLOAD_CODE, SegmentData, StagedValue, payload_copy_work
+from loaf.store.segment_io import write_segment
+from loaf.store.payloads import payload_lease_directory, payload_work, lock_payload_registrations
+from loaf.store.publication_payloads import publication_lease_probes
+from loaf.store.payload_groups import retain_payload_groups
+from loaf.store.collection_names import CollectionNames
+from loaf.store.work_budget import WorkBudget
+from loaf.store.index import find
+from loaf.store.files import index_failure
+from loaf.store.staged_values import stage_value
+from loaf.store.stage import place_delta
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
 from loaf.store.disk import root as disk_root
+from loaf.store.path import StorePath
 from loaf.store.files import observe_work
 from loaf.store.release_state import release_directory
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static pending_write_bytes: int = 0
+static pending_hash_bytes: int = 0
+
+
+pub def test_a_publication_releases_written_payloads_before_index_staging() -> Result[None, str]:
+    """The delta handoff releases write owners before returning metadata; consuming commits drain their group."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0).managed()
+    initial = store_result(commit(put(begin(store_result(snapshot(store))?), "removed", b"old")))?
+    retained = StagedValue.create(b"an independently retained immutable payload")
+    mut transaction = begin(initial)
+    stage_value(transaction, "inline", retained)
+    weak = Rc.downgrade(transaction.writes[0])
+    mut frames = take(transaction.writes)
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    assert store_result(order.home())?.index == initial.index
+    # This is the production segment boundary, before any PageWriter or index staging exists.
+    entries = store_result(place_delta(store, store.joinpath("publication-staging/custody"), frames))?
+    assert len(frames) == 0 and weak.upgrade().is_none(), "the installed delta retained its write payload"
+    assert len(entries) == 1 and entries[0].key == "inline"
+    assert retained.copy_payload()? == b"an independently retained immutable payload"
+    order.release()
+
+    transaction.writes.append(Rc.new(Write.create(
+        key="shared", kind=KIND_VALUE, value=b"shared payload", expect=EXPECT_ANY, shared=true,
+    )))
+    store_result(stage_remove_binding(transaction, "removed"))?
+    store_result(stage_pending(transaction))?
+    assert held_pending_bytes(transaction) == 0, "raw shared-value staging retained its encoded owner"
+    shared = Rc.downgrade(transaction.writes[0])
+    mut publishing = [transaction]
+    mut confirmed = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    selected = store_result(confirmed.commit_consuming(publishing))?.snapshot
+    assert len(publishing) == 0 and shared.upgrade().is_none(), "a consuming commit kept its write owners"
+    assert store_result(get(selected, "shared"))? == Some(b"shared payload")
+    assert store_result(get(selected, "removed"))? is None
+    assert retained.copy_payload()? == b"an independently retained immutable payload"
+    mut branch = begin(selected)
+    branch.fork = "copy"
+    mut forks = [branch]
+    mut fork_order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    _ = store_result(fork_order.commit_consuming(forks))?
+    assert len(forks) == 0, "a fork retained its consumed transaction group"
+    copied = store_result(snapshot(store, "copy"))?
+    assert store_result(get(copied, "shared"))? == Some(b"shared payload")
+    return verify_pending_payload_bound(store)
+
+
+def verify_pending_payload_bound(store: StorePath) -> Result[None, str]:
+    """Count actual held encoded owners across producer groups and keep them valid through collection and retry."""
+    initial = store_result(snapshot(store))?
+    verify_unfinished_publication_page()?
+    verify_publication_lease_width()?
+    mut transaction = begin(initial)
+    retained = StagedValue.create(b"independently retained pending value")
+    stage_value(transaction, "retained", retained)
+    mut peak = held_pending_bytes(transaction)
+    mut expected_bytes = 0
+    before_leases = pending_lease_count(store)?
+    for group in range(5):
+        for item in range(4):
+            value = pending_value(group, item)
+            expected_bytes += len(value)
+            stage_put(transaction, f"pending/{group}/{item}", value)
+        peak = max([peak, held_pending_bytes(transaction)])
+        store_result(stage_pending(transaction))?
+        assert held_pending_bytes(transaction) == 0, "an installed pending group retained encoded owners"
+        assert retained.held_payload_bytes() == 0, "an upstream alias retained its encoded buffer"
+        assert pending_lease_count(store)? - before_leases == 1, "prepared groups opened additional leases"
+        assert store_result(snapshot(store))?.digest == initial.digest, "pending staging switched the graph"
+    assert peak < PENDING_GROUP_BYTES and expected_bytes > 4 * peak
+    assert transaction.pending_cursor == len(transaction.writes) and transaction.pending_groups == 5
+    assert transaction.pending_peak_bytes < PENDING_GROUP_BYTES
+    # Snapshot scalar progress independently of the transaction's later mutation.
+    groups = transaction.pending_groups.clone()
+    store_result(stage_pending(transaction))?
+    assert transaction.pending_groups == groups, "an unchanged producer cursor encoded its writes again"
+    _ = store_result(collect_layouts(store))?
+    assert retained.copy_payload()? == b"independently retained pending value"
+    assert held_pending_bytes(transaction) == 0, "reading a pending value anchored its mapping in the transaction"
+
+    # A moved compared root refuses publication without consuming the caller's leased pending frames.
+    mut stale = transaction.clone()
+    stale.compared = Some(initial.index)
+    competing = store_result(commit(put(begin(initial), "competitor", b"won")))?
+    match commit(stale):
+        Ok(_) => return Err("a pending transaction bypassed its moved-root comparison")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    assert store_result(snapshot(store))?.digest == competing.digest
+    assert transaction.writes[1].as_ref().copy_payload()? == pending_value(0, 0)
+    selected = store_result(commit(transaction))?
+    assert store_result(get(selected, "retained"))? == Some(b"independently retained pending value")
+    assert store_result(get(selected, "pending/4/3"))? is not None
+    assert retained.copy_payload()? == b"independently retained pending value"
+    verify_pending_installed_custody(selected)?
+    return verify_pending_preconditions(store_result(snapshot(selected.root))?)
+
+
+def pending_lease_count(store: StorePath) -> Result[int, str]:
+    """Count live registration descriptors after staging, excluding the briefly opened lifecycle gate."""
+    directory = payload_lease_directory(store)
+    if not directory.is_dir():
+        return Ok(0)
+    mut count = 0
+    for entry in store_io_result(directory.store_children())?:
+        if entry.name().endswith(".incan.lock") and entry.name() != ".registration.incan.lock":
+            count += 1
+    return Ok(count)
+
+
+def pending_value(group: int, item: int) -> bytes:
+    """Produce one distinct quarter-megabyte value without a large repeated-character list."""
+    block = "".join(list.repeat("x", 1024))
+    return (f"pending-{group}-{item}:" + "".join(list.repeat(block, 256))).encode("utf-8")
+
+
+def large_pending_value() -> bytes:
+    """Produce one nine-megabyte value to exercise the single-record exception to the staging allowance."""
+    block = "".join(list.repeat("z", 1024))
+    return ("oversized-pending:" + "".join(list.repeat(block, 9 * 1024))).encode("utf-8")
+
+
+def verify_pending_preconditions(selected: Snapshot) -> Result[None, str]:
+    """Early staging preserves overwritten guards, and retry after a failed preselection write retains every frame."""
+    mut guarded = begin(selected)
+    stage_put(guarded, "competitor", b"guarded", EXPECT_ABSENT)
+    store_result(stage_pending(guarded))?
+    stage_put(guarded, "competitor", b"won")
+    store_result(stage_pending(guarded))?
+    match commit(guarded):
+        Ok(_) => return Err("pending segment staging discarded an overwritten conditional guard")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
+    assert store_result(snapshot(selected.root))?.digest == selected.digest
+    mut retry = begin(selected)
+    retained = StagedValue.create(b"all staged bytes survive failure")
+    stage_value(retry, "retry", retained)
+    store_result(stage_pending(retry))?
+    pending = release_directory(selected.root).joinpath("pending")
+    store_io_result(pending.store_mkdir(false, false))?
+    failed = commit(retry)
+    store_io_result(pending.store_remove_tree())?
+    match failed:
+        Ok(_) => return Err("a failed pending publication returned a selected graph")
+        Err(_) => pass
+    assert store_result(snapshot(selected.root))?.digest == selected.digest
+    moved = match retry.writes[0].as_ref().prepared_location():
+        Some(location) => selected.root.joinpath("segments").joinpath(f"{location.segment}.seg")
+        None => return Err("a failed publication lost its early-staged frame")
+    assert moved.is_file()
+    _ = store_result(collect_layouts(selected.root))?
+    assert moved.is_file(), "collection reclaimed a moved segment still held by its preparation lease"
+    assert retained.copy_payload()? == b"all staged bytes survive failure"
+    published = store_result(commit(retry))?
+    assert store_result(get(published, "retry"))? == Some(b"all staged bytes survive failure")
+    assert retained.copy_payload()? == b"all staged bytes survive failure"
+    verify_pending_stage_retry()?
+    verify_equal_pending_owners(published)?
+    verify_pending_frame_coordinates(published)?
+    verify_pending_group_retirement(published)?
+    verify_pending_threshold(published)?
+    return verify_pending_group_split(published)
+
+
+def verify_pending_stage_retry() -> Result[None, str]:
+    """A refused private write preserves the cursor and encoded owners until staging succeeds on retry."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0).managed()
+    selected = store_result(snapshot(store))?
+    verify_pending_exclusive_write(store)?
+    verify_pending_exclusive_write(root())?
+    mut transaction = begin(selected)
+    retained = StagedValue.create(b"private staging failure keeps its original owner")
+    stage_value(transaction, "stage-retry", retained)
+    length = held_pending_bytes(transaction)
+    blocked = selected.root.joinpath("payloads")
+    store_io_result(blocked.store_write_bytes(b"blocks every private segment name"))?
+    failed = stage_pending(transaction)
+    store_io_result(blocked.store_unlink())?
+    match failed:
+        Ok(_) => return Err("an obstructed payload directory accepted a private segment write")
+        Err(error) =>
+            assert error.kind == StoreFailure.Io, error.message()
+            assert PENDING_PAYLOAD_CODE in error.message() and blocked.value in error.message()
+    assert transaction.pending_cursor == 0 and transaction.pending_groups == 0
+    assert transaction.writes[0].as_ref().prepared_location() is None
+    assert held_pending_bytes(transaction) == length and retained.held_payload_bytes() == length
+    assert retained.copy_payload()? == b"private staging failure keeps its original owner"
+    before = payload_work()
+    pending_write_bytes = 0
+    observe_work(WorkObserver(start=Some(start_publication_observation), finish=Some(count_pending_writes)))
+    staged_result = stage_pending(transaction)
+    observe_work(WorkObserver())
+    store_result(staged_result)?
+    staged = payload_work()
+    assert transaction.pending_cursor == 1 and transaction.pending_groups == 1
+    assert held_pending_bytes(transaction) == 0 and retained.held_payload_bytes() == 0
+    assert staged.written_bytes - before.written_bytes >= transaction.pending_peak_bytes
+    assert staged.read_bytes == before.read_bytes, "a checked private stream was hashed again during preparation"
+    assert pending_write_bytes == transaction.pending_peak_bytes
+    location = match transaction.writes[0].as_ref().prepared_location():
+        Some(found) => found
+        None => return Err("a successful staging retry lost its prepared extent")
+    owner = match transaction.writes[0].as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("a successful staging retry lost its checked owner")
+    assert owner.digest == location.segment
+    backing = match owner.source:
+        Some(private) => private
+        None => return Err("a successful staging retry lost its private source")
+    original = store_io_result(backing.store_read_bytes())?
+    store_io_result(backing.store_chmod(false))?
+    store_io_result(backing.store_write_bytes(original[:len(original) - 1] + b"!"))?
+    before_copy = payload_copy_work()
+    damaged = retained.copy_payload()
+    # Restore the fixture's exact immutable content before checking the failure, leaving publication retryable.
+    store_io_result(backing.store_write_bytes(original))?
+    store_io_result(backing.store_chmod(true))?
+    match damaged:
+        Ok(_) => return Err("a changed pending extent was copied without authentication")
+        Err(detail) => assert PENDING_PAYLOAD_CODE in detail
+    assert payload_copy_work() == before_copy, "a failed deferred read counted an independent copy"
+    assert retained.copy_payload()? == b"private staging failure keeps its original owner"
+    before_commit = payload_work()
+    pending_write_bytes = 0
+    pending_hash_bytes = 0
+    observe_work(WorkObserver(start=Some(start_publication_observation), finish=Some(count_pending_writes)))
+    committed = commit(transaction)
+    observe_work(WorkObserver())
+    published = store_result(committed)?
+    promoted = payload_work()
+    assert promoted.written_bytes == before_commit.written_bytes, "prepared promotion copied payload bytes"
+    assert promoted.read_bytes == before_commit.read_bytes, "prepared promotion hashed payload bytes again"
+    assert pending_write_bytes == 0 and pending_hash_bytes == 0
+    assert store_result(get(published, "stage-retry"))? == Some(b"private staging failure keeps its original owner")
+    return Ok(None)
+
+
+def verify_equal_pending_owners(selected: Snapshot) -> Result[None, str]:
+    """Independent equal-content groups retain distinct checked sources and both move without blocking each other."""
+    store_result(ensure_view(store_result(snapshot(selected.root, "pending-first"))?))?
+    store_result(ensure_view(store_result(snapshot(selected.root, "pending-second"))?))?
+    mut first = begin(store_result(snapshot(selected.root, "pending-first"))?)
+    mut second = begin(store_result(snapshot(selected.root, "pending-second"))?)
+    first_alias = StagedValue.create(b"equal content in independently prepared views")
+    second_alias = StagedValue.create(b"equal content in independently prepared views")
+    stage_value(first, "equal", first_alias)
+    stage_value(second, "equal", second_alias)
+    store_result(stage_pending(first))?
+    store_result(stage_pending(second))?
+    first_owner = match first.writes[0].as_ref().prepared_owner():
+        Some(owner) => owner
+        None => return Err("first equal-content group has no preparation owner")
+    second_owner = match second.writes[0].as_ref().prepared_owner():
+        Some(owner) => owner
+        None => return Err("second equal-content group has no preparation owner")
+    assert first_owner.digest == second_owner.digest
+    first_source = match first_owner.source:
+        Some(path) => path
+        None => return Err("first equal-content group has no private source")
+    second_source = match second_owner.source:
+        Some(path) => path
+        None => return Err("second equal-content group has no private source")
+    assert first_source.value != second_source.value
+    published_first = store_result(commit(first))?
+    assert not first_source.exists() and second_source.is_file()
+    held = second_source.at(f"{second_source.value}.held")
+    store_io_result(second_source.store_replace(held))?
+    before_copy = payload_copy_work()
+    missing = second_alias.copy_payload()
+    store_io_result(held.store_replace(second_source))?
+    match missing:
+        Ok(_) => return Err("an unpromoted owner read another equal-content owner's published source")
+        Err(detail) => assert PENDING_PAYLOAD_CODE in detail
+    assert payload_copy_work() == before_copy, "an unreadable source counted a payload copy"
+    _ = store_result(collect_layouts(selected.root))?
+    assert second_source.is_file(), "another equal-content publication consumed the second owner's source"
+    verify_pending_target_race(selected.root, second_source, second_owner)?
+    published_second = store_result(commit(second))?
+    assert not second_source.exists() and first_owner.is_promoted() and second_owner.is_promoted()
+    assert store_result(get(published_first, "equal"))? == Some(b"equal content in independently prepared views")
+    assert store_result(get(published_second, "equal"))? == Some(b"equal content in independently prepared views")
+    assert first_alias.copy_payload()? == b"equal content in independently prepared views"
+    assert second_alias.copy_payload()? == b"equal content in independently prepared views"
+    return verify_same_id_pending_owners(selected)
+
+
+def verify_pending_target_race(store: StorePath, source: StorePath, owner: PreparedPayload) -> Result[None, str]:
+    """The refused-move boundary accepts only an intact target and preserves its owner on absent or wrong content."""
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    target = store.joinpath("segments").joinpath(f"{owner.digest}.seg")
+    saved = target.at(target.value + ".held")
+    store_io_result(target.store_replace(saved))?
+    absent = accept_pending_target(target, owner)
+    store_io_result(target.store_write_bytes(b"not the prepared segment"))?
+    damaged = accept_pending_target(target, owner)
+    store_io_result(target.store_unlink())?
+    store_io_result(saved.store_replace(target))?
+    assert not store_result(absent)? and not store_result(damaged)?
+    assert source.is_file() and not owner.is_promoted(), "a wrong target consumed its preparation owner"
+    before = payload_work()
+    accepted = store_result(accept_pending_target(target, owner))?
+    after = payload_work()
+    length = store_io_result(target.store_stat())?.length
+    assert accepted and owner.is_promoted() and not source.exists()
+    assert after.read_bytes - before.read_bytes == length, "race verification omitted its digest read"
+    assert after.written_bytes == before.written_bytes, "race verification copied the equal segment"
+    order.release()
+    return Ok(None)
+
+
+def verify_same_id_pending_owners(selected: Snapshot) -> Result[None, str]:
+    """Equal transaction ids in different namespaces must never share private preparation bytes."""
+    store_result(ensure_view(store_result(snapshot(selected.root, "same-id-first"))?))?
+    store_result(ensure_view(store_result(snapshot(selected.root, "same-id-second"))?))?
+    mut first = begin(store_result(snapshot(selected.root, "same-id-first"))?)
+    mut second = begin(store_result(snapshot(selected.root, "same-id-second"))?)
+    second.id = first.id
+    stage_put(first, "collision", b"first independent producer")
+    stage_put(second, "collision", b"second independent producer")
+    store_result(stage_pending(first))?
+    store_result(stage_pending(second))?
+    assert first.writes[0].as_ref().copy_payload()? == b"first independent producer"
+    assert second.writes[0].as_ref().copy_payload()? == b"second independent producer"
+    published_first = store_result(commit(first))?
+    published_second = store_result(commit(second))?
+    assert store_result(get(published_first, "collision"))? == Some(b"first independent producer")
+    assert store_result(get(published_second, "collision"))? == Some(b"second independent producer")
+    return Ok(None)
+
+
+def verify_pending_exclusive_write(store: StorePath) -> Result[None, str]:
+    """An occupied private segment name refuses creation before changing any of its bytes."""
+    occupied = store.joinpath("occupied-private")
+    store_io_result(occupied.store_write_bytes(b"original owner"))?
+    data = SegmentData(directory=b"new", frames=[], length=3)
+    match write_segment(occupied, data, create_new=true):
+        Ok(_) => return Err("a private segment replaced another owner")
+        Err(_) => pass
+    assert store_io_result(occupied.store_read_bytes())? == b"original owner"
+    store_io_result(occupied.store_unlink())?
+    _ = store_io_result(write_segment(occupied, data, create_new=true))?
+    assert store_io_result(occupied.store_read_bytes())? == b"new"
+    return Ok(None)
+
+
+def count_pending_writes(
+    operation: Operation, path: str, _clock: Option[Clock], bytes: int, _records: int,
+) -> None:
+    """Count prepared payload writes and digest passes while ignoring payload-registry/index metadata writes."""
+    if operation == Operation.StoreFileWrite and (path.endswith(".0.tmp") or path.endswith("/prepared.seg")):
+        pending_write_bytes += bytes
+    if operation == Operation.FileHash and ("/payloads/" in path or "/segments/" in path):
+        pending_hash_bytes += bytes
+
+
+def verify_pending_frame_coordinates(selected: Snapshot) -> Result[None, str]:
+    """Sorted preparation joins duplicate, changed, legacy and tombstone coordinates to their exact extents."""
+    mut transaction = begin(selected)
+    transaction.writes = [
+        Rc.new(Write.create(key="coordinate/last", kind=KIND_VALUE, value=b"last", expect=EXPECT_ANY)),
+        Rc.new(Write.create(key="coordinate/changed", kind=KIND_VALUE, value=b"old", expect=EXPECT_ANY)),
+        Rc.new(Write.create(key="coordinate/deleted", kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)),
+        Rc.new(Write.create(
+            key="coordinate/legacy", kind=KIND_VALUE, value=b"legacy", expect=EXPECT_ANY, legacy_digest=true,
+        )),
+        Rc.new(Write.create(key="coordinate/changed", kind=KIND_VALUE, value=b"new", expect=EXPECT_ANY)),
+        Rc.new(Write.create(key="coordinate/last", kind=KIND_VALUE, value=b"last", expect=EXPECT_ANY)),
+    ]
+    expected = [b"last", b"old", b"", b"legacy", b"new", b"last"]
+    before = payload_copy_work()
+    store_result(stage_pending(transaction))?
+    assert payload_copy_work() == before, "coordinate matching copied a payload"
+    assert transaction.pending_groups == 1 and held_pending_bytes(transaction) == 0
+    for position in range(len(expected)):
+        assert transaction.writes[position].as_ref().copy_payload()? == expected[position]
+    published = store_result(commit(transaction))?
+    assert store_result(get(published, "coordinate/changed"))? == Some(b"new")
+    assert store_result(get(published, "coordinate/last"))? == Some(b"last")
+    assert store_result(get(published, "coordinate/legacy"))? == Some(b"legacy")
+    assert store_result(get(published, "coordinate/deleted"))? is None
+    return Ok(None)
+
+
+def verify_pending_group_retirement(selected: Snapshot) -> Result[None, str]:
+    """Collection keeps a group-pinned private inode and reclaims it after its final preparation owner departs."""
+    mut abandoned = begin(selected)
+    stage_put(abandoned, "abandoned-private", b"unpublished group bytes")
+    store_result(stage_pending(abandoned))?
+    private = match abandoned.writes[0].as_ref().prepared_owner():
+        Some(owner) => match owner.source:
+            Some(path) => path
+            None => return Err("a prepared group lost its private source")
+        None => return Err("a prepared group lost its owner")
+    _ = store_result(collect_records(selected.root, (_key, _value) => Ok([])))?
+    assert private.is_file(), "collection reclaimed a group-pinned private inode"
+    drop(abandoned)
+    _ = store_result(collect_records(selected.root, (_key, _value) => Ok([])))?
+    assert not private.exists(), "collection kept an abandoned private inode after its group lease ended"
+    return Ok(None)
+
+
+def verify_pending_threshold(selected: Snapshot) -> Result[None, str]:
+    """Small producers accumulate once, spill at the allowance and force their final partial group to zero."""
+    mut transaction = begin(selected)
+    mut largest = 0
+    for item in range(40):
+        value = pending_value(7, item)
+        largest = max([largest, len(value)])
+        stage_put(transaction, f"threshold/{item}", value)
+        store_result(stage_pending_if_full(transaction))?
+        assert held_pending_bytes(transaction) <= PENDING_GROUP_BYTES + largest
+        assert transaction.pending_seen == len(transaction.writes)
+        if item == 0:
+            assert transaction.pending_groups == 0, "a tiny producer created its own segment"
+        seen = transaction.pending_estimated_bytes.clone()
+        store_result(stage_pending_if_full(transaction))?
+        assert transaction.pending_estimated_bytes == seen, "the threshold counted an old producer again"
+    assert transaction.pending_groups > 0 and held_pending_bytes(transaction) > 0
+    store_result(stage_pending(transaction))?
+    assert held_pending_bytes(transaction) == 0
+    assert transaction.pending_estimated_bytes == 0 and transaction.pending_estimated_records == 0
+    assert transaction.pending_cursor == transaction.pending_seen
+    return Ok(None)
+
+
+def verify_pending_group_split(selected: Snapshot) -> Result[None, str]:
+    """A large producer group splits by encoded size, and independently prepared aliases keep every group leased."""
+    mut transaction = begin(selected)
+    alias = StagedValue.create(b"one immutable input shared across producer groups")
+    stage_value(transaction, "alias/first", alias)
+    store_result(stage_pending(transaction))?
+    first_groups = transaction.pending_groups.clone()
+    stage_value(transaction, "alias/second", alias)
+    for item in range(40):
+        stage_put(transaction, f"split/{item}", pending_value(6, item))
+    store_result(stage_pending(transaction))?
+    assert transaction.pending_groups == first_groups + 2, "pending frames were not split at the byte allowance"
+    assert transaction.pending_peak_bytes <= PENDING_GROUP_BYTES
+    assert held_pending_bytes(transaction) == 0 and alias.held_payload_bytes() == 0
+    oversized = StagedValue.create(large_pending_value())
+    oversized_length = oversized.held_payload_bytes()
+    assert oversized_length > PENDING_GROUP_BYTES
+    groups = transaction.pending_groups.clone()
+    stage_value(transaction, "split/oversized", oversized)
+    store_result(stage_pending(transaction))?
+    assert transaction.pending_groups == groups + 1, "one oversized record created more than one group"
+    # The single-record group includes only its payload plus the small canonical frame and directory overhead.
+    assert transaction.pending_peak_bytes > PENDING_GROUP_BYTES
+    assert transaction.pending_peak_bytes <= oversized_length + 1024
+    assert held_pending_bytes(transaction) == 0 and oversized.held_payload_bytes() == 0
+    _ = store_result(collect_layouts(selected.root))?
+    published = store_result(commit(transaction))?
+    assert store_result(get(published, "alias/first"))? == Some(b"one immutable input shared across producer groups")
+    assert store_result(get(published, "alias/second"))? == Some(b"one immutable input shared across producer groups")
+    assert store_result(get(published, "split/39"))? == Some(pending_value(6, 39))
+    assert store_result(get(published, "split/oversized"))? == Some(large_pending_value())
+    println(f"pending encoded owners: peak group {transaction.pending_peak_bytes} bytes; held after staging 0")
+    return Ok(None)
 
 
 pub def test_group_checks_every_same_view_comparison() -> Result[None, str]:
@@ -152,7 +634,9 @@ def start_publication_observation() -> Option[Clock]:
     return begin_span(true)
 
 
-def block_release_after_current(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+def block_release_after_current(
+    operation: Operation, path: str, _clock: Option[Clock], _bytes: int, _records: int,
+) -> None:
     """Replace the queue row with a directory only after the new CURRENT has been flushed."""
     if operation == Operation.StoreDurableSync and path.endswith("/CURRENT"):
         _ = block_queue(path)
@@ -167,3 +651,139 @@ def block_queue(path: str) -> Result[None, str]:
         return Ok(None)
     _ = store_io_result(queue.store_replace(backup))?
     return store_io_result(queue.store_mkdir(false, false))
+
+
+# behavior: Collection ignores unfinished member pages without admitting malformed published pages.
+def verify_unfinished_publication_page() -> Result[None, str]:
+    """
+    1. Leave a partial atomic-write member beside a live publication's complete page.
+    2. Collect without reading the temporary member or losing its prepared payload.
+    3. Refuse an invalid published page, then retire the publication after its owner ends.
+    """
+    # 1. The writer places a temporary sibling before publishing its immutable .crumb name.
+    scratch = io_result(TemporaryDirectory.try_new())?
+    selected = store_result(snapshot(disk_root(scratch.path().0).managed()))?
+    mut transaction = begin(selected)
+    stage_put(transaction, "pending", b"leased payload")
+    store_result(stage_pending(transaction))?
+    directory = match transaction.pending_lease:
+        Some(publication) => publication.directory
+        None => return Err("a prepared payload has no publication directory")
+    pages = store_io_result(directory.store_children())?
+    assert len(pages) > 0, "preparation did not publish a member page"
+    temporary = directory.joinpath(f"{pages[0].name()}.abandoned.tmp")
+    store_io_result(temporary.store_write_bytes(b"unfinished member page"))?
+
+    # 2. A temporary name is neither a membership marker nor a reason to refuse collection.
+    _ = store_result(collect_records(selected.root, (_key, _value) => Ok([])))?
+    assert temporary.is_file(), "collection changed an unpublished member while its owner was live"
+    assert transaction.writes[0].as_ref().copy_payload()? == b"leased payload"
+
+    # 3. Only unfinished names are ignored; malformed published members remain an integrity failure.
+    invalid = directory.joinpath("unexpected.crumb")
+    store_io_result(invalid.store_write_bytes(b"invalid published page"))?
+    match collect_records(selected.root, (_key, _value) => Ok([])):
+        Err(error) =>
+            assert error.kind == StoreFailure.Integrity and error.object == invalid.value
+            assert PENDING_PAYLOAD_CODE in error.detail and "invalid publication member page" in error.detail
+            assert "retain the store and retry the producer" in error.detail
+        Ok(_) => return Err("collection admitted a malformed publication member")
+    store_io_result(invalid.store_unlink())?
+    published = store_result(commit(transaction))?
+    assert store_result(get(published, "pending"))? == Some(b"leased payload")
+    drop(transaction)
+    _ = store_result(collect_records(published.root, (_key, _value) => Ok([])))?
+    assert not directory.exists(), "an ended publication retained its temporary member"
+    return Ok(None)
+
+
+def verify_publication_lease_width() -> Result[None, str]:
+    """Eight and thirty-two groups retain one descriptor, and a marking sees pages appended after its first pass."""
+    for width in [8, 32]:
+        scratch = io_result(TemporaryDirectory.try_new())?
+        selected = store_result(snapshot(disk_root(scratch.path().0).managed()))?
+        mut transaction = begin(selected)
+        before = pending_lease_count(selected.root)?
+        work = store_result(WorkBudget.open(268435456))?
+        marked = CollectionNames.open(selected.root.joinpath(f"lease-width-{width}"), work, 1)
+        probes = publication_lease_probes()
+        for item in range(width):
+            stage_put(transaction, f"lease-width/{width}/{item}", f"payload {item}".encode("utf-8"))
+            store_result(stage_pending(transaction))?
+            assert pending_lease_count(selected.root)? - before == 1, "publication descriptors grew with its groups"
+            owner = match transaction.writes[item].as_ref().prepared_owner():
+                Some(found) => found
+                None => return Err("a prepared group lost its publication lease")
+            first = match transaction.writes[0].as_ref().prepared_owner():
+                Some(found) => found
+                None => return Err("the first group lost its publication lease")
+            assert Rc.ptr_eq(owner.pin, first.pin), "prepared groups retained different descriptors"
+            # Keep one marking across producer appends, exactly as the collector does between payload prefixes.
+            held = store_result(lock_payload_registrations(payload_lease_directory(selected.root)))?
+            store_result(retain_payload_groups(payload_lease_directory(selected.root), marked, work))?
+            assert marked.contains(owner.digest), "a cached publication token hid an appended group"
+            drop(held)
+        assert publication_lease_probes() - probes == 1, "collection reprobed a live publication for its groups"
+        drop(transaction)
+    return Ok(None)
+
+
+def verify_pending_installed_custody(selected: Snapshot) -> Result[None, str]:
+    """An equal row avoids every early payload write and restores its operation after CURRENT advances."""
+    prior = store_result(commit(put(begin(selected), "already-installed", b"original bytes")))?
+    mut equal = begin(prior)
+    stage_put(equal, "already-installed", b"original bytes")
+    before = payload_work()
+    store_result(stage_pending(equal))?
+    assert payload_work().written_bytes == before.written_bytes, "an equal installed row was written again"
+    assert equal.pending_groups == 0 and equal.pending_lease is None
+    assert len(equal.writes) == 1 and held_pending_bytes(equal) == 0, "installed reuse discarded its operation"
+    alias = equal.writes[0].clone()
+    owner = match alias.as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("equal preparation omitted its installed extent")
+    assert owner.installed is not None and owner.source is None
+    assert alias.as_ref().copy_payload()? == b"original bytes"
+    drop(prior)
+    competing = store_result(commit(put(
+        begin(store_result(snapshot(selected.root))?), "already-installed", b"competing bytes",
+    )))?
+    _ = store_result(collect_layouts(selected.root))?
+    assert alias.as_ref().copy_payload()? == b"original bytes", "collection reclaimed compared installed custody"
+    before_commit = payload_work()
+    restored = store_result(commit(equal))?
+    assert restored.generation == competing.generation + 1, "equal preparation dropped a later necessary write"
+    assert store_result(get(restored, "already-installed"))? == Some(b"original bytes")
+    assert payload_work().written_bytes == before_commit.written_bytes, "installed publication wrote its payload"
+    assert alias.as_ref().copy_payload()? == b"original bytes"
+    layer = store_result(layered_view("installed-overlay", restored.view))?
+    store_result(register_layer(selected.root, layer))?
+    mut inherited = begin(store_result(snapshot(selected.root, layer))?)
+    stage_put(inherited, "already-installed", b"original bytes")
+    before_inherited = payload_work()
+    store_result(stage_pending(inherited))?
+    assert payload_work().written_bytes == before_inherited.written_bytes
+    assert inherited.pending_groups == 0 and held_pending_bytes(inherited) == 0
+    latest = store_result(snapshot(selected.root))?
+    _ = store_result(commit(put(begin(latest), "already-installed", b"parent changed")))?
+    local = store_result(commit(inherited))?
+    assert store_result(get(local, "already-installed"))? == Some(b"original bytes")
+    repair_store = root()
+    repair_prior = store_result(commit(put(
+        begin(store_result(snapshot(repair_store))?), "repair", b"good producer bytes",
+    )))?
+    mut repair = begin(repair_prior)
+    stage_put(repair, "repair", b"good producer bytes", EXPECT_REPAIR)
+    store_result(stage_pending(repair))?
+    repair_owner = match repair.writes[0].as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("a repair lost its private producer bytes")
+    assert repair_owner.installed is None and repair_owner.source is not None
+    damaged = match store_result(find(repair_store, repair_prior.index, "repair").map_err(index_failure))?:
+        Some(location) => repair_store.joinpath("segments").joinpath(f"{location.segment}.seg")
+        None => return Err("the repair fixture lost its selected frame")
+    store_io_result(damaged.store_chmod(false))?
+    store_io_result(damaged.store_write_bytes(b"damaged source"))?
+    repaired = store_result(commit(repair))?
+    assert store_result(get(repaired, "repair"))? == Some(b"good producer bytes")
+    return Ok(None)

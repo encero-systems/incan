@@ -1,8 +1,9 @@
 """Exercise caller handshakes, request and lease concurrency, and engine lifecycle through real Oven processes."""
 
+from pub::incan_platform.names import folder_name
+
 from core_process import executable
 from rust::std::io import ErrorKind
-from rust::std::os::unix::fs import symlink
 from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
 from rust::std::thread import sleep, spawn
@@ -17,8 +18,9 @@ from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
 from pub::incan_platform.file_limits import open_file_limits
-from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id, wait_for_reads
-from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with, recorded_identity
+from pub::incan_platform.entropy import fresh_identity, open_entropy
+from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, wait_for_reads
+from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, store_owner, connect_with, recorded_identity
 from engine_service import greet
 from engine_channel import Channel, is_control
 from engine_messages import Drain, Hello, Message, Stop, Submit
@@ -142,8 +144,11 @@ def client_submission_reads(rows: list[JsonValue], store: Path) -> Result[tuple[
     return Ok((before, after))
 
 
-pub def test_a_native_macro_compiler_reuses_its_grant_across_edits() -> Result[None, str]:
-    """Two edits each serialize one plan and reuse the contained child that compiled the first revision."""
+pub def test_a_native_macro_compiler_ends_with_its_request() -> Result[None, str]:
+    """
+    Each edit's request starts one contained compiler and retires it as the request ends, so no compiler stays idle
+    beside the engine. An unchanged repeat hands nothing off and starts none.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     store = root.joinpath("bakery")
@@ -160,10 +165,11 @@ pub def test_a_native_macro_compiler_reuses_its_grant_across_edits() -> Result[N
 
 
 def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
-    """Retain an unchanged module while inspecting the governed process across two entry module edits."""
+    """Edit the entry module twice and repeat the last edit unchanged, checking the compilers after each request."""
     stable = source.parent().joinpath("stable.incn")
     io_result(stable.write_text("pub def unchanged() -> int:\n    return 17 * 23\n", "utf-8", "strict", None))?
-    for revision in [41, 43, 47]:
+    mut seen: list[str] = []
+    for revision, compiled in [(41, true), (43, true), (47, true), (47, false)]:
         delta = revision - 391
         printed = f"println(unchanged() + offset() + ({delta}))"
         content = REGISTERED + f"from stable import unchanged\n\ndef main() -> None:\n    {printed}\n"
@@ -173,34 +179,33 @@ def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path)
         if not outcome.status.success():
             return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
         assert from_utf8(outcome.stdout).map_err((error) => str(error))? == f"{revision}\n"
-        assert len(traced(trace, "native macro compiler started:")?) == 1
-        staging = io_result(store.joinpath("staging").iterdir())?
-        assert len(staging) == 1
-        exchange = staging[0]
-        inputs = io_result(exchange.joinpath("in").iterdir())?
-        assert sorted([path.name() for path in inputs]) == ["checked-frames", "frames", "objects"]
-        for member in ["tmp", "products", "report"]:
-            assert len(io_result(exchange.joinpath("out").joinpath(member).iterdir())?) == 0
-        assert not exchange.joinpath("out/compiler.stdout").exists()
-        assert not exchange.joinpath("out/compiler.stderr").exists()
-    pid = traced_pid(trace, "native macro compiler started:", "pid")?
-    assert len(traced(trace, f"native macro compiler reused: pid={pid}")?) == 2
+        started = [line.split("pid=")[1].split(" ")[0] for line in traced(trace, "native macro compiler started:")?]
+        fresh = [pid for pid in started if pid not in seen]
+        if not compiled:
+            assert len(fresh) == 0, f"an unchanged repeat started a compiler: {fresh}"
+            continue
+        assert len(fresh) == 1, f"revision {revision} started {fresh}"
+        pid = fresh[0]
+        seen.append(pid)
+        assert len(traced(trace, f"native macro compiler retired: pid={pid} request ended")?) == 1
+        assert not running(pid)?, f"the compiler {pid} outlived its request"
+        assert len(io_result(store.joinpath("staging").iterdir())?) == 0
+    assert len(traced(trace, "native macro compiler reused:")?) == 0
     assert len(traced(trace, "native macro handoff serialized for ")?) == 3
-    assert len(traced(trace, f"native macro compiler settled: pid={pid} mechanism=")?) == 3
     return Ok(None)
 
 
 pub def test_a_governed_debug_link_admits_shared_products_across_grants() -> Result[None, str]:
     """
-    Run two editions of a Debug program under two physical grants in a fresh home. Each grant keeps its worker
-    across edits. The second grant selects the products published by the first grant.
+    Run two editions of a Debug program under two physical grants in a fresh home. Each edit's request starts its own
+    compiler. The second grant selects the products published by the first grant.
     """
     scratch = scratch_directory()?
     root = scratch.path()
     home = root.joinpath("home")
     installed = Path(get_or("INCAN_HOME", ""))
     io_result(home.joinpath("owners").mkdir(true, true))?
-    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    folder_name(installed.joinpath("toolchains").0, home.joinpath("toolchains").0)?
     store = root.joinpath("bakery")
     app = root.joinpath("app")
     source = governed_project(app)?
@@ -234,7 +239,7 @@ def governed_debug_revisions(binary: str, home: Path, store: Path, app: Path, so
         carriers = traced(trace, "native carriers admitted:", unique=false)?
         objects = traced(trace, "native link objects admitted:", unique=false)?
         published = traced(trace, "native link objects published:", unique=false)?
-        assert len(starts) == 1 and len(reuses) == 1, f"grant {grant}: {starts}, {reuses}"
+        assert len(starts) == 2 and len(reuses) == 0, f"grant {grant}: {starts}, {reuses}"
         assert len(carriers) == 2 and len([line for line in carriers if "count=0" in line]) == 0, f"{carriers}"
         assert len(objects) == 2, f"{objects}"
         admitted_carriers = sorted([line.split("count=")[1] for line in carriers])
@@ -289,7 +294,7 @@ def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
         )
 
     linked = root.joinpath("enclosing-link")
-    symlink(project.0, linked.0).map_err((error) => str(error))?
+    folder_name(project.0, linked.0)?
     units = built_payloads(store)?
     run_project_argument(binary, root, store, [linked.0])?
     through_link = store_result(snapshot(store))?
@@ -339,7 +344,7 @@ pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, 
         profile="profile",
         service_generation="service",
         compiler_generation="compiler",
-        uid=owner_uid(store).map_err(detail)?,
+        owner=store_owner(store).map_err(detail)?,
     )
     selected = endpoint(store, identity).map_err(detail)?
     # The engine holds its lifetime lock for as long as it lives; this test holds it for the busy engine.
@@ -348,7 +353,9 @@ pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, 
         None => return Err("the test could not hold the engine's lifetime lock")
 
     listener = listen(selected.socket, true)?
-    engine = spawn(() => greet_after_a_build(listener, identity, store))
+    engine_identity = identity.clone()
+    engine_store = store.clone()
+    engine = spawn(() => greet_after_a_build(listener, engine_identity, engine_store))
     started = Instant.now()
     connected = connect_with(store, identity, executable()?)
     waited = int(started.elapsed().as_secs())
@@ -413,7 +420,7 @@ pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Resul
     root = scratch.path()
     store = root.joinpath("raised-fd-bakery")
     source = root.joinpath("main.incn")
-    marker = hexlify(session_id()?)
+    marker = hexlify(fresh_identity()?)
     io_result(source.write_text(f"def main() -> None:\n    println(\"{marker}\")\n", "utf-8", "strict", None))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut command = Command.new("/bin/sh")
@@ -809,7 +816,13 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
         observation_policy="",
     )
     listener = listen(selected.socket, true)?
-    leaving = spawn(() => leave_requests(listener, identity, store, ["", "", "the probe engine refuses this request"]))
+    leaving_identity = identity.clone()
+    leaving_store = store.clone()
+    leaving = spawn(
+        () => leave_requests(
+            listener, leaving_identity, leaving_store, ["", "", "the probe engine refuses this request"]
+        )
+    )
     kept = HomeJournal(path=journal)
     mut lost = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
     twice = lost.answered(submit, connect_with(store, identity, binary).map_err(detail)?)
@@ -830,7 +843,9 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
     assert refused.resubmissions == 0, "a refused request was submitted again"
     discard_file(Path(selected.socket))
     relistener = listen(selected.socket, true)?
-    closing = spawn(() => refuse_and_close(relistener, identity, store))
+    closing_identity = identity.clone()
+    closing_store = store.clone()
+    closing = spawn(() => refuse_and_close(relistener, closing_identity, closing_store))
     early = connect_with(store, identity, binary).map_err(detail)?
     match closing.join():
         Ok(outcome) => outcome?
@@ -897,8 +912,10 @@ pub def test_clients_recording_at_once_keep_every_entry_of_a_full_journal() -> R
     io_result(path.parent().mkdir(true, true))?
     older = "\n".join([f"older {index}" for index in range(RESUBMISSION_ENTRIES)]) + "\n"
     io_result(path.write_text(older, "utf-8", "strict", None))?
-    first = spawn(() => record_resubmissions(path, "first"))
-    second = spawn(() => record_resubmissions(path, "second"))
+    first_path = path.clone()
+    second_path = path.clone()
+    first = spawn(() => record_resubmissions(first_path, "first"))
+    second = spawn(() => record_resubmissions(second_path, "second"))
     match first.join():
         Ok(outcome) => outcome?
         Err(_) => return Err("the first recording client panicked")

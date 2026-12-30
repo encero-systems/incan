@@ -1,7 +1,12 @@
 """Bound native descriptors and selected program handles for ordinary and standalone execution."""
 
 from rust::std::str import from_utf8
-from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.encoding_errors import BinaryFailure
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.views import MappedFile
+from error_text import binary_result, crumb_result
 from std.primitives.crumb.values import Value, ValueField
 from rust::std::rc import Rc
 from bakery_registration import Registration
@@ -9,23 +14,18 @@ from std.primitives.locking import LockGuard
 from pub::incan_platform.store import FrameRead, Snapshot, Transaction, get
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.records import RecordKey
-from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, graph_read_budget, items, text
 from bakery_records import Fact
 from compiler_graph_records import InputReaders
 from compiler_refusals import PreparedWarnings
 from engine_lowering_evidence import LoweringWork
 from graph_read_demands import GraphDemand, note_graph_demand
 from engine_view_names import project_view_source
-from json_fields import required_text
 from stale_retention import StaleRetention
-from files import parse_json
 from pub::incan_platform.error_text import store_result
 
-const POSITION_DESCRIPTOR_ROW: bytes = b"natun5\x00"
-const DESCRIPTOR_ROW: bytes = b"natun4\x00"
+const VIEWS_DESCRIPTOR_ROW: bytes = b"natun7\x00"
 const ENTRY_ONLY_ROW: bytes = b"natenp\x00"
-const ROOT_WARNINGS_ROW: bytes = b"natun3\x00"
-const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
 pub const STANDALONE_PROGRAM_PREFIX: str = "incan.engine.standalone-program\t"
@@ -36,11 +36,14 @@ const DESCRIPTOR_BINARY_FIELD: int = 0
 const DESCRIPTOR_IDENTITY_FIELD: int = 1
 const DESCRIPTOR_KEY_FIELD: int = 2
 const DESCRIPTOR_PAYLOAD_FIELD: int = 3
-const DESCRIPTOR_WARNINGS_FIELD: int = 4
 const DESCRIPTOR_PREPARATION_FIELD: int = 4
 const DESCRIPTOR_COMPLETE_WARNINGS_FIELD: int = 5
 const DESCRIPTOR_POSITION_SOURCES_FIELD: int = 6
+const DESCRIPTOR_VIEWS_FIELD: int = 7
+const ENTRY_ONLY_WARNINGS_FIELD: int = 4
 const ENTRY_ONLY_POSITION_SOURCES_FIELD: int = 5
+# Keep the existing compiler graph envelope byte boundary.
+const MAX_DESCRIPTOR_BYTES: int = 67108864
 # Where each field of a decoded native selection sits.
 const SELECTION_HANDLE_FIELD: int = 0
 const SELECTION_KEY_FIELD: int = 1
@@ -60,9 +63,12 @@ pub model NativeUnit:
     # Exact library publications selected by the current request, including a publication with fresh source positions
     # when the executable's native bytes were replayed.
     pub position_sources: list[str] = []
+    # The library views in the project's `target` that the build bound, each as its directory and the identity it
+    # selected: a reuse views each lost one again from the Bakery, so `target` is left as the build left it.
+    pub views: list[str] = []
 
     pub def encoded(self, key: str, entry_only: bool = false) -> Result[bytes, str]:
-        """Bind a descriptor to its key, optionally proving a standalone index has entry-only source reach."""
+        """Bind the complete roster to its key, or certify an entry-only standalone index."""
         mut fields = [
             required_value(b"binary", Value.Text(self.binary)),
             required_value(b"ident_", Value.Text(self.identity)),
@@ -72,14 +78,11 @@ pub model NativeUnit:
         ]
         if entry_only:
             fields.append(position_sources_value(self.position_sources))
-            return encode_graph_row(ENTRY_ONLY_ROW, descriptor_description(false, entry_only=true), fields)
-        if len(self.preparation) == 0 and len(self.position_sources) == 0:
-            return encode_graph_row(ROOT_WARNINGS_ROW, descriptor_description(false), fields)
+            return encode_graph_row(ENTRY_ONLY_ROW, descriptor_description(entry_only=true), fields)
         fields.append(required_value(b"prepar", Value.Binary(self.preparation)))
-        if len(self.position_sources) > 0:
-            fields.append(position_sources_value(self.position_sources))
-            return encode_graph_row(POSITION_DESCRIPTOR_ROW, descriptor_description(true, true), fields)
-        return encode_graph_row(DESCRIPTOR_ROW, descriptor_description(true), fields)
+        fields.append(position_sources_value(self.position_sources))
+        fields.append(required_value(b"zzview", Value.List([Value.Text(view) for view in self.views])))
+        return encode_graph_row(VIEWS_DESCRIPTOR_ROW, descriptor_description(), fields)
 
 
 pub model RestoredProgramSelection:
@@ -99,8 +102,8 @@ pub model RestoredProgramSelection:
         )
 
 
-def descriptor_description(prepared: bool, positions: bool = false, entry_only: bool = false) -> Description:
-    """The selected native unit and its root warnings, with a preparation stream when one was delivered."""
+def descriptor_description(entry_only: bool = false) -> Description:
+    """Describe the current complete roster or the still-written entry-only standalone index."""
     mut fields = [
         ModelField(identity=b"binary", name="binary", storage="string"),
         ModelField(identity=b"ident_", name="identity", storage="string"),
@@ -108,79 +111,89 @@ def descriptor_description(prepared: bool, positions: bool = false, entry_only: 
         ModelField(identity=b"paylod", name="payload", storage="string"),
         ModelField(identity=b"warn__", name="warnings", storage="string"),
     ]
-    if prepared:
-        fields.append(ModelField(identity=b"prepar", name="preparation", storage="binary"))
-        if positions:
-            fields.append(ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"))
-            return model_description(POSITION_DESCRIPTOR_ROW, "incan.engine.native-unit/5", fields)
-        return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/4", fields)
     if entry_only:
         fields.append(ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"))
         return model_description(ENTRY_ONLY_ROW, "incan.engine.entry-only-native-unit/2", fields)
-    return model_description(ROOT_WARNINGS_ROW, "incan.engine.native-unit/3", fields)
+    fields.append(ModelField(identity=b"prepar", name="preparation", storage="binary"))
+    fields.append(ModelField(identity=b"zzpos_", name="position_sources", storage="list<string>"))
+    fields.append(ModelField(identity=b"zzview", name="views", storage="list<string>"))
+    return model_description(VIEWS_DESCRIPTOR_ROW, "incan.engine.native-unit/7", fields)
 
 
-def old_descriptor_description() -> Description:
-    """The native descriptor preceding independent checked warning selection."""
-    return model_description(OLD_DESCRIPTOR_ROW, "incan.engine.native-unit/2", [
-        ModelField(identity=b"binary", name="binary", storage="string"),
-        ModelField(identity=b"ident_", name="identity", storage="string"),
-        ModelField(identity=b"key___", name="key", storage="string"),
-        ModelField(identity=b"paylod", name="payload", storage="string"),
-    ])
+pub def decode_program(key: str, data: bytes) -> Result[Option[NativeUnit], str]:
+    """Read a current project descriptor or standalone index; obsolete layouts select no unit."""
+    match decode_standalone_index(key, data)?:
+        Some((unit, _)) => return Ok(Some(unit))
+        None => return Ok(None)
 
 
-pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
-    """Read the native unit from a project selection or a standalone index."""
-    if key.startswith(STANDALONE_PROGRAM_PREFIX):
-        unit, _ = decode_standalone_index(key, data)?
-        return Ok(unit)
-    return decode_native_descriptor(key, data)
-
-
-def decode_native_descriptor(key: str, data: bytes) -> Result[NativeUnit, str]:
-    """Read native descriptor formats shared by project selections and older standalone indexes."""
-    if data[:4] == b"CRMB":
-        if let Ok(fields) = decode_graph_row(data, POSITION_DESCRIPTOR_ROW, descriptor_description(true, true), 7):
-            positions = [text(value)? for value in items(fields[DESCRIPTOR_POSITION_SOURCES_FIELD].value)?]
-            return positioned_descriptor(key, fields, positions)
-        if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(true), 6):
-            return positioned_descriptor(key, fields, [])
-        if let Ok(fields) = decode_graph_row(data, ROOT_WARNINGS_ROW, descriptor_description(false), 5):
-            return native_unit_with_warnings(key, fields)
-        fields = decode_graph_row(data, OLD_DESCRIPTOR_ROW, old_descriptor_description(), 4)?
-        if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
-            return Err("native descriptor was stored under a different key")
-        return Ok(NativeUnit(
+pub def decode_standalone_index(key: str, data: bytes) -> Result[Option[tuple[NativeUnit, bool]], str]:
+    """Admit a current descriptor and its entry-only witness; old layouts are missing evidence."""
+    fields, entry_only = match descriptor_fields(data, key.startswith(STANDALONE_PROGRAM_PREFIX))?:
+        Some(found) => found
+        None => return Ok(None)
+    if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
+        return Err("native descriptor was stored under a different key")
+    if entry_only:
+        return Ok(Some((NativeUnit(
             binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
             identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
             payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
-        ))
-    value = parse_json(str(from_utf8(data).map_err((error) => str(error))?))?
-    if required_text(value, "schema")? != "incan.engine.native-unit/1":
-        return Err("unsupported native unit descriptor")
-    return Ok(NativeUnit(identity=required_text(value, "unit")?, payload=required_text(value, "payload")?, binary=required_text(value, "binary")?))
+            warnings=text(fields[ENTRY_ONLY_WARNINGS_FIELD].value)?,
+            position_sources=[text(value)? for value in items(fields[ENTRY_ONLY_POSITION_SOURCES_FIELD].value)?],
+        ), true)))
+    return Ok(Some((complete_descriptor(fields)?, false)))
 
 
-def native_unit_with_warnings(key: str, fields: list[ValueField]) -> Result[NativeUnit, str]:
-    """Decode the common index and selection fields after validating the exact binding key."""
-    if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
-        return Err("native descriptor was stored under a different key")
-    return Ok(NativeUnit(
-        binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
-        identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
-        payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
-        warnings=text(fields[DESCRIPTOR_WARNINGS_FIELD].value)?,
-    ))
+def descriptor_fields(data: bytes, standalone: bool) -> Result[Option[tuple[list[ValueField], bool]], str]:
+    """
+    1. Bound and own the encoded descriptor without projecting obsolete fields.
+    2. Admit current referenced schemas; unavailable descriptions are absent, other binary failures remain errors.
+    3. Materialize the selected current row once and enforce its field count.
 
-
-pub def decode_standalone_index(key: str, data: bytes) -> Result[tuple[NativeUnit, bool], str]:
-    """Read a standalone index and its witness that collection read only the entry and probed no paths."""
-    if let Ok(fields) = decode_graph_row(data, ENTRY_ONLY_ROW, descriptor_description(false, entry_only=true), 6):
-        mut unit = native_unit_with_warnings(key, fields)?
-        unit.position_sources = [text(value)? for value in items(fields[ENTRY_ONLY_POSITION_SOURCES_FIELD].value)?]
-        return Ok((unit, true))
-    return Ok((decode_native_descriptor(key, data)?, false))
+    The row set owns one bounded immutable buffer until this read ends.
+    """
+    # 1. Pre-Crumb layouts have no reader; current envelopes retain their existing byte budget.
+    if data[:4] != b"CRMB":
+        return Ok(None)
+    if len(data) > MAX_DESCRIPTOR_BYTES:
+        return Err("encoded native descriptor exceeds its byte boundary")
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("native descriptor has no complete view")
+    mut budget = graph_read_budget()?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    mut descriptions = [descriptor_description()]
+    if standalone:
+        descriptions.append(descriptor_description(entry_only=true))
+    # 2. Supply only layouts this writer produces, so obsolete references cannot expose any payload.
+    rows = match read_rows(view, descriptions, registry, false, budget):
+        Ok(found) => found
+        Err(error) =>
+            if error.kind in [BinaryFailure.DescriptionMismatch, BinaryFailure.MissingDescription]:
+                return Ok(None)
+            return Err(error.message())
+    if rows.len() != 1:
+        return Err("unexpected native descriptor Crumb row")
+    selector = binary_result(rows.selector(0))?
+    entry_only = standalone and selector == ENTRY_ONLY_ROW[:]
+    if selector != VIEWS_DESCRIPTOR_ROW[:] and not entry_only:
+        return Ok(None)
+    dictionary = binary_result(rows.descriptions(budget))?
+    if len(dictionary) != 1 or dictionary[0].mode != DescriptionMode.Reference:
+        return Err("unexpected native descriptor Crumb description")
+    # 3. The schema admission and selector together decide which current field contract applies.
+    row = binary_result(rows.read_record(0, budget))?
+    expected = match entry_only:
+        true => 6
+        false => 8
+    match row.value:
+        Value.Record(fields) =>
+            if len(fields) != expected:
+                return Err("native descriptor has the wrong field count")
+            return Ok(Some((fields, entry_only)))
+        _ => return Err("expected native descriptor Crumb record")
 
 
 def position_sources_value(sources: list[str]) -> ValueField:
@@ -188,10 +201,8 @@ def position_sources_value(sources: list[str]) -> ValueField:
     return required_value(b"zzpos_", Value.List([Value.Text(source) for source in sources]))
 
 
-def positioned_descriptor(key: str, fields: list[ValueField], positions: list[str]) -> Result[NativeUnit, str]:
-    """Decode a native selection with a preparation stream and optional current position sources."""
-    if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
-        return Err("native descriptor was stored under a different key")
+def complete_descriptor(fields: list[ValueField]) -> Result[NativeUnit, str]:
+    """Consume the complete current row after its caller has admitted the schema and exact binding key."""
     match fields[DESCRIPTOR_PREPARATION_FIELD].value:
         Value.Binary(preparation) =>
             return Ok(NativeUnit(
@@ -200,7 +211,8 @@ def positioned_descriptor(key: str, fields: list[ValueField], positions: list[st
                 payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
                 warnings=text(fields[DESCRIPTOR_COMPLETE_WARNINGS_FIELD].value)?,
                 preparation=preparation,
-                position_sources=positions,
+                position_sources=[text(value)? for value in items(fields[DESCRIPTOR_POSITION_SOURCES_FIELD].value)?],
+                views=[text(value)? for value in items(fields[DESCRIPTOR_VIEWS_FIELD].value)?],
             ))
         _ => return Err("native descriptor preparation diagnostics are not bytes")
 
@@ -345,6 +357,9 @@ pub model ProgramOutcome:
     pub stale: Option[StaleRetention] = None
     # Requests run again because a retained record was stale: at most one, and never in a fresh home.
     pub stale_retries: int = 0
+    # Another command sealed the unit while this request, whose capture changed what the graph's plans were made from,
+    # waited for its claim. Nothing was made; the engine runs the request again on the graph that command published.
+    pub sealed_meanwhile: bool = false
     # Evaluations of any unit that read a record this request changed or removed, retired with its publication.
     pub stale_readers_retired: int = 0
     # Whether this request validated its unit in full because no request had yet, which marks the unit trusted.

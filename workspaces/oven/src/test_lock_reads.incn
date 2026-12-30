@@ -1,14 +1,15 @@
 """Only `oven lock`, `oven add` and `oven update` write oven.lock; run, build, test and lint read it and never write."""
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
-from closure_sources import SourceIndex
+from closure_sources import LockedSource, SourceIndex, locked_source, stage_sources
+from closure_fixture import archived, index_record
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
-from files import make_directory, read, write
+from files import make_directory, read, read_bytes, write
 from git_fixtures import GitFixture, route
 from incan_units import make_unit
 from intake import ManifestReader, read_project, resolved_lock
@@ -27,10 +28,16 @@ from lock_format import (
 )
 from project_lock import LockCommand, ensure_project_lock, lock_project, locked_report, parse_lock_command
 from observation import observe
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from test_registry_feed_fixtures import sign_file, signed_index
 from scratch import scratch_directory
-from target_source_lock import TargetSources, lock_target_sources
+from target_source_lock import TARGET_SOURCES, TargetSources, lock_target_sources, target_sources
+from pub::incan_registry_contract import (
+    IndexVersion, OvenResolution, PackageIndex, RecordCodec, ROOT_FILE, RegistryRoot,
+)
 from toolchain import load_toolchain
 from unit import describe
+from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result
 
 
@@ -218,7 +225,8 @@ def refresh_source_carrier(root: Path) -> Result[None, str]:
     """
     # 1. Source graph equality alone says nothing about the compiler that will publish it.
     app(root, "0.1.0")?
-    plan = TargetSources(index=SourceIndex(root=root, issuer="unused"), candidates=[])
+    _, trust = signed_index(root.parent().joinpath("feed"))?
+    plan = TargetSources(index=SourceIndex(root=root, issuer="unused", trust=trust), candidates=[])
     assert lock_target_sources(LockCommand(path=root.0), plan)?.changed
     path = lock_path(root)
     mut old = read_lock(path)?
@@ -242,10 +250,12 @@ def refresh_source_carrier(root: Path) -> Result[None, str]:
     _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
     _ = lock_target_sources(LockCommand(path=root.0, check=true), plan)?
     refreshed = observe(path)?.stamp
-    resolution = observe(root.joinpath("source-resolution.json"))?.stamp
+    resolution = observe(root.joinpath("source-resolution.comic"))?.stamp
+    decoded = RecordCodec.one[OvenResolution](read_bytes(root.joinpath("source-resolution.comic"))?)?
+    assert len(decoded.units) == 0 and decoded.reused_roots.is_none()
     assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
     assert observe(path)?.stamp == refreshed, "an unchanged source lock was written again"
-    assert observe(root.joinpath("source-resolution.json"))?.stamp == resolution, "an unchanged resolution was written"
+    assert observe(root.joinpath("source-resolution.comic"))?.stamp == resolution, "an unchanged resolution was written"
     return Ok(None)
 
 
@@ -438,4 +448,154 @@ pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env
         Err(reason) =>
             assert "helper from" in reason and "required at two commits" in reason, reason
             assert f"rev {first}" in reason and "branch main" in reason, reason
+    return Ok(None)
+
+
+def revision_fixture(root: Path) -> Result[TargetSources, str]:
+    """
+    Issue two signed immutable revisions with separate archives and explicit sparse manifest locators. The feed is a
+    test key's; the index is selected directly, as the operator's pin would select it.
+    """
+    index = root.joinpath("index")
+    feed, trust = signed_index(index)?
+    issuer = "sha256:" + feed.root.registry
+    mut records: list[IndexVersion] = []
+    mut candidates: list[LockedSource] = []
+    for revision in [1, 2]:
+        relative = f"crates-io/tiny-a/1.0.0/r{revision}/loaf.toml"
+        manifest = index.joinpath(relative)
+        make_directory(manifest.parent())?
+        mut text = f"# revision {revision}\n[project]\nname = \"crates-io/tiny-a\"\nversion = \"1.0.0\"\n"
+        text += "\n[project.features]\ndefault = []\n\n[rust]\nname = \"tiny_a\"\ntype = \"lib\"\nedition = \"2021\"\n"
+        write(manifest, text)?
+        checksum = archived(manifest.parent(), root.joinpath("sources"))?
+        sign_file(feed, index, relative, FileKind.Manifest, 2)?
+        candidates.append(LockedSource(
+            loaf="crates-io/tiny-a", version="1.0.0", issuer=issuer, revision=revision, checksum=checksum,
+        ))
+        records.append(index_record("crates-io/tiny-a", "1.0.0", checksum, revision, relative))
+    sparse = index.joinpath("index/crates-io/tiny-a")
+    make_directory(sparse.parent())?
+    io_result(sparse.write_bytes(PackageIndex.comic(records)?))?
+    sign_file(feed, index, "index/crates-io/tiny-a", FileKind.Index, 2)?
+    return Ok(TargetSources(index=SourceIndex(root=index, issuer=issuer, trust=trust), candidates=candidates))
+
+
+def add_revision_dependency(root: Path) -> Result[None, str]:
+    """Add the fixture's single registry edge through its ordinary version requirement."""
+    path = root.joinpath("loaf.toml")
+    return write(
+        path, read(path)? + '\n[dependencies]\ntiny = { loaf = "crates-io/tiny-a", version = "1.0.0" }\n',
+    )
+
+
+def selected_revision(root: Path) -> Result[LockedSource, str]:
+    """Read the exact issued source tuple of the fixture lock's registry dependency."""
+    for entry in read_lock(lock_path(root))?.loaves:
+        if entry.name == "crates-io/tiny-a":
+            return locked_source(entry)
+    return Err("the fixture lock has no tiny-a registry entry")
+
+
+pub def test_issued_revisions_preserve_an_existing_exact_lock() -> Result[None, str]:
+    """A second revision preserves every old lock byte and replays its exact manifest and archive."""
+    scratch = scratch_directory()?
+    fixture = scratch.path()
+    plan = revision_fixture(fixture)?
+    return assert_revision_replay(fixture, plan)
+
+
+def assert_revision_replay(fixture: Path, plan: TargetSources) -> Result[None, str]:
+    """Keep the old lock and replay exact source bytes from the typed index."""
+    root = fixture.joinpath("app")
+    app(root, "0.1.0")?
+    add_revision_dependency(root)?
+    first = TargetSources(index=plan.index, candidates=[plan.candidates[0]])
+    _ = lock_target_sources(LockCommand(path=root.0), first)?
+    original = read_bytes(lock_path(root))?
+    assert selected_revision(root)? == plan.candidates[0]
+    assert not lock_target_sources(LockCommand(path=root.0, check=true), plan)?.changed
+    assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
+    assert read_bytes(lock_path(root))? == original, "the second revision rewrote the exact lock"
+    source = selected_revision(root)?
+    resolution_path = root.joinpath("source-resolution.comic")
+    resolution = RecordCodec.one[OvenResolution](read_bytes(resolution_path)?)?
+    assert len(resolution.units) == 1 and resolution.reused_roots.is_none()
+    demand = resolution.units[0]
+    assert demand.loaf == source.loaf and demand.version == source.version
+    assert demand.archive_digest == source.checksum and demand.domain == "target"
+    assert demand.features == ["default"] and demand.target_predicates == []
+    before_resolution = read_bytes(resolution_path)?
+    _ = lock_target_sources(LockCommand(path=root.0), plan)?
+    assert read_bytes(resolution_path)? == before_resolution
+    staged = stage_sources(
+        {source.key(): source}, fixture.joinpath("sources"), plan.index, fixture, set_unix_source_mode,
+    )?
+    replay = staged[source.key()]
+    expected = plan.index.root.joinpath("crates-io/tiny-a/1.0.0/r1/loaf.toml")
+    assert read_bytes(replay.root.joinpath("loaf.toml"))? == read_bytes(expected)?
+    # The existing physical-file boundary precedes either index decoder.
+    sparse = plan.index.root.joinpath("index/crates-io/tiny-a")
+    invalid = fixture.joinpath("invalid-index-bytes")
+    write(invalid, "not an index document")?
+    io_result(sparse.unlink())?
+    io_result(sparse.symlink_to(invalid))?
+    match stage_sources({source.key(): source}, fixture.joinpath("sources"), plan.index, fixture, set_unix_source_mode):
+        Ok(_) => return Err("a linked package index was admitted")
+        Err(message) => assert "expected a regular input file" in message, message
+
+    return Ok(None)
+
+
+pub def test_issued_revisions_choose_the_highest_for_a_missing_lock(mut env: TestEnv) -> Result[None, str]:
+    """A fresh lock takes the highest admitted revision independently of candidate order and version mode."""
+    scratch = scratch_directory()?
+    plan = revision_fixture(scratch.path())?
+    reversed = TargetSources(index=plan.index, candidates=[plan.candidates[1], plan.candidates[0]])
+    for mode in ["lowest", "lowest-direct", "newest"]:
+        for order, offered in enumerate([plan, reversed]):
+            root = scratch.path().joinpath(f"{mode}-{order}")
+            app(root, "0.1.0")?
+            add_revision_dependency(root)?
+            _ = lock_target_sources(LockCommand(path=root.0, mode=mode), offered)?
+            assert selected_revision(root)? == plan.candidates[1]
+    return assert_target_source_root(env)
+
+
+pub def test_issued_revisions_choose_the_highest_for_an_added_dependency() -> Result[None, str]:
+    """An existing root lock gives a newly added dependency no old revision pin to inherit."""
+    scratch = scratch_directory()?
+    plan = revision_fixture(scratch.path())?
+    root = scratch.path().joinpath("app")
+    app(root, "0.1.0")?
+    empty = TargetSources(index=plan.index, candidates=[])
+    _ = lock_target_sources(LockCommand(path=root.0), empty)?
+    add_revision_dependency(root)?
+    _ = lock_target_sources(LockCommand(path=root.0), plan)?
+    assert selected_revision(root)? == plan.candidates[1]
+    return Ok(None)
+
+
+def assert_target_source_root(mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """
+    A plan's index is read only under a pinned registry: a root no installation or configuration pins, a malformed
+    identity and a missing root are each refused before any candidate is read.
+    """
+    scratch = scratch_directory()?
+    index = scratch.path().joinpath("index")
+    make_directory(index.joinpath("keys"))?
+    fixture, _ = signed_index(index)?
+    root = index.joinpath(ROOT_FILE)
+    encoded = fixture.encoded_root()?
+    io_result(root.write_bytes(RegistryRoot(registry=fixture.root.registry, root=encoded).comic()?))?
+    plan = scratch.path().joinpath("plan")
+    write(plan, '{"schema":"incan.target-sources/1","index":"' + index.0 + '","candidates":[] }')?
+    env.set(TARGET_SOURCES, plan.0)
+    match target_sources():
+        Ok(_) => return Err("a plan whose index no configuration pins was admitted")
+        Err(message) => assert "register that registry's root key" in message, message
+    io_result(root.write_bytes(RegistryRoot(registry="invalid", root=encoded).comic()?))?
+    assert target_sources().is_err(), "an invalid root identity was accepted"
+    io_result(root.unlink())?
+    assert target_sources().is_err()
     return Ok(None)

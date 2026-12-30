@@ -2,9 +2,14 @@
 
 use std::sync::Arc;
 
+use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
+
+use super::DeriveSupport;
 use super::derive_support::tests::clone_facts;
 use crate::diagnostics::CompileError;
 use crate::loaf_index::LoafIndex;
+use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
 use crate::typechecker::ownership_contracts::tests::one_type::{consumer_checkers, consumer_checkers_with_facts};
 
@@ -281,6 +286,33 @@ fn an_unclassified_native_derive_leaves_an_absent_derive_undecided() -> Result<(
 /// Both values of a union can hold a member without equality.
 #[test]
 fn a_union_takes_equality_from_all_its_members() -> Result<(), Box<dyn std::error::Error>> {
+    for ty in [
+        "decimal[5, 2] | decimal[8, 3]",
+        "list[decimal[5, 2]] | list[decimal[8, 3]]",
+        "tuple[decimal[5, 2], int] | tuple[decimal[8, 3], int]",
+    ] {
+        let ambiguous = checked(&format!("def keep(value: {ty}) -> None:\n    pass\n"))?;
+        assert!(
+            ambiguous
+                .errors
+                .iter()
+                .any(|error| error.message.contains("multiple decimal") && !error.hints().is_empty()),
+            "{ty}: {:?}",
+            ambiguous.errors
+        );
+    }
+    assert!(
+        checked("def keep(value: tuple[decimal[5, 2], int] | tuple[decimal[8, 3], str]) -> None:\n    pass\n")?
+            .errors
+            .is_empty()
+    );
+    for ty in [
+        "numeric[5, 2] | decimal128[5, 2]",
+        "list[numeric[5, 2]] | list[decimal[5, 2]]",
+    ] {
+        let checker = checked(&format!("def keep(value: {ty}) -> None:\n    pass\n"))?;
+        assert!(checker.errors.is_empty(), "{ty}: {:?}", checker.errors);
+    }
     let checker = checked(
         "model Bare:\n    x: int\n\ndef same(left: Bare | int, right: Bare | int) -> bool:\n    return left == right\n",
     )?;
@@ -366,6 +398,84 @@ fn only_the_declaring_module_records_the_derives_of_a_newtype() -> Result<(), Bo
             "{route}"
         );
         assert_eq!(recorded(&checker), Vec::new(), "{route}");
+    }
+    Ok(())
+}
+
+/// Frozen storage has no implicit Default; a declared field default remains a valid construction contract.
+#[test]
+fn frozen_fields_require_declared_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let checker = TypeChecker::new();
+    for ty in [
+        ResolvedType::FrozenList(Box::new(ResolvedType::Str)),
+        ResolvedType::FrozenSet(Box::new(ResolvedType::Str)),
+        ResolvedType::FrozenDict(Box::new(ResolvedType::Str), Box::new(ResolvedType::Str)),
+        ResolvedType::Generic(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![ResolvedType::Str],
+        ),
+        ResolvedType::Generic(
+            collections::as_str(CollectionTypeId::FrozenSet).into(),
+            vec![ResolvedType::Str],
+        ),
+        ResolvedType::Generic(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![ResolvedType::Str, ResolvedType::Str],
+        ),
+    ] {
+        for derive in [DeriveId::Copy, DeriveId::Clone] {
+            assert_eq!(
+                checker.derive_support(&ty, derive),
+                DeriveSupport::Supported,
+                "{ty:?}: {derive:?}"
+            );
+        }
+    }
+    for (ty, value) in [
+        ("FrozenStr", "\"\""),
+        ("FrozenBytes", "b\"\""),
+        ("FrozenList[int]", "[]"),
+        ("FrozenSet[int]", "{1}"),
+        ("FrozenDict[str, int]", "{}"),
+    ] {
+        let source = format!("@derive(Default)\nmodel Missing:\n    value: {ty}\n");
+        let checker = checked(&source)?;
+        assert!(
+            checker.errors.iter().any(|error| error.message.contains("Default")),
+            "{ty} was accepted"
+        );
+        let source =
+            format!("const SEED: {ty} = {value}\n\n@derive(Default)\nmodel Explicit:\n    value: {ty} = SEED\n");
+        let checker = checked(&source)?;
+        assert!(
+            checker.errors.is_empty(),
+            "explicit {ty} default was refused: {:?}",
+            checker.errors
+        );
+    }
+    for (ty, value, prefix) in [
+        ("decimal[10, 2]", "0.00d", ""),
+        ("Callable[() -> int]", "seed", "def seed() -> int:\n    return 7\n\n"),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let prelude = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
+        let source = format!("@derive(Default)\nmodel Missing:\n    value: {ty}\n");
+        let checker = checked_with_facts(&source, Arc::clone(&prelude))?;
+        assert!(
+            checker.errors.iter().any(|error| error.message.contains("Default")),
+            "{ty} was accepted"
+        );
+        let source = format!("{prefix}@derive(Default)\nmodel Explicit:\n    value: {ty} = {value}\n");
+        let checker = checked_with_facts(&source, prelude)?;
+        assert!(checker.errors.is_empty(), "{ty}: {:?}", checker.errors);
+    }
+    for ty in ["int | str", "Borrowed[int]", "BorrowedMut[int]", "Reference[int]"] {
+        let source = format!("@derive(Default)\nmodel Missing:\n    value: {ty}\n");
+        let checker = checked(&source)?;
+        assert!(
+            checker.errors.iter().any(|error| error.message.contains("Default")),
+            "{ty} was accepted"
+        );
     }
     Ok(())
 }

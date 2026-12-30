@@ -4,18 +4,23 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::{
-    Arc, BTreeSet, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
+    Arc, BTreeSet, CheckFailure, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
     NativeUnionDeclaration, Path, PathBuf, PreparedSurface, RefusalReceipt, UnitCompiled, UnitDescription, UnitKind,
-    callable_products, census_complete, check_compilation_source, checked_program, native_crate_name,
+    callable_products, census_complete, check_compilation_source, check_observation::CheckObservation, checked_program,
     parse_dependencies, prepare_loaf_publication, publish_native_unions,
 };
 use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
 
 #[path = "native_positioned_handoff.rs"]
 mod native_positioned_handoff;
+#[cfg(test)]
+pub(crate) use native_positioned_handoff::qualify_positioned_packet;
 pub(crate) use native_positioned_handoff::{
     CheckedWorker, MAGIC as POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff,
 };
+#[path = "mixed_check.rs"]
+mod mixed_check;
+pub(super) use mixed_check::check_mixed;
 #[path = "native_unit_trial.rs"]
 mod native_unit_trial;
 
@@ -99,7 +104,7 @@ mod checked_fixture {
             .filter(|loaf| loaf.standard)
             .find_map(|loaf| loaf.dir.ancestors().find(|dir| dir.join("toolchain.json").is_file()))
             .ok_or("the fixture has no installed standard Loaf")?;
-        let description_path = output.with_extension("unit.json");
+        let description_path = output.with_extension("unit.comic");
         std::fs::write(&description_path, description)?;
         let mut arguments = vec![
             description_path.to_string_lossy().into_owned(),
@@ -131,7 +136,7 @@ mod checked_fixture {
         let mut stored_walk = false;
         for module in &program.modules[program.own..] {
             let facts = incan_lowering::namespace_nominal_frames(module);
-            let restored = decode_nominal_frames(&encode_nominal_frames(&facts)?)?;
+            let restored = decode_nominal_frames(&encode_nominal_frames(&facts, None)?)?;
             assert_eq!(restored, facts);
             stored_walk |= restored.iter().any(|frame| {
                 frame
@@ -156,7 +161,7 @@ fn publish_mixed_graph(path: Option<PathBuf>, graph: Option<Vec<u8>>) -> Result<
         let parent = path.parent().ok_or("mixed Incan graph has no output directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         std::io::Write::write_all(&mut staged, &graph)?;
-        staged.persist(path)?;
+        crate::adapter::publish_staged(staged, &path)?;
     }
     Ok(())
 }
@@ -181,6 +186,7 @@ pub(super) fn compile_unit(
     let mut timing = crate::native_timing::Timing::requested();
     let unit_path = Path::new(&arguments[0]);
     let (unit, description) = UnitDescription::read_with_bytes(unit_path).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     timing.mark("unit_descriptor");
     let source_path = unit.source.clone();
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
@@ -192,7 +198,9 @@ pub(super) fn compile_unit(
     let test_layout = crate::test_planning::stage(&unit)?;
     let mut intake = UnitIntake::new(arguments, unit, timing)?;
     if let Some(source) = intake.dependencies.mixed_rust.take() {
-        return intake.compile_mixed(arguments, resident, source, test_layout);
+        let compiled = intake.compile_mixed(arguments, resident, source, test_layout)?;
+        installed_reads.finish()?;
+        return Ok(compiled);
     }
     let mut checked = intake.check(resident, None, None, None, test_layout)?;
     if census_complete(&mut checked.program, checked.kind, checked.overflow_checks)? {
@@ -292,49 +300,18 @@ impl<'a> UnitIntake<'a> {
         mut self,
         arguments: &[String],
         resident: bool,
-        source: crate::adapter::MixedRustSource,
+        mut source: crate::adapter::MixedRustSource,
         test_layout: Option<crate::test_unit::TestLayout>,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
-        use crate::adapter::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
+        use crate::adapter::MixedArchive;
 
         let native_name = source.name.clone();
         let output = self.output;
         let analysis_only = source.analysis_only;
-        let incan_graph_path = source.incan_graph.clone();
+        let incan_graph_path = source.incan_graph.take().map(std::path::PathBuf::from);
         self.dependencies.collect_codegraph |= incan_graph_path.is_some();
-        self.unit.rust_crates.insert(native_name.clone());
-        let sources = checked_program::collect_mixed_sources(
-            &self.unit,
-            &self.dependencies.rust_facts(),
-            resident,
-            &self.receipt,
-            &self.dependencies.graph_body_records,
-            test_layout.as_ref(),
-        )?;
-        let written = crate::rust_imports::mixed_declarations(
-            sources.modules(),
-            sources.loaves(),
-            &native_name,
-            (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
-        )?;
-        let debug_sources = self.prepare_mixed_debug_sources(analysis_only, &sources, &written.plan)?;
-        let declarations = MixedDeclarations {
-            written,
-            requests: incan_driver::session::imported_rust_paths(sources.modules()),
-            debug_sources,
-        };
-        let compiler = MixedCompiler::prepare(MixedInputs {
-            source,
-            project: &self.unit.project_root,
-            output: self.output,
-            identity: &self.identity,
-            externs: &self.dependencies.externs,
-            search: &self.dependencies.directories,
-            args: &self.dependencies.rustc_args,
-            access: &self.unit.toolchain_access,
-            kind: self.unit.kind,
-            overflow: self.unit.profile != "release",
-        })?;
+        let sources = self.collect_mixed(&native_name, resident, test_layout.as_ref(), None)?;
+        let (declarations, compiler) = self.open_mixed(source, &sources)?;
         let mut publication = None;
         let mut incan_graph = None;
         let mut body_count = None;
@@ -346,11 +323,14 @@ impl<'a> UnitIntake<'a> {
                 incan_graph = checked.program.graph.take();
             }
             let receipt = checked.receipt.clone();
-            let prepared = receipt
+            let mut prepared = receipt
                 .checked_warnings(|| checked.prepare_checked_native(arguments))
                 .map_err(|error| error.to_string())?;
-            publication = prepared.publication;
-            body_count = prepared.count_report.map(|report| (report, prepared.body_evaluations));
+            publication = prepared.publication.take();
+            body_count = prepared
+                .count_report
+                .take()
+                .map(|report| (report, prepared.body_evaluations));
             let archive = if analysis_only {
                 None
             } else {
@@ -360,21 +340,13 @@ impl<'a> UnitIntake<'a> {
                     .take()
                     .map(|request| MixedArchive {
                         request,
-                        arguments: prepared.rustc_args,
+                        arguments: std::mem::take(&mut prepared.rustc_args),
                         target: checked.identity.target,
                         output: checked.output.to_path_buf(),
-                        facades: prepared.library_facades,
+                        facades: std::mem::take(&mut prepared.library_facades),
                     })
             };
-            Ok(MixedBodies {
-                checked: prepared.native,
-                report: prepared.report,
-                products: prepared.products.map(|records| records.root),
-                staging: Some(prepared.staging),
-                source_texts: prepared.captured_texts,
-                native_documentation: prepared.native_documentation,
-                archive,
-            })
+            Ok(prepared.into_mixed(archive))
         })?;
         publish_mixed_graph(incan_graph_path, incan_graph)?;
         if let Some(receipt) = archive_receipt {
@@ -391,6 +363,61 @@ impl<'a> UnitIntake<'a> {
             products.publish(directory)?;
         }
         Ok(UnitCompiled::InProcess)
+    }
+
+    /// Collect the mixed unit's Incan sources with its own Rust crate among the crates they can import, and with the
+    /// tokens of a check's `document` module.
+    fn collect_mixed(
+        &mut self,
+        native_name: &str,
+        resident: bool,
+        test_layout: Option<&crate::test_unit::TestLayout>,
+        document: Option<PathBuf>,
+    ) -> Result<checked_program::CollectedAttempt, CheckFailure> {
+        self.unit.rust_crates.insert(native_name.to_owned());
+        checked_program::collect_mixed_sources(
+            &self.unit,
+            &self.dependencies.rust_facts(),
+            resident,
+            &self.receipt,
+            &self.dependencies.graph_body_records,
+            test_layout,
+            document,
+        )
+    }
+
+    /// Project the collected sources' written declarations and prepare the one rustc session both languages share.
+    fn open_mixed(
+        &mut self,
+        source: crate::adapter::MixedRustSource,
+        sources: &checked_program::CollectedAttempt,
+    ) -> Result<(crate::adapter::MixedDeclarations, crate::adapter::MixedCompiler), Box<dyn std::error::Error>> {
+        let written = crate::rust_imports::mixed_declarations(
+            sources.modules(),
+            sources.loaves(),
+            &source.name,
+            self.unit.source_package(),
+            self.unit.kind == UnitKind::Library,
+        )?;
+        let debug_sources = self.prepare_mixed_debug_sources(source.analysis_only, sources, &written.plan)?;
+        let declarations = crate::adapter::MixedDeclarations {
+            written,
+            requests: incan_driver::session::imported_rust_paths(sources.modules()),
+            debug_sources,
+        };
+        let compiler = crate::adapter::MixedCompiler::prepare(crate::adapter::MixedInputs {
+            source,
+            project: &self.unit.project_root,
+            output: self.output,
+            identity: &self.identity,
+            externs: &self.dependencies.externs,
+            search: &self.dependencies.directories,
+            args: &self.dependencies.rustc_args,
+            access: &self.unit.toolchain_access,
+            kind: self.unit.kind,
+            overflow: self.unit.profile != "release",
+        })?;
+        Ok((declarations, compiler))
     }
 
     /// Disambiguate the selected mixed archive and retain debug source only for a native debug library.
@@ -438,6 +465,21 @@ impl<'a> UnitIntake<'a> {
         mixed_name: Option<String>,
         test_layout: Option<crate::test_unit::TestLayout>,
     ) -> Result<CheckedUnit<'a>, Box<dyn std::error::Error>> {
+        let (checked, _) = self.check_observed(resident, collected, headers, mixed_name, test_layout, None);
+        Ok(checked?)
+    }
+
+    /// Check as [`Self::check`] does, keeping why checking stopped whole and returning the observation of a check
+    /// command that asked for one.
+    fn check_observed(
+        self,
+        resident: bool,
+        collected: Option<checked_program::CollectedAttempt>,
+        headers: Option<Arc<incan_frontend::rust_abi_cache::RustAbiCache>>,
+        mixed_name: Option<String>,
+        test_layout: Option<crate::test_unit::TestLayout>,
+        observation: Option<CheckObservation>,
+    ) -> (Result<CheckedUnit<'a>, CheckFailure>, Option<CheckObservation>) {
         let Self {
             unit,
             output,
@@ -460,10 +502,10 @@ impl<'a> UnitIntake<'a> {
         let overflow_checks = unit.profile != "release";
         let loaves = unit.loaves.clone();
         let published_search = unit.own_search.clone();
-        let loaf_links = unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect();
+        let loaf_links = unit.loaves.iter().map(|loaf| loaf.native_crate.clone()).collect();
         let access = unit.toolchain_access.clone();
         let cloves = unit.cloves.clone();
-        let program = check_compilation_source(
+        let checked = check_compilation_source(
             unit,
             rust,
             resident,
@@ -473,9 +515,17 @@ impl<'a> UnitIntake<'a> {
             dependencies.collect_codegraph,
             collected,
             test_layout,
-        )?;
+            observation,
+        );
+        let program = match checked
+            .result
+            .and_then(|product| product.into_program().map_err(CheckFailure::from))
+        {
+            Ok(program) => program,
+            Err(failure) => return (Err(failure), checked.observation),
+        };
         dependencies.graph_body_records.report_contextual_ranked_owner();
-        Ok(CheckedUnit {
+        let unit = CheckedUnit {
             timing,
             source_path,
             identity,
@@ -495,13 +545,15 @@ impl<'a> UnitIntake<'a> {
             captured_sources,
             mixed_name,
             program,
-        })
+        };
+        (Ok(unit), checked.observation)
     }
 }
 
 /// Borrow the same authenticated dependency index after releasing the checker's owned projections.
 #[derive(Debug)]
 struct PlanDependencies {
+    bodies: super::native_body_reads::BodyReads,
     loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
     definitions: Mutex<BTreeMap<String, Option<RustDefinition>>>,
     generations: Mutex<BTreeMap<String, Option<Arc<str>>>>,
@@ -513,6 +565,7 @@ impl PlanDependencies {
     /// Retain the checked dependency producer and memoize only demanded key components.
     fn new(loaves: &Arc<incan_frontend::loaf_index::LoafIndex>) -> Self {
         Self {
+            bodies: super::native_body_reads::BodyReads::default(),
             loaves: Arc::clone(loaves),
             definitions: Mutex::default(),
             generations: Mutex::default(),
@@ -521,6 +574,11 @@ impl PlanDependencies {
 }
 
 impl incan_lowering::PlanDependencySource for PlanDependencies {
+    /// Add the body selected by native lowering to this request's certificate.
+    fn record_body(&self, identity: &incan_semantics_core::CanonicalSymbolId) -> Result<(), String> {
+        self.bodies.record(&self.loaves, identity)
+    }
+
     /// Follow the admitted Rust path lookup to the defining declaration.
     fn definition(&self, path: &str) -> Option<RustDefinition> {
         let mut definitions = self.definitions.lock().ok()?;
@@ -584,11 +642,9 @@ fn library_publication(
         .iter()
         .enumerate()
         .map(|(index, (path, positions))| {
-            let file = Path::new(path)
-                .strip_prefix(root)
-                .map_err(|_| format!("source position record is outside the declaring Loaf: {path}"))?;
-            let file = file.to_str().ok_or("source position record file is not UTF-8")?;
-            incan_frontend::library_manifest::compiler_records::source_position_record(index, file, positions)
+            let file = crate::frontend::source_keys::source_key(root, Path::new(path))
+                .ok_or_else(|| format!("source position record is outside the declaring Loaf: {path}"))?;
+            incan_frontend::library_manifest::compiler_records::source_position_record(index, &file, positions)
                 .map_err(|error| error.to_string())
         })
         .collect::<Result<_, String>>()?;

@@ -1,0 +1,192 @@
+"""
+What a Bakery or an archive holds from before compiler receipts were typed records is absent: no command reports it as
+damage, a build makes the unit again, and collection reclaims it by the ordinary rules.
+"""
+
+from std.fs import Path
+from bakery import (
+    find, find_earlier_executable_payload, find_executable_payload, seal, selected_library_directory, staging,
+    verify_all,
+)
+from bakery_records import Fact, FactFile, decode_unit_variants, encode_fact, executable_member
+from bakery_roots import collect, collection_preview, unit_facts
+from bakery_views import layout_identity, layout_names
+from earlier_receipt_fixtures import (
+    EARLIER_LAYOUT, EARLIER_LIBRARY, EARLIER_PROGRAM, LIBRARY_CONTENT, bind_earlier_layout, store_earlier_library,
+    store_earlier_units,
+)
+from files import make_directory, write
+from installed_macro_evidence import admit_archived_evidence, require_packable_evidence
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.native_handoff_records import MacroCompilerReceipt
+from publication import publish_binary
+from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name
+from scratch import scratch_directory
+
+
+def current_library(store: Path) -> Result[Fact, str]:
+    """Bake the earlier library's unit again with a typed receipt."""
+    staged = staging(store, EARLIER_LIBRARY)?
+    write(staged.joinpath("libdep.rlib"), LIBRARY_CONTENT)?
+    publish_binary(staged.joinpath(macro_receipt_name()), typed_receipt("dep").encode()?)?
+    return seal(store, EARLIER_LIBRARY, staged, "rust", "earlier rust", [], "test")
+
+
+pub def test_a_unit_with_an_earlier_receipt_is_absent_and_collected() -> Result[None, str]:
+    """
+    1. Neither unit is found, and verification reports no damage, for the row with an archived receipt too.
+    2. Only the release step that retains its seed's build evidence can select the program.
+    3. The preview counts both and collection reclaims both with their payloads.
+    4. The library is then baked again and used.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    store_earlier_units(store)?
+    library = store_earlier_library(store)?
+    # 1. A miss, not damage.
+    assert find(store, EARLIER_LIBRARY)? is None and find(store, EARLIER_PROGRAM)? is None
+    assert verify_all(store)? == [], "a unit in an earlier form was reported as damage"
+    # 2. Both lookups name the same executable.
+    program = match executable_member(unit_facts(store)?[EARLIER_PROGRAM][0]):
+        Some(file) => file.digest
+        None => return Err("the earlier program has no executable")
+    assert find_executable_payload(store, EARLIER_PROGRAM, "app", program)? is None
+    assert find_earlier_executable_payload(store, EARLIER_PROGRAM, "app", program)? is not None
+    # 3. Collection still knows what the rows own.
+    assert EARLIER_LIBRARY in unit_facts(store)? and EARLIER_PROGRAM in unit_facts(store)?
+    assert collection_preview(store)?.collectable.units == 2
+    assert library.is_file()
+    collected = collect(store, -1)?
+    assert collected.removed == 2, f"collection removed {collected.removed} units"
+    assert not library.exists(), f"a payload no unit owns stayed; {collected.payloads_removed} left"
+    # 4. The rebuilt unit is an ordinary one.
+    _ = current_library(store)?
+    assert find(store, EARLIER_LIBRARY)? is not None
+    assert verify_all(store)? == []
+    return Ok(None)
+
+
+pub def test_a_layout_with_an_earlier_receipt_is_absent_and_collected() -> Result[None, str]:
+    """
+    1. A consumer of the layout finds no library, and collection knows the layout by the name it was bound under.
+    2. An installed library keeps it, with its unit, through collection.
+    3. A new bake replaces the row and gets a layout of its own. The installed library's layout and payload still stay.
+    4. Once nothing installed uses it, collection removes it.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    store = root.joinpath("bakery")
+    payload = store_earlier_library(store)?
+    layout = bind_earlier_layout(store)?
+    installed = [layout.joinpath("libdep.rlib")]
+    # 1. The layout's own record names it as the earlier Oven did.
+    assert layout_names(unit_facts(store)?[EARLIER_LIBRARY][0])?[0] == EARLIER_LAYOUT
+    assert selected_library_directory(store, layout)? is None, "a layout with an earlier receipt supplied a library"
+    # 2. The installation is the row's root.
+    assert collect(store, -1, installed)?.removed == 0
+    assert installed[0].is_file()
+    # 3. The replaced row no longer names the layout or its receipt.
+    rebuilt = current_library(store)?
+    assert layout_identity(rebuilt)? != EARLIER_LAYOUT, "both receipt forms share one layout"
+    _ = collect(store, -1, installed)?
+    assert installed[0].is_file() and payload.is_file(), "collection removed an installed library"
+    assert layout.joinpath(EARLIER_MACRO_RECEIPT).is_file(), "collection removed an installed layout's payload"
+    # 4. Nothing uses the layout now.
+    _ = collect(store, -1)?
+    assert not layout.exists(), "collection kept a layout nothing uses"
+    assert not payload.exists(), "collection kept a payload nothing uses"
+    return Ok(None)
+
+
+pub def test_an_archive_with_an_earlier_receipt_is_refused() -> Result[None, str]:
+    """
+    An archive as an earlier toolchain build packed it: the runtime library beside its earlier receipt, no source for
+    it, and a standard library whose source the archive ships.
+
+    1. The installation is refused by the first library's name, with the reason and what to do; packing is refused too.
+    2. A shipped source changes nothing: the standard library alone is refused as well.
+    3. Typed receipts beside the earlier ones are the libraries' evidence.
+    """
+    scratch = scratch_directory()?
+    stage = scratch.path().joinpath("stage")
+    loaf = stage.joinpath("stdlib/primitives")
+    make_directory(loaf.joinpath("src"))?
+    write(loaf.joinpath("loaf.toml"), (
+        "[project]\nname='incan_std_primitives'\nversion='1.0.0'\n[rust]\nedition='2024'\ntype='lib'\n"
+    ))?
+    write(loaf.joinpath("src/lib.rs"), "")?
+    primitives = archived_library(stage, "1a5c9864", "incan_std_primitives-dbc942ea07de97c2")?
+    runtime = archived_library(stage, "5f648597", "incan_native_runtime-ae33ce61ddcede83")?
+    # 1. The runtime sorts first.
+    refuse_archive(stage, "libincan_native_runtime-ae33ce61ddcede83.rlib")?
+    match require_packable_evidence(stage):
+        Ok(_) => return Err("a library without build evidence was packed")
+        Err(reason) => assert "libincan_native_runtime-ae33ce61ddcede83.rlib" in reason, reason
+    # 2. Only the standard library lacks evidence now. The typed receipt records no SDK use.
+    publish_binary(runtime.joinpath(macro_receipt_name()), typed_receipt("runtime").encode()?)?
+    refuse_archive(stage, "libincan_std_primitives-dbc942ea07de97c2.rlib")?
+    # 3. Both have evidence.
+    publish_binary(primitives.joinpath(macro_receipt_name()), typed_receipt("primitives").encode()?)?
+    require_packable_evidence(stage)?
+    return admit_archived_evidence(stage, "")
+
+
+pub def test_a_prefixed_receipt_names_its_layout_by_form() -> Result[None, str]:
+    """A receipt named after its product leaves its content out of the layout's name; its form still sets two apart."""
+    first = receipted_fact("dep.macro-compiler.crumb", "1")
+    again = receipted_fact("dep.macro-compiler.crumb", "2")
+    assert layout_identity(first)? == layout_identity(again)?, "the receipt's content took part in the layout's name"
+    earlier = receipted_fact(f"dep.{EARLIER_MACRO_RECEIPT}", "1")
+    assert layout_identity(earlier)? != layout_identity(first)?, "both receipt forms share one layout"
+    return Ok(None)
+
+
+pub def test_a_damaged_current_unit_row_is_refused() -> Result[None, str]:
+    """A present row with trailing bytes, or followed by a second row, is damage: it is neither read nor absent."""
+    row = encode_fact(receipted_fact(macro_receipt_name(), "1"), "test")?
+    assert len(decode_unit_variants(row)?) == 1
+    for damaged in [row + b"\x00", row + row]:
+        match decode_unit_variants(damaged):
+            Ok(found) => return Err(f"a damaged row supplied {len(found)} units")
+            Err(reason) => assert "invalid unit record" in reason, reason
+    return Ok(None)
+
+
+def typed_receipt(unit: str) -> MacroCompilerReceipt:
+    """A governed compiler's receipt that records no SDK use."""
+    return MacroCompilerReceipt(
+        unit=unit, compiler="compiler", invocation="invocation", diagnostics="diagnostics", mode="governed",
+        macros=[], policy=[], terminal="success", containment=None, sdk=None,
+    )
+
+
+def receipted_fact(receipt: str, digit: str) -> Fact:
+    """A Rust library's unit whose receipt has this member name, and a digest of one repeated digit."""
+    return Fact(identity=EARLIER_LIBRARY, kind="rust", name="receipted rust", reaches=[], files=[
+        FactFile(path="libdep.rlib", digest=repeated("a"), size=1, program=false),
+        FactFile(path=receipt, digest=repeated(digit), size=1, program=false),
+    ])
+
+
+def repeated(digit: str) -> str:
+    """A payload digest made of one hexadecimal digit."""
+    return "".join([digit for _ in range(64)])
+
+
+def archived_library(stage: Path, folder: str, stem: str) -> Result[Path, str]:
+    """Place a native library and its earlier receipt in an unpacked archive; return its directory."""
+    directory = stage.joinpath("native").joinpath(folder)
+    make_directory(directory)?
+    write(directory.joinpath(f"lib{stem}.rlib"), "library")?
+    write(directory.joinpath(EARLIER_MACRO_RECEIPT), "{}")?
+    return Ok(directory)
+
+
+def refuse_archive(stage: Path, library: str) -> Result[None, str]:
+    """Require the coded refusal of an earlier toolchain build's archive, naming only `library`."""
+    match admit_archived_evidence(stage, ""):
+        Ok(_) => return Err(f"{library} was admitted without build evidence")
+        Err(reason) =>
+            assert reason.startswith(f"error[INCAN-C0001]: native library {library}: its build evidence"), reason
+            assert "built by an earlier toolchain build" in reason and "pack the toolchain again" in reason, reason
+    return Ok(None)

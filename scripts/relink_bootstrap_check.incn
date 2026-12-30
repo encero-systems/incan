@@ -1,0 +1,191 @@
+"""Check the relink bootstrap with the new driver before any installation starts."""
+
+from host_programs import program_name
+from rust::std::time import Instant
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory
+from native_build import (
+    NativeContext, StandardGeneration, build_standard_packages, publish_support, readmit_build_home,
+    require_unique_runtime_root, standard_profiles, step,
+)
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from relink_home import RelinkTools, build_relink_tools, prepare_pair_destination
+from release_residents import ReleaseResidents
+from release_support import append_timing, log_tail, run_step
+
+const BOOTSTRAP_CHECK_STEP: str = "home-bootstrap-check"
+
+
+pub trait BootstrapDriver:
+    """Materialize one selected compiler pair in a check-owned provider home."""
+
+    def prepare(self, home: Path, toolchain: Path) -> Result[Path, str]: ...
+
+
+pub def checked_bootstrap[Compiler with BootstrapDriver](
+    repo: Path, seed_home: Path, context: NativeContext, driver: Path, sysroot: str, compiler: Compiler,
+    mut residents: ReleaseResidents, tools: RelinkTools, describing_oven: Path,
+    destination: Option[Path] = None,
+    reuse_destination: bool = false,
+) -> Result[RelinkTools, str]:
+    """
+    1. Use the retained pair only when no replacement tools are required and its library forms are current.
+    2. Bind replacement tools and the new compiler to one private home before the first description.
+    3. Publish that pair's providers once and keep them for the candidate or compiler check.
+
+    The caller owns a returned provider home until installation or check cleanup. A failed preparation removes only
+    a home allocated here; a release owns its preexisting candidate and its failure evidence. Its resident owner
+    follows the handoff before NEW runs, even if preparation refuses.
+    """
+    # This result owns independent executable/home metadata; no publication bytes are copied.
+    mut selected_tools = tools.clone()
+    # 1. Library absence also selects replacement tools; it never selects an earlier reader.
+    if selected_tools.conductor is None:
+        if check_bootstrap(repo, seed_home, context, driver, sysroot, describing_oven)?:
+            return Ok(selected_tools)
+        selected_tools = build_relink_tools(context, true)?
+    oven = match selected_tools.conductor:
+        Some(path) => path
+        None => return Err("bootstrap pair has no current Oven")
+    # 2. BASE has completed every build; from this point every private exchange belongs to NEW.
+    home = pair_provider_home(context, destination, reuse_destination)?
+    # The release's outer guard changes owner before NEW can produce a record, including on refusal.
+    residents.oven = oven
+    residents.home = home
+    residents.bakery = ""
+    mut reading = context.with_repo(repo)
+    reading.home = home
+    reading.stdlib = repo.joinpath("loaves/stdlib").0
+    reading.private_home = true
+    reading.seed_driver_home = ""
+    reading.builder = oven.0
+    # 3. Successful publications keep their paths and producer identities through final installation.
+    result = prepare_and_check(seed_home, reading, compiler, selected_tools, sysroot, context.builder)
+    if let Err(reason) = result:
+        if destination is None:
+            if let Err(cleanup) = remove_resident_scratch(oven, home):
+                return Err(f"{reason}\nCannot remove the bootstrap pair home: {cleanup}")
+        return Err(reason)
+    selected_tools.provider_home = Some(home)
+    return Ok(selected_tools)
+
+
+def pair_provider_home(
+    context: NativeContext, destination: Option[Path], reuse_destination: bool,
+) -> Result[Path, str]:
+    """Retire BASE before reusing a release home, or allocate one caller-owned private provider home."""
+    if let Some(home) = destination:
+        if reuse_destination:
+            retired: Result[None, str] = Ok(None)
+            ReleaseResidents.build(Path(context.builder), home).finish(retired)?
+            return Ok(home)
+        return prepare_pair_destination(home)
+    temporary = io_result(TemporaryDirectory.try_new_with(".bootstrap-pair-", "", Some(context.evidence)))?
+    return io_result(temporary.persist())
+
+
+def prepare_and_check[Compiler with BootstrapDriver](
+    seed_home: Path, mut context: NativeContext, compiler: Compiler, tools: RelinkTools, sysroot: str, launcher: str,
+) -> Result[None, str]:
+    """
+    1. Bind NEW's executable names, compiler and support reader to the private provider home.
+    2. Publish its support and release-standard inputs once.
+    3. Describe and check the current bootstrap without borrowing BASE's workers.
+    """
+    # 1. All later producers select this home's current driver and the same Oven.
+    context.builder = bootstrap_builder(context.home, Path(context.builder))?.0
+    publish_pair_programs(context)?
+    driver = compiler.prepare(context.home, context.toolchain_directory())?
+    helper = match tools.support:
+        Some(path) => path
+        None => return Err("bootstrap pair has no current support reader")
+    # 2. These completed publications remain in place through qualification and installation.
+    readmit_build_home(context, helper, "bootstrap-pair-readmit")?
+    publish_support(context, helper)?
+    require_unique_runtime_root(context)?
+    build_standard_packages(context, helper, "bootstrap-pair-", standard_profiles(StandardGeneration.SourceClosure))?
+    # 3. The projection launcher stays BASE-built; description and checking belong to NEW.
+    describing_oven = context.home.joinpath(program_name("bootstrap-tools/oven"))
+    if not check_bootstrap(context.repo, seed_home, context, driver, sysroot, describing_oven, launcher)?:
+        return Err(f"bootstrap pair selection failed: Oven {context.builder} and driver {driver.0}: "
+                   + "the reading compiler's own library forms are absent")
+    return Ok(None)
+
+
+def publish_pair_programs(context: NativeContext) -> Result[None, str]:
+    """Publish the home's own Oven selector before any NEW record exists, for cleanup as well as later consumers."""
+    programs = context.home.joinpath("bin")
+    make_directory(programs)?
+    for name in ["incan", "oven"]:
+        destination = programs.joinpath(program_name(name))
+        if destination.is_symlink() or destination.exists():
+            io_result(destination.unlink())?
+        io_result(destination.hardlink_to(Path(context.builder)))?
+    return Ok(None)
+
+
+pub def bootstrap_builder(home: Path, binary: Path) -> Result[Path, str]:
+    """
+    Expose the built Oven's two command names in the check-owned home without copying its executable. The home and
+    built tool share the build lane's filesystem; both hard links live until that home's processes stop and it is removed.
+    """
+    programs = home.joinpath("bootstrap-tools")
+    make_directory(programs)?
+    source = io_result(binary.resolve())?
+    for name in ["incan", "oven"]:
+        destination = programs.joinpath(program_name(name))
+        if destination.exists() or destination.is_symlink():
+            io_result(destination.unlink())?
+        io_result(destination.hardlink_to(source))?
+    return Ok(programs.joinpath(program_name("incan")))
+
+
+pub def check_bootstrap(
+    repo: Path, seed_home: Path, context: NativeContext, driver: Path, sysroot: str,
+    describing_oven: Path, launcher: str = "",
+) -> Result[bool, str]:
+    """
+    1. Start the projection helper with the seed's standard library while `driver`'s provider home still exists.
+    2. Admit the descriptor's publications to the new driver; return false when they need new producers.
+    3. Run its source check and preserve the ordinary phase log and timing row.
+    4. Report the named phase after success. Parent-owned scratch also disappears when the helper times out.
+    """
+    started = Instant.now()
+    # 1. The parent owns scratch even when the helper is stopped by the phase timeout.
+    temporary = io_result(TemporaryDirectory.try_new_with(".bootstrap-check-", "", Some(context.evidence)))?
+    # Keep the launcher's original build settings: native-provider build flags would force a second launcher build.
+    mut launch = launcher.clone()
+    if launch == "":
+        launch = context.builder
+    environment = {
+        "INCAN_HOME": seed_home.0,
+        "SELFBUILD_HOME": seed_home.0,
+        "SELFBUILD_OVEN": launch,
+        "OVEN_ENGINE_BINARY": launch,
+    }
+    # The launcher must run on the seed's standard library before describing the current program in the private home.
+    mut child = step(
+        context, BOOTSTRAP_CHECK_STEP, launch,
+        ["run", repo.joinpath("scripts/relink_start/relink_driver.incn").0, "--profile", "release", "--",
+         f"--{BOOTSTRAP_CHECK_STEP}", driver.0, context.home.0, describing_oven.0, sysroot,
+         context.toolchain_directory().0, temporary.path().0],
+        environment, repo, context.evidence.joinpath(f"{BOOTSTRAP_CHECK_STEP}.log"),
+    )
+    child.remove_environment = [
+        "INCAN_STDLIB", "SELFBUILD_STDLIB", "INCAN_BAKERY", "DEV8_LANE", "SELFBUILD_HELPER_HOME",
+    ]
+    # 2. A form miss returns to the producer route without exposing an incompatible-record diagnostic.
+    log = child.log.clone()
+    code = run_step(child).map_err((reason) => f"{reason}\n{log_tail(log)}")?
+    append_timing(context.timings, BOOTSTRAP_CHECK_STEP, started.elapsed().as_secs_f64())?
+    if code == 75:
+        println("bootstrap library forms: absent for the new driver")
+        return Ok(false)
+    # 3. A checker refusal keeps its diagnostic and stops before a candidate installation is opened.
+    if code != 0:
+        return Err(f"{BOOTSTRAP_CHECK_STEP} failed with status {code}; log: {log.0}\n{log_tail(log)}")
+    # 4. Include the check in the relink's phase report.
+    println(f"{BOOTSTRAP_CHECK_STEP}: passed")
+    println(f"relink timing {BOOTSTRAP_CHECK_STEP}: {started.elapsed().as_secs_f64()}")
+    return Ok(true)

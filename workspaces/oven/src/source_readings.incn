@@ -1,0 +1,97 @@
+"""Request-owned source bytes with shared, demand-only decoding and positioned metadata."""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.primitives.views import MappedView
+from semantic_text import positioned_source
+
+
+model SourceContent:
+    """One backing per request reading; derived text replaces its raw mapping when text is demanded."""
+
+    text: str = ""
+    raw: Option[MappedView] = None
+    projection: Option[tuple[str, str]] = None
+    scans: int = 0
+    decodes: int = 0
+
+    def decoded(mut self) -> Result[str, str]:
+        """Materialize UTF-8 once; the selected range's digest was checked before this holder was constructed."""
+        if let Some(raw) = self.raw:
+            source = from_utf8(raw.0.as_bytes()).map_err((error) => str(error))?
+            self.text = str(source)
+            self.raw = None
+            self.decodes += 1
+        return Ok(self.text)
+
+    def positioned(mut self, digest: str) -> Result[tuple[str, str], str]:
+        """Scan once for both consumers, keeping neither another source payload nor the positioned text."""
+        if let Some(found) = self.projection:
+            return Ok(found)
+        text = self.decoded()?
+        positioned, comments = positioned_source(text, true)
+        code = match positioned == text:
+            true => digest
+            false => hexlify(sha256.digest(positioned.encode("utf-8")))
+        self.projection = Some((code, comments))
+        self.scans += 1
+        return Ok((code, comments))
+
+
+pub model SourceReading:
+    """Exact source custody for one request; shared handles decode and scan only on a consumer's demand."""
+
+    pub raw_digest: str
+    # The selected graph already retaining this exact source and its path reference, or empty for a new read.
+    pub source_view: str = ""
+    # Capture sets this only after proving and rechecking the file's metadata across admission.
+    pub stamp: str = ""
+    # Immutable reading dictionaries share demand state; its lifetime ends with the request's last handle.
+    content: Rc[RefCell[SourceContent]]
+
+    @staticmethod
+    pub def authored(text: str, digest: str) -> SourceReading:
+        """Keep a new read's decoded text under the same shared demand boundary as restored source bytes."""
+        return SourceReading(raw_digest=digest, content=Rc.new(RefCell.new(SourceContent(text=text))))
+
+    @staticmethod
+    pub def restored(raw: MappedView, digest: str, stamp: str, view: str) -> SourceReading:
+        """Retain an already authenticated source extent without copying, decoding or scanning its text."""
+        return SourceReading(raw_digest=digest, stamp=stamp, source_view=view,
+            content=Rc.new(RefCell.new(SourceContent(raw=Some(raw)))))
+
+    pub def text(self) -> Result[str, str]:
+        """Return source text, materializing a restored mapping at most once across this reading's consumers."""
+        mut held = self.content.as_ref().borrow_mut()
+        return held.deref_mut().decoded()
+
+    pub def bytes(self) -> bytes:
+        """Copy only at the compiler's file transport boundary; staged bytes need no source-text decoding."""
+        held = self.content.as_ref().borrow()
+        if let Some(raw) = held.deref().raw:
+            return raw.to_bytes()
+        return held.deref().text.encode("utf-8")
+
+    pub def projection(self) -> Result[tuple[str, str], str]:
+        """Return positioned digest and comments, computing both once when projection or freshness needs them."""
+        mut held = self.content.as_ref().borrow_mut()
+        return held.deref_mut().positioned(self.raw_digest)
+
+    pub def positioned_digest(self) -> Result[str, str]:
+        """Supply only the positioned identity while sharing the same lazy metadata with source projection."""
+        projected = self.projection()?
+        return Ok(projected[0])
+
+    pub def work(self) -> tuple[int, int]:
+        """Actual semantic scans and UTF-8 source materializations, shared across every copy of the reading."""
+        held = self.content.as_ref().borrow()
+        return (held.deref().scans, held.deref().decodes)
+
+
+pub def source_reading(text: str, raw_digest: str) -> SourceReading:
+    """Keep authenticated authored text without computing metadata no consumer requested."""
+    return SourceReading.authored(text, raw_digest)

@@ -26,12 +26,11 @@ Example:
 """
 
 from std.primitives.async import Send, Static
-from rust::incan_std_primitives::time import clamp_seconds
+from rust::incan_std_primitives::time import clamp_seconds, timeout as runtime_timeout
 from rust::incan_std_primitives::task import RuntimeFuture
 from rust::incan_std_async::race import RaceArm as RawRaceArm, RuntimeRaceCallback
 from rust::incan_std_async::race import arm as rust_arm
 from rust::incan_std_async::race import race as rust_race
-from rust::incan_std_async::__private::tokio::time import timeout as tokio_timeout
 
 
 pub type RaceArm[R] = rusttype RawRaceArm[R]:
@@ -68,6 +67,6 @@ pub async def race_timeout[T with (Send, Static), TaskFuture with RuntimeFuture[
     If the timeout wins, the supplied future is cancelled by being dropped. Spawn the work first when the operation must
     continue after the timeout path returns.
     """
-    match await tokio_timeout(clamp_seconds(seconds), task):
+    match await runtime_timeout(clamp_seconds(seconds), task):
         Ok(value) => return Some(value)
         Err(_err) => return None

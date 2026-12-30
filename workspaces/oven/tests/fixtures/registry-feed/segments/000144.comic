@@ -1,0 +1,501 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_10df8e636b5400.Advisory = Record {
+    signature: string
+    key: string
+    file: string
+    event_id: string
+    reason: string
+    subject: n_0bfb15de872000.Subject
+    action: n_b549e3449d1600.AdvisoryAction
+    sequence: i64
+    withdraws: string? = None
+}
+
+n_184ca9251ebf00.FeedSegment = Record {
+    envelopes: list<n_e8c7eaf15f5600.Envelope>
+    registry: string
+    first_sequence: i64
+    previous_head: string
+}
+
+n_3690d1421bb100.Delegation = Record {
+    signature: string
+    key: string
+    key_kind: n_de36a1505a6d00.KeyKind
+    sequence: i64
+}
+
+n_3ee18c361ed400.EventKind = Enum { Adopt, Fact, Yank, Unyank, Asset, Publish, TrustedPublisher, Attest }
+
+n_56f7c82c654f00.KeyRevocation = Record { signature: string, key: string, reason: string, sequence: i64 }
+
+n_939ee7cae26c00.Revocation = Record {
+    kind: n_9640d311b74b00.RevocationKind
+    signature: string
+    key: string
+    target: string
+    reason: string
+    sequence: i64
+}
+
+n_9640d311b74b00.RevocationKind = Enum { Publisher, Artifact }
+
+n_aa1bdd5d447b00.Statement = Record {
+    kind: n_3ee18c361ed400.EventKind
+    signature: string
+    key: string
+    file: string
+    event_id: string
+    subject: n_0bfb15de872000.Subject
+    sequence: i64
+}
+
+n_b549e3449d1600.AdvisoryAction = Enum { Withdraw, Publish }
+
+n_de36a1505a6d00.KeyKind = Enum { Ed25519 }
+
+n_e8c7eaf15f5600.Envelope = Enum {
+    Statement(item_0: n_aa1bdd5d447b00.Statement)
+    RevokeKey(item_0: n_56f7c82c654f00.KeyRevocation)
+    Delegate(item_0: n_3690d1421bb100.Delegation)
+    Revoke(item_0: n_939ee7cae26c00.Revocation)
+    Advisory(item_0: n_10df8e636b5400.Advisory)
+}
+
+n_184ca9251ebf00.FeedSegment << (
+    envelopes=[
+        Statement(
+            (
+                Adopt,
+                "c6e277c5681c65ac4d4814f2e598ac1472faa4fd264f70911c67608762b54d0506faf4ea55f3e60ce3d1f49cfe59f0fad0fd12323854e3ef4375feb947061609",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014300-adopt-crates-io-aws-config-1.13.3.comic",
+                "sha256:8ad71f0387e27de6f1bbb4454c89305a984a0bea608284f0125b88d01701fc6c",
+                ("1.13.3", "crates-io", "aws-config"),
+                14301,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "09506772d6b8dff2c0821e9ec21790290f3cabb2647eb6be7ef5c7ee5c04448c2b25d7e5c3478ceafdb55f5a74b4713403de51d48b99c97cbb8bde8136543905",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014301-adopt-crates-io-ruff_python_formatter-0.0.23.comic",
+                "sha256:92d82a17fa9afc4c17bbf5301721538b9a1c4eb1661aa190e43801cc4e93b931",
+                ("0.0.23", "crates-io", "ruff_python_formatter"),
+                14302,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "45b908ffff6ef2adf073f08ab5ca4c583cdaddd6b3efb06fc48258ee37959ea0bf077024b258b9a75242561b078d9f6d9c5e92463847d71d560d74e7b5a1d707",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014302-adopt-crates-io-ruff_python_importer-0.0.23.comic",
+                "sha256:fb15624a6b8ce4ee37344b563a276ca63d74112177597ab7ebd5035a4ff0f556",
+                ("0.0.23", "crates-io", "ruff_python_importer"),
+                14303,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "c01b22cdb85e3a4646cfa5b16367eed91e8632be25ea9c7cf88af97fc08c679f6ff2147daae300467454659f422fda70487284b5596aaa40a6dc60d79ada890e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014303-adopt-crates-io-ruff_ranged_value-0.0.23.comic",
+                "sha256:fd4259ade2eeddd090ab04111547efd5d5bb460253df313546c6534573e0f399",
+                ("0.0.23", "crates-io", "ruff_ranged_value"),
+                14304,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "4451eb31dbfaf7b81f3f42c2382142e9549e283b2d9b885a1ec16463bd5169890423b67d4b2a5819e5102f7b5eb340a8de64b0c8d388da471cf7f347dccff707",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014304-adopt-crates-io-arrow-59.3.3.comic",
+                "sha256:2199435d5f2a7fe5bd8d44d2d7735e95366d17ea130c39dc4252f22dbdff58a7",
+                ("59.3.3", "crates-io", "arrow"),
+                14305,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "9bcc6de1c3057d1a9712fa3ed7304a6df1edb7d6728aed4b070e5b433aef92ffc17ff80a594c99038638902dbacbbb64535cb5aa27a071a3294a94a4dd2ef003",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014305-adopt-crates-io-ruff_linter-0.17.6.comic",
+                "sha256:bc0e8a36c01e0088e7b747bdff4430161bf8d0d8eab56e64b88c8ff5d77265bb",
+                ("0.17.6", "crates-io", "ruff_linter"),
+                14306,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "aab49d423dd7221c37d38e15db28f94f4197e62474f124788fd564180bc7c77fac830f7898fa22dd18643ff3512cafd65a27baf26513907f8ec0d05513bde50b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014306-adopt-crates-io-datafusion-common-55.3.0.comic",
+                "sha256:aaa3afa73f1a0d032f2e94fe2f387187ee1d95df747b964801babbdbacbcaaf9",
+                ("55.3.0", "crates-io", "datafusion-common"),
+                14307,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "642ad91c7d877cadaed3ee86372ff28903f0e26551ac0a7fe1606132e1e74b6497ab10b92880dcfc70e9901d266f542b2ea366dbf0a48e34d5adbaaedda46b06",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014307-adopt-crates-io-datafusion-expr-common-55.3.0.comic",
+                "sha256:5ca1b2b49dd3034434d7f205d8ee66d45f59d2b55740630a5e138193fbe1fdc5",
+                ("55.3.0", "crates-io", "datafusion-expr-common"),
+                14308,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "de755d01139571927a0c34b113f59be7c4a72d2b1cd83b76c61a7ce39373e148316c54c1728167335b3ac2486c35e6720fc258f8c6ed9dc3e1a3916fda84b60f",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014308-adopt-crates-io-datafusion-physical-expr-common-55.3.0.comic",
+                "sha256:456dd5c92b2452eb218769614ec4b06d61577b07fdcf3ef3d7b93bdd3a70ad52",
+                ("55.3.0", "crates-io", "datafusion-physical-expr-common"),
+                14309,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "1223e8e199c6191f97ba0d11e5e74182b22e804b7fe8fa8b4cc0f2ad31b6e934d7194658d1df46db5c91cd0595b0ddf635142537787e9988f6f8b25024b81a05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014309-adopt-crates-io-datafusion-functions-aggregate-common-55.3.0.comic",
+                "sha256:cd4e8ad5a25f5db7383130729425499a394a36bf1e256d439871459974b7300e",
+                ("55.3.0", "crates-io", "datafusion-functions-aggregate-common"),
+                14310,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "d72384194cbceaf21f643ba4a33d094bb59f4cd08e41f0cfafdde9fe600402d13a04806be6041f2b617b70a9069fcaeef1ff989b38f5d1fd6abae2d572094801",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014310-adopt-crates-io-datafusion-functions-window-common-55.3.0.comic",
+                "sha256:9307604a59222a4e1fba24a86bb162364941555ea7568ffef2e10ad7d044122a",
+                ("55.3.0", "crates-io", "datafusion-functions-window-common"),
+                14311,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "8880f53e8fe7dfef897854ca9a5a4185fc2915f7291275581fcb94d93da33cbdcd1216effb2f6f424d35849ec4d4d5870921d23863041f91241775812a20f30a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014311-adopt-crates-io-datafusion-expr-55.3.0.comic",
+                "sha256:4e549210681f0d92e855589b5d5c3d132047a422fca7ca0492ef5a16d3f4d83d",
+                ("55.3.0", "crates-io", "datafusion-expr"),
+                14312,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "f10ffddfc52e05efc06648172cdfbb9ba2ade1552d1539ee2abbdbb91340e789985536c13a826f42ca10b6c18ea7c812f6017fe1fa4bc4261cf45a45f3db7304",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014312-adopt-crates-io-datafusion-execution-55.3.0.comic",
+                "sha256:0f032a6afb4e60520c68180db648d030b3575caf2e3b4f8aa82c9c10949245b5",
+                ("55.3.0", "crates-io", "datafusion-execution"),
+                14313,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "c4de557804a25bb5f71a5c7ddcc8f898086ea0629c44138a521c4ccefccd7fdce5e912a2509ee5907ae7913406b8ceb2df7a19453e4599cc112c21c249a42902",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014313-adopt-crates-io-datafusion-physical-expr-55.3.0.comic",
+                "sha256:c8e744cca2321866882209e65387824efa0b023d509657e5f2a60bb44bf4be61",
+                ("55.3.0", "crates-io", "datafusion-physical-expr"),
+                14314,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "87ce9393e6d4433f2b473cbc80f66b154b5e0ae55996f159438822b33a5ec2ced8661d5413d6665df8f0fececbbb92c84610bfb4dc213933731ec1af22cb050c",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014314-adopt-crates-io-datafusion-functions-55.3.0.comic",
+                "sha256:eb599ec85c03f4f55d85b820581d4068cd33c9f89eea7e3c5cab8d3ba6d299df",
+                ("55.3.0", "crates-io", "datafusion-functions"),
+                14315,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "ade9cf6da10f684fb9be373e5b03f18b5fd2cfcbb1366053882fda1a2330b3e727909b8a06b0ffac182e14cb44b41cc873c8462ba48daa8bc96c3ce7de0e5b08",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014315-adopt-crates-io-datafusion-functions-aggregate-55.3.0.comic",
+                "sha256:58cf06052470a3b632106431c9193edac37419724975d7fecf6e140c979f7b5f",
+                ("55.3.0", "crates-io", "datafusion-functions-aggregate"),
+                14316,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "c1b13aa1de515a330503438a52702c753ec28a27e51c345751568160ce33a4ab19ac94c6e47a9a747cad37f91e51884dc1fce74927d48ce714195d4bca05230f",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014316-adopt-crates-io-datafusion-functions-window-55.3.0.comic",
+                "sha256:dd5b70d4100d9b3c66c528da31d9164aa8d5a69c4dc92674c70ccb4fb81e5f18",
+                ("55.3.0", "crates-io", "datafusion-functions-window"),
+                14317,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "a946e1730dce4ab59d13e1dee6ce5d195cb7f29d3143e5daa890c1d526911e83742cdaf4ac7edc91f201f51e1252601b5a46583014c7a262e118f5b1f1ab4008",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014317-adopt-crates-io-datafusion-optimizer-55.3.0.comic",
+                "sha256:7cb953ddcaa03dd4f7989158c25ebcc18cf09d2cef0a179d5d6459297d4fffa7",
+                ("55.3.0", "crates-io", "datafusion-optimizer"),
+                14318,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "bcf3752f8d9b77ac330379f3327dcd2ccda2d377e67016fb942c8b0258b7047afb624c7ceac575e2632953318267d0d6698f96172e1f1399b57d2c54fd5b8804",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014318-adopt-crates-io-datafusion-functions-nested-55.3.0.comic",
+                "sha256:cfee36475429e4f1d3a60d7dcc3525d36446401deb3cd0f09af422e7c414b6c9",
+                ("55.3.0", "crates-io", "datafusion-functions-nested"),
+                14319,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "fa63be3cc1e32b4e8fe027291973c988c8b4e6d3d3133580e37f1fae28fbcbfa5393cb063e71ae3e07aea68d62d580844073a9bd3eaa965f74be1de0ed835c08",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014319-adopt-crates-io-datafusion-physical-expr-adapter-55.3.0.comic",
+                "sha256:d29f6fd27a73d4f4286d8a9ce763d0e984ede21f378c4d36638adb67b02b23cf",
+                ("55.3.0", "crates-io", "datafusion-physical-expr-adapter"),
+                14320,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "b792f555bb2df12f7c900d0e901dfc6cd1359fccb82fd1ed5d4bc5160010ea3332ff1ce3c8a76a219498b27417743aef7259a84f184bb4be331e83a4fbbe3808",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014320-adopt-crates-io-datafusion-physical-plan-55.3.0.comic",
+                "sha256:386db34b5238f8ee5ca5d002d515f2f700f7e198de2560346be5c6010ec23d5d",
+                ("55.3.0", "crates-io", "datafusion-physical-plan"),
+                14321,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "46e8c72274e373351c295b053f5aa91a3c0c1f18dd32a21993ac40a8b6ae651511c8966df4a9a5755998fe0b09607c7a73548f405c2a829d36ce3a350f04ba01",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014321-adopt-crates-io-datafusion-session-55.3.0.comic",
+                "sha256:9cff42f3f67b1aed136b5ce6dd5399ceadcf50387dab8e8d7d2d5bf3407d9add",
+                ("55.3.0", "crates-io", "datafusion-session"),
+                14322,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "56ddc83b262586fc67e7766799ddc4bb8b42881e654fddb1cb34fb01b68063b003cc41f5e141bf0de3a644ee7151d2dbe2a8a59e1ea27d1c34e3eafe4fa70809",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014322-adopt-crates-io-datafusion-sql-55.3.0.comic",
+                "sha256:db2fbabda362060ef994ff1f7357bb33110907b7c07e126b12cea17f0806ccc8",
+                ("55.3.0", "crates-io", "datafusion-sql"),
+                14323,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "ba33e0e3f3755490f64a09120339bb71c528d73c3faa4aa9a9fb3765259010e7a2ebfec08102282a242902c62592b2492181cd119f34b87979616f8453f89f0a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014323-adopt-crates-io-datafusion-datasource-55.3.0.comic",
+                "sha256:6827e04d44df6d9bd0744e273695da165168ff385ae3666fd958e56ed8fd676a",
+                ("55.3.0", "crates-io", "datafusion-datasource"),
+                14324,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "165adb1b46c3b36e777a2c24f308bd7d572f26c089a9051b480303c0ee7c0221aeb0ef0fcddbca994276256f036e4396be44d53de03104caab8b693365d9ff09",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014324-adopt-crates-io-datafusion-catalog-55.3.0.comic",
+                "sha256:2c1a4eec515f8141f3289bc0ec342b6f943f89a09971ffb4a61082b3a8f5b107",
+                ("55.3.0", "crates-io", "datafusion-catalog"),
+                14325,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "d3a3353784be0ed0862e4735aad46393ad3adf16822ee2f7977d3705896cc4c9537e2ec32c2b533f69097f018f3554bfc0c182f777975455f5ae4a86eedff30d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014325-adopt-crates-io-datafusion-datasource-arrow-55.3.0.comic",
+                "sha256:92db61d653ab05dbb565b203ea95b8cacab0452a0a24e5e7783ba4f277400e5e",
+                ("55.3.0", "crates-io", "datafusion-datasource-arrow"),
+                14326,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "e8df42847e55ec41feea9932141fb70dbe2e9051c2bf3eadd2367cc577f90860f39feb949a767ef2650053a784388e4830bea7027a0823ad337322fee4f5560e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014326-adopt-crates-io-datafusion-datasource-csv-55.3.0.comic",
+                "sha256:3540f152134fea57ad31ebc5f99808f163686fa93473a9bb43e49c5b243f81df",
+                ("55.3.0", "crates-io", "datafusion-datasource-csv"),
+                14327,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "a1aa2b27a0effa890a42264f0cd0e7b7552a35bfacb19d92a1115fae944bf7aeb1cb58708f542eef7ffb5453181790883dad6a89bdbbf880e8f135382d062d09",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014327-adopt-crates-io-datafusion-datasource-json-55.3.0.comic",
+                "sha256:586bcf41886d3682523bdd27856429cc9815004474a07569cd9a275fd7abbc99",
+                ("55.3.0", "crates-io", "datafusion-datasource-json"),
+                14328,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "3cdeb928a53145635aa8969d6a8d591a46013133ea738180c261c4819faa613a8573649d0720c1ebe287bb77e6aef3006c601fbdb6193ffa5248626c5ab8d300",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014328-adopt-crates-io-datafusion-pruning-55.3.0.comic",
+                "sha256:bc8303eaee5cff504d7a49430bab628c188f250b539f1f52d1352c2ad9b92f6a",
+                ("55.3.0", "crates-io", "datafusion-pruning"),
+                14329,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "f5ffead95ac492e405d72a66591289c363d270067ebc1150ee2eae50ec2cf61fde6d06e7d18e1acafbd4b520f2f37ab1493ff5fbb80d8dceaa353da813838709",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014329-adopt-crates-io-datafusion-catalog-listing-55.3.0.comic",
+                "sha256:ff7414ffcff0cb0517685bb63ca18e1fd23b928242d60caee5069fe3739b458c",
+                ("55.3.0", "crates-io", "datafusion-catalog-listing"),
+                14330,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "b2a458ccde3de03950a183a5902dd08861b25aa29b2dbb3c327420e5720729375fae467cc013cdb7e7df391532792474ebe4f6ffad4043ada87544e248b58101",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014330-adopt-crates-io-datafusion-datasource-parquet-55.3.0.comic",
+                "sha256:c016e2a68ef3f0f0e57068f6baa94809b22dc8bf101363b8b4a374e25c3ee389",
+                ("55.3.0", "crates-io", "datafusion-datasource-parquet"),
+                14331,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "fcceaa8a6c88e393d3eb7512eb9e6e44de58fccbdade00fa6a3ddaf2623e821c78a19fb0f00c3bcf76eef120c4a64dfce57416595c5b859df4fcbdb4e0af550b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014331-adopt-crates-io-datafusion-functions-table-55.3.0.comic",
+                "sha256:7ef531d367fe44f2638368a9828d7e1e777bd217764218f83be851540ebe31f9",
+                ("55.3.0", "crates-io", "datafusion-functions-table"),
+                14332,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "6e673652f5d290953325b7d24fd2934757a225f0c52247c13c90a51ea7aa140332d079f15841dc116272f5e3e3a8903c762340ddf68961cefeb5cdfe9994ba01",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014332-adopt-crates-io-datafusion-physical-optimizer-55.3.0.comic",
+                "sha256:6026dd16726645c968850ceb6111ec36c2c8e0778da14c3e543ebbb481b4f0ce",
+                ("55.3.0", "crates-io", "datafusion-physical-optimizer"),
+                14333,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "0179cfe49fe3ff76e684773feb34012e21868a8aafd910daca113a2142a646ae451309b64072a1d74b98e7e20dbbc1f1b3e9ea9fb0c7314f9b7c64d99fe1e307",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014333-adopt-crates-io-datafusion-55.3.0.comic",
+                "sha256:1a2d81bab68e0bb00dbc1c49fb018b138711b201e3461dd127e43a9e7ec78b29",
+                ("55.3.0", "crates-io", "datafusion"),
+                14334,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "3e3a5a9037f9bcb88cfb76df88198b3cdde10b92b6de2baca81c068ea14cbe7ea40093630ec3d96e39346ac1b613a89d301ee8b465ac0d47d99a23db3c97380b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014334-adopt-crates-io-caseless-0.2.2.comic",
+                "sha256:86923f30eccdde1e439995f2c64aba1398739cc6329c15f593bdb31ee2dd7843",
+                ("0.2.2", "crates-io", "caseless"),
+                14335,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "e834ef4b111d944aa2db653cbcafdc17e8d52a6d0b6734b920a1d1fec746d78b7671de8e6a47647a86bbaf780d4ed7f402f369660a8a5b3ba037919692e07e06",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014335-adopt-crates-io-unicode-id-0.3.7.comic",
+                "sha256:c5079f0dc4c0261e871e2e71a0fb636229b065a8bac159da3a1a409db00c0998",
+                ("0.3.7", "crates-io", "unicode-id"),
+                14336,
+            ),
+        ),
+        Statement(
+            (
+                Adopt,
+                "2643114f1441ada7a3f9921ba6efdfc2c6b9801fb824c721c5dce0d4ef4a2d62a5afc74886d2ef2d1648a83139f09ff9e4deac7c12189a5c8fb95dcfa19a2c01",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014336-adopt-crates-io-markdown-1.0.0.comic",
+                "sha256:9080ef88e4cb0e466a62d3c3f1e3f069ee154330257bb568192c1a3508340418",
+                ("1.0.0", "crates-io", "markdown"),
+                14337,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "4325c57371023b82171ba7bc4a825d7f3bc688f9e31d575848a454f8d34117437a3e1281c44041a85549e620c885fc34f8fb01c04d1f60ec7ca2276b5d730106",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014337-fact-crates-io-rustix-1.1.5.comic",
+                "sha256:389a43f51bebcd22a7e6a6f65daab9894ab17033f696f6ac6ad3dbcf70782163",
+                ("1.1.5", "crates-io", "rustix"),
+                14338,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "e70a807e44cb04d77f22ce0bd5548b3bc5cdca6b5cc52d9b8d290967fa92e3910ffc689e6d1ebaafaf9abfa56fe5c3a9c41624359aef61158b95b0c6822eed05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "014338-fact-crates-io-rustix-1.1.5.comic",
+                "sha256:0f2da4132786f80c0458e72f13c9c82a6a3e00f9062ed2c686bc8a04f14269e1",
+                ("1.1.5", "crates-io", "rustix"),
+                14339,
+            ),
+        ),
+    ],
+    registry="536f6f457622b1b5b12d0ef0f52d9bf3d79424fc8af5110bded606bcbeeec512",
+    first_sequence=14301,
+    previous_head="d46727f1490e0c766bb2e0db9bb946dec2ed975a58d7fdead81b6ee54194b3ad",
+)

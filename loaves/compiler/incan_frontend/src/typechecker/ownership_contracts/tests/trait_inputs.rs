@@ -12,7 +12,7 @@ fn inherited_shared_inputs_enforce_body_permissions() -> Result<(), Box<dyn std:
         let checker = checked(&source)?;
         assert!(
             checker.errors.iter().any(|error| if immutable {
-                error.message == "Cannot mutate 'value' - variable is immutable"
+                error.message == "Cannot mutate 'value' - parameter is immutable"
             } else {
                 error.stable_code() == Some("INCAN-T0126")
             }),

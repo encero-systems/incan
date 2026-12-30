@@ -104,7 +104,7 @@ fn format_source(file: &Path, source: &str, session: &CompilationSession) -> Cli
 mod tests {
     use std::fs;
 
-    use incan_driver::unit::{UNIT_DESCRIPTION_SCHEMA, UnitDescription};
+    use incan_driver::unit::UnitDescription;
 
     use super::format_files;
 
@@ -118,24 +118,17 @@ mod tests {
         fs::write(&changed, unformatted)?;
         fs::write(root.path().join("clean.incn"), "def other() -> int:\n    return 7\n")?;
         fs::write(root.path().join("invalid.incn"), "def broken(")?;
-        let unit: UnitDescription = serde_json::from_value(serde_json::json!({
-            "schema": UNIT_DESCRIPTION_SCHEMA,
-            "source": changed,
-            "project_root": root.path(),
-            "source_root": root.path(),
-            "package": "format_probe",
-            "version": "0.1.0",
-            "profile": "debug",
-            "declared_features": [],
-            "active_features": [],
-            "loaves": [],
-            "rust_crates": [],
-            "contract_models": [],
-            "c_headers": [],
-            "externs": [],
-            "search": [],
-            "rust_abi": [],
-        }))?;
+        let record = internal_models_native::UnitRecord {
+            kind: "program".into(),
+            source: changed.to_string_lossy().into_owned(),
+            project_root: root.path().to_string_lossy().into_owned(),
+            source_root: root.path().to_string_lossy().into_owned(),
+            package: "format_probe".into(),
+            version: "0.1.0".into(),
+            profile: "debug".into(),
+            ..Default::default()
+        };
+        let unit = UnitDescription::from_record(record, &root.path().join("main.unit"))?;
         let refusal = format_files(path, &unit, true).err().ok_or("check accepted changes")?;
         assert_eq!(refusal.message, "\n1 file(s) would be reformatted, 1 error(s)");
         assert_eq!(fs::read_to_string(changed)?, unformatted);

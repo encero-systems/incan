@@ -75,7 +75,7 @@ impl TypeChecker {
         check: impl FnOnce(&mut Self) -> R,
     ) -> (R, Option<StoredCollection>) {
         if !expected
-            .and_then(|ty| Self::index_assignment_slot_types(ty))
+            .and_then(|ty| Self::index_assignment_slot_types(self.index_assignment_value_type(ty)))
             .is_some_and(|(_, element)| element.stored_callable_signature().is_some())
         {
             return (check(self), None);
@@ -396,6 +396,15 @@ impl TypeChecker {
         let ResolvedType::Function(inputs, output) = expected_signature else {
             return false;
         };
+        if let Some((_, method)) = self.reflected_call_method(actual)
+            && let Some(error) = method
+                .identity
+                .as_ref()
+                .and_then(|identity| self.erased_reader_source_error(identity, &method.return_type, expression.span))
+        {
+            self.errors.push(error);
+            return true;
+        }
         let Some((signature, receiver)) = self.stored_callable_carrier(expression, actual) else {
             return false;
         };
@@ -427,10 +436,17 @@ impl TypeChecker {
         if matches!(boundary, StoredBoundary::Returned)
             && let Some(capture) = self.untracked_returned_capture(expression)
         {
-            self.errors.push(CompileError::type_error(
-                format!("Cannot return a callable that borrows '{}'", capture.name),
-                expression.span,
-            ));
+            self.errors.push(
+                CompileError::type_error(
+                    format!("Cannot return a callable that borrows '{}'", capture.name),
+                    expression.span,
+                )
+                .with_hint(format!(
+                    "Take an Owned input, or bind an independent `{}.clone()` when cloning is supported, \
+                     before constructing the Callable and capture that new binding",
+                    capture.name,
+                )),
+            );
             self.note_checked_callable_storage(expression.span);
             return true;
         }
@@ -539,6 +555,14 @@ impl TypeChecker {
             }
             producer
         };
+        // A result another compilation produces settles there: no return of this compilation can settle it, so the
+        // forwarding edge is not kept, and the namespace stores no declaration of another package.
+        if producer
+            .as_ref()
+            .is_some_and(|producer| !self.compilation_owns_slot(producer))
+        {
+            return;
+        }
         let carrier = self.diagnostic_type(actual).to_string();
         self.type_info.calls.stored_callable_evidence.returns.push(SlotReturn {
             owner,
@@ -609,17 +633,26 @@ impl TypeChecker {
         if matches!(&symbol.kind, crate::symbols::SymbolKind::Variable(info) if info.is_mutable) {
             return;
         }
-        if let Some(producers) = self.type_info.calls.stored_callable_result_bindings.get(&symbol.span) {
-            self.type_info
-                .calls
-                .stored_callable_evidence
-                .return_invocations
-                .extend(producers.iter().map(|producer| ReturnInvocation {
-                    producer: producer.clone(),
-                    span,
-                    read_only_binding: binding.to_owned(),
-                }));
-        }
+        // Only a producer this compilation declares settles here; another package's is not kept.
+        let invocations = self
+            .type_info
+            .calls
+            .stored_callable_result_bindings
+            .get(&symbol.span)
+            .into_iter()
+            .flatten()
+            .filter(|producer| self.compilation_owns_slot(producer))
+            .map(|producer| ReturnInvocation {
+                producer: producer.clone(),
+                span,
+                read_only_binding: binding.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        self.type_info
+            .calls
+            .stored_callable_evidence
+            .return_invocations
+            .extend(invocations);
     }
 
     /// Record a checked field invocation using the binding that owns the receiver, before native borrow selection.
@@ -679,6 +712,9 @@ impl TypeChecker {
             caller: caller.clone(),
             span: call,
             mutable_reach: mutable,
+            root: Self::written_place_root(receiver)
+                .map(str::to_owned)
+                .or_else(|| Self::self_rooted_place(receiver).map(|_| "self".to_owned())),
         });
     }
 
@@ -712,7 +748,8 @@ impl TypeChecker {
         }
     }
 
-    /// A separately compiled library already owns a published slot, including a project's own shared library.
+    /// A separately compiled library already owns a published slot, including a project's own shared library. The
+    /// same holds for a callable result's producer: only one this compilation declares settles here.
     fn compilation_owns_slot(&self, slot: &CanonicalSymbolId) -> bool {
         match &slot.origin {
             SymbolOrigin::Module(_) => true,

@@ -412,6 +412,28 @@ impl BodyScan<'_, '_> {
         if clone_methods::from_str(method).is_some() && explicit.is_empty() && args.is_empty() {
             self.require(receiver_ty.as_ref(), Capability::Clone);
         }
+        if let Some(ResolvedType::Generic(name, items)) = &receiver_ty
+            && (collection_type_id(name) == Some(CollectionTypeId::Generator)
+                || name == traits::as_str(TraitId::Iterator))
+        {
+            use incan_lang::lang::surface::iterator_methods::{IteratorMethodId, from_str};
+            match from_str(method) {
+                Some(IteratorMethodId::Fold | IteratorMethodId::Reduce) => {
+                    if let Some(CallArg::Positional(initial) | CallArg::Named(_, initial)) = args.first() {
+                        self.require(TypeChecker::scan_type(initial, env).as_ref(), Capability::Clone);
+                    }
+                }
+                Some(
+                    IteratorMethodId::Filter
+                    | IteratorMethodId::TakeWhile
+                    | IteratorMethodId::SkipWhile
+                    | IteratorMethodId::Find,
+                ) => {
+                    self.require(items.first(), Capability::Clone);
+                }
+                _ => {}
+            }
+        }
         let receiver_owner = match (&receiver.node, &receiver_ty) {
             (Expr::SelfExpr, _) => owner,
             (_, Some(ResolvedType::Named(name) | ResolvedType::Generic(name, _))) => Some(name.as_str()),

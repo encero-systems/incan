@@ -1,0 +1,9 @@
+# behavior: an f-string interpolation holds one expression, so `1 if c else 0` is refused at its `if` instead of always interpolating 1
+# expect-stderr-contains:
+#   Expected '}' after the expression of the f-string interpolation, found `if`
+#   Incan has no conditional expression of the form `a if condition else b`
+# expect-exit: 1
+
+def main() -> None:
+    c = 1 == 2
+    println(f"{1 if c else 0}")

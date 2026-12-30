@@ -1,0 +1,106 @@
+"""Locked registry source reuse preserves retained trust and refuses missing offline input without a transfer."""
+
+from rust::incan_std_testing import TestEnv
+from pub::incan_registry_contract.audit_feed import AdvisoryAction, RevocationKind
+from pub::incan_registry_contract.common import Subject
+from closure_sources import LockedSource
+from files import write
+from observation import ObservationClock, now_seconds
+from registry_feed import FeedReader
+from registry_observation import retain_audit
+from registry_source_fetch import require_source_audit, source_tree
+from home_paths import written_installation_catalog
+from scratch import scratch_directory
+from test_registry_feed_fixtures import FeedFixture, REVOKED_ARTIFACT
+from test_revoked_unit_reuse import own_home
+
+const PACKAGE: str = "incan/widgets"
+const VERSION: str = "1.0.0"
+const PUBLISHER: str = "https://github.com/incan/widgets/.github/workflows/publish.yml@refs/heads/main"
+const KEPT: str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+
+pub def test_locked_source_reuse_checks_exact_retained_trust_and_offline_availability(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    1. A missing offline source names its exact version, consuming project and the command that fetches it.
+    2. A retained artifact revocation refuses the source before any absent tree or registration can be read.
+    3. Advisories do not refuse source use; a publisher revocation applies to that publisher alone, and another
+       registry's same digest stays distinct.
+    4. A stated age bound with a missing or old feed recommends audit, never the fetch that repeats the refusal.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = own_home(root.joinpath("home"))?
+    env.set("INCAN_HOME", home.0)
+    env.set("INCAN_BAKERY", home.joinpath("bakery").0)
+    mut fixture = FeedFixture.create(root.joinpath("feed"))?
+    fixture.now = now_seconds() - 3 * 86400
+    fixture.transition = None
+    fixture.before_revocation()?
+    about = Subject(scope="incan", name="widgets", version=VERSION)
+    fixture.events[2] = fixture.advisory(3, AdvisoryAction.Publish, "fixture advisory", target=Some(about))?
+    _ = fixture.publish(fixture.events, fixture.now)?
+    source = LockedSource(
+        loaf=PACKAGE, version=VERSION, issuer="sha256:" + fixture.root.registry, revision=0,
+        checksum=REVOKED_ARTIFACT,
+    )
+    project = root.joinpath("app")
+    mut clock = ObservationClock()
+    # 1. No registry is registered and no feed has been retained.
+    refused(source_tree(source, project, true, clock), [
+        "INCAN-C0005", PACKAGE, VERSION, project.0, "offline", "oven fetch",
+    ])?
+    # 4. An age refusal precedes online and offline acquisition, and only refreshing the feed can remedy it.
+    config = home.joinpath("config.toml")
+    registration = ("[registries.fixture]\nkind = \"loaf\"\ntrust = \"require-signature\"\n"
+        + f"id = \"{source.issuer}\"\nroot-keys = [\"{fixture.encoded_root()?}\"]\n"
+        + "endpoints = [\"https://registry.invalid\"]\ncheckpoint-max-age = \"2d\"\n")
+    write(config, registration)?
+    for offline in [true, false]:
+        age_refused(source_tree(source, project, offline, clock), "has not verified a feed")?
+    # 2. Refusal comes from the authenticated feed, with no transfer or source admission.
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, fixture.now)?
+    for offline in [true, false]:
+        age_refused(source_tree(source, project, offline, clock), "72 hours old")?
+    write(config, "")?
+    refused(source_tree(source, project, true, clock), ["artifact", "revoked", "fixture removal"])?
+    # 3. The same source digest from another issuer is not this feed's artifact.
+    audit = FeedReader(root=fixture.root).read(fixture.directory, None, fixture.now)?
+    mut elsewhere = source.clone()
+    elsewhere.issuer = "sha256:" + "".join(list.repeat("1", 64))
+    assert require_source_audit(elsewhere, audit, PUBLISHER).is_ok()
+    mut kept = source.clone()
+    kept.checksum = KEPT
+    assert len([item for item in audit.advisories if item.package == PACKAGE and item.version == VERSION]) == 1
+    assert require_source_audit(kept, audit, PUBLISHER).is_ok(), "an advisory refused a source build"
+    fixture.events = [
+        fixture.delegation(1, fixture.online)?, fixture.delegation(2, fixture.replacement)?,
+        fixture.revocation(3, RevocationKind.Publisher, PUBLISHER)?,
+    ]
+    _ = fixture.publish(fixture.events, fixture.now)?
+    publisher_audit = FeedReader(root=fixture.root).read(fixture.directory, None, fixture.now)?
+    refused(require_source_audit(kept, publisher_audit, PUBLISHER), ["publisher", "revoked", "fixture removal"])?
+    assert require_source_audit(kept, publisher_audit, PUBLISHER + "-other").is_ok()
+    return Ok(None)
+
+
+def age_refused[T](result: Result[T, str], expected: str) -> Result[None, str]:
+    """An age-bound refusal names the effective feed-refresh remedy without an acquisition loop."""
+    match result:
+        Ok(_) => return Err("a registry source with no recent feed was accepted")
+        Err(reason) =>
+            assert "INCAN-C0005" in reason and expected in reason and "oven audit" in reason, reason
+            assert "oven fetch" not in reason, reason
+    return Ok(None)
+
+
+def refused[T](result: Result[T, str], expected: list[str]) -> Result[None, str]:
+    """Require every named part of the observable refusal."""
+    match result:
+        Ok(_) => return Err("a locked source that should have been refused was accepted")
+        Err(reason) =>
+            for part in expected:
+                assert part in reason, reason
+    return Ok(None)

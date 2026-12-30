@@ -5,17 +5,15 @@ use incan_lang::interop::{RustAutoTraitImpl, RustImplementedTrait, RustItemKind,
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
 };
-use internal_models_native::library_fact_values::{
-    Metadata, MetadataEntry, encode_embedded, project as project_metadata, read_embedded, restore, restore_projected,
-};
+use internal_models_native::library_fact_values::{Metadata, MetadataEntry, restore, restore_projected};
 use internal_models_native::library_native_trait;
 use internal_models_native::library_native_type::{self, NominalSignature, StructuralSignature};
 use internal_models_native::library_trait_implementation;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{
     CompilerRecord, ImplementationKeys, LibraryManifestError, NativeAliasBinding, REACHABLE_DECLARATION_ORDINAL,
-    declaration_family, defining_library, fact_value, implementation_spellings, invalid,
+    declaration_family, defining_library, implementation_spellings, invalid,
 };
 use crate::rust_abi_cache::{
     NameProjection, NativeDeclaration, NativeLookup, RustSignatureView, attach_implementations,
@@ -33,7 +31,7 @@ pub(super) struct Definition<'a> {
 }
 
 /// Checked Rust fields shared by a definition and each of its public bindings.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct NativeSignature<P, K> {
     path: P,
     kind: K,
@@ -114,38 +112,10 @@ impl Definition<'_> {
         {
             return self.nominal_row(evidence, references, &signature_slots, &structural_slots);
         }
-        let signature = NativeSignature {
-            path: self.item.definition_path.as_deref(),
-            kind: (!matches!(self.item.kind, RustItemKind::ThreadSafety(_))).then_some(&self.item.kind),
-        };
-        let mut signature = project_metadata(&signature).map_err(invalid)?;
-        if !matches!(self.item.kind, RustItemKind::ThreadSafety(_)) {
-            let digest = self.signature_digest()?;
-            signature_fields(&mut signature)?.push(MetadataEntry {
-                key: SIGNATURE_DIGEST.into(),
-                value: Metadata::Text(hex::encode(digest)),
-            });
-        }
-        replace_implementation_templates(&mut signature, &self.item.kind, &signature_slots)?;
-        if let Some(item) = evidence {
-            write_structural_evidence(&mut signature, item, &structural_slots)?;
-        }
-        let storage = if self.declaration.definition.kind == LibraryDeclarationKind::TypeAlias {
-            let fields = type_signature_fields(&mut signature)?;
-            let mut alias = fields
-                .extract_if(.., |field| is_type_alias_field(&field.key))
-                .collect::<Vec<_>>();
-            let target = alias
-                .iter_mut()
-                .find(|field| field.key == "alias_target")
-                .filter(|field| matches!(&field.value, Metadata::Text(_)))
-                .ok_or_else(|| invalid("native type alias is missing its checked target"))?;
-            target.key = "target".into();
-            Some(encode_embedded(&Metadata::Map(alias)).map_err(invalid)?)
-        } else {
-            self.stored_fields()?
-        };
-        Ok(self.stored_row(encode_embedded(&signature).map_err(invalid)?, storage, references))
+        Err(invalid(format!(
+            "native declaration has no declared {} signature model for its checked kind",
+            self.declaration.definition.kind.name(),
+        )))
     }
 
     /// Store the nominal signature and any structural facts linked by this exact declaration's reference slots.
@@ -181,10 +151,10 @@ impl Definition<'_> {
                 .alias_target
                 .as_deref()
                 .ok_or_else(|| invalid("native type alias has no checked target"))?;
-            Some(fact_value::encode_embedded(&NativeAliasTarget {
-                type_params: &info.type_params,
-                target,
-            })?)
+            Some(
+                internal_models_native::library_native_names::encode_alias(&info.type_params, target)
+                    .map_err(invalid)?,
+            )
         } else {
             self.stored_fields()?
         };
@@ -214,7 +184,7 @@ impl Definition<'_> {
     /// Keep selected storage fields separate from a callable's signature and body digest.
     fn stored_fields(&self) -> Result<Option<Vec<u8>>, LibraryManifestError> {
         (!self.declaration.fields.is_empty())
-            .then(|| fact_value::encode_embedded(&self.declaration.fields))
+            .then(|| internal_models_native::library_native_storage::encode(&self.declaration.fields).map_err(invalid))
             .transpose()
     }
 
@@ -237,13 +207,14 @@ impl Definition<'_> {
         }
     }
 
-    /// Preserve the source binding while naming its definition by key, including cross-library aliases.
+    /// Preserve the source binding while naming its definition by key, including cross-library aliases. A re-export
+    /// that names no exporting library is exported by its definition's own library.
     pub(super) fn alias_row(&self) -> Result<LibraryDeclarationRow, LibraryManifestError> {
         let owner = self
             .declaration
             .exporting_library
             .as_ref()
-            .ok_or_else(|| LibraryManifestError::Invalid("Rust re-export has no exporting library".into()))?;
+            .unwrap_or(&self.declaration.defining_library);
         Ok(LibraryDeclarationRow {
             language: "rust".into(),
             library: owner.clone(),
@@ -256,13 +227,6 @@ impl Definition<'_> {
             body_digest: None,
         })
     }
-}
-
-/// The independently selected native type alias target and positional binders.
-#[derive(Serialize)]
-struct NativeAliasTarget<'a> {
-    type_params: &'a [String],
-    target: &'a str,
 }
 
 /// Keep the checker order as ordinal references into the common declaration's sorted, distinct reference set.
@@ -278,81 +242,6 @@ fn reference_slots(
             u32::try_from(index).map_err(|error| invalid(error.to_string()))
         })
         .collect()
-}
-
-/// Store structural proof flags and ordered reference slots beside its signature. An implementation selected
-/// by both the signature and the proof still occupies one declaration reference.
-fn write_structural_evidence(
-    signature: &mut Metadata,
-    item: &RustItemMetadata,
-    slots: &[u32],
-) -> Result<(), LibraryManifestError> {
-    let RustItemKind::ThreadSafety(evidence) = &item.kind else {
-        return Err(invalid("expected native structural evidence"));
-    };
-    if slots.len() != evidence.implementations.len() {
-        return Err(invalid(
-            "native structural evidence has a mismatched implementation inventory",
-        ));
-    }
-    let bindings = slots
-        .iter()
-        .zip(&evidence.implementations)
-        .map(|(&slot, implementation)| (slot, implementation.negative, implementation.complete))
-        .collect::<Vec<_>>();
-    let mut projected = project_metadata(&NativeSignature {
-        path: item.definition_path.as_deref(),
-        kind: &item.kind,
-    })
-    .map_err(invalid)?;
-    clear_template_list(&mut projected, "ThreadSafety", "implementations")?;
-    let fields = signature_fields(signature)?;
-    fields.push(MetadataEntry {
-        key: THREAD_SAFETY_FIELD.into(),
-        value: projected,
-    });
-    fields.push(MetadataEntry {
-        key: STRUCTURAL_IMPLEMENTATIONS.into(),
-        value: project_metadata(&bindings).map_err(invalid)?,
-    });
-    Ok(())
-}
-
-/// Retain the signature's ordered selectors even when the common declaration sorts and deduplicates references.
-fn replace_implementation_templates(
-    signature: &mut Metadata,
-    kind: &RustItemKind,
-    slots: &[u32],
-) -> Result<(), LibraryManifestError> {
-    let (variant, field) = match kind {
-        RustItemKind::Type(_) => ("Type", "implemented_traits"),
-        RustItemKind::Trait(_) => ("Trait", "implementations"),
-        _ => return Ok(()),
-    };
-    clear_template_list(signature, variant, field)?;
-    signature_fields(signature)?.push(MetadataEntry {
-        key: IMPLEMENTATION_SLOTS.into(),
-        value: project_metadata(slots).map_err(invalid)?,
-    });
-    Ok(())
-}
-
-/// Replace an inline metadata list with the empty checker field that the reader will fill from references.
-fn clear_template_list(signature: &mut Metadata, variant: &str, field: &str) -> Result<(), LibraryManifestError> {
-    let kind = signature_fields(signature)?
-        .iter_mut()
-        .find(|field| field.key == "kind")
-        .ok_or_else(|| invalid("native signature lacks its kind"))?;
-    let alternative = signature_fields(&mut kind.value)?
-        .iter_mut()
-        .find(|field| field.key == variant)
-        .ok_or_else(|| invalid("native signature lacks its declared alternative"))?;
-    let retained = signature_fields(&mut alternative.value)?
-        .iter_mut()
-        .find(|entry| entry.key == field)
-        .ok_or_else(|| invalid("native signature lacks its implementation list"))?;
-    retained.value = Metadata::List(Vec::new());
-    Ok(())
 }
 
 /// Publish a single native template in its defining library, independently of any one type or trait signature.
@@ -398,24 +287,19 @@ fn is_type_alias_field(key: &str) -> bool {
 
 /// Attach the single checked alias projection before the ordinary signature decoder projects native names.
 fn attach_type_alias(signature: &mut Metadata, stored: Vec<u8>) -> Result<(), LibraryManifestError> {
-    let Metadata::Map(mut alias) = read_embedded(stored).map_err(invalid)? else {
-        return Err(invalid("native type alias has no substitution fields"));
-    };
-    if alias.len() != 2
-        || !alias
-            .iter()
-            .any(|field| field.key == "type_params" && matches!(&field.value, Metadata::List(_)))
-    {
-        return Err(invalid("native type alias has invalid substitution fields"));
-    }
-    let target = alias
-        .iter_mut()
-        .find(|field| field.key == "target")
-        .filter(|field| matches!(&field.value, Metadata::Text(_)))
-        .ok_or_else(|| invalid("native type alias has no checked target"))?;
-    target.key = "alias_target".into();
+    let alias = internal_models_native::library_native_names::decode_alias(&stored).map_err(invalid)?;
+    let alias = vec![
+        MetadataEntry {
+            key: "type_params".into(),
+            value: Metadata::List(alias.type_params.into_iter().map(Metadata::Text).collect()),
+        },
+        MetadataEntry {
+            key: "alias_target".into(),
+            value: Metadata::Text(alias.target),
+        },
+    ];
     let fields = type_signature_fields(signature)?;
-    // Older rows repeated the two fields in the signature. Both layouts select the checked alias projection.
+    // The target model supplies both substitution fields; the nominal model leaves them empty.
     fields.retain(|field| !is_type_alias_field(&field.key));
     fields.extend(alias);
     Ok(())
@@ -502,7 +386,7 @@ fn select_native_signature(
             library_native_type::read_metadata(signature, kind)
         }
         LibraryDeclarationKind::Trait => library_native_trait::read_metadata(signature),
-        _ => read_embedded(signature),
+        _ => Err(format!("{} has no declared native signature reader", kind.name())),
     }
     .map_err(invalid)?;
     let fields = signature_fields(&mut metadata)?;
@@ -614,16 +498,22 @@ pub(super) fn restore_native(
     } else {
         None
     };
-    let fields = storage
-        .map(|bytes| {
-            if project.is_some() {
-                restore_projected(read_embedded(bytes).map_err(invalid)?, &display).map_err(invalid)
-            } else {
-                fact_value::decode_embedded(bytes)
-            }
-        })
+    let mut fields = storage
+        .map(|bytes| internal_models_native::library_native_storage::decode(&bytes).map_err(invalid))
         .transpose()?
         .unwrap_or_default();
+    if project.is_some() {
+        for slot in &mut fields {
+            if let Some(variant) = &mut slot.field.variant {
+                project_storage_name(variant, &display);
+            }
+            project_storage_name(&mut slot.field.name, &display);
+            project_storage_name(&mut slot.field.type_display, &display);
+            for key in &mut slot.type_records {
+                project_storage_name(&mut key.identity, &display);
+            }
+        }
+    }
     let (alias, exporting_library, definition_path) = match alias {
         Some(alias) => (
             Some(alias.key),
@@ -664,4 +554,11 @@ pub(super) fn restore_native(
         defining_kind,
         public_type: None,
     })
+}
+
+/// Apply the same admitted public-name projection to one typed native slot spelling.
+fn project_storage_name(name: &mut String, project: &impl Fn(&str) -> Option<String>) {
+    if let Some(selected) = project(name) {
+        *name = selected;
+    }
 }

@@ -30,6 +30,8 @@ pub(crate) struct CheckedInputArgument {
     pub written_position: usize,
     pub access: IncanInputAccess,
     pub source: Option<CheckedInputSource>,
+    /// Existing storage has an authenticated current-source ordinary read classification.
+    pub ordinary_read: bool,
     /// An ordinary read that may need independent storage before another input takes its owner.
     pub copies_if_overlapping: bool,
 }
@@ -60,6 +62,7 @@ impl<'a> CheckedInputBody<'a> {
 
     /// Select exactly the call already authenticated in this body's flow. Missing or unsupported source facts
     /// refuse rather than recovering access from the native signature or the spelling of the function.
+    /// Current-source read classifications keep ordinary value settlement beside explicit input slots.
     pub(crate) fn invocation(
         &self,
         span: HirSourceSpan,
@@ -96,6 +99,11 @@ impl<'a> CheckedInputBody<'a> {
                 written_position: argument.written_position,
                 access: argument.access,
                 source,
+                ordinary_read: self
+                    .graph
+                    .value_uses
+                    .get(&argument.span)
+                    .is_some_and(|value| value.kind == flow::ValueUseKind::Read),
                 copies_if_overlapping: overlaps.is_some_and(|inputs| {
                     inputs
                         .pairs

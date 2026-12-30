@@ -117,6 +117,37 @@ fn checked_static_loops_release_their_guards() -> Result<(), Box<dyn std::error:
     super::super::super::program_tests::verify_checked_program(TASKS, "static-loop-tasks")
 }
 
+/// Generator readers lend the str items of a static list, dictionary and slice through the runtime's unsafe
+/// borrowed-item helpers. Each helper is a re-export of a definition in a private module, so the signature check
+/// must admit it by its definition rather than by the visible re-export path.
+const GENERATORS: &str = r#"
+static ROWS: list[str] = ["a", "bb", "ccc"]
+static TABLE: dict[str, int] = {"a": 1}
+
+def main() -> int:
+    mut total = 0
+    listed = (len(row) for row in ROWS)
+    for value in listed:
+        total += value
+    keyed = (len(key) for key in TABLE)
+    for value in keyed:
+        total += value
+    tail = (len(row) for row in ROWS[1:])
+    for value in tail:
+        total += value
+    assert total == 12
+    ROWS.append("d")
+    assert len(ROWS) == 4
+    println("static generators: 12 4")
+    return 0
+"#;
+
+/// Borrowed-item generator readers over a static list, dictionary and slice pass the native signature check and run.
+#[test]
+fn static_generator_readers_lend_borrowed_items() -> Result<(), Box<dyn std::error::Error>> {
+    super::super::super::program_tests::verify_checked_program(GENERATORS, "static-generator-items")
+}
+
 /// Noncapturing task callbacks acquire independent shared guards and may recursively observe the same static.
 const TASKS: &str = r#"
 from rust::std::thread import spawn

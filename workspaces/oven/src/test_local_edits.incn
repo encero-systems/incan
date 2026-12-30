@@ -7,6 +7,9 @@ A local Loaf is one admission however an edge spells or reaches it: nested in an
 shared by projects on one Bakery. Its diagnostics name the files in its directory, not its copy.
 """
 
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.names import folder_name
+
 from rust::std::env::consts import OS
 from rust::std::process import Command
 from rust::std::str import from_utf8
@@ -14,20 +17,22 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write
-from loaf.engine_protocol_fixtures import json_text_is
-from loaf.json_fields import required_text
-from loaf.unit_rust import NATIVE_LIBRARY_CODE_GENERATED, NATIVE_LIBRARY_WORK_UNAVAILABLE
 from local_admission import loaf_entries
 from source_archive_codec import archive_digest
 from lowering_record_fixtures import (
-    attempt_trace, command_proof, engine_trace_records, metadata_native_starts, proof_count, stop_example_engine,
+    attempt_trace, command_proof, metadata_native_starts, proof_count, stop_example_engine,
 )
+from test_native_library_fixtures import native_library_work
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 from bakery_roots import project_roots
 from home_paths import BakeryLocation
 from store_status import Retained, store_status
+from codegen import DEBUG_INFO_SETTING
+
+# The debug information whose declarations carry their authored lines; the default keeps line tables only.
+const FULL_DEBUG_INFO: str = "full"
 
 
 pub def test_collection_keeps_only_the_current_build_and_test_selection() -> Result[None, str]:
@@ -137,6 +142,8 @@ pub def test_a_consumer_without_a_lock_built_from_its_root_sees_an_edit_only_aft
 
 pub def test_published_function_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
     """A changed function docstring reaches its signature query while ordinary calls and neighbor edits replay."""
+    check_library_source_documentation_replay()?
+    check_source_documentation_replay()?
     check_documentation_replay(DocumentationForm.Function)?
     return check_documentation_native_reuse()
 
@@ -200,6 +207,98 @@ enum DocumentationForm:
                     f"pub def describe() -> int:\n    \"\"\"{summary}\"\"\"\n    return 3\n\n"
                     + f"pub def neighbor() -> int:\n    \"\"\"{neighbor}\"\"\"\n    return 4\n"
                 )
+
+
+def check_library_source_documentation_replay() -> Result[None, str]:
+    """A library's settled own-callable witness authorizes the next unchanged native Fact lookup."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("own_library_docs")
+    store = scratch.path().joinpath("bakery")
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), '[project]\nname = "own_library_docs"\nversion = "0.1.0"\n')?
+    write(root.joinpath("src/lib.incn"),
+        'pub def a() -> int:\n    """The selected callable."""\n    return 3\n\n'
+        + 'pub def reflected() -> bool:\n    return a.__signature__().doc.is_some()\n',
+    )?
+    total = run(binary(), ["build", ".", "--engine-report"], root, store)
+    warm = match total:
+        Ok(first) =>
+            assert proof_count(command_proof(first.printed.encode("utf-8"))?, "native_bakes")? == 1
+            stop_example_engine(binary(), store)?
+            run(binary(), ["build", ".", "--engine-report"], root, store)
+        Err(reason) => Err(reason)
+    stopped = stop_example_engine(binary(), store)
+    report = warm?
+    stopped?
+    assert proof_count(command_proof(report.printed.encode("utf-8"))?, "native_bakes")? == 0
+    return Ok(None)
+
+
+def check_source_documentation_replay() -> Result[None, str]:
+    """Run the source documentation replay contract for free functions and bound methods."""
+    for form in [DocumentationForm.Reexport, DocumentationForm.Method]:
+        check_source_form_documentation_replay(form)?
+    return Ok(None)
+
+
+def check_source_form_documentation_replay(form: DocumentationForm) -> Result[None, str]:
+    """
+    1. Compare source and facade queries against the same declaration.
+    2. Refresh selected documentation while ordinary calls and unchanged queries reuse native code.
+    3. Preserve replay after a neighboring declaration's documentation changes.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    app = root.joinpath("source_docs")
+    store = root.joinpath("bakery")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("loaf.toml"), '[project]\nname = "source_docs"\nversion = "0.1.0"\n')?
+    provider = app.joinpath("src/authored.incn")
+    name, direct_target, public_name, public_target = match form:
+        DocumentationForm.Method => (
+            "Description", "Description(value=3).describe", "PublicDescription", "PublicDescription(value=3).describe",
+        )
+        _ => ("describe", "describe", "reexported", "reexported")
+    write(provider, form.provider("The first text.", "Old neighbor."))?
+    write(app.joinpath("src/facade.incn"), f"pub from authored import {name} as {public_name}\n")?
+    write(app.joinpath("src/plain.incn"),
+        f"from authored import {name}\n\ndef main() -> None:\n    println({direct_target}())\n",
+    )?
+    write(app.joinpath("src/main.incn"),
+        f"from authored import {name}\nfrom facade import {public_name}\n\ndef main() -> None:\n"
+        + f"    direct = {direct_target}.__signature__()\n    projected = {public_target}.__signature__()\n"
+        + "    assert direct.identity.is_some()\n    assert direct.identity == projected.identity\n"
+        + "    println(direct.identity)\n    for signature in [direct, projected]:\n"
+        + "        if let Some(doc) = signature.doc:\n"
+        + "            assert doc.summary.is_some()\n            println(doc.summary.unwrap_or(\"missing\"))\n"
+        + "        else:\n            assert false, \"missing source documentation\"\n",
+    )?
+    # 1. Both spellings carry the source identity and the compiler's parsed text.
+    original = documentation_run(app, store, "src/main.incn")?
+    assert original.value.endswith("|The first text.|The first text."), original.value
+    plain = documentation_run(app, store, "src/plain.incn")?
+    assert plain.value == "3", plain.value
+    # 2. A selected doc-only edit refreshes reflection while preserving identity and the ordinary consumer.
+    write(provider, form.provider("The newer text.", "Old neighbor."))?
+    changed = documentation_run(app, store, "src/main.incn")?
+    expected = original.value.replace("The first text.", "The newer text.")
+    assert changed.value == expected, changed.value
+    assert proof_count(changed.report, "native_bakes")? == 1, "the source signature reader did not rebuild"
+    assert_source_documentation_replay(app, store, "src/plain.incn", "3")?
+    assert_source_documentation_replay(app, store, "src/main.incn", expected)?
+    # 3. A neighboring declaration's prose does not invalidate this reader.
+    write(provider, form.provider("The newer text.", "New neighbor."))?
+    assert_source_documentation_replay(app, store, "src/main.incn", expected)?
+    return stop_example_engine(binary(), store)
+
+
+def assert_source_documentation_replay(app: Path, store: Path, source: str, expected: str) -> Result[None, str]:
+    """Require equal output and no checker, lowering or native execution from a doc-only replay."""
+    replay = documentation_run(app, store, source)?
+    assert replay.value == expected, replay.value
+    for counter in ["native_bakes", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations"]:
+        assert proof_count(replay.report, counter)? == 0, f"{source} performed {counter} on documentation-only replay"
+    return Ok(None)
 
 
 def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:
@@ -298,15 +397,18 @@ def prepare_position_fixture(root: Path, joined: bool) -> Result[tuple[Path, Pat
 
 
 def check_position_edits(app: Path, library: Path, store: Path, profile: str, joined: bool) -> Result[None, str]:
-    """Build each provider edit and check both program launch routes at the authored failure line."""
+    """
+    Build each provider edit and check both program launch routes at the authored failure line. Every build selects
+    full debug information: a declaration's coordinates are in it, and the default keeps line tables only.
+    """
     baseline_doc = "The first text with padding."
     longer = "A longer docstring on a single line."
     multiline = "A description.\n\n    Another paragraph."
     build = ["build", "src/main.incn", "--profile", profile]
     source = native_documentation_provider(baseline_doc, joined)
     write(library, source)?
-    _ = run(oven(), ["update", "doc_provider"], app, store)?
-    _ = run(binary(), build, app, store)?
+    _ = run(oven(), ["update", "doc_provider"], app, store, debug_info=FULL_DEBUG_INFO)?
+    _ = run(binary(), build, app, store, debug_info=FULL_DEBUG_INFO)?
     final_documentation = native_documentation_provider(multiline, joined)
     above = final_documentation.replace("pub def first", "# Above the next declaration.\npub def first")
     inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
@@ -325,15 +427,15 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
     ]:
         write(library, edited)?
         trace = attempt_trace(app, f"{profile}-{label}")?
-        _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
-        _ = run(binary(), build, app, store, Some(trace))?
+        _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
+        _ = run(binary(), build, app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
         expected = len(edited.split("panic_any(\"docstring position probe\")")[0].split("\n"))
         check_docstring_failure(app, store, profile, trace, expected)?
         if OS == "macos" and profile == "debug":
             check_debug_line(app, expected)?
             declaration = len(edited.split("pub def second")[0].split("\n"))
             bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
-            archive = app.joinpath("target/incan/loaves/doc_provider/debug/libdoc_provider.rlib")
+            archive = app.joinpath(f"target/incan/loaves/{component("doc_provider")}/debug/libdoc_provider.rlib")
             call = match joined:
                 true => Some(len(edited.split("native_value()")[0].split("\n")))
                 false => None
@@ -343,12 +445,13 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
         assert len(operations) == 0, f"{profile} {label}: {operations}"
     write(library, native_documentation_provider(multiline, joined, signature_edit=true))?
     trace = attempt_trace(app, f"{profile}-signature")?
-    _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+    _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
     arguments = ["run", "src/main.incn", "--profile", profile]
     expected_output = match joined:
         true => "5\n4.5"
         false => "7"
-    assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == expected_output
+    ran = run(binary(), arguments, app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
+    assert ran.printed.strip() == expected_output
     operations = native_library_work(trace)?
     assert len(operations) == 2, f"{profile}: the signature edit must compile both units: {operations}"
     return Ok(None)
@@ -396,6 +499,7 @@ def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, l
             _ = command.env_clear()
         else:
             _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+            _ = command.env(DEBUG_INFO_SETTING, FULL_DEBUG_INFO)
         _ = command.env("DOCSTRING_POSITION_PROBE", "1")
         outcome = command.output().map_err((error) => str(error))?
         errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
@@ -476,27 +580,6 @@ def provider_debug_files(unit: str) -> set[str]:
         elif "name:" in line and (line.endswith('lib.incn"') or line.endswith('lib.incn>"')):
             files.add(index)
     return files
-
-
-def native_library_work(trace: Path) -> Result[list[str], str]:
-    """Count native code generation from sealed library receipts and completed program invocations."""
-    mut work: list[str] = []
-    for record in engine_trace_records(trace)?:
-        if json_text_is(record, "operation", "reason"):
-            marker = required_text(record, "key")?
-            if marker.startswith("oven: " + NATIVE_LIBRARY_WORK_UNAVAILABLE):
-                return Err(marker)
-            if marker.startswith("oven: " + NATIVE_LIBRARY_CODE_GENERATED):
-                work.append(marker)
-            continue
-        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
-            continue
-        name = required_text(record, "function")?
-        if name.endswith("::native_codegen_completed"):
-            if let Some(fields) = record.get("fields"):
-                if json_text_is(fields, "kind", "Program"):
-                    work.append(name)
-    return Ok(work)
 
 
 def write_documentation_projects(
@@ -669,8 +752,12 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
         Ok(_) => return Err("a Rust read outside the selected sources built from the admitted copy")
         Err(refusal) =>
             physical = io_result(root.joinpath("leaf").resolve())?
-            named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
+            named = (
+                "`data/value.txt` is not among the sources the facets of the local Loaf leaf "
+                + f"at {physical.0} select"
+            )
             assert named in refusal, refusal
+            assert 'inputs = ["data/value.txt"] under [rust.source]' in refusal, refusal
     library = root.joinpath("lib_b")
     external = io_result(root.joinpath("leaf/data/value.txt").resolve())?
     chain_rust(library, f"if include_str!(\"{external.0}\").is_empty() {{ 0 }} else {{ 1 }}")?
@@ -755,7 +842,7 @@ pub def test_a_diamond_admits_its_shared_loaf_once() -> Result[None, str]:
     store = root.joinpath("bakery")
     deps = root.joinpath("app/deps")
     incan_loaf(deps.joinpath("core"), "core", [], "40")?
-    _ = io_result(deps.joinpath("core-link").symlink_to(deps.joinpath("core")))?
+    folder_name(deps.joinpath("core").0, deps.joinpath("core-link").0)?
     incan_loaf(deps.joinpath("left"), "left", [("core", "../core")], "core_value() + 1")?
     incan_loaf(deps.joinpath("right"), "right", [("core", "../core-link")], "core_value() + 1")?
     reached = [("left", "deps/left"), ("right", "deps/right"), ("core", "deps/core")]
@@ -780,7 +867,7 @@ pub def test_projects_sharing_a_bakery_by_a_relative_path_compile_a_loaf_once() 
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
     leaf(root.joinpath("leaf"), "7")?
-    _ = io_result(root.joinpath("leaf-link").symlink_to(root.joinpath("leaf")))?
+    folder_name(root.joinpath("leaf").0, root.joinpath("leaf-link").0)?
     _ = consumer(root.joinpath("first"), "../leaf")?
     _ = consumer(root.joinpath("second"), "../leaf-link")?
     first = run(binary(), ["run", "first/src/main.incn", "--engine-report"], root, Path("bakery"))?
@@ -953,11 +1040,16 @@ def from_root(app: Path, store: Path) -> Result[JsonValue, str]:
 
 
 def run(
-    program: str, arguments: list[str], directory: Path, store: Path, trace: Option[Path] = None,
+    program: str, arguments: list[str], directory: Path, store: Path, trace: Option[Path] = None, debug_info: str = "",
 ) -> Result[Ran, str]:
-    """Run one command in the fixture's Bakery and optionally retain its compiler-start trace."""
+    """
+    Run one command in the fixture's Bakery and optionally retain its compiler-start trace. A `debug_info` setting is
+    passed as `INCAN_DEBUG_INFO`; the default leaves the caller's.
+    """
     mut command = Command.new(program)
     _ = command.args(arguments).current_dir(directory.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    if debug_info != "":
+        _ = command.env(DEBUG_INFO_SETTING, debug_info)
     if let Some(path) = trace:
         _ = command.env("INCAN_ENGINE_TRACE", path.0)
     outcome = command.output().map_err((error) => str(error))?

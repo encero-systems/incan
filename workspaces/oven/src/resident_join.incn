@@ -1,0 +1,138 @@
+"""Join the engines and compiler workers started by one completed invocation."""
+
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.fs import Path
+from std.fs.locking import FileLock
+from pub::incan_platform.ipc import ProcessWatch, dial_live
+from pub::incan_platform.resident_processes import (
+    ResidentProcess, engine_store, scope_slot, scoped_residents, worker_home,
+)
+from compiler_worker import worker_socket
+from decimal_text import digits_only
+from engine_endpoint import stop_engines
+from files import remove
+from resident_endpoints import socket_prefix
+
+# After socket withdrawal the driver completes requests it already accepted and retires.
+const WORKER_EXIT_SECONDS: int = 10
+
+
+pub def join(scope: str) -> Result[None, str]:
+    """
+    1. Ask the scoped engines to stop and join their coordinators, which reap their settlements.
+    2. Withdraw the scoped compiler workers under their slot locks, then await their exit.
+    """
+    # 1. Use the existing owner census and startup records to select the engines this invocation started.
+    mut failures: list[str] = []
+    by_store = engine_owners(scope)?
+    for store in by_store.keys():
+        if let Err(refusal) = stop_engines(Path(store), Some(by_store[store])):
+            failures.append(refusal.detail)
+
+    # 2. A settlement can launch a compiler worker before it exits, so find workers after joining the engines.
+    for row in scoped_residents(scope)?:
+        if let Some(slot) = scope_slot(row, scope):
+            if slot != "":
+                if let Err(reason) = join_worker(row, scope, slot):
+                    failures.append(reason)
+    for row in scoped_residents(scope)?:
+        failures.append(f"resident process {row.pid} remains: {row.command}")
+    if len(failures) != 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def engine_owners(scope: str) -> Result[dict[str, set[tuple[int, int]]], str]:
+    """Bind the census of engines to kernel start stamps before selecting their startup records."""
+    mut observed: dict[str, ProcessWatch] = {}
+    for row in scoped_residents(scope)?:
+        if engine_store(row.command) is not None:
+            if let Some(watch) = ProcessWatch.observe(int(row.pid), "engine")?:
+                observed[row.pid] = watch
+    # A PID that disappeared while its stamp was read cannot transfer ownership to another process.
+    mut stores: dict[str, set[tuple[int, int]]] = {}
+    for row in scoped_residents(scope)?:
+        if row.pid in observed:
+            if let Some(store) = engine_store(row.command):
+                watch = observed[row.pid]
+                mut lifetimes: set[tuple[int, int]] = stores.get(store).unwrap_or(set())
+                lifetimes.add((watch.pid, watch.stamp))
+                stores[store] = lifetimes
+    return Ok(stores)
+
+
+def join_worker(row: ResidentProcess, scope: str, member: str) -> Result[None, str]:
+    """Prove the peer and keep its slot until the worker has finished withdrawing its listener."""
+    generation, slot = worker_slot(member)?
+    # The worker names its owners directory, which an optional snapshot authority may follow.
+    directory = match worker_home(row.command):
+        Some(found) => Path(found).joinpath("owners")
+        None => return Err("scoped compiler worker has no owner directory")
+    # The advisory lock lives at the path's stable sibling. The logical slot need not be a file.
+    lock = directory.joinpath(f"c-{generation}").joinpath(f"{slot}.lock")
+    if let Some(watch) = ProcessWatch.observe(int(row.pid), "compiler worker")?:
+        started = Instant.now()
+        held = claim_worker_slot(lock, watch, started)?
+        if held is None:
+            return Ok(None)
+        if not still_owned(row, scope)?:
+            return Ok(None)
+        socket = worker_socket(socket_prefix(directory.0)?, generation, slot)?
+        if let Some(peer) = dial_live(socket)?:
+            owns_listener = peer.has_peer(watch)?
+            _ = peer.close()
+            if owns_listener:
+                # The worker may have retired on its own since it accepted the dial.
+                if let Err(reason) = remove(Path(socket)):
+                    if Path(socket).exists():
+                        return Err(reason)
+        wait_for_worker(watch, started)?
+    return Ok(None)
+
+
+def still_owned(row: ResidentProcess, scope: str) -> Result[bool, str]:
+    """Recheck the sampled command after claiming the slot, when there can be no successor."""
+    for current in scoped_residents(scope)?:
+        if current.pid == row.pid and current.command == row.command:
+            return Ok(true)
+    return Ok(false)
+
+
+def claim_worker_slot(path: Path, worker: ProcessWatch, started: Instant) -> Result[Option[FileLock], str]:
+    """A new worker cannot take this socket while its existing pool slot is held."""
+    while worker.alive()?:
+        if let Some(held) = path.try_lock_exclusive().map_err((error) => error.message())?:
+            return Ok(Some(held))
+        if int(started.elapsed().as_secs()) >= WORKER_EXIT_SECONDS:
+            return Err(f"compiler worker {worker.pid} still holds a request in {path.0}")
+        sleep(Duration.from_millis(20))
+    return Ok(None)
+
+
+def worker_slot(member: str) -> Result[tuple[str, str], str]:
+    """Read the compiler pool generation and the name of its existing slot lock."""
+    fields = member.split("/")
+    if len(fields) == 2 and valid_generation(fields[0]):
+        if fields[1].endswith(".lock"):
+            slot = fields[1][:-len(".lock")]
+            if digits_only(slot):
+                return Ok((fields[0], slot))
+    return Err(f"invalid scoped compiler slot: {member}")
+
+
+def valid_generation(generation: str) -> bool:
+    """A compiler pool's generation is one path component made of a digest and its schema prefix."""
+    for letter in generation:
+        if letter not in "abcdefghijklmnopqrstuvwxyz0123456789-":
+            return false
+    return generation != ""
+
+
+def wait_for_worker(watch: ProcessWatch, started: Instant) -> Result[None, str]:
+    """Wait for the recorded lifetime within the deadline used to claim its slot."""
+    while watch.alive()?:
+        if int(started.elapsed().as_secs()) >= WORKER_EXIT_SECONDS:
+            return Err(f"compiler worker {watch.pid} is still running after listener withdrawal")
+        sleep(Duration.from_millis(20))
+    return Ok(None)

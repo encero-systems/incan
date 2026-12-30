@@ -1,0 +1,259 @@
+"""
+The executable scopes and body items of keyed test namespaces, held in a Bakery view of their own.
+
+A compiler reads a namespace's body items and executable scopes only through a pinned snapshot. A keyed test namespace
+has no source graph to pin, so its values are kept in the view `TEST_SCOPES_VIEW`: staged when the namespaces are
+sealed, offered through a snapshot of that view held under a reader lease for one compile, and removed by collection
+once no retained keyed namespace names them. Their keys name their module and their content digest, so equal values
+are stored once in this view, and written only when the view lacks them; a value the program graph also holds is
+stored there as well (see `stage_keyed_scopes`).
+"""
+
+from std.fs import Path
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import (
+    ReaderLease, Snapshot, begin, commit, get, keys, lease, locate_value, stage_delete, stage_put,
+)
+from pub::internal_models.executable_body_wire import PreparedWireReader, prepare_executable_namespace_reader
+from pub::internal_models.executable_items import executable_item_key
+from pub::internal_models.executable_scope import executable_scope_key
+from pub::internal_models.records import RecordKey, encode_record_key
+from bakery import fact_file
+from bakery_records import Fact
+from compiler_body_values import SelectedBodyPage
+from compiler_executable_metadata import (
+    NamespaceReferences, missing_namespace_pages, published_namespace_directory, published_namespace_module,
+)
+from compiler_executable_scopes import ExecutableScopeInputs
+from compiler_reopened_peers import selection
+from files import read_bytes
+from observation import trace
+from store_path_conversion import snapshot
+
+pub const TEST_SCOPES_VIEW: str = "test-namespace-scopes"
+const KEYED_NAMESPACE_PREFIX: str = "namespace-"
+const LOAF_INTERFACES_PREFIX: str = "namespace-loaves-"
+# Where the module and the content digest sit in an encoded record key:
+# family, profile, origin, module, digest, context.
+const MODULE_FIELD: int = 3
+const DIGEST_FIELD: int = 4
+
+
+pub enum ScopeOffer:
+    """Whether keyed namespace pages need the scope view, and the snapshot offered when it holds what they name."""
+
+    NotNeeded
+    Offered(OfferedScopes)
+    Missing
+
+
+pub model OfferedScopes:
+    """A snapshot of the scope view, as the page a compiler opens it by, and the lease that keeps it for the compile."""
+
+    pub page: SelectedBodyPage
+    pub held: ReaderLease
+
+
+pub model KeyedScopes:
+    """What one collection of the scope view kept and removed, or why it removed nothing."""
+
+    pub kept: int = 0
+    pub removed: int = 0
+    pub deferred: str = ""
+
+
+pub def stage_keyed_scopes(
+    store: Path, origin: str, modules: Borrowed[list[str]], scopes: Borrowed[ExecutableScopeInputs],
+) -> Result[int, str]:
+    """
+    Put the scopes and items the keyed modules' namespaces name into the scope view, and return how many it lacked.
+
+    The values come from the compile that checked the namespaces; a value the view already holds under its key, which
+    names its content digest, is not written again. The caller holds the namespaces' claim, and the staging reservation
+    of a seal it is about to write, so a collection keeps every value until the seal names them. A value the program graph also holds is a second
+    copy: the graph's values retire with its edges, these with the keyed namespaces, and the two lifetimes are not
+    shared.
+    """
+    view = store_result(snapshot(store, TEST_SCOPES_VIEW))?
+    mut transaction = begin(view.clone())
+    mut staged = 0
+    for module in modules:
+        if module not in scopes.namespaces:
+            continue
+        for key in scopes.namespaces[module]:
+            address = encode_record_key(key)?
+            if address not in scopes.values:
+                return Err(f"compiled namespace {module} names a scope or item its compile did not write: {address}")
+            if store_result(locate_value(view.clone(), address))? is not None:
+                continue
+            stage_put(transaction, address, scopes.values[address].value)
+            staged += 1
+    if staged > 0:
+        _ = store_result(commit(transaction))?
+    trace(f"keyed test scopes {origin}: staged {staged} values of {len(modules)} namespaces")
+    return Ok(staged)
+
+
+pub def offer_keyed_scopes(
+    store: Path, origin: str, pages: Borrowed[list[SelectedBodyPage]],
+) -> Result[ScopeOffer, str]:
+    """
+    Pin the scope view under a reader lease and offer it when it holds every scope and item the namespace pages name.
+
+    Pages that name no scope or item need no snapshot. A value the view no longer holds makes the stored namespaces
+    unusable (`Missing`): the caller compiles them again, which stages the values again.
+    """
+    reader = prepare_executable_namespace_reader()?
+    mut addresses: list[str] = []
+    # A directory past one page of a list names its pages, which the view holds with its items.
+    mut paged: list[bytes] = []
+    no_pages: Dict[str, bytes] = {}
+    for page in pages:
+        if not keyed_namespace_page(page.key):
+            continue
+        if len(missing_namespace_pages(reader, page.value.clone(), no_pages)?) > 0:
+            paged.append(page.value.clone())
+            continue
+        module, references = published_namespace_directory(reader, page.value.clone(), no_pages)?
+        for key in reference_keys(origin, module, references)?:
+            addresses.append(encode_record_key(key)?)
+    if len(addresses) == 0 and len(paged) == 0:
+        return Ok(ScopeOffer.NotNeeded)
+    view = store_result(snapshot(store, TEST_SCOPES_VIEW))?
+    held = store_result(lease(view.clone()))?
+    for record in paged:
+        module = published_namespace_module(record.clone())?
+        mut named: Dict[str, str] = {}
+        mut stored: Dict[str, bytes] = {}
+        mut missing = missing_namespace_pages(reader, record.clone(), stored)?
+        while len(missing) > 0:
+            for digest in missing:
+                named[digest] = encode_record_key(executable_item_key(origin, module, digest)?)?
+            if not read_view_pages(view.clone(), named, stored)?:
+                trace(f"keyed test scopes {origin}: the scope view lacks a list page of {module}; namespaces compiled again")
+                return Ok(ScopeOffer.Missing)
+            missing = missing_namespace_pages(reader, record.clone(), stored)?
+        _, references = published_namespace_directory(reader, record, stored)?
+        for key in reference_keys(origin, module, references)?:
+            addresses.append(encode_record_key(key)?)
+    for address in addresses:
+        if store_result(locate_value(view.clone(), address))? is None:
+            trace(f"keyed test scopes {origin}: the scope view lacks {address}; namespaces compiled again")
+            return Ok(ScopeOffer.Missing)
+    return Ok(ScopeOffer.Offered(OfferedScopes(page=selection(view, origin)?, held=held)))
+
+
+pub def collect_keyed_scopes(
+    store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]], producing: str,
+) -> Result[KeyedScopes, str]:
+    """
+    Remove each value of the scope view that no retained keyed test namespace names. The caller holds the registration
+    lock, so no keyed namespace is registered meanwhile.
+
+    1. While a producer runs, keep every value: its namespaces may be staged before they are sealed.
+    2. Name the module and digest of each scope and item a retained keyed namespace page names.
+    3. Remove every other value in one transaction.
+    """
+    view = store_result(snapshot(store, TEST_SCOPES_VIEW))?
+    stored = store_result(keys(view.clone()))?
+    if len(stored) == 0:
+        return Ok(KeyedScopes())
+    # 1. A producer's values are named only once its namespaces are sealed.
+    if producing != "":
+        return Ok(KeyedScopes(kept=len(stored), deferred=producing))
+    # 2. A page that cannot be read keeps every value rather than guessing.
+    reader = prepare_executable_namespace_reader()?
+    mut named: set[str] = set()
+    for identity in facts.keys():
+        if identity in expired:
+            continue
+        for fact in facts[identity]:
+            for file in fact.files:
+                if not keyed_namespace_page(file.path):
+                    continue
+                match page_names(store, fact, file.path, reader, view.clone(), stored):
+                    Ok(names) =>
+                        for name in names:
+                            named.add(name)
+                    Err(reason) => return Ok(KeyedScopes(kept=len(stored), deferred=reason))
+    # 3. One transaction removes what nothing names.
+    mut transaction = begin(view)
+    mut result = KeyedScopes()
+    for address in stored:
+        if module_digest(address) in named:
+            result.kept += 1
+        else:
+            stage_delete(transaction, address)
+            result.removed += 1
+    if result.removed > 0:
+        _ = store_result(commit(transaction))?
+    return Ok(result)
+
+
+def page_names(
+    store: Path, fact: Borrowed[Fact], page: str, reader: Borrowed[PreparedWireReader], view: Snapshot,
+    stored: Borrowed[list[str]],
+) -> Result[list[str], str]:
+    """
+    The module and digest of each scope, item and list page one sealed keyed namespace page names. The list pages are
+    read from the view by the address it stores them under; a page it lacks fails the read, which keeps every value.
+    """
+    path = match fact_file(store, fact.clone(), page):
+        Some(found) => found
+        None => return Err(f"keyed test namespaces {fact.identity} lack {page}")
+    record = read_bytes(path)?
+    module = published_namespace_module(record.clone())?
+    mut pages: Dict[str, bytes] = {}
+    mut missing = missing_namespace_pages(reader, record.clone(), pages)?
+    while len(missing) > 0:
+        mut named: Dict[str, str] = {}
+        for digest in missing:
+            for address in stored:
+                if module_digest(address) == f"{module}\t{digest}":
+                    named[digest] = address
+            if digest not in named:
+                return Err(f"keyed test namespaces {fact.identity} lack a list page of {module}")
+        if not read_view_pages(view.clone(), named, pages)?:
+            return Err(f"keyed test namespaces {fact.identity} lack a list page of {module}")
+        missing = missing_namespace_pages(reader, record.clone(), pages)?
+    _, references = published_namespace_directory(reader, record, pages)?
+    mut names = [f"{module}\t{digest}" for digest in references.scopes]
+    names.extend([f"{module}\t{item.digest}" for item in references.items])
+    names.extend([f"{module}\t{digest}" for digest in references.pages])
+    return Ok(names)
+
+
+def read_view_pages(view: Snapshot, named: Borrowed[Dict[str, str]], mut pages: Dict[str, bytes]) -> Result[bool, str]:
+    """Add each named list page the view holds to `pages`, by digest; whether the view held them all."""
+    for digest in named.keys():
+        if digest in pages:
+            continue
+        match store_result(get(view.clone(), named[digest]))?:
+            Some(data) => pages[digest] = data
+            None => return Ok(false)
+    return Ok(true)
+
+
+def reference_keys(origin: str, module: str, references: Borrowed[NamespaceReferences]) -> Result[list[RecordKey], str]:
+    """The record key of each scope and item a namespace directory names."""
+    mut found: list[RecordKey] = []
+    for digest in references.scopes:
+        found.append(executable_scope_key(origin, module, digest)?)
+    for item in references.items:
+        found.append(executable_item_key(origin, module, item.digest)?)
+    for digest in references.pages:
+        found.append(executable_item_key(origin, module, digest)?)
+    return Ok(found)
+
+
+def module_digest(address: str) -> str:
+    """The module and digest an encoded scope or item key names, as `page_names` spells them."""
+    fields = address.split("\t")
+    if len(fields) <= DIGEST_FIELD:
+        return ""
+    return f"{fields[MODULE_FIELD]}\t{fields[DIGEST_FIELD]}"
+
+
+def keyed_namespace_page(name: str) -> bool:
+    """Whether a page of a keyed test namespace fact is a namespace, not the Loaf interfaces beside it."""
+    return name.startswith(KEYED_NAMESPACE_PREFIX) and not name.startswith(LOAF_INTERFACES_PREFIX)

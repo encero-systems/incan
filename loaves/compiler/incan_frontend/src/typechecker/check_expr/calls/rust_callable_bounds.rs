@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use super::TypeChecker;
 use crate::ast::{CallArg, Expr, Spanned};
-use crate::diagnostics::errors;
+use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::map_resolved_type_leaves;
 use crate::symbols::{CallableParam, ResolvedType, SymbolKind};
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
 use incan_lang::interop::{RustFunctionSig, RustParam, rust_auto_trait, rust_callable_trait};
 use incan_lang::lang::traits::TraitId;
 use incan_semantics_core::body_ir::NativeClosureStorage;
@@ -108,7 +109,7 @@ impl TypeChecker {
     ) -> Vec<ResolvedType> {
         let needs_context = args
             .iter()
-            .any(|argument| matches!(Self::call_arg_expr(argument).node, Expr::Closure(..)))
+            .any(|argument| closure_literal(Self::call_arg_expr(argument)))
             && signature
                 .bounds
                 .iter()
@@ -134,7 +135,7 @@ impl TypeChecker {
                 let Some(parameter) = Self::rust_argument_parameter(signature, argument, index) else {
                     return ty.clone();
                 };
-                let checked = if matches!(expression.node, Expr::Closure(_, _))
+                let checked = if closure_literal(expression)
                     && let Some(expected) =
                         self.instantiated_rust_bound_callable_type(signature, &parameter.type_display, &bindings, true)
                 {
@@ -164,7 +165,7 @@ impl TypeChecker {
             .filter_map(|(index, argument)| {
                 let expression = Self::call_arg_expr(argument);
                 let parameter = Self::rust_argument_parameter(signature, argument, index)?;
-                (matches!(expression.node, Expr::Closure(..))
+                (closure_literal(expression)
                     && self
                         .rust_bound_callable_type(signature, &parameter.type_display)
                         .is_some())
@@ -202,10 +203,11 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a source callable directly against its instantiated native predicate. Return whether this argument
-    /// has a retained callable bound, including a diagnosed mismatch, so callers never validate it a second time
-    /// against a rendered function-pointer display. A borrowed scalar result has no admitted lifetime contract and
-    /// is refused here rather than reaching native plan validation. Other arguments keep ordinary boundary validation.
+    /// Validate a source callable's signature and invocation guarantee against its instantiated native predicate.
+    /// Return whether this argument has a retained callable bound, including a diagnosed mismatch, so callers never
+    /// validate it a second time against a rendered function-pointer display. A borrowed scalar result has no
+    /// admitted lifetime contract and is refused here rather than reaching native plan validation. Other arguments
+    /// keep ordinary boundary validation.
     pub(super) fn validate_rust_bound_callable_argument(
         &mut self,
         signature: &RustFunctionSig,
@@ -214,13 +216,50 @@ impl TypeChecker {
         expression: &Spanned<Expr>,
         actual: &ResolvedType,
     ) -> bool {
-        if !matches!(actual, ResolvedType::Function(..)) {
+        // ---- Selected callable ----
+        if !matches!(actual, ResolvedType::Function(..)) && actual.stored_callable_signature().is_none() {
             return false;
         }
         let Some(expected) = self.instantiated_rust_bound_callable_type(signature, parameter, bindings, false) else {
             return false;
         };
-        let actual_storage = self.rust_inference_type(actual, &[]);
+        let Some((actual_signature, receiver)) = self.stored_callable_carrier(expression, actual) else {
+            return false;
+        };
+
+        // ---- Rust invocation guarantee ----
+        for bound in signature.bounds.iter().filter(|bound| bound.self_type == parameter) {
+            if let Some(required) = rust_callable_trait(&bound.path).and_then(callable_receiver)
+                && receiver > required
+            {
+                let form = match receiver {
+                    CallableReceiver::Shared => "read-only",
+                    CallableReceiver::Mutable => "mutable",
+                    CallableReceiver::Consuming => "call-once",
+                };
+                let guarantee = match required {
+                    CallableReceiver::Shared => "read-only repeatable",
+                    CallableReceiver::Mutable => "repeatable",
+                    CallableReceiver::Consuming => "call-once",
+                };
+                let remedy = if receiver == CallableReceiver::Consuming {
+                    "Write an explicit .clone() at the consuming capture use inside the Callable so it can be called again"
+                } else {
+                    "Pass a Callable that only reads its captures"
+                };
+                self.errors.push(
+                    crate::diagnostics::CompileError::type_error(
+                        format!("Native callback requires a {guarantee} Callable, but this Callable is {form}"),
+                        expression.span,
+                    )
+                    .with_hint(remedy),
+                );
+                return true;
+            }
+        }
+
+        // ---- Callback parameter and result types ----
+        let actual_storage = self.rust_inference_type(&actual_signature, &[]);
         let expected_storage = self.rust_inference_type(&expected, &[]);
         if let ResolvedType::Function(_, result) = &actual_storage
             && matches!(result.as_ref(), ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)
@@ -233,11 +272,8 @@ impl TypeChecker {
             return true;
         }
         if !self.types_compatible(&actual_storage, &expected_storage) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected),
-                &self.diagnostic_type(&actual),
-                expression.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&expected, &actual, expression.span));
         }
         true
     }
@@ -316,13 +352,29 @@ impl TypeChecker {
                     return;
                 }
                 if proven == Some(false) {
-                    self.errors
-                        .push(crate::diagnostics::errors::rust_callback_capture_missing_auto_trait(
+                    let error = if borrowed {
+                        CompileError::type_error(
+                            format!(
+                                "Callable capture '{}' of type '{}' borrows its source and cannot satisfy `{marker}`",
+                                capture.name,
+                                self.diagnostic_type(&capture.ty),
+                            ),
+                            expression.span,
+                        )
+                        .with_stable_code("INCAN-T0001")
+                        .with_hint(format!(
+                            "Bind an independent `.clone()` of `{}` before constructing the Callable and capture that binding",
+                            capture.name,
+                        ))
+                    } else {
+                        errors::rust_callback_capture_missing_auto_trait(
                             &capture.name,
                             &self.diagnostic_type(&capture.ty),
                             marker,
                             expression.span,
-                        ));
+                        )
+                    };
+                    self.errors.push(error);
                     return;
                 }
             }
@@ -332,8 +384,8 @@ impl TypeChecker {
             required.0 |= storage.send;
             required.1 |= storage.sync;
         }
-        // Only an environment that is Rust's box from the start is recorded here. A named Callable keeps its own
-        // storage and is boxed where it is passed, so it stays copyable.
+        // Construction and ownership share this selected environment. Thread-bound named Callables also move
+        // captures when created; only other repeatable named Callables may be boxed where they are passed.
         let obligations = native_binder_obligations(signature, parameter);
         if !self.native_environment_at_creation(origin, expression, obligations) {
             return;
@@ -346,8 +398,8 @@ impl TypeChecker {
 
     /// Select the owned native box, with its Send and Sync obligations, that one native binder receives for a
     /// callable argument. A closure that captures a value which cannot cross threads is that box from its creation,
-    /// and so is a Callable literal written at a binder that needs the box. Any other callable is boxed where it is
-    /// passed when the binder requires an auto trait or the declaration keeps the binder beyond the call. A closure
+    /// and so is a Callable handed to a thread-bound binder or a literal written at a binder that needs the box.
+    /// Any other callable is boxed where it is passed when the declaration keeps the binder beyond the call. A closure
     /// holding loans, a capture-free closure and a named function keep their own storage, and so does every
     /// callable at a call-scoped binder.
     pub(in crate::typechecker) fn native_callback_box(
@@ -369,18 +421,27 @@ impl TypeChecker {
         obligations.filter(|_| self.owns_its_captures(origin))
     }
 
-    /// Whether this closure's environment is Rust's owned box from its creation. It borrows nothing, and either it
-    /// owns a value that cannot cross threads, so no stored view can hold it, or it is a Callable literal written at a
-    /// binder that needs the box: nothing else reads it, so it never needs the view's Send, Sync and Clone, and its
-    /// captures need only the auto traits the binder asks for.
+    /// Select Rust's owned box at construction for an environment with no loans. A consuming receiver comes from the
+    /// checked invocation graph and cannot use a reusable Clone view; its box retains precisely the native binder's
+    /// auto traits. A repeatable environment takes this route only when a stored view cannot hold its captures or a
+    /// literal is written at a binder that needs the box, or a native binder requires thread-safe storage for a
+    /// non-Copy capture. A named environment containing only Copy captures keeps its reusable view and is boxed at
+    /// the call without duplicating an owned capture.
     fn native_environment_at_creation(
         &self,
         origin: crate::ast::Span,
         expression: &Spanned<Expr>,
         obligations: Option<(bool, bool)>,
     ) -> bool {
-        let written_here = obligations.is_some() && closure_literal(expression);
-        self.owns_its_captures(origin) && (written_here || self.closure_stays_in_its_thread(origin))
+        let moves_thread_capture = obligations.is_some_and(|(send, sync)| send || sync)
+            && self
+                .closure_captures(origin)
+                .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)));
+        let owned_at_creation = obligations.is_some() && (closure_literal(expression) || moves_thread_capture);
+        self.owns_its_captures(origin)
+            && (owned_at_creation
+                || self.closure_stays_in_its_thread(origin)
+                || self.closure_receiver(origin) == CallableReceiver::Consuming)
     }
 
     /// Whether the closure at `origin` carries an environment that holds no loan.

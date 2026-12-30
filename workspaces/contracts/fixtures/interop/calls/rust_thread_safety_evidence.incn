@@ -1,10 +1,19 @@
-# behavior: An admitted Rust guard carries Send and Sync through a rusttype and a callback capture (#4235).
+# behavior: An admitted Rust guard carries Send and Sync through a rusttype and a callback capture; native thread callbacks accept empty, copied scalar and moved text environments without copying owned captures; read-only callbacks own independent model and path captures (#4235).
 # expect-stdout:
 #   1
+
+"""Transfer thread-safe native and source environments without implicit capture copies."""
 
 from rust::incan_std_primitives::locking import LockGuard
 from rust::std::marker import Send, Sync
 from rust::std::thread import spawn
+from std.fs import Path
+
+
+model Identity:
+    """A thread-safe source model captured beside a path."""
+
+    label: str
 
 
 type ThreadSafeGuard = rusttype LockGuard with Send, Sync
@@ -15,8 +24,73 @@ def reference_count(guard: ThreadSafeGuard) -> int:
     return guard.reference_count()
 
 
+
+def consume_text(value: Owned[str]) -> int:
+    """Consume a captured owner during its single callback invocation."""
+    return len(value)
+
+
+def check_thread_environments() -> None:
+    """
+    Check the environment each native thread owns.
+
+    1. Start a callback with no captures.
+    2. Copy a scalar while keeping its source usable.
+    3. Transfer an owned capture, keeping an explicit copy for the caller.
+    4. Transfer independent model and path captures to read-only callbacks.
+    """
+    # 1. Start a callback with no captures.
+    empty = () => 3
+    empty_worker = spawn(empty)
+    match empty_worker.join():
+        Ok(value) => assert value == 3
+        Err(_) => assert false
+    # 2. Copy a scalar while keeping its source usable.
+    number = 7
+    scalar_worker = spawn(() => number)
+    match scalar_worker.join():
+        Ok(value) => assert value == 7
+        Err(_) => assert false
+    assert number == 7
+    # 3. Transfer an owned capture, keeping an explicit copy for the caller.
+    text = "owned"
+    captured = text.clone()
+    callback = () => consume_text(captured)
+    text_worker = spawn(callback)
+    match text_worker.join():
+        Ok(value) => assert value == 5
+        Err(_) => assert false
+    assert text == "owned"
+    # 4. Each read-only callback owns its model and path; the caller explicitly keeps independent values.
+    identity = Identity(label="kept")
+    path = Path("example")
+    first_identity = identity.clone()
+    first_path = path.clone()
+    first_callback = () => len(first_identity.label) + len(first_path.0)
+    first = spawn(first_callback)
+    second_identity = identity.clone()
+    second_path = path.clone()
+    second = spawn(() => len(second_identity.label) + len(second_path.0))
+    match first.join():
+        Ok(size) => assert size == 11
+        Err(_) => assert false
+    match second.join():
+        Ok(size) => assert size == 11
+        Err(_) => assert false
+    assert identity.label == "kept"
+    assert path.0 == "example"
+
+
 def main() -> None:
-    """Move a guard proved thread-safe by its retained Rust facts."""
+    """
+    Check native callbacks and move a guard proved thread-safe by retained Rust facts.
+
+    1. Check empty, copied scalar and moved text environments.
+    2. Transfer the admitted native guard to its worker.
+    """
+    # 1. Check empty, copied scalar and moved text environments.
+    check_thread_environments()
+    # 2. Transfer the admitted native guard to its worker.
     guard = LockGuard.memory()
     worker = spawn(() => reference_count(guard))
     match worker.join():

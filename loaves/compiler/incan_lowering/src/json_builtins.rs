@@ -79,6 +79,7 @@ fn serialize_scalar_json(
         return Err(format!("unsupported Body IR JSON serialization type {ty:?}"));
     };
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: writer.into(),
         type_arguments: Vec::new(),
         parameters: vec![ty],
@@ -156,6 +157,7 @@ pub(crate) fn serialize_borrowed_declaration(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::serialize_model".into(),
         type_arguments: vec![owned],
         parameters: vec![reference],

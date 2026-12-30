@@ -1,13 +1,12 @@
 """Exercise graph-case concurrency, selector isolation and report aggregation through a built contract runner."""
 
 from rust::std::env import args
-from rust::std::fs import Permissions, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import filesystem_error
+from fixture_programs import fixture_program
 
 const HEADER: str = """# behavior: independent graph commands retain their own status and report
 # graph-commands:
@@ -19,23 +18,7 @@ const HEADER: str = """# behavior: independent graph commands retain their own s
 def main() -> None:
     pass
 """
-const PROBE: str = """#!/bin/sh
-name=${PWD##*/}
-active="$GRAPH_PROBE_ROOT/$name.running"
-mkdir "$active" || exit 4
-count=0
-for other in "$GRAPH_PROBE_ROOT/"*.running; do
-    if [ -d "$other" ]; then count=$((count + 1)); fi
-    if [ "$other" != "$active" ] && [ -d "$other" ]; then
-        touch "$GRAPH_PROBE_ROOT/overlap"
-    fi
-done
-if [ "$count" -gt 2 ]; then touch "$GRAPH_PROBE_ROOT/overbudget"; fi
-sleep 0.1
-rmdir "$active" || exit 4
-printf 'unknown graph option\n' >&2
-exit 2
-"""
+
 
 
 def main() -> Result[None, str]:
@@ -50,9 +33,7 @@ def main() -> Result[None, str]:
     fixtures.mkdir(true, true).map_err(filesystem_error)?
     for name in ["first", "second", "third"]:
         write(fixtures.joinpath(f"{name}.incn"), HEADER)?
-    probe = root.joinpath("oven-probe")
-    write(probe, PROBE)?
-    set_permissions(probe.0, Permissions.from_mode(493)).map_err((error) => str(error))?
+    probe = fixture_program(root, "graph")?
     # 2. The same runner must respect one job, use two jobs, and preserve one aggregate area report.
     check_run(arguments[1], root, probe, "serial", ["--jobs", "1", "graph"], 3, false)?
     check_run(arguments[1], root, probe, "parallel", ["--jobs", "2", "graph"], 3, true)?

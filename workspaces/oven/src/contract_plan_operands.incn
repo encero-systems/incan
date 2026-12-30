@@ -3,6 +3,7 @@
 from rust::std::env import args
 from rust::std::process import exit
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from std.json import JsonValue
 from build_report import parse_report
 from command_help import UNIT_VALUE_OPTIONS, command_help
@@ -188,24 +189,23 @@ def prepared_unit(
     mut toolchain = toolchain_for(unit)?
     io_result(output.mkdir(true, true))?
     toolchain.console = output.joinpath("preparation").0
-    ready, code = prepare_project_library(unit, toolchain)?
-    if code != 0:
-        return Err(project_library_refusal(code))
-    return Ok((prepare_native(ready, toolchain)?, toolchain))
+    linked = prepare_project_library(unit, toolchain)?
+    if linked.code != 0:
+        return Err(project_library_refusal(linked.code))
+    return Ok((prepare_native(linked.unit, toolchain)?, toolchain))
 
 
 def test_operands(options: Options, runner: RunnerOptions, output: Path) -> Result[list[JsonValue], str]:
     """Compare every selected test module and the batch units the test runner derives from their metadata."""
     path = io_result(Path(options.path).absolute())?
     root, sources = test_inputs(path)?
-    prefix = match root.0.endswith("/"):
-        true => root.0
-        false => root.0 + "/"
     mut rows: list[JsonValue] = []
     mut found: list[list[TestCase]] = []
     for index in range(len(sources)):
         source = sources[index]
-        relative = source.0[len(prefix):]
+        relative = match place_below(source.0, root.0):
+            Some(place) => place
+            None => return Err(f"{source.0}: the test module is not below {root.0}")
         if not may_select(runner, source, relative)?:
             found.append([])
             continue

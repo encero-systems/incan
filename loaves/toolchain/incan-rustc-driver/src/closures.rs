@@ -23,6 +23,7 @@ use thin_vec::{ThinVec, thin_vec};
 fn borrowing_constructor<'a>(function: &CallableDeclaration<'a>) -> Option<&'a [PlanType]> {
     match function.return_type {
         PlanType::BorrowingClosure(signature)
+        | PlanType::BorrowingClosureOnce(signature)
         | PlanType::ExclusiveClosure(signature)
         | PlanType::LendingClosure(signature) => Some(signature),
         _ => None,
@@ -56,6 +57,11 @@ pub(crate) fn constructor_parameter_type(function: &CallableDeclaration<'_>, ind
     {
         return declarations::borrowing_closure_ast(signature, false, "'closure", span);
     }
+    if borrowing_constructor(function).is_some()
+        && let PlanType::BorrowingClosureOnce(signature) = &function.parameters[index].ty
+    {
+        return declarations::borrowing_once_closure_ast(signature, Some("'closure"), span);
+    }
     let mut ty = crate::futures::constructor_parameter_type(function, index, span);
     if borrowing_constructor(function).is_some()
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
@@ -70,6 +76,9 @@ pub(crate) fn constructor_return_type(function: &CallableDeclaration<'_>, span: 
     let signature = borrowing_constructor(function)?;
     Some(match function.return_type {
         PlanType::LendingClosure(_) => declarations::lending_closure_ast(signature, Some("'closure"), span),
+        PlanType::BorrowingClosureOnce(_) => {
+            declarations::borrowing_once_closure_ast(signature, Some("'closure"), span)
+        }
         ty => declarations::borrowing_closure_ast(
             signature,
             matches!(ty, PlanType::ExclusiveClosure(_)),
@@ -146,7 +155,9 @@ pub fn declaration_body(
 ) -> Option<Box<ast::Block>> {
     let (PlanType::Closure(signature)
     | PlanType::ClosureOnce(signature)
+    | PlanType::BorrowingClosureOnce(signature)
     | PlanType::NativeClosure(signature, _, _)
+    | PlanType::NativeClosureOnce(signature, ..)
     | PlanType::BorrowingClosure(signature)
     | PlanType::ExclusiveClosure(signature)
     | PlanType::LendingClosure(signature)) = function.return_type
@@ -295,7 +306,8 @@ pub(crate) enum CaptureTransfer {
     Reborrow,
     /// Lend the owned receiver's storage for one invocation.
     BorrowOwned,
-    /// Lend an owned borrowing callback to the wrapper once for each invocation.
+    /// Lend an owned capture for one invocation whose lifted function takes its shared loan: a callable it only
+    /// invokes, a borrowing callback, or a partial's preset that its target only borrows.
     BorrowSharedOwner,
     /// Give a reusable snapshot's lifted call its own owned value.
     Clone,
@@ -314,6 +326,19 @@ pub(crate) fn loans_owned_receiver(owner: &PlanType, input: &PlanType) -> bool {
     }
 }
 
+/// Whether a lifted input is the shared reference to an owned capture that a call borrows from its environment: a
+/// scalar reference to exactly that carrier, or the collection reference to an owned list, set or dict of the same
+/// layout.
+fn lends_shared_owner(capture: &PlanType, input: &PlanType) -> bool {
+    match (capture, input) {
+        (_, PlanType::ScalarRef(referent)) => matches!(referent.as_slice(), [value] if value == capture),
+        (PlanType::List(leaf, depth), PlanType::ListRef(lent, lent_depth)) => leaf == lent && depth == lent_depth,
+        (PlanType::Set(leaf), PlanType::SetRef(lent)) => leaf == lent,
+        (PlanType::Dict(key, value), PlanType::DictRef(lent_key, lent_value)) => key == lent_key && value == lent_value,
+        _ => false,
+    }
+}
+
 /// Select capture transfer once for both the callback and its native trait check.
 pub(crate) fn capture_transfer(
     consumes_environment: bool,
@@ -327,9 +352,7 @@ pub(crate) fn capture_transfer(
         CaptureTransfer::Reborrow
     } else if exclusive && input.is_some_and(|ty| loans_owned_receiver(capture, ty)) {
         CaptureTransfer::BorrowOwned
-    } else if matches!(capture, PlanType::Closure(_) | PlanType::BorrowingClosure(_))
-        && matches!(input, Some(PlanType::ScalarRef(referent)) if matches!(referent.as_slice(), [value] if value == capture))
-    {
+    } else if input.is_some_and(|input| lends_shared_owner(capture, input)) {
         CaptureTransfer::BorrowSharedOwner
     } else if crate::plan::owned_capture(capture.clone()) {
         CaptureTransfer::Clone
@@ -534,3 +557,7 @@ fn terminated<'tcx>(
         false,
     )
 }
+
+#[cfg(test)]
+#[path = "capture_transfer_tests.rs"]
+mod capture_transfer_tests;

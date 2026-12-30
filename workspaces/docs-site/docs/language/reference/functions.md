@@ -20,9 +20,11 @@ def log(message: str) -> None:
     println(message)
 ```
 
+A function declared to return a value gives it with `return`, or by ending its body with the value: an expression, an `if` with an `else` whose branches end in values, or a `match` with value arms. A path that can reach the end of the body without a value, past an `if` with no `else`, after a `for` or `while` loop, or at a statement that gives no value, is refused (`INCAN-T0155`), an `Option` or `Result` return type included. An `if` on the literal `true`, or on an `isinstance` test of a value already narrowed to the tested type, runs that branch only, so an `if` chain with no `else` whose `isinstance` tests cover every member of a union leaves no path past it. A path that ends in `loop` or `while true` with no `break`, in `assert false`, or in a call that never returns does not reach the end.
+
 ## Function Types
 
-`Callable[(A, B) -> R]` annotates a value that takes an `A` and a `B` and returns an `R`. Use `Callable[() -> R]` for zero arguments. A compatible named function, closure, or explicitly adopting object can fill the annotation. With `def double(x: int) -> int`:
+`Callable[(A, B) -> R]` annotates a value that takes an `A` and a `B` and returns an `R`. `Callable[() -> R]` takes zero arguments. A compatible named function, closure, or explicitly adopting object can fill the annotation. With `def double(x: int) -> int`:
 
 ```incan
 f: Callable[(int) -> int] = double          # accepted
@@ -54,7 +56,7 @@ Writing `Never` in a type annotation reports an unknown symbol.
 
 ### Callable annotations
 
-Use `Callable[S]` or a transparent alias in value annotations, including parameters, results, fields, and container elements. A bare arrow in a value annotation is refused with `INCAN-T0147`. The diagnostic shows the wrapper with the written signature. For a callable result within a signature, write the inner annotation too, as in `Callable[(int) -> Callable[(int) -> int]]`.
+`Callable[S]` or a transparent alias is a callable value annotation for parameters, results, fields, and container elements. A bare arrow in a value annotation is refused with `INCAN-T0147`. The diagnostic shows the wrapper with the written signature. A callable result within a signature has its own annotation, as in `Callable[(int) -> Callable[(int) -> int]]`.
 
 A `Callable` application takes one signature argument. An invalid argument list, including the former `Callable[Params, R]` spelling, is refused with `INCAN-T0146`.
 
@@ -76,6 +78,10 @@ def main() -> None:
 ### Closures that capture local values
 
 A closure that reads a local or parameter of an enclosing function or reads `self` captures that value. A local partial keeps its presets. The stored callable's receiver and borrow requirements apply to the closure. A closure that holds a loan can be used only while that loan remains valid.
+
+Owned closure results use the same value forms as named function results, including tuples, nested `Option` and `Result` payloads, nominal values, callable values, generators, bytes and frozen values. Transferring a captured non-`Copy` value, or a non-`Copy` field of a capture, makes the closure consuming: it can be called only once. The capture transfers when the closure is constructed. Using it again in the enclosing body is refused with `INCAN-T0126`, which identifies the capture, the closure and the later use. An explicit `.clone()` on a captured value or field inside the closure body supplies an independent owned value at that use, without transferring the captured original. The copy runs only when the closure runs. A stored `Callable[S]` still requires its declared repeatable invocation guarantee.
+
+A closure result that retains a borrow is refused with `INCAN-T0126` at the result expression. Named functions can declare a result source. See [returning captured values](../explanation/closures.md#returning-captured-values).
 
 ### `mut` parameters
 
@@ -172,7 +178,7 @@ f("event", 0, *[1, 2], **{"kind": "demo"})   # accepted
 
 ## Ordinary Call Binding
 
-An ordinary checked call written with a free function’s unqualified name evaluates supplied argument expressions in parameter declaration order when it uses fixed positional or named arguments, preserving the dev.6 behavior. This rule excludes spread and rest arguments, module-qualified calls, calls through local callable values, provider operations, partial preset capture and iterator method arguments; those retain their existing written-order evaluation policies. Positional argument evaluation remains left to right.
+An ordinary checked call written with a free function’s unqualified name evaluates supplied argument expressions in parameter declaration order when it uses fixed positional or named arguments. This rule excludes spread and rest arguments, module-qualified calls, calls through local callable values, provider operations, partial preset capture and iterator method arguments; those retain their existing written-order evaluation policies. Positional argument evaluation remains left to right.
 
 Arguments bind to normal parameters in this order:
 
@@ -183,13 +189,13 @@ Arguments bind to normal parameters in this order:
 5. A named argument that names no parameter is error `INCAN-T0001`, unless the callee declares `**kwargs`.
 6. A positional argument beyond the positional parameters is error `INCAN-T0001`, unless the callee declares `*args`.
 7. A defaulted parameter that remains unbound takes its declared default. A default whose type is incompatible with its parameter's type is a type mismatch reported at the default. A default cannot read `self`, its fields or another parameter of the callable: those names are unknown in a default. A name in a default resolves in the module that declares the callable, whichever module the call is written in: a name that module declares resolves to that declaration, private or public, and a name it imports resolves to the declaration the import names. The same holds for the presets of a method partial.
-8. A call in another package may leave a parameter unbound when the public callable declares that parameter defaulted. Its retained declaration frame supplies the default, with names resolved in the provider's module as in rule 7. The same applies through a public alias or partial. A default may construct a private provider type, call a builtin, read a provider static or contain another checked computation; the consumer does not resolve those names in its own module. A package-private member-partial preset does not supply a public parameter default. A call through its method alias must supply a parameter that the target declares required (`INCAN-T0001`); the diagnostic names the parameter and explains that no public default can be used from another Loaf.
+8. A call in another package may leave a parameter unbound when the public callable declares that parameter defaulted. The default’s names resolve in the provider’s module as in rule 7. The same applies through a public alias or partial. A default may construct a private provider type, call a builtin, read a provider static or contain another checked computation; the consumer does not resolve those names in its own module. A package-private member-partial preset does not supply a public parameter default. A call through its method alias must supply a parameter that the target declares required (`INCAN-T0001`); the diagnostic names the parameter and explains that no public default can be used from another Loaf.
 
 ```incan
 def connect(host: str, port: int) -> str:
     return f"{host}:{port}"
 
-def main() -> str:
+def connection_examples() -> str:
     a = connect("localhost", 5432)             # accepted
     b = connect(host="localhost", port=5432)   # accepted
     c = connect("localhost", host="db")        # refused: INCAN-T0001, host is bound twice
@@ -388,7 +394,7 @@ For fixed keyword parameters, the unpacked expression is an inline dictionary li
 def route(path: str, method: str) -> str:
     return f"{method} {path}"
 
-def main() -> str:
+def request() -> str:
     return route(**{"path": "/status", "method": "GET"})
 ```
 
@@ -399,7 +405,7 @@ A value of type `Dict[str, T]` binds only a keyword rest parameter.
 `*expr` inside a list literal inserts the elements of a list:
 
 ```incan
-def main() -> List[int]:
+def numbers() -> List[int]:
     middle = [2, 3]
     return [1, *middle, 4]
 ```
@@ -409,7 +415,7 @@ List spread preserves source order. Direct elements and spread elements must all
 `**expr` inside a dictionary literal inserts the entries of a dictionary:
 
 ```incan
-def main() -> Dict[str, str]:
+def configuration() -> Dict[str, str]:
     defaults = {"trace": "off"}
     return {**defaults, "trace": "enabled"}
 ```
@@ -503,7 +509,7 @@ Refused (`INCAN-T0135`): a direct construction of a class, outside the class's o
 
 ### Method overloads
 
-Ordinary methods of one type may share a name when their positional argument counts or parameter types let every call select exactly one of them. A method that overlaps an earlier one of the same name is refused with ``Type 'T' declares conflicting 'm' method overloads``, which also points at the earlier method.
+Ordinary methods of one type may share a name when their positional argument counts or parameter types let every call select exactly one of them. A method that overlaps an earlier one of the same name is refused with `INCAN-T0001`, which also points at the earlier method.
 
 ## Function Values
 
@@ -533,15 +539,23 @@ An explicit type-argument list on a call of a function or method that declares n
 
 ## Unreachable Code
 
-Statements after a `return` in the same block never run and produce the warning `INCAN-T0101`, ``Unreachable code after `return` ``, which points at the `return`. The check is local to the block: it does not follow `if`, `match` or loop divergence, and the program still compiles.
+Statements after a `return` in the same block never run and produce the warning `INCAN-T0101`, which points at the `return`. The check is local to the block: it does not follow `if`, `match` or loop divergence, and the program still compiles.
 
 ## Program Entry
 
-A program's `main`, and a selected additional program entry, takes no parameters and returns `None` or `Result[None, E]`, where `E` is `str` or an error model or enum of the standard library; it may be `async def`. Any other signature is refused when the program is compiled. When `main` returns `Err(error)`, the error is written to standard error after everything the program printed, and the program exits with status `1`; `None` and `Ok(None)` exit `0`.
+A program's `main`, and a selected additional program entry, takes no parameters or type parameters and returns `None`, `int`, `Result[None, E]` or `Result[int, E]`; it may be `async def`. The error type `E` must support `Debug`, including a union whose members each support `Debug`. An error type without `Debug` is refused with `INCAN-T0151`; the diagnostic identifies the unsupported type. Any other signature is refused during checking. A returned integer, directly or in `Ok`, is the program's exit status. `None` and `Ok(None)` exit `0`. When an entry returns `Err(error)`, the error's `Debug` form is written to standard error, prefixed with `Error: `, after everything the program printed, and the program exits with status `1`.
+
+See [Report errors from main](../how-to/error_handling_recipes.md#report-errors-from-main) for handling an entry error type without `Debug`.
+
+An integer status must fit a signed or unsigned 32-bit value (`-2147483648` through `4294967295`). A returned literal outside that range is refused during checking; a dynamic value outside it ends the program with a panic that names the value. The integer's bits go directly to the host's process-exit operation: Unix reports the low 8 bits, and Windows reports the whole 32-bit value. An entry returning an integer finishes its ordinary owned-value cleanup and async execution and flushes standard output and standard error before exiting. The rule applies to built executables, both run commands, selected additional entries and program processes started by the test hosts.
 
 ## Rust Interop
 
 A function imported from a Rust crate has no rest parameters.
+
+A named function, bound method, closure or stored `Callable` can be passed to a Rust generic parameter bounded by `Fn`, `FnMut` or `FnOnce`, including an anonymous `impl Fn…` parameter. The callback's parameter and result types must match the Rust bound; the result may be a `Result`, an ordinary value or `None`. A read-only repeatable callback satisfies all three bounds. A callback that changes its captures or receiver requires `FnMut` or `FnOnce`; a callback that consumes its captures requires `FnOnce`. An incompatible invocation guarantee is refused during checking (`INCAN-T0001`), with the Rust bound and a suggested callable form. The call preserves the callback's checked ownership and environment storage. Passing a consuming closure transfers its environment and owned captures; a later use is refused with `INCAN-T0126`, naming the transferred place and the pass. This applies to a bound closure and to an inline closure.
+
+Rust generic calls retain callable values nested in typed containers. `HashMap.entry` on `dict[str, Option[Callable[() -> int]]]` permits reading and calling a present value, and `HashMap.len` on `dict[str, Callable[() -> int]]` returns its entry count.
 
 A closure passed to a Rust parameter whose bounds require `Send` or `Sync`, such as the closure `spawn` from `rust::std::thread` takes, captures its values by move, and each captured value must have that property:
 
@@ -552,12 +566,12 @@ A closure passed to a Rust parameter whose bounds require `Send` or `Sync`, such
 - For a Rust type, an explicit implementation decides whether it has the property. When Rust derives the property from the type’s storage, every stored part must have it, including private fields and enum payloads. A shared Rust reference requires `Sync` on its referent for either property. A mutable reference requires the same property on its referent. Rust function pointers have both properties and raw pointers have neither.
 - A borrowed capture never has it.
 
-A capture without the property is refused with ``Captured value 'NAME' of type 'TYPE' lacks retained `MARKER` evidence for this Rust callback``.
+A capture without the property is refused with `INCAN-T0001`; the diagnostic identifies the capture, its type and the required property.
 
 Checking also refuses these Rust calls and types:
 
 - `INCAN-T0122`: a Rust method call whose arguments check but for which no single native callee can be selected; the diagnostic names the callee and why.
 - `INCAN-T0105`: a Rust associated call that leaves its owner's type arguments open when nothing later fixes them. A local bound to such a call, as in `mut table = HashMap.new()`, takes them from its first use that depends on them.
 - `INCAN-T0120`: a return or field type that names a Rust type borrowing data. A parameter type may name one.
-- A call of an unsafe Rust function: ``Unsafe Rust call `rust::PATH` is unsupported: unsafe interop is out of scope``.
+- A call of an unsafe Rust function (`INCAN-T0001`).
 - An owned use of a Rust value whose type has no retained `Clone` implementation.

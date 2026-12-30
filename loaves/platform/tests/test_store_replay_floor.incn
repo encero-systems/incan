@@ -1,6 +1,6 @@
 """Managed journals apply declared and placement-default policies to saved positions."""
 
-from rust::std::fs import File
+from rust::std::fs import File, OpenOptions
 from std.datetime.runtime import Duration
 from std.primitives.fs import Path as PrimitivePath, map_read
 from std.primitives.views import MappedFile
@@ -17,7 +17,6 @@ from loaf.store.memory import root
 from loaf.store.path import SpoolPolicy, StorePath
 from loaf.store.public_views import ensure_view
 from loaf.store.record_journal import RecordCursor, RecordJournal, RecordReplayFailure
-from loaf.store.segment_data import SegmentData
 
 
 pub def test_explicit_replay_floor_retires_old_batches_and_refuses_the_saved_position() -> Result[None, str]:
@@ -41,7 +40,7 @@ pub def test_explicit_replay_floor_retires_old_batches_and_refuses_the_saved_pos
 pub def test_memory_and_spooled_defaults_keep_only_the_selected_revision() -> Result[None, str]:
     """The default applies to the first journal on either ephemeral placement."""
     verify_ephemeral_floor(root().managed())?
-    spool = SpoolPolicy(threshold=0, write_bytes=spill_bytes, write_segment=spill_segment)
+    spool = SpoolPolicy(threshold=0, write_bytes=spill_bytes, open_segment=open_segment)
     spooled = root(spool=Some(spool)).managed()
     verify_ephemeral_floor(spooled)?
     if let Some(usage) = spooled.spool_usage():
@@ -106,13 +105,15 @@ def spill_bytes(data: bytes) -> Result[MappedFile, str]:
     return map_read(PrimitivePath(value=path.0))
 
 
-def spill_segment(data: SegmentData) -> Result[tuple[MappedFile, str], str]:
-    """Write the ordinary segment format through a real temporary spool."""
+def open_segment() -> Result[File, str]:
+    """Give the ordinary memory placement an anonymous readable/writable spool inode."""
     file = io_result(NamedTemporaryFile.try_new())?
     path = file.path().0
-    output = File.create(path).map_err((error) => str(error))?
-    name = data.write_file(output)?
-    return Ok((map_read(PrimitivePath(value=path))?, name))
+    mut options = OpenOptions.new()
+    options.read(true).write(true).truncate(true)
+    output = options.open(path).map_err((error) => str(error))?
+    PrimitivePath(value=path).remove()?
+    return Ok(output)
 
 
 def append_change(view: Snapshot, value: bytes) -> Result[Snapshot, StoreError]:

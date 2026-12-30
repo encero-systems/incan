@@ -26,13 +26,29 @@ pub model LineCoordinate:
     pub column: int
 
 
-pub model LineAnchor:
-    """The authored and native endpoints of one removed source range."""
+pub model LineEnds:
+    """The authored and native endpoints of one removed source range, with columns of one kind."""
 
     pub authored_start: LineCoordinate
     pub authored_end: LineCoordinate
     pub native_start: LineCoordinate
     pub native_end: LineCoordinate
+
+
+pub model LineAnchor:
+    """
+    One removed source range. Debug data counts columns in bytes, as rustc writes them; a caller location is read by a
+    person, so it counts characters.
+    """
+
+    pub bytes: LineEnds
+    pub characters: LineEnds
+
+    pub def ends(self, characters: bool) -> LineEnds:
+        """The endpoints in characters, or in bytes."""
+        if characters:
+            return self.characters
+        return self.bytes
 
 
 pub model LineTable:
@@ -49,20 +65,26 @@ pub def line_positions(rows: str) -> Result[Dict[str, list[LineAnchor]], str]:
     for row in rows.split("\n"):
         if row == "":
             continue
+        # The file, then four points, each as its line, byte column and character column.
         fields = row.split("\t")
-        if len(fields) != 9:
+        if len(fields) != 13:
             return Err("malformed source-position row for debug data")
-        anchor = LineAnchor(
-            authored_start=LineCoordinate(line=int(fields[1]), column=int(fields[2])),
-            authored_end=LineCoordinate(line=int(fields[3]), column=int(fields[4])),
-            native_start=LineCoordinate(line=int(fields[5]), column=int(fields[6])),
-            native_end=LineCoordinate(line=int(fields[7]), column=int(fields[8])),
-        )
+        anchor = LineAnchor(bytes=row_ends(fields, 1), characters=row_ends(fields, 2))
         file = fields[0]
         if file not in result:
             result[file] = []
         result[file].append(anchor)
     return Ok(result)
+
+
+def row_ends(fields: list[str], column: int) -> LineEnds:
+    """The four points of a row with the column that is `column` places after each point's line."""
+    return LineEnds(
+        authored_start=LineCoordinate(line=int(fields[1]), column=int(fields[1 + column])),
+        authored_end=LineCoordinate(line=int(fields[4]), column=int(fields[4 + column])),
+        native_start=LineCoordinate(line=int(fields[7]), column=int(fields[7 + column])),
+        native_end=LineCoordinate(line=int(fields[10]), column=int(fields[10 + column])),
+    )
 
 
 pub class Reader:
@@ -424,21 +446,20 @@ def extended_instruction(
     return Ok(None)
 
 
-pub def authored_at(point: LineCoordinate, anchors: list[LineAnchor]) -> LineCoordinate:
-    """Apply the last native anchor at or before this row."""
+pub def authored_at(point: LineCoordinate, anchors: list[LineAnchor], characters: bool = false) -> LineCoordinate:
+    """Apply the last native anchor at or before this row, in byte columns or, with `characters`, in characters."""
     lookup = LineCoordinate(line=point.line, column=max([1, point.column]))
     mut first = 0
     mut last = len(anchors)
     while first < last:
         middle = first + (last - first) // 2
-        anchor = anchors[middle].native_start
-        if earlier(lookup, anchor):
+        if earlier(lookup, anchors[middle].ends(characters).native_start):
             last = middle
         else:
             first = middle + 1
     if first == 0:
         return point
-    anchor = anchors[first - 1]
+    anchor = anchors[first - 1].ends(characters)
     if earlier(lookup, anchor.native_end):
         column = match point.column:
             0 => 0

@@ -3,6 +3,7 @@
 from rust::std::env::consts import OS
 from std.fs import File, Path
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import path_below
 
 
 pub def compiler_executables(reads: list[str], programs: list[str]) -> Result[list[str], str]:
@@ -28,7 +29,7 @@ def loader_readable(loader: Path, reads: list[str]) -> Result[bool, str]:
         path = Path(name)
         if path.exists():
             granted = io_result(path.resolve())?
-            if granted.0 == loader.0 or (granted.is_dir() and loader.0.startswith(granted.0 + "/")):
+            if granted.0 == loader.0 or (granted.is_dir() and path_below(loader.0, granted.0)):
                 return Ok(true)
     return Ok(false)
 

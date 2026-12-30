@@ -1,0 +1,911 @@
+"""Deterministic typed publication samples; real root/index/statement data are in real_samples."""
+
+from pub::records.asset_manifest import (
+    ManifestAsset,
+    AssetManifest,
+)
+from pub::records.catalog import (
+    LogPosition,
+    CatalogLog,
+    CatalogCounts,
+    CatalogEntry,
+    Catalog,
+    UpstreamLink,
+    RevisionSummary,
+    RegistryRoles,
+    CatalogDocument,
+    CatalogFact,
+    CatalogRust,
+    CatalogVersion,
+    CatalogPage,
+)
+from pub::records.common import (
+    Profile,
+    RecordedUnder,
+    Subject,
+    Binding,
+    Location,
+    WorkflowRun,
+    AttestedRun,
+    EventHeader,
+)
+from pub::records.event_adopt import (
+    RustKind,
+    FileOrigin,
+    DocumentRole,
+    DocumentFormat,
+    UpstreamPackage,
+    RustFacet,
+    Dependency,
+    About,
+    FileOrigins,
+    Document,
+    Vcs,
+    Taxonomy,
+    Correction,
+    AdoptEvent,
+    DerivedFrom,
+    CloveAdoptEvent,
+)
+from pub::records.event_advisory import (
+    AdvisoryEvent,
+)
+from pub::records.event_asset import (
+    Builder,
+    AssetRecord,
+    AssetEvent,
+)
+from pub::records.event_attest import (
+    Attestation,
+    AttestEvent,
+)
+from pub::records.event_fact import (
+    Domain,
+    OutFile,
+    FactValue,
+    FactEnvironment,
+    Executable,
+    RecordValue,
+    RecordEnvironment,
+    ArtifactKind,
+    TreeMember,
+    Artifact,
+    Argument,
+    Language,
+    CompiledObject,
+    LibraryKind,
+    Library,
+    LinkRecord,
+    ToolOutput,
+    ToolRecord,
+    Fact,
+    Evidence,
+    FactEvent,
+)
+from pub::records.event_publish import (
+    CratesSource,
+    PublishEvent,
+    Facet,
+    AuthoredSource,
+    PublishAttestation,
+    AuthoredPublishEvent,
+)
+from pub::records.event_trusted_publisher import (
+    PublisherAction,
+    TrustedPublisherEvent,
+)
+from pub::records.event_yank import (
+    PublisherRequest,
+    UnyankEvent,
+    YankEvent,
+)
+from pub::records.events import (
+    Event,
+)
+from pub::records.graph import (
+    GraphRoot,
+    ResolutionGraph,
+)
+from pub::records.policy import (
+    RegistryBuilder,
+    Policy,
+)
+from pub::records.registry_models import (
+    FactStatus,
+    RegistryRoot,
+    RustIndexFacet,
+    IndexDependency,
+    AdoptedProvenance,
+    ToolchainRequirements,
+    FactSummary,
+    IndexVersion,
+)
+from pub::records.statement import (
+    StatementKind,
+    FileStatement,
+)
+from pub::records.catalog import FactStatus as CatalogFactStatus
+
+
+pub def sample_graph_root() -> GraphRoot:
+    """Construct an explicitly synthetic GraphRoot for schema and malformed-input coverage."""
+    return GraphRoot(
+        name="fixture",
+        loaf="fixture",
+        req="fixture",
+        features=["fixture"],
+        default_features=false,
+        optional=false,
+        target=None,
+    )
+
+pub def sample_resolution_graph() -> ResolutionGraph:
+    """Construct an explicitly synthetic ResolutionGraph for schema and malformed-input coverage."""
+    return ResolutionGraph(
+        host="fixture",
+        target="fixture",
+        roots=[sample_graph_root()],
+    )
+
+pub def sample_log_position() -> LogPosition:
+    """Construct an explicitly synthetic LogPosition for schema and malformed-input coverage."""
+    return LogPosition(
+        id="fixture",
+        at="fixture",
+    )
+
+pub def sample_catalog_log() -> CatalogLog:
+    """Construct an explicitly synthetic CatalogLog for schema and malformed-input coverage."""
+    return CatalogLog(
+        events=1,
+        last=None,
+    )
+
+pub def sample_catalog_counts() -> CatalogCounts:
+    """Construct an explicitly synthetic CatalogCounts for schema and malformed-input coverage."""
+    return CatalogCounts(
+        packages=1,
+        versions=1,
+        facts=1,
+        assets=1,
+    )
+
+pub def sample_catalog_entry() -> CatalogEntry:
+    """Construct an explicitly synthetic CatalogEntry for schema and malformed-input coverage."""
+    return CatalogEntry(
+        name="fixture",
+        latest="fixture",
+        versions=1,
+        description="fixture",
+        license="fixture",
+        build_targets=["fixture"],
+        page="fixture",
+    )
+
+pub def sample_catalog() -> Catalog:
+    """Construct an explicitly synthetic Catalog for schema and malformed-input coverage."""
+    return Catalog(
+        log=sample_catalog_log(),
+        counts=sample_catalog_counts(),
+        packages=[sample_catalog_entry()],
+    )
+
+pub def sample_upstream_link() -> UpstreamLink:
+    """Construct an explicitly synthetic UpstreamLink for schema and malformed-input coverage."""
+    return UpstreamLink(
+        registry="fixture",
+        package="fixture",
+        url="fixture",
+    )
+
+pub def sample_revision_summary() -> RevisionSummary:
+    """Construct an explicitly synthetic RevisionSummary for schema and malformed-input coverage."""
+    return RevisionSummary(
+        revision=1,
+        adopted="fixture",
+        archive="fixture",
+        manifest="fixture",
+        reason="fixture",
+    )
+
+pub def sample_registry_roles() -> RegistryRoles:
+    """Construct an explicitly synthetic RegistryRoles for schema and malformed-input coverage."""
+    return RegistryRoles(
+        adopter="fixture",
+        publisher="fixture",
+    )
+
+pub def sample_catalog_document() -> CatalogDocument:
+    """Construct an explicitly synthetic CatalogDocument for schema and malformed-input coverage."""
+    return CatalogDocument(
+        document=sample_document(),
+        content="fixture",
+    )
+
+pub def sample_catalog_fact() -> CatalogFact:
+    """Construct an explicitly synthetic CatalogFact for schema and malformed-input coverage."""
+    return CatalogFact(
+        binding=sample_binding(),
+        status=CatalogFactStatus.Harvested,
+        owners=["fixture"],
+    )
+
+pub def sample_catalog_rust() -> CatalogRust:
+    """Construct an explicitly synthetic CatalogRust for schema and malformed-input coverage."""
+    return CatalogRust(
+        name="fixture",
+        kind=sample_rust_kind(),
+        edition="fixture",
+        build_script=None,
+    )
+
+pub def sample_catalog_version() -> CatalogVersion:
+    """Construct an explicitly synthetic CatalogVersion for schema and malformed-input coverage."""
+    return CatalogVersion(
+        version="fixture",
+        revision=1,
+        revisions=[sample_revision_summary()],
+        yanked=false,
+        yank_reason="fixture",
+        adopted="fixture",
+        registry=sample_registry_roles(),
+        manifest="fixture",
+        archive="fixture",
+        upstream=sample_upstream_package(),
+        rust_facet=sample_catalog_rust(),
+        features={"fixture": ["feature"]},
+        dependencies=[sample_dependency()],
+        about=None,
+        keywords=["fixture"],
+        categories=["fixture"],
+        vcs=None,
+        files=None,
+        documents=[sample_catalog_document()],
+        facts=[sample_catalog_fact()],
+        assets=[sample_manifest_asset()],
+        advisories=1,
+        advisory_notes=["fixture"],
+    )
+
+pub def sample_catalog_page() -> CatalogPage:
+    """Construct an explicitly synthetic CatalogPage for schema and malformed-input coverage."""
+    return CatalogPage(
+        name="fixture",
+        upstream=sample_upstream_link(),
+        versions=[sample_catalog_version()],
+    )
+
+pub def sample_advisory_event() -> AdvisoryEvent:
+    """Construct an explicitly synthetic AdvisoryEvent for schema and malformed-input coverage."""
+    return AdvisoryEvent(
+        header=sample_event_header(),
+        text="fixture",
+    )
+
+pub def sample_file_statement() -> FileStatement:
+    """Construct an explicitly synthetic FileStatement for schema and malformed-input coverage."""
+    return FileStatement(
+        registry="fixture",
+        key="fixture",
+        kind=sample_statement_kind(),
+        sequence=1,
+        payload_sha256="fixture",
+        signature="fixture",
+    )
+
+pub def sample_registry_root() -> RegistryRoot:
+    """Construct an explicitly synthetic RegistryRoot for schema and malformed-input coverage."""
+    return RegistryRoot(
+        registry="fixture",
+        root="fixture",
+    )
+
+pub def sample_rust_index_facet() -> RustIndexFacet:
+    """Construct an explicitly synthetic RustIndexFacet for schema and malformed-input coverage."""
+    return RustIndexFacet(
+        name="fixture",
+        kind="fixture",
+        edition="fixture",
+        build_script=None,
+    )
+
+pub def sample_index_dependency() -> IndexDependency:
+    """Construct an explicitly synthetic IndexDependency for schema and malformed-input coverage."""
+    return IndexDependency(
+        name="fixture",
+        loaf="fixture",
+        req="fixture",
+        features=["fixture"],
+        default_features=false,
+        optional=false,
+        target=None,
+    )
+
+pub def sample_adopted_provenance() -> AdoptedProvenance:
+    """Construct an explicitly synthetic AdoptedProvenance for schema and malformed-input coverage."""
+    return AdoptedProvenance(
+        registry="fixture",
+        package="fixture",
+        version="fixture",
+        checksum="fixture",
+        revision=1,
+    )
+
+pub def sample_toolchain_requirements() -> ToolchainRequirements:
+    """Construct an explicitly synthetic ToolchainRequirements for schema and malformed-input coverage."""
+    return ToolchainRequirements(
+        compiler="fixture",
+        oven="fixture",
+    )
+
+pub def sample_fact_summary() -> FactSummary:
+    """Construct an explicitly synthetic FactSummary for schema and malformed-input coverage."""
+    return FactSummary(
+        toolchain="fixture",
+        target="fixture",
+        profile="fixture",
+        features=["fixture"],
+        owners=["fixture"],
+        status=sample_fact_status(),
+    )
+
+pub def sample_index_version() -> IndexVersion:
+    """Construct an explicitly synthetic IndexVersion for schema and malformed-input coverage."""
+    return IndexVersion(
+        clove=None,
+        name="fixture",
+        version="fixture",
+        cksum="fixture",
+        facets=["fixture"],
+        rust_facet=None,
+        deps=[sample_index_dependency()],
+        features={"fixture": ["feature"]},
+        adopted=None,
+        requires=None,
+        yanked=false,
+        publisher="fixture",
+        manifest="fixture",
+        assets=1,
+        facts=[sample_fact_summary()],
+        advisories=1,
+    )
+
+pub def sample_asset_record() -> AssetRecord:
+    """Construct an explicitly synthetic AssetRecord for schema and malformed-input coverage."""
+    return AssetRecord(
+        archive="fixture",
+        unit_identity="fixture",
+        entry="fixture",
+        payload="fixture",
+        builder=sample_builder(),
+        attestation="fixture",
+        location=sample_location(),
+        toolchain=None,
+        revision=None,
+    )
+
+pub def sample_asset_event() -> AssetEvent:
+    """Construct an explicitly synthetic AssetEvent for schema and malformed-input coverage."""
+    return AssetEvent(
+        header=sample_event_header(),
+        binding=sample_binding(),
+        asset=sample_asset_record(),
+    )
+
+pub def sample_crates_source() -> CratesSource:
+    """Construct an explicitly synthetic CratesSource for schema and malformed-input coverage."""
+    return CratesSource(
+        registry="fixture",
+        checksum="fixture",
+    )
+
+pub def sample_publish_event() -> PublishEvent:
+    """Construct an explicitly synthetic PublishEvent for schema and malformed-input coverage."""
+    return PublishEvent(
+        header=sample_event_header("crates-io"),
+        source=sample_crates_source(),
+        notes="fixture",
+    )
+
+pub def sample_authored_source() -> AuthoredSource:
+    """Construct an explicitly synthetic AuthoredSource for schema and malformed-input coverage."""
+    return AuthoredSource(
+        archive="fixture",
+        bytes=1,
+        location=sample_location(),
+    )
+
+pub def sample_publish_attestation() -> PublishAttestation:
+    """Construct an explicitly synthetic PublishAttestation for schema and malformed-input coverage."""
+    return PublishAttestation(
+        bundle="fixture",
+        url="fixture",
+    )
+
+pub def sample_authored_publish_event() -> AuthoredPublishEvent:
+    """Construct an explicitly synthetic AuthoredPublishEvent for schema and malformed-input coverage."""
+    return AuthoredPublishEvent(
+        header=sample_event_header(),
+        source=sample_authored_source(),
+        manifest="fixture",
+        facets=[sample_facet()],
+        publisher=sample_workflow_run(),
+        attestation=sample_publish_attestation(),
+    )
+
+pub def sample_trusted_publisher_event() -> TrustedPublisherEvent:
+    """Construct an explicitly synthetic TrustedPublisherEvent for schema and malformed-input coverage."""
+    return TrustedPublisherEvent(
+        header=sample_event_header(),
+        action=sample_publisher_action(),
+        provider="fixture",
+        issuer="fixture",
+        repository="fixture",
+        workflow="fixture",
+        ref="fixture",
+    )
+
+pub def sample_out_file() -> OutFile:
+    """Construct an explicitly synthetic OutFile for schema and malformed-input coverage."""
+    return OutFile(
+        name="fixture",
+        path="fixture",
+        digest="fixture",
+    )
+
+pub def sample_fact_environment() -> FactEnvironment:
+    """Construct an explicitly synthetic FactEnvironment for schema and malformed-input coverage."""
+    return FactEnvironment(
+        name="fixture",
+        value=sample_fact_value(),
+    )
+
+pub def sample_executable() -> Executable:
+    """Construct an explicitly synthetic Executable for schema and malformed-input coverage."""
+    return Executable(
+        name="fixture",
+        path="fixture",
+        digest="fixture",
+        owner="fixture",
+    )
+
+pub def sample_record_environment() -> RecordEnvironment:
+    """Construct an explicitly synthetic RecordEnvironment for schema and malformed-input coverage."""
+    return RecordEnvironment(
+        name="fixture",
+        value=sample_record_value(),
+    )
+
+pub def sample_tree_member() -> TreeMember:
+    """Construct an explicitly synthetic TreeMember for schema and malformed-input coverage."""
+    return TreeMember(
+        path="fixture",
+        digest="fixture",
+    )
+
+pub def sample_artifact() -> Artifact:
+    """Construct an explicitly synthetic Artifact for schema and malformed-input coverage."""
+    return Artifact(
+        name="fixture",
+        kind=sample_artifact_kind(),
+        path="fixture",
+        digest="fixture",
+        members=[sample_tree_member()],
+    )
+
+pub def sample_compiled_object() -> CompiledObject:
+    """Construct an explicitly synthetic CompiledObject for schema and malformed-input coverage."""
+    return CompiledObject(
+        name="fixture",
+        language=sample_language(),
+        arguments=[sample_argument()],
+        reads=["fixture"],
+    )
+
+pub def sample_library() -> Library:
+    """Construct an explicitly synthetic Library for schema and malformed-input coverage."""
+    return Library(
+        name="fixture",
+        kind=sample_library_kind(),
+    )
+
+pub def sample_link_record() -> LinkRecord:
+    """Construct an explicitly synthetic LinkRecord for schema and malformed-input coverage."""
+    return LinkRecord(
+        name="fixture",
+        target="fixture",
+        executable=sample_executable(),
+        environment=[sample_record_environment()],
+        sources=[sample_artifact()],
+        objects=[sample_compiled_object()],
+        library=sample_library(),
+    )
+
+pub def sample_tool_output() -> ToolOutput:
+    """Construct an explicitly synthetic ToolOutput for schema and malformed-input coverage."""
+    return ToolOutput(
+        name="fixture",
+        kind=sample_artifact_kind(),
+        path="fixture",
+    )
+
+pub def sample_tool_record() -> ToolRecord:
+    """Construct an explicitly synthetic ToolRecord for schema and malformed-input coverage."""
+    return ToolRecord(
+        name="fixture",
+        target="fixture",
+        executable=sample_executable(),
+        environment=[sample_record_environment()],
+        inputs=[sample_artifact()],
+        outputs=[sample_tool_output()],
+        arguments=[sample_argument()],
+    )
+
+pub def sample_fact() -> Fact:
+    """Construct an explicitly synthetic Fact for schema and malformed-input coverage."""
+    return Fact(
+        binding=sample_binding(),
+        cfg=["fixture"],
+        out=[sample_out_file()],
+        environment=[sample_fact_environment()],
+        link=[sample_link_record()],
+        tool=[sample_tool_record()],
+        harvested_from=None,
+    )
+
+pub def sample_evidence() -> Evidence:
+    """Construct an explicitly synthetic Evidence for schema and malformed-input coverage."""
+    return Evidence(
+        method=None,
+        receipt=None,
+        host=None,
+        domain=None,
+        graph=None,
+        hazards=["fixture"],
+        rustc_identity=None,
+        cargo_version=None,
+        cargo_lock_digest=None,
+        cargo_manifest_digest=None,
+        sandbox=None,
+        compiler_probes=["fixture"],
+    )
+
+pub def sample_fact_event() -> FactEvent:
+    """Construct an explicitly synthetic FactEvent for schema and malformed-input coverage."""
+    return FactEvent(
+        header=sample_event_header(),
+        fact=sample_fact(),
+        evidence=sample_evidence(),
+    )
+
+pub def sample_registry_builder() -> RegistryBuilder:
+    """Construct an explicitly synthetic RegistryBuilder for schema and malformed-input coverage."""
+    return RegistryBuilder(
+        repository="fixture",
+        workflow="fixture",
+        ref="fixture",
+    )
+
+pub def sample_policy() -> Policy:
+    """Construct an explicitly synthetic Policy for schema and malformed-input coverage."""
+    return Policy(
+        reserved_scopes=["fixture"],
+        adoption_scopes=["fixture"],
+        authored_scopes=["fixture"],
+        release_age_floor_hours=1,
+        supported_toolchains=["fixture"],
+        registry_builder=sample_registry_builder(),
+    )
+
+pub def sample_upstream_package() -> UpstreamPackage:
+    """Construct an explicitly synthetic UpstreamPackage for schema and malformed-input coverage."""
+    return UpstreamPackage(
+        registry="fixture",
+        package="fixture",
+        version="fixture",
+        checksum="fixture",
+    )
+
+pub def sample_rust_facet() -> RustFacet:
+    """Construct an explicitly synthetic RustFacet for schema and malformed-input coverage."""
+    return RustFacet(
+        name="fixture",
+        kind=sample_rust_kind(),
+        edition="fixture",
+        root="fixture",
+        build_script=None,
+        inputs=["fixture"],
+    )
+
+pub def sample_dependency() -> Dependency:
+    """Construct an explicitly synthetic Dependency for schema and malformed-input coverage."""
+    return Dependency(
+        name="fixture",
+        loaf="fixture",
+        req="fixture",
+        features=["fixture"],
+        default_features=false,
+        optional=false,
+        target=None,
+    )
+
+pub def sample_about() -> About:
+    """Construct an explicitly synthetic About for schema and malformed-input coverage."""
+    return About(
+        authors=["fixture"],
+        description="fixture",
+        documentation="fixture",
+        homepage="fixture",
+        license="fixture",
+        license_file="fixture",
+        readme="fixture",
+        repository="fixture",
+        rust_version="fixture",
+    )
+
+pub def sample_file_origins() -> FileOrigins:
+    """Construct an explicitly synthetic FileOrigins for schema and malformed-input coverage."""
+    return FileOrigins(
+        license=sample_file_origin(),
+        readme=sample_file_origin(),
+    )
+
+pub def sample_document() -> Document:
+    """Construct an explicitly synthetic Document for schema and malformed-input coverage."""
+    return Document(
+        role=sample_document_role(),
+        path="fixture",
+        digest="fixture",
+        bytes=1,
+        format=sample_document_format(),
+        origin=sample_file_origin(),
+    )
+
+pub def sample_vcs() -> Vcs:
+    """Construct an explicitly synthetic Vcs for schema and malformed-input coverage."""
+    return Vcs(
+        system="fixture",
+        commit="fixture",
+        path="fixture",
+        dirty=None,
+    )
+
+pub def sample_taxonomy() -> Taxonomy:
+    """Construct an explicitly synthetic Taxonomy for schema and malformed-input coverage."""
+    return Taxonomy(
+        keywords=["fixture"],
+        categories=["fixture"],
+    )
+
+pub def sample_correction() -> Correction:
+    """Construct an explicitly synthetic Correction for schema and malformed-input coverage."""
+    return Correction(
+        supersedes=1,
+        reason="fixture",
+    )
+
+pub def sample_adopt_event() -> AdoptEvent:
+    """Construct an explicitly synthetic AdoptEvent for schema and malformed-input coverage."""
+    return AdoptEvent(
+        header=sample_event_header("crates-io"),
+        revision=1,
+        tool=None,
+        correction=None,
+        upstream=sample_upstream_package(),
+        rust_facet=sample_rust_facet(),
+        features={"fixture": ["feature"]},
+        deps=[sample_dependency()],
+        manifest="fixture",
+        archive="fixture",
+        about=None,
+        files=None,
+        documents=[sample_document()],
+        vcs=None,
+        taxonomy=None,
+    )
+
+pub def sample_derived_from() -> DerivedFrom:
+    """Construct an explicitly synthetic DerivedFrom for schema and malformed-input coverage."""
+    return DerivedFrom(
+        loaf="fixture",
+        version="fixture",
+        revision=1,
+        cksum="fixture",
+        subtree="fixture",
+    )
+
+pub def sample_clove_adopt_event() -> CloveAdoptEvent:
+    """Construct an explicitly synthetic CloveAdoptEvent for schema and malformed-input coverage."""
+    return CloveAdoptEvent(
+        header=sample_event_header("c"),
+        archive="fixture",
+        manifest="fixture",
+        revision=1,
+        tool="fixture",
+        derived_from=sample_derived_from(),
+    )
+
+pub def sample_manifest_asset() -> ManifestAsset:
+    """Construct an explicitly synthetic ManifestAsset for schema and malformed-input coverage."""
+    return ManifestAsset(
+        binding=sample_binding(),
+        asset=sample_asset_record(),
+    )
+
+pub def sample_asset_manifest() -> AssetManifest:
+    """Construct an explicitly synthetic AssetManifest for schema and malformed-input coverage."""
+    return AssetManifest(
+        name="fixture",
+        version="fixture",
+        revision=None,
+        assets=[sample_manifest_asset()],
+    )
+
+pub def sample_subject() -> Subject:
+    """Construct an explicitly synthetic Subject for schema and malformed-input coverage."""
+    return Subject(
+        scope="fixture",
+        name="fixture",
+        version="fixture",
+    )
+
+pub def sample_binding() -> Binding:
+    """Construct an explicitly synthetic Binding for schema and malformed-input coverage."""
+    return Binding(
+        toolchain="fixture",
+        target="fixture",
+        profile=sample_profile(),
+        features=["fixture"],
+    )
+
+pub def sample_location() -> Location:
+    """Construct an explicitly synthetic Location for schema and malformed-input coverage."""
+    return Location(
+        registry="fixture",
+        repository="fixture",
+        tag="fixture",
+    )
+
+pub def sample_workflow_run() -> WorkflowRun:
+    """Construct an explicitly synthetic WorkflowRun for schema and malformed-input coverage."""
+    return WorkflowRun(
+        identity="fixture",
+        issuer="fixture",
+        repository="fixture",
+        workflow="fixture",
+        ref="fixture",
+        commit="fixture",
+    )
+
+pub def sample_attested_run() -> AttestedRun:
+    """Construct an explicitly synthetic AttestedRun for schema and malformed-input coverage."""
+    return AttestedRun(
+        run=sample_workflow_run(),
+        bundle="fixture",
+    )
+
+pub def sample_event_header(scope: str = "fixture") -> EventHeader:
+    """Construct an explicitly synthetic EventHeader for schema and malformed-input coverage."""
+    mut subject = sample_subject()
+    subject.scope = scope
+    return EventHeader(
+        at="fixture",
+        actor="fixture",
+        subject=subject,
+        recorded_under=sample_recorded_under(),
+    )
+
+pub def sample_publisher_request() -> PublisherRequest:
+    """Construct an explicitly synthetic PublisherRequest for schema and malformed-input coverage."""
+    return PublisherRequest(
+        request="fixture",
+        publisher=sample_attested_run(),
+        attestation="fixture",
+    )
+
+pub def sample_yank_event() -> YankEvent:
+    """Construct an explicitly synthetic YankEvent for schema and malformed-input coverage."""
+    return YankEvent(
+        header=sample_event_header(),
+        reason="fixture",
+        request=None,
+    )
+
+pub def sample_unyank_event() -> UnyankEvent:
+    """Use exactly the yank sample's header, reason and request under its distinct nominal root."""
+    value = sample_yank_event()
+    return UnyankEvent(header=value.header, reason=value.reason, request=value.request)
+
+
+pub def sample_attestation() -> Attestation:
+    """Construct an explicitly synthetic Attestation for schema and malformed-input coverage."""
+    return Attestation(
+        asset="fixture",
+        unit_identity="fixture",
+        reference="fixture",
+    )
+
+pub def sample_attest_event() -> AttestEvent:
+    """Construct an explicitly synthetic AttestEvent for schema and malformed-input coverage."""
+    return AttestEvent(
+        header=sample_event_header(),
+        binding=sample_binding(),
+        owners=["fixture"],
+        attestation=sample_attestation(),
+    )
+
+pub def sample_fact_status() -> FactStatus:
+    """Select a synthetic FactStatus value."""
+    return FactStatus.Harvested
+
+pub def sample_statement_kind() -> StatementKind:
+    """Select a synthetic StatementKind value."""
+    return StatementKind.Index
+
+pub def sample_builder() -> Builder:
+    """Select a synthetic Builder value."""
+    return Builder.Publisher(sample_attested_run())
+
+pub def sample_facet() -> Facet:
+    """Select a synthetic Facet value."""
+    return Facet.Incan
+
+pub def sample_publisher_action() -> PublisherAction:
+    """Select a synthetic PublisherAction value."""
+    return PublisherAction.Add
+
+pub def sample_domain() -> Domain:
+    """Select a synthetic Domain value."""
+    return Domain.Host
+
+pub def sample_fact_value() -> FactValue:
+    """Select a synthetic FactValue value."""
+    return FactValue.Literal("fixture")
+
+pub def sample_record_value() -> RecordValue:
+    """Select a synthetic RecordValue value."""
+    return RecordValue.Input("fixture")
+
+pub def sample_artifact_kind() -> ArtifactKind:
+    """Select a synthetic ArtifactKind value."""
+    return ArtifactKind.File
+
+pub def sample_argument() -> Argument:
+    """Select a synthetic Argument value."""
+    return Argument.Literal("fixture")
+
+pub def sample_language() -> Language:
+    """Select a synthetic Language value."""
+    return Language.C
+
+pub def sample_library_kind() -> LibraryKind:
+    """Select a synthetic LibraryKind value."""
+    return LibraryKind.Static
+
+pub def sample_rust_kind() -> RustKind:
+    """Select a synthetic RustKind value."""
+    return RustKind.Lib
+
+pub def sample_file_origin() -> FileOrigin:
+    """Select a synthetic FileOrigin value."""
+    return FileOrigin.Package
+
+pub def sample_document_role() -> DocumentRole:
+    """Select a synthetic DocumentRole value."""
+    return DocumentRole.Readme
+
+pub def sample_document_format() -> DocumentFormat:
+    """Select a synthetic DocumentFormat value."""
+    return DocumentFormat.Markdown
+
+pub def sample_event() -> Event:
+    """Select a synthetic Event value."""
+    return Event.Publish(sample_publish_event())
+
+pub def sample_profile() -> Profile:
+    """Select a synthetic Profile value."""
+    return Profile.Release
+
+pub def sample_recorded_under() -> RecordedUnder:
+    """Select a synthetic RecordedUnder value."""
+    return RecordedUnder.IncanPub

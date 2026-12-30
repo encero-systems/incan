@@ -1,0 +1,10 @@
+"""An archive's member list is read as the host's `tar` writes it."""
+
+from pub::incan_platform.archive_entries import listed_member
+
+
+def test_a_windows_listing_line_loses_its_carriage_return_and_no_other_does() -> None:
+    """Windows's `tar` ends a line with `\\r\\n`; elsewhere a name keeps every character, a final `\\r` included."""
+    assert listed_member("bin/incan.exe\r", "windows") == "bin/incan.exe"
+    assert listed_member("bin/incan.exe", "windows") == "bin/incan.exe"
+    assert listed_member("bin/incan\r", "macos") == "bin/incan\r"

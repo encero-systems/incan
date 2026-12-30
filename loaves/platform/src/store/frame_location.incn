@@ -1,0 +1,40 @@
+"""Immutable frame coordinates shared by staged writes and index entries, without either layer owning the other."""
+
+# Fixed-width coordinates in the canonical segment format.
+pub const COORDINATE_BYTES: int = 8
+
+# Framed locations use nonnegative offsets. A whole shared value needs no range offset.
+const WHOLE_VALUE_OFFSET: int = -1
+
+
+pub model Location:
+    """Where a key's checked value lives, in a record frame or a content-addressed shared payload."""
+
+    pub segment: str
+    pub offset: int
+    pub length: int
+    pub digest: bytes
+    pub tombstone: bool
+    # An inline value can authenticate just its payload while retaining the complete frame extent.
+    pub inline_value: bool = false
+
+    @staticmethod
+    pub def shared_value(segment: str, length: int, digest: bytes) -> Location:
+        """Locate a shared value that occupies its full content-addressed file."""
+        return Location(segment=segment, offset=WHOLE_VALUE_OFFSET, length=length, digest=digest, tombstone=false)
+
+    pub def is_shared(self) -> bool:
+        """Whether the selected value occupies a whole raw file instead of a framed segment range."""
+        return self.offset == WHOLE_VALUE_OFFSET
+
+    pub def physical_offset(self) -> int:
+        """Return the byte offset to read from either representation."""
+        if self.is_shared():
+            return 0
+        return self.offset
+
+    pub def value_prefix_length(self, key: str) -> int:
+        """The bytes before the payload within this extent, regardless of its digest kind."""
+        if self.is_shared():
+            return 0
+        return COORDINATE_BYTES + len(key.encode("utf-8"))

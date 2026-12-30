@@ -4,37 +4,137 @@
 //! RFC 005 refuses unsafe Rust calls from Incan. This facet contains only the OS calls needed to expose host-aligned
 //! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
-//! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
-//! the wait for one of a set of sockets to become readable, the cancellation of a child's pending pipe transfers, the
-//! read and raise of the process's open-file limit, and the filesystem status and scratch calls that supply a
-//! physical volume identity to Oven; observation, process-tree policy, grant enforcement, publication, release policy
-//! and encoding stay in Incan. Neither supported clock advances during suspend or follows wall-clock adjustments.
-//! Values compare across processes on the same host boot.
+//! group, the Job Object that ends a child and its descendants on Windows, beside the threads that reap the children a
+//! long-lived process starts and does not wait on, as they exit, the wait for one of a set of sockets to become
+//! readable, the cancellation of a child's pending pipe transfers, the read and raise of the process's open-file limit,
+//! and the filesystem attribute and scratch calls that supply a physical volume identity and stored entry names to
+//! Oven; observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan.
+//! Neither supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes
+//! on the same host boot.
 
-#[cfg(target_os = "macos")]
-use std::ffi::CStr;
-#[cfg(target_os = "macos")]
-use std::fmt::Write as _;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 
-pub use filesystem_status::{anonymous_input_clock, read_followed_status, read_opened_status, volume_scratch};
+pub use access_checks::access_checks_bypassed;
+pub use closing::{FINISH_BYTES, finish_stream};
+#[cfg(windows)]
+pub use detached_process::end_children_with_this_process;
+pub use detached_process::spawn_detached;
+pub use endpoint_folder::endpoint_folder;
+pub use filesystem_volume::{
+    anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
+};
+pub use folder_owner::{
+    folder_identity, foreign_folder, make_folder_as, make_own_folder, own_folder, require_own_folder, writable_folder,
+};
+pub use mirror_path::mirror_relative;
+pub use named_program::named_program;
+pub use names::{folder_name, folder_name_target, immutable_file_name, name_leads_to, remove_file_name, retire_folder};
+pub use ownership::{
+    EntropySource, EntryStatus, create_private, create_private_folder, entry_status, only_owner_opens,
+    only_owner_reaches, own_owner, path_owner, peer_owner, private_directory_permissions, refuse_writes,
+    restrict_to_owner, temporary_entries_stable,
+};
 #[cfg(unix)]
 pub use process_boundary::{
-    CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
-    wait_socket, write_socket,
+    CancellablePipe, LocalListener, LocalStream, PipeCancellation, ProcessProbe, accept_capacity, connect_in_progress,
+    descriptors_exhausted, dial_nonblocking, inherited_stream, is_socket, listener_descriptor, peer_pid, read_socket,
+    short_endpoint_folder, spawn_unmasked, stream_as_stdio, stream_descriptor, wait_socket, write_socket,
+};
+pub use process_group::{
+    ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, run_program, signal_name,
+    without_window,
+};
+pub use process_leases::{hold_lease, open_free_lease};
+pub use process_list::process_arguments;
+pub use process_table::{ProcessRecord, process_records, process_table_text};
+pub use program_replacement::replace_running_program;
+pub use programs::{find_program, is_program};
+pub use request_jobs::RequestJobs;
+pub use search_path::{join_search_path, split_search_path};
+pub use stamp_clock::{settled_change, stamp_clock};
+#[cfg(windows)]
+pub use windows_host::{NOFILE_UNLIMITED, read_nofile, set_nofile, spawn_unmasked, wait_readable};
+#[cfg(windows)]
+pub use windows_job_pool::{JobPool, TakenJobs};
+#[cfg(windows)]
+pub use windows_measurements::{
+    barrier_sync, current_process_footprint, raw_uptime_ns, windows_boot_session, windows_physical_memory,
 };
 #[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
+#[cfg(windows)]
+pub use windows_sockets::{
+    LocalListener, LocalStream, ProcessProbe, accept_capacity, connect_in_progress, descriptors_exhausted,
+    dial_nonblocking, inherited_stream, is_socket, listener_descriptor, peer_pid, read_socket, short_endpoint_folder,
+    stream_as_stdio, stream_descriptor, wait_socket, write_socket,
+};
 
-pub use compiler_containment::{CompilerPipe, ProgramContainment, contained_compiler, contained_program};
+pub use compiler_containment::{
+    CompilerPipe, ProgramContainment, contained_compiler, contained_compiler_with_jobs, contained_program,
+    open_job_pool, own_program_loader, refuse_writable_executable_grants,
+};
 
+pub use host_conventions::{
+    archive_program, compiler_environment_names, containment_mechanism, default_link_program, exception_text,
+    finish_resident_arguments, harness_program, host_triple, invocation_name, kept_variables, listed_member,
+    member_attributes, null_device, open_member_hint, resident_program, same_program_name, search_path_minimum,
+    temporary_variables, unix_metadata_mode, unix_mode, unix_status_mode,
+};
+
+pub use program_alias::{prepare_program_alias, publish_program_alias};
+pub use receipt_pipes::{
+    ReportedRun, adopt_receipt_run, bind_receipt_pipe, finish_member_receipts, finish_receipt_run, hand_on_receipt_run,
+    launch_receipts, reporting_receipts, run_reported, select_receipt_members, standalone_receipts,
+};
+mod access_checks;
+mod closing;
 mod compiler_containment;
+mod detached_process;
+mod endpoint_folder;
+mod filesystem_volume;
+mod folder_owner;
+mod host_conventions;
+#[cfg(test)]
+mod local_sockets_tests;
+mod mirror_path;
+mod named_program;
+mod names;
+mod ownership;
+#[cfg(test)]
+mod primitive_children;
 #[cfg(unix)]
 mod process_boundary;
+mod process_group;
+mod process_leases;
+mod process_list;
+mod process_table;
+mod program_alias;
+mod program_replacement;
+mod programs;
+mod receipt_pipes;
+mod request_jobs;
+mod search_path;
+mod stamp_clock;
+#[cfg(unix)]
+mod stream_drain;
+#[cfg(test)]
+mod test_folder;
+#[cfg(windows)]
+mod windows_build_tools;
+#[cfg(windows)]
+mod windows_host;
+#[cfg(windows)]
+mod windows_job_pool;
+#[cfg(windows)]
+mod windows_measurements;
+#[cfg(windows)]
+mod windows_ownership;
 #[cfg(windows)]
 mod windows_pipes;
+#[cfg(windows)]
+mod windows_sockets;
 
 #[cfg(target_os = "macos")]
 type MemoryReader = Option<
@@ -83,7 +183,12 @@ pub fn release_free_heap() {
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn release_free_heap() {}
 
+/// The value [`read_nofile`] reports for an unlimited count.
+#[cfg(unix)]
+pub const NOFILE_UNLIMITED: u64 = libc::RLIM_INFINITY;
+
 /// Read both descriptor limits in one call. Incan interprets the returned limits and the kernel's infinity sentinel.
+#[cfg(unix)]
 pub fn read_nofile() -> io::Result<(u64, u64)> {
     let mut limits = libc::rlimit {
         rlim_cur: 0,
@@ -97,6 +202,7 @@ pub fn read_nofile() -> io::Result<(u64, u64)> {
 }
 
 /// Ask the kernel to set the descriptor soft limit while carrying the observed hard limit through unchanged.
+#[cfg(unix)]
 pub fn set_nofile(soft: u64, hard: u64) -> io::Result<()> {
     let limits = libc::rlimit {
         rlim_cur: soft,
@@ -222,7 +328,7 @@ pub fn current_process_footprint() -> io::Result<u64> {
 }
 
 /// Refuse a footprint reading on a target without an implemented resource probe.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn current_process_footprint() -> io::Result<u64> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -230,135 +336,8 @@ pub fn current_process_footprint() -> io::Result<u64> {
     ))
 }
 
-/// Return one tab-separated row per live process owned by the current macOS user.
-///
-/// Each row is `pid`, parent pid, current physical footprint, lifetime maximum physical footprint, resident bytes and
-/// the kernel process name. A process that exits between enumeration and either record read is omitted.
-#[cfg(target_os = "macos")]
-pub fn process_table_text() -> io::Result<String> {
-    // SAFETY: a null buffer asks only for the number of processes.
-    let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if needed <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut pids = vec![0 as libc::pid_t; usize::try_from(needed).map_err(io::Error::other)? + 256];
-    let capacity = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).map_err(io::Error::other)?;
-    // SAFETY: `pids` is writable for `capacity` bytes.
-    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), capacity) };
-    if filled < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let count = usize::try_from(filled).map_err(io::Error::other)?.min(pids.len());
-    // SAFETY: `getuid` has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let mut table = String::new();
-    for &pid in &pids[..count] {
-        if pid <= 0 {
-            continue;
-        }
-        // SAFETY: `proc_bsdinfo` holds only integers and byte arrays, so the zeroed value is valid.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).map_err(io::Error::other)?;
-        // SAFETY: `info` is writable for `size` bytes, the record PROC_PIDTBSDINFO fills.
-        let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-        if read != size || info.pbi_uid != uid {
-            continue;
-        }
-        // SAFETY: `rusage_info_v4` holds only integers, so the zeroed value is valid.
-        let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-        // SAFETY: the buffer addresses a writable `rusage_info_v4`, the record the V4 flavor fills.
-        if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) } != 0 {
-            continue;
-        }
-        // SAFETY: the kernel NUL-terminates `pbi_name` within its array; the zeroed buffer ends in NUL otherwise.
-        let mut name = unsafe { CStr::from_ptr(info.pbi_name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        if name.is_empty() {
-            // SAFETY: as above, for the shorter command name.
-            name = unsafe { CStr::from_ptr(info.pbi_comm.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-        }
-        writeln!(
-            table,
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            pid,
-            info.pbi_ppid,
-            usage.ri_phys_footprint,
-            usage.ri_lifetime_max_phys_footprint,
-            usage.ri_resident_size,
-            name.replace(['\t', '\n'], " ")
-        )
-        .map_err(io::Error::other)?;
-    }
-    Ok(table)
-}
-
-/// Return one tab-separated row per live process owned by the current Linux user, read from `/proc`.
-///
-/// The columns are the macOS adapter's. Linux reports no physical footprint, so the current footprint is `VmRSS`, as
-/// [`current_process_footprint`] reads it, the lifetime maximum is `VmHWM`, the process's peak resident set, and the
-/// resident bytes are `VmRSS`. A process that exits while it is read is omitted.
-#[cfg(target_os = "linux")]
-pub fn process_table_text() -> io::Result<String> {
-    // SAFETY: `getuid` has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let mut table = String::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let Ok(entry) = entry else { continue };
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
-            continue;
-        };
-        if let Some(row) = linux_process_row(pid, &status, uid) {
-            table.push_str(&row);
-        }
-    }
-    Ok(table)
-}
-
-/// One process-table row from a `/proc/<pid>/status` record: nothing when another user owns the process, the record
-/// lacks its owner or parent, or the process has exited: a zombie that no parent has reaped yet holds no memory and no
-/// signal reaches it, so it is not live. A process without a user address space, such as a kernel thread, reports zero
-/// bytes.
-#[cfg(any(target_os = "linux", test))]
-fn linux_process_row(pid: u32, status: &str, uid: u32) -> Option<String> {
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':').map(str::trim))
-    };
-    let owner: u32 = field("Uid")?.split_whitespace().next()?.parse().ok()?;
-    if owner != uid || field("State").is_some_and(|state| state.starts_with('Z') || state.starts_with('X')) {
-        return None;
-    }
-    let parent: u32 = field("PPid")?.parse().ok()?;
-    let bytes = |name: &str| {
-        field(name)
-            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1024)
-    };
-    let resident = bytes("VmRSS");
-    let peak = bytes("VmHWM");
-    let name = field("Name").unwrap_or("").replace(['\t', '\n'], " ");
-    Some(format!("{pid}\t{parent}\t{resident}\t{peak}\t{resident}\t{name}\n"))
-}
-
-/// Refuse process-table observation where the platform has no process-table implementation.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn process_table_text() -> io::Result<String> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "process resource table unavailable",
-    ))
-}
-
 /// The CPU time, user plus system, that the Linux process `pid` and all of its threads have used, in nanoseconds, or
-/// none once it has ended.
+/// none once it has been reaped. A process that has ended and waits to be reaped still gives the total it used.
 ///
 /// This is the process's scheduler clock, which counts in nanoseconds. The user and system times of
 /// `/proc/<pid>/stat` count in clock ticks, usually 100 a second, so they cannot tell a process that used 10 ms apart
@@ -484,28 +463,6 @@ pub fn darwin_sysctl_number(name: &str) -> io::Result<u64> {
     ))
 }
 
-/// Send `SIGKILL` to every process of the process group `group`, which a child its owner started leads.
-///
-/// A group with no process left is not an error: its owner kills it to end it, and it has ended. Group 0 and 1 are
-/// refused, since they name the caller's own group and every process.
-pub fn kill_process_group(group: i64) -> io::Result<()> {
-    let group = libc::pid_t::try_from(group).map_err(io::Error::other)?;
-    if group <= 1 {
-        return Err(io::Error::other(format!(
-            "process group {group} is not one a started child leads"
-        )));
-    }
-    // SAFETY: `killpg` takes plain integers and signals only the processes of `group`.
-    if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(io::Error::other(format!("process group {group}: {error}")))
-}
-
 /// Read Linux's shared raw monotonic clock; invalid output and nanosecond overflow are errors.
 #[cfg(target_os = "linux")]
 pub fn raw_uptime_ns() -> io::Result<u64> {
@@ -526,7 +483,7 @@ pub fn raw_uptime_ns() -> io::Result<u64> {
 }
 
 /// Unsupported targets refuse observation instead of substituting another clock contract.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn raw_uptime_ns() -> io::Result<u64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "raw host clock unavailable"))
 }
@@ -548,9 +505,57 @@ pub fn barrier_sync(path: &str) -> io::Result<()> {
 }
 
 /// Elsewhere `fsync` (`sync_all`) already reaches stable storage in the order it is called.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn barrier_sync(path: &str) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
+}
+
+/// Submit a file's data or a directory's entries with ordinary filesystem synchronization: `fsync`, which on Apple
+/// hosts does not flush the drive's cache. Windows has no weaker flush by name, so there this is [`barrier_sync`].
+pub fn ordered_sync(path: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        // SAFETY: `file` keeps its descriptor open for the call.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    barrier_sync(path)
+}
+
+/// Refuse the Windows boot identity on another host.
+#[cfg(not(windows))]
+pub fn windows_boot_session() -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+}
+
+/// Refuse the Windows memory size on another host.
+#[cfg(not(windows))]
+pub fn windows_physical_memory() -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+}
+
+/// The version of the Windows SDK, then that of the Microsoft C++ build tools, that a link by the pinned `rustc` with
+/// its own `rust-lld` uses on this computer, such as `10.0.26100.0` and `14.44.35207`.
+///
+/// Both are read from the library folders that `rustc` hands the linker, found by the rules `rustc` follows, so a
+/// change of either product, or of a variable that selects one, changes the answer. Where the C runtime comes from
+/// another SDK version than the system's libraries, the first text names both: `10.0.22621.0+ucrt.10.0.26100.0`. It
+/// needs no elevation and writes nothing. Without installed tools it is `NotFound`; on another host it is
+/// `Unsupported`.
+pub fn windows_build_tools() -> io::Result<(String, String)> {
+    #[cfg(windows)]
+    {
+        windows_build_tools::versions()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+    }
 }
 
 /// Identify a writable local APFS mount through the filesystem record returned for the selected directory.
@@ -575,6 +580,7 @@ pub fn writable_local_apfs(_path: &str) -> io::Result<bool> {
 /// Wait until one of `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms` passes; a
 /// negative timeout waits without bound. Whether one did: a wait a signal interrupts reports none, so the caller reads
 /// its deadlines again. A negative descriptor is ignored, as a closed connection's is. Nothing is read or consumed.
+#[cfg(unix)]
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     let mut polled = Vec::with_capacity(descriptors.len());
     for &descriptor in descriptors {
@@ -619,31 +625,11 @@ pub fn retain_child(mut child: std::process::Child) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_process_group, linux_process_row, retain_child, wait_readable};
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
-
-    /// A Linux status record of this user's live process becomes one row in bytes; another user's process and an
-    /// exited one that no parent has reaped become none.
-    #[test]
-    fn a_linux_status_record_becomes_one_process_row() {
-        let status = "Name:\tincan worker\nUmask:\t0022\nPPid:\t41\nUid:\t501\t501\t501\t501\nVmHWM:\t    2048 kB\n\
-                      VmRSS:\t    1024 kB\n";
-        assert_eq!(
-            linux_process_row(42, status, 501).as_deref(),
-            Some("42\t41\t1048576\t2097152\t1048576\tincan worker\n")
-        );
-        assert_eq!(linux_process_row(42, status, 0), None);
-        let thread = "Name:\tkworker/0:1\nPPid:\t2\nUid:\t0\t0\t0\t0\n";
-        assert_eq!(
-            linux_process_row(7, thread, 0).as_deref(),
-            Some("7\t2\t0\t0\t0\tkworker/0:1\n")
-        );
-        let zombie = "Name:\tincan\nState:\tZ (zombie)\nPPid:\t1\nUid:\t501\t501\t501\t501\n";
-        assert_eq!(linux_process_row(9, zombie, 501), None);
-    }
+    use super::{retain_child, wait_readable};
 
     /// A Linux process's CPU time advances in steps far finer than a clock tick (10 ms at 100 a second), and a process
-    /// that has ended and been reaped has none.
+    /// that has ended and been reaped has none. Windows has no such test because the Platform reads no other process's
+    /// CPU time there: `linux_cpu_time` answers none.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_linux_cpu_time_reads_below_one_clock_tick() -> Result<(), Box<dyn std::error::Error>> {
@@ -665,27 +651,9 @@ mod tests {
         Ok(())
     }
 
-    /// A started child that leads its own process group ends at its owner's group kill, with that signal as its status.
-    #[test]
-    fn a_group_kill_ends_the_child_that_leads_it() -> Result<(), Box<dyn std::error::Error>> {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()?;
-        kill_process_group(i64::from(child.id()))?;
-        let status = child.wait()?;
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGKILL),
-            "the group kill did not end its leader"
-        );
-        // The group has ended; ending it again is not an error.
-        kill_process_group(i64::from(child.id()))?;
-        assert!(kill_process_group(0).is_err(), "group 0 names the caller's own group");
-        Ok(())
-    }
-
     /// The Darwin readings the coordinator's budget starts from are present: usable memory and a known pressure flag.
+    /// On Windows the Platform reads the machine's memory size, which `windows_measurements` tests, and neither a
+    /// pressure flag nor another process's memory.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_darwin_host_readings_are_present() -> Result<(), Box<dyn std::error::Error>> {
@@ -711,28 +679,88 @@ mod tests {
     #[test]
     fn a_wait_reports_a_readable_socket_and_otherwise_times_out() -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let (mut writer, reader) = std::os::unix::net::UnixStream::pair()?;
-        let descriptors = [-1, i64::from(reader.as_raw_fd())];
+        let (mut writer, reader) = connected_sockets()?;
+        let descriptors = [-1, descriptor(&reader)?];
         let started = std::time::Instant::now();
         assert!(!wait_readable(&descriptors, 50)?, "an empty socket read as readable");
+        assert!(!wait_readable(&[-1], 50)?, "a closed descriptor read as readable");
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(40),
-            "the wait ended before its timeout"
+            started.elapsed() >= std::time::Duration::from_millis(80),
+            "a wait ended before its timeout"
         );
         writer.write_all(b"x")?;
         assert!(wait_readable(&descriptors, -1)?, "a waiting byte was not reported");
-        let (closing, open) = std::os::unix::net::UnixStream::pair()?;
+        let (closing, open) = connected_sockets()?;
         drop(closing);
         assert!(
-            wait_readable(&[i64::from(open.as_raw_fd())], 1000)?,
+            wait_readable(&[descriptor(&open)?], 1000)?,
             "a hung-up peer was not reported"
         );
         Ok(())
     }
 
+    /// Two ends of one local TCP connection, a socket kind every host has.
+    fn connected_sockets() -> std::io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let near = std::net::TcpStream::connect(listener.local_addr()?)?;
+        Ok((near, listener.accept()?.0))
+    }
+
+    /// The number a wait names a socket by: its descriptor, or on Windows its handle.
+    fn descriptor(socket: &std::net::TcpStream) -> Result<i64, std::num::TryFromIntError> {
+        #[cfg(unix)]
+        {
+            Ok(i64::from(std::os::fd::AsRawFd::as_raw_fd(socket)))
+        }
+        #[cfg(windows)]
+        {
+            i64::try_from(std::os::windows::io::AsRawSocket::as_raw_socket(socket))
+        }
+    }
+
+    /// A Darwin or Windows name lookup returns the stored spelling and type of the leaf, also for a lookup in another
+    /// case on a case-insensitive volume, and Darwin's does not follow a final link; a missing entry, and every other
+    /// host, give none.
+    #[test]
+    fn a_named_entry_reports_the_stored_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!("named-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let result = named_entry_cases(&directory);
+        std::fs::remove_dir_all(&directory)?;
+        result
+    }
+
+    fn named_entry_cases(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let at = |name: &str| directory.join(name).to_string_lossy().into_owned();
+        std::fs::write(directory.join("loaf.toml"), "")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("loaf.toml", directory.join("link"))?;
+        let exact = super::named_entry(&at("loaf.toml"))?;
+        let link = super::named_entry(&at("link"))?;
+        let other_case = super::named_entry(&at("LOAF.TOML"))?;
+        assert_eq!(super::named_entry(&at("absent"))?, None);
+        assert_eq!(super::named_entry(&at("loaf.toml/inner"))?, None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(exact, Some(("loaf.toml".to_owned(), true, false)));
+            assert_eq!(link, Some(("link".to_owned(), false, true)));
+            // A case-sensitive volume has no entry under the other spelling; an insensitive one names the stored one.
+            if directory.join("LOAF.TOML").exists() {
+                assert_eq!(other_case, exact);
+            } else {
+                assert_eq!(other_case, None);
+            }
+        } else if cfg!(windows) {
+            let stored = Some(("loaf.toml".to_owned(), true, false));
+            assert_eq!((exact, link, other_case), (stored.clone(), None, stored));
+        } else {
+            assert_eq!((exact, link, other_case), (None, None, None));
+        }
+        Ok(())
+    }
+
     /// A child this process retains instead of waiting on is reaped as it exits, with no call that polls for it, so no
     /// zombie outlives it.
+    #[cfg(unix)]
     #[test]
     fn a_retained_child_is_reaped_once_it_exits() -> Result<(), Box<dyn std::error::Error>> {
         let child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
@@ -751,354 +779,83 @@ mod tests {
         );
         Ok(())
     }
-}
 
-mod filesystem_status {
-    //! Host status bindings for Oven's filesystem observations (#4110). RFC 005 excludes direct calls to these unsafe
-    //! Rust APIs. Keep proof selection and witness lifetime in Incan.
-
-    use std::{fs, io, os::unix::fs::MetadataExt};
-
-    type Stamp = (i64, i64, i64, i64, i64, i64);
-    type Status = (Stamp, String);
-    const NANOSECONDS: i64 = 1_000_000_000;
-
-    /// Read the followed object and the physical volume to which its stamp belongs. An empty volume uses the device
-    /// number as its identity (Linux). Darwin labels incomplete volume evidence so it cannot certify reuse.
-    pub fn read_followed_status(path: &str) -> io::Result<Status> {
-        #[cfg(target_os = "macos")]
-        match darwin::status(path) {
-            Ok(Some(status)) => return Ok(status),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
-            _ => (),
+    /// Windows keeps a process only while a handle to it is open: a retained child is gone once it has exited, because
+    /// the waiting thread closes the last one.
+    #[cfg(windows)]
+    #[test]
+    fn a_retained_child_is_released_once_it_exits() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Open the process numbered `process` with the rights `access`; returns null when there is none to open.
+            fn OpenProcess(access: u32, inherit: i32, process: u32) -> RawHandle;
         }
-
-        Ok(metadata_status(fs::metadata(path)?))
-    }
-
-    /// Read the stamp and physical volume of the open handle whose bytes a caller will read.
-    pub fn read_opened_status(file: &fs::File) -> io::Result<Status> {
-        #[cfg(target_os = "macos")]
-        if let Ok(Some(status)) = darwin::opened_status(file) {
-            return Ok(status);
-        }
-
-        Ok(metadata_status(file.metadata()?))
-    }
-
-    /// Project standard Unix metadata. A Darwin stamp without its real filesystem ID cannot certify reuse.
-    fn metadata_status(info: fs::Metadata) -> Status {
-        let stamp = (
-            info.dev().cast_signed(),
-            info.ino().cast_signed(),
-            info.len().cast_signed(),
-            i64::from(info.mode()),
-            timestamp_ns(info.mtime(), info.mtime_nsec()),
-            timestamp_ns(info.ctime(), info.ctime_nsec()),
-        );
-        let volume = if cfg!(target_os = "macos") {
-            "darwin/unverified"
-        } else {
-            ""
+        /// `PROCESS_QUERY_LIMITED_INFORMATION`.
+        const QUERY: u32 = 0x1000;
+        let exists = |process| {
+            // SAFETY: the call takes plain integers.
+            let handle = unsafe { OpenProcess(QUERY, 0, process) };
+            // SAFETY: a returned handle is new and nothing else owns it; dropping it closes it.
+            !handle.is_null() && {
+                drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+                true
+            }
         };
-        (stamp, volume.into())
+        let child = std::process::Command::new("cmd").args(["/d", "/c", "exit 0"]).spawn()?;
+        let process = child.id();
+        assert!(exists(process), "a child whose handle is held was not found");
+        retain_child(child)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while exists(process) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!exists(process), "an exited retained child was not released");
+        Ok(())
     }
 
-    /// Keep out-of-range times unusable as freshness evidence.
-    fn timestamp_ns(seconds: i64, nanos: i64) -> i64 {
-        seconds
-            .checked_mul(NANOSECONDS)
-            .and_then(|time| time.checked_add(nanos))
-            .unwrap_or(0)
+    /// A file and a folder are flushed by name, and a missing one is not found.
+    #[test]
+    fn files_and_folders_are_flushed_by_name() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("file");
+        std::fs::write(&file, "x")?;
+        for path in [&file, &folder] {
+            let path = path.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+            super::ordered_sync(path)?;
+            super::barrier_sync(path)?;
+        }
+        std::fs::remove_dir_all(&folder)?;
+        let missing = file.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+        for result in [super::ordered_sync(missing), super::barrier_sync(missing)] {
+            assert_eq!(result.map_err(|error| error.kind()), Err(std::io::ErrorKind::NotFound));
+        }
+        Ok(())
     }
 
-    /// Open an anonymous inode in a Linux directory without changing the directory's membership. Return the actual
-    /// device and the older timestamp of that inode, or no witness when this directory cannot create one.
-    pub fn anonymous_input_clock(directory: &str) -> Option<(i64, i64)> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
-                .open(directory)
-                .ok()?;
-            let info = file.metadata().ok()?;
-            let modified = timestamp_ns(info.mtime(), info.mtime_nsec());
-            let changed = timestamp_ns(info.ctime(), info.ctime_nsec());
-            Some((info.dev().cast_signed(), modified.min(changed)))
+    /// A read-only file and folder are flushed, stay read-only and keep their contents.
+    #[test]
+    fn read_only_entries_are_flushed_and_stay_read_only() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-sealed-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("file");
+        std::fs::write(&file, "x")?;
+        let set = |path: &std::path::Path, readonly: bool| {
+            let mut permissions = std::fs::metadata(path)?.permissions();
+            permissions.set_readonly(readonly);
+            std::fs::set_permissions(path, permissions)
+        };
+        for path in [&file, &folder] {
+            set(path, true)?;
+            let text = path.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+            super::ordered_sync(text)?;
+            super::barrier_sync(text)?;
+            assert!(std::fs::metadata(path)?.permissions().readonly());
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = directory;
-            None
-        }
-    }
-
-    /// Ask macOS for scratch appropriate to the followed object's volume. The caller owns the returned directory.
-    pub fn volume_scratch(path: &str) -> Option<String> {
-        #[cfg(target_os = "macos")]
-        {
-            darwin::volume_scratch(path)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = path;
-            None
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    mod darwin {
-        //! Darwin's documented object attributes, boot snapshot flags, and Foundation scratch lookup.
-
-        use super::{Status, timestamp_ns};
-        use std::ffi::{CStr, CString};
-        use std::fmt::Write as _;
-        use std::fs::File;
-        use std::io;
-        use std::os::fd::AsRawFd;
-        use std::sync::OnceLock;
-
-        // sys/attr.h and getattrlist(2). The returned attribute set precedes the requested fields in wire order.
-        const COMMON: u32 = 0x8000_0000 | 0x0200_0000 | 0x0002_0000 | 0x0000_0c00 | 0x0000_000a;
-        const REAL_FSID: u32 = 0x80;
-        const DIRECTORY_LENGTH: u32 = 0x20;
-        const FILE_LENGTH: u32 = 0x200;
-        const EXTENDED_COMMON: u32 = 0x20;
-        const RETURNED: u32 = 0x8000_0000;
-        const VOLUME_UUID: u32 = 0x8004_0000;
-
-        // The SDK's statfs structure stores the two fsid_t words in native order.
-        type Fsid = [u8; 8];
-        type Snapshot = (Fsid, String);
-
-        /// Select the same attributes through either a path or an already opened file.
-        enum AttributeSource<'a> {
-            Path(&'a CStr),
-            File(&'a File),
-        }
-
-        /// Query the followed object and real FSID together, without a separate status call that could follow a
-        /// replaced link.
-        pub(super) fn status(path: &str) -> io::Result<Option<Status>> {
-            let path = CString::new(path)?;
-            object_status(AttributeSource::Path(&path))
-        }
-
-        /// Query the opened object's stamp and real FSID together, without looking up its name again.
-        pub(super) fn opened_status(file: &File) -> io::Result<Option<Status>> {
-            object_status(AttributeSource::File(file))
-        }
-
-        /// Decode the same complete status for path and handle observations.
-        fn object_status(source: AttributeSource<'_>) -> io::Result<Option<Status>> {
-            let data = attributes(
-                source,
-                [COMMON, 0, DIRECTORY_LENGTH, FILE_LENGTH, REAL_FSID],
-                EXTENDED_COMMON,
-            )?;
-            Ok(decode_status(&data))
-        }
-
-        /// Decode only a complete status reply, including the length attribute appropriate to its vnode type.
-        fn decode_status(data: &[u8; 92]) -> Option<Status> {
-            if u32_at::<0>(data) != 92 || u32_at::<4>(data) != COMMON || u32_at::<20>(data) != REAL_FSID {
-                return None;
-            }
-            let kind = u32_at::<28>(data);
-            let kind_bits = match kind {
-                1 if u32_at::<16>(data) == FILE_LENGTH => libc::S_IFREG,
-                2 if u32_at::<12>(data) == DIRECTORY_LENGTH => libc::S_IFDIR,
-                _ => return None,
-            };
-            let mode = (u32_at::<64>(data) & !u32::from(libc::S_IFMT)) | u32::from(kind_bits);
-            let fsid: Fsid = data[84..92].try_into().ok()?;
-            let stamp = (
-                i64::from(u32_at::<24>(data)),
-                i64_at(data, 68)?,
-                i64_at(data, 76)?,
-                i64::from(mode),
-                timestamp_ns(i64_at(data, 32)?, i64_at(data, 40)?),
-                timestamp_ns(i64_at(data, 48)?, i64_at(data, 56)?),
-            );
-            let volume = match boot_snapshot() {
-                Some((root_fsid, generation)) if *root_fsid == fsid => generation.clone(),
-                _ => format!("darwin/{:08x}{:08x}", u32_at::<84>(data), u32_at::<88>(data)),
-            };
-            Some((stamp, volume))
-        }
-
-        /// Write a fixed-size attribute buffer using the public Darwin description and retain the OS error on refusal.
-        fn attributes<const N: usize>(
-            source: AttributeSource<'_>,
-            fields: [u32; 5],
-            options: u32,
-        ) -> io::Result<[u8; N]> {
-            let mut list = libc::attrlist {
-                bitmapcount: 5,
-                reserved: 0,
-                commonattr: fields[0],
-                volattr: fields[1],
-                dirattr: fields[2],
-                fileattr: fields[3],
-                forkattr: fields[4],
-            };
-            let mut data = [0; N];
-            // SAFETY: the source holds a terminated path or a live file descriptor, the attrlist has the SDK layout,
-            // and the kernel writes at most N bytes.
-            let result = unsafe {
-                let list = (&raw mut list).cast();
-                let buffer = data.as_mut_ptr().cast();
-                match source {
-                    AttributeSource::Path(path) => libc::getattrlist(path.as_ptr(), list, buffer, N, options),
-                    AttributeSource::File(file) => libc::fgetattrlist(file.as_raw_fd(), list, buffer, N, options),
-                }
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(data)
-        }
-
-        /// The mounted boot snapshot stays the root for this process. Verify the kernel's snapshot flag, the APFS
-        /// volume type and the snapshot UUID. Compare its real FSID with each followed object before using its
-        /// generation.
-        fn boot_snapshot() -> Option<&'static Snapshot> {
-            static ROOT: OnceLock<Option<Snapshot>> = OnceLock::new();
-            ROOT.get_or_init(read_boot_snapshot).as_ref()
-        }
-
-        /// Read the root mount's snapshot flags and its independently returned volume generation.
-        fn read_boot_snapshot() -> Option<Snapshot> {
-            // MNT_SNAPSHOT is a visible flag in the macOS SDK's sys/mount.h.
-            const REQUIRED_FLAGS: u32 = libc::MNT_ROOTFS as u32 | libc::MNT_RDONLY as u32 | 0x4000_0000;
-            let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-            // SAFETY: the terminated root path and writable statfs buffer meet statfs's requirements.
-            if unsafe { libc::statfs(c"/".as_ptr(), info.as_mut_ptr()) } != 0 {
-                return None;
-            }
-            // SAFETY: a successful statfs initialized the structure.
-            let info = unsafe { info.assume_init() };
-            if info.f_flags & REQUIRED_FLAGS != REQUIRED_FLAGS || info.f_fstypename[..5] != [97, 112, 102, 115, 0] {
-                return None;
-            }
-            let uuid = attributes::<40>(AttributeSource::Path(c"/"), [RETURNED, VOLUME_UUID, 0, 0, 0], 0).ok()?;
-            let bytes = &uuid[24..40];
-            if u32_at::<0>(&uuid) != 40 || u32_at::<8>(&uuid) & 0x0004_0000 == 0 || bytes.iter().all(|&b| b == 0) {
-                return None;
-            }
-            // SAFETY: Darwin's public fsid_t consists of two consecutive native-endian int32 values.
-            let fsid = unsafe { std::mem::transmute::<libc::fsid_t, Fsid>(info.f_fsid) };
-            let mut generation = String::from("snapshot/");
-            for byte in bytes {
-                write!(generation, "{byte:02x}").ok()?;
-            }
-            Some((fsid, generation))
-        }
-
-        /// Decode a native-endian integer from an attribute whose offset is fixed by the requested attribute mask.
-        fn u32_at<const OFFSET: usize>(data: &[u8]) -> u32 {
-            u32::from_ne_bytes([data[OFFSET], data[OFFSET + 1], data[OFFSET + 2], data[OFFSET + 3]])
-        }
-
-        /// Read an unaligned 64-bit field from the four-byte-aligned getattrlist wire layout.
-        fn i64_at(data: &[u8], offset: usize) -> Option<i64> {
-            Some(i64::from_ne_bytes(data.get(offset..offset + 8)?.try_into().ok()?))
-        }
-
-        type Object = *mut libc::c_void;
-        type Selector = *const libc::c_void;
-
-        #[link(name = "Foundation", kind = "framework")]
-        #[link(name = "objc")]
-        unsafe extern "C" {
-            /// Resolve a registered public Objective-C class by its name.
-            fn objc_getClass(name: *const libc::c_char) -> Object;
-            /// Register the selector of a public Objective-C method.
-            fn sel_registerName(name: *const libc::c_char) -> Selector;
-            /// Dispatch an Objective-C method using the selected method's ABI.
-            fn objc_msgSend();
-        }
-
-        /// Resolve a public Foundation selector before dispatch.
-        unsafe fn selector(name: &CStr) -> Selector {
-            // SAFETY: name is a terminated selector spelling.
-            unsafe { sel_registerName(name.as_ptr()) }
-        }
-
-        /// Create Foundation's item-replacement scratch for the object's volume, returning the path to its owner in
-        /// Incan.
-        pub(super) fn volume_scratch(path: &str) -> Option<String> {
-            let path = fs_path(path)?;
-            // SAFETY: each message uses the declared ABI of its public Foundation method. The autorelease pool remains
-            // alive while the file URL and its filesystem representation are used.
-            unsafe {
-                let send: unsafe extern "C" fn(Object, Selector) -> Object =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let pool = send(objc_getClass(c"NSAutoreleasePool".as_ptr()), selector(c"new"));
-                let result = replacement_path(&path, send);
-                let drain: unsafe extern "C" fn(Object, Selector) = std::mem::transmute(objc_msgSend as *const ());
-                drain(pool, selector(c"drain"));
-                result
-            }
-        }
-
-        /// Resolve symlinks before asking Foundation to choose the object's volume.
-        fn fs_path(path: &str) -> Option<CString> {
-            use std::os::unix::ffi::OsStrExt as _;
-
-            let resolved = std::fs::canonicalize(path).ok()?;
-            CString::new(resolved.as_os_str().as_bytes()).ok()
-        }
-
-        /// Call the public URL and scratch APIs with NSItemReplacementDirectory and NSUserDomainMask.
-        unsafe fn replacement_path(
-            path: &CStr,
-            send: unsafe extern "C" fn(Object, Selector) -> Object,
-        ) -> Option<String> {
-            // SAFETY: these function pointer signatures match the public Objective-C methods selected below. The caller
-            // holds the autorelease pool through the copy of the returned path.
-            unsafe {
-                let url: unsafe extern "C" fn(Object, Selector, *const libc::c_char, bool, Object) -> Object =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let target = url(
-                    objc_getClass(c"NSURL".as_ptr()),
-                    selector(c"fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:"),
-                    path.as_ptr(),
-                    false,
-                    std::ptr::null_mut(),
-                );
-                let manager = send(objc_getClass(c"NSFileManager".as_ptr()), selector(c"defaultManager"));
-                let replacement: unsafe extern "C" fn(
-                    Object,
-                    Selector,
-                    usize,
-                    usize,
-                    Object,
-                    bool,
-                    *mut Object,
-                ) -> Object = std::mem::transmute(objc_msgSend as *const ());
-                let scratch = replacement(
-                    manager,
-                    selector(c"URLForDirectory:inDomain:appropriateForURL:create:error:"),
-                    99, // NSItemReplacementDirectory
-                    1,  // NSUserDomainMask
-                    target,
-                    true,
-                    std::ptr::null_mut(),
-                );
-                let representation: unsafe extern "C" fn(Object, Selector) -> *const libc::c_char =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let name = representation(scratch, selector(c"fileSystemRepresentation"));
-                if name.is_null() {
-                    return None;
-                }
-                let name = CStr::from_ptr(name);
-                name.to_str().ok().map(str::to_owned)
-            }
-        }
+        assert_eq!(std::fs::read(&file)?, b"x");
+        set(&folder, false)?;
+        set(&file, false)?;
+        std::fs::remove_dir_all(&folder)
     }
 }

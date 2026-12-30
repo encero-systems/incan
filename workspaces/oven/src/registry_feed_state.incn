@@ -1,0 +1,254 @@
+"""Sequence-aware authority and findings retained from an authenticated typed registry feed."""
+
+from std.encoding.hex import hexlify, unhexlify
+from std.hash import sha256
+from pub::incan_registry_contract.audit_feed import (
+    AdvisoryAction as FeedAction, Envelope, EventKind, REASON_BYTES,
+    RevocationKind as FeedRevocationKind, Transition,
+)
+from pub::incan_registry_contract.common import Subject
+from registry_advisory import Advisory, AdvisoryAction, VerifiedAdvisory, verify_advisory
+from registry_checkpoint import digest
+from registry_feed_lines import FeedEnvelope, FeedTransition, transition_seed
+from registry_revocation import Revocation, RevocationKind as TrustRevocationKind, VerifiedRevocation, verify_revocation
+from registry_trust import (
+    Key, KeyKind, Root, Signature, StatementKind, StatementSubject, Trust, delegate, verify_root_revocation,
+    verify_digest, verifies,
+)
+from loaf_identity import validate_loaf_identity
+from semver_req import parse_version
+from error_text import encoding_result
+
+
+pub class FeedState:
+    """Own one verified prefix's authority projection; ordinary event payloads never enter this state."""
+
+    pub root: Root
+    pub signers: Dict[str, Trust] = {}
+    pub revoked: Dict[str, str] = {}
+    pub security: list[Envelope] = []
+    pub advisories: list[VerifiedAdvisory] = []
+    pub revocations: list[VerifiedRevocation] = []
+    # Envelopes that are not log events (key envelopes and revocations); a log position is a sequence less these.
+    pub non_events: int = 0
+    # The feed sequence of the latest event envelope about each package (`scope/name`), for stale index statements.
+    pub latest: Dict[str, int] = {}
+
+    pub def active(self, identity: str, role: str) -> Result[Trust, str]:
+        """Refuse a key before delegation or after its permanent root-authorized revocation."""
+        if let Some(reason) = self.revoked.get(identity):
+            return Err(f"the registry {role} signing key is revoked: {reason}")
+        match self.signers.get(identity):
+            Some(signer) => return Ok(signer)
+            None => return Err(f"the registry {role} signing key has no active root delegation")
+
+    pub def admit(mut self, envelope: Envelope) -> Result[None, str]:
+        """Admit an envelope after the reader validates its line fields; retain only verified security facts."""
+        match envelope:
+            Envelope.Delegate(value) =>
+                key = Key(kind=KeyKind.Ed25519, material=hex_bytes(value.key)?)
+                signer = delegate(self.root, key, signature(value.signature)?)?
+                if signer.key_id == self.root.registry:
+                    return Err("the registry root cannot be a delegated signing key")
+                if signer.key_id in self.revoked:
+                    return Err(f"registry signing key {signer.key_id} is permanently revoked")
+                if signer.key_id in self.signers:
+                    return Err(f"duplicate delegation for registry signing key {signer.key_id}")
+                self.signers[signer.key_id] = signer
+                self.non_events += 1
+            Envelope.RevokeKey(value) =>
+                _ = self.active(value.key, "revocation target")?
+                reason(value.reason)?
+                verify_root_revocation(self.root, value.key, value.sequence, value.reason, signature(value.signature)?)?
+                self.revoked[value.key] = value.reason
+                self.non_events += 1
+            Envelope.Statement(value) =>
+                signer = self.active(value.key, "event")?
+                event_file(value.file, value.kind.value(), value.event_id, value.sequence - self.non_events)?
+                named = event_subject(value.kind, value.subject)?
+                _ = verify_digest(signer, StatementKind.Event, value.sequence, event_digest(value.event_id)?,
+                    signature(value.signature)?, subject=Some(named))?
+                self.latest[named.package] = value.sequence
+                return Ok(None)
+            Envelope.Advisory(value) =>
+                signer = self.active(value.key, "event")?
+                event_file(value.file, "advisory", value.event_id, value.sequence - self.non_events)?
+                reason(value.reason)?
+                package = value.subject.scope + "/" + value.subject.name
+                validate_loaf_identity(package)?
+                _ = parse_version(value.subject.version)?
+                action = match value.action:
+                    FeedAction.Publish => AdvisoryAction.Publish
+                    FeedAction.Withdraw => AdvisoryAction.Withdraw
+                withdrawn = withdrawn_advisory(action, value.withdraws)?
+                advisory = Advisory(identifier=event_digest(value.event_id)?, package=package,
+                    version=value.subject.version, action=action, reason=value.reason, sequence=value.sequence,
+                    withdraws=withdrawn)
+                verified = verify_advisory(signer, advisory, signature(value.signature)?)?
+                self.latest[package] = value.sequence
+                if action == AdvisoryAction.Withdraw:
+                    # A withdrawal ends its advisory; neither is needed by a later read, so neither is retained.
+                    self.forget(verified.identifier)
+                    return Ok(None)
+                self.advisories.append(verified)
+            Envelope.Revoke(value) =>
+                signer = self.active(value.key, "event")?
+                reason(value.reason)?
+                kind = match value.kind:
+                    FeedRevocationKind.Publisher => TrustRevocationKind.Publisher
+                    FeedRevocationKind.Artifact => TrustRevocationKind.Artifact
+                event = Revocation(kind=kind, target=value.target, reason=value.reason, sequence=value.sequence)
+                self.revocations.append(verify_revocation(signer, event, signature(value.signature)?)?)
+                self.non_events += 1
+        self.security.append(envelope)
+        return Ok(None)
+
+    def forget(mut self, identifier: str) -> None:
+        """Drop the published advisory a withdrawal names, from the findings and from the retained projection."""
+        self.advisories = [advisory for advisory in self.advisories if advisory.identifier != identifier]
+        event_id = "sha256:" + identifier
+        mut kept: list[Envelope] = []
+        for envelope in self.security:
+            match envelope:
+                Envelope.Advisory(value) =>
+                    if value.event_id == event_id and value.withdraws is None:
+                        continue
+                _ => pass
+            kept.append(envelope)
+        self.security = kept
+
+    pub def transition(self, value: Option[Transition]) -> Result[str, str]:
+        """Authenticate the migration floor under the signer active at version 1's final position."""
+        transition = match value:
+            Some(present) => present
+            None => return transition_seed(self.root.registry, None)
+        signed = match transition.signature:
+            Some(present) => present
+            None => return Err("the registry transition is unsigned")
+        if transition.previous_feed != "audit/v1.json" or not digest(transition.previous_head):
+            return Err("the registry transition names an invalid previous feed or head")
+        if transition.previous_length < 1 or transition.previous_timestamp < 0:
+            return Err("the registry transition has an invalid previous checkpoint")
+        signer = self.signer_at(transition.key, transition.previous_length)?
+        payload = FeedTransition(registry=self.root.registry, value=transition).preimage()?
+        if not verifies(signer.verifier, payload, signature(signed)?):
+            return Err("the registry transition signature does not verify")
+        return Ok(hexlify(sha256.digest(payload)))
+
+    pub def log_position(self, sequence: int) -> int:
+        """The log position of the event envelope at `sequence`: its sequence less the key and revocation envelopes."""
+        mut before = 0
+        for envelope in self.security:
+            fields = FeedEnvelope(value=envelope)
+            if fields.sequence() >= sequence:
+                break
+            match envelope:
+                Envelope.Advisory(_) => pass
+                _ => before += 1
+        return sequence - before
+
+    pub def signer_at(self, identity: str, sequence: int) -> Result[Trust, str]:
+        """Select from already verified authority at a historical position without repeating root signature work."""
+        signer = match self.signers.get(identity):
+            Some(value) => value
+            None => return Err("the registry file signing key has no active root delegation")
+        material = hexlify(signer.key.material)
+        mut delegated = false
+        for envelope in self.security:
+            if FeedEnvelope(value=envelope).sequence() > sequence:
+                break
+            match envelope:
+                Envelope.Delegate(value) =>
+                    if value.key == material:
+                        delegated = true
+                Envelope.RevokeKey(value) =>
+                    if value.key == identity:
+                        return Err("the registry file signing key is revoked: " + value.reason)
+                _ => pass
+        if not delegated:
+            return Err("the registry file signing key has no active root delegation")
+        return Ok(signer)
+
+
+pub def hex_bytes(text: str) -> Result[bytes, str]:
+    """Decode the exact lowercase wire spelling without accepting case aliases."""
+    data = encoding_result(unhexlify(text))?
+    if hexlify(data) != text:
+        return Err("registry keys and signatures must use lowercase hexadecimal")
+    return Ok(data)
+
+
+pub def signature(text: str) -> Result[Signature, str]:
+    """Admit only the version 2 raw Ed25519 signature representation."""
+    data = hex_bytes(text)?
+    if len(data) != 64:
+        return Err("the registry raw signature must contain 64 bytes")
+    return Ok(Signature(raw=data))
+
+
+pub def event_digest(value: str) -> Result[str, str]:
+    """Require the common prefixed SHA-256 form and return only its signed hex digits."""
+    if not value.startswith("sha256:") or not digest(value[7:]):
+        return Err("the registry event digest is malformed")
+    return Ok(value[7:])
+
+
+pub def event_file(file: str, kind: str, identifier: str, position: int) -> Result[None, str]:
+    """
+    Require a safe event basename whose declared kind agrees with its typed envelope.
+
+    Its six-digit number is the event's position in the log: the count of statement and advisory envelopes up to
+    and including it, not the envelope's feed sequence.
+    """
+    _ = event_digest(identifier)?
+    if len(file) < 8 or not file.endswith(".comic") or "/" in file or "\\" in file:
+        return Err("the registry event file is malformed")
+    if not file[6:].startswith("-" + kind + "-"):
+        return Err("the registry event file kind does not match its envelope")
+    for char in file[:6]:
+        if char not in "0123456789":
+            return Err("the registry event file position must have six digits")
+    if int(file[:6]) != position:
+        return Err(f"registry event file {file} is not numbered by its log position {position}; the feed is "
+            + "inconsistent with its events, so fetch it again or report it to the registry")
+    return Ok(None)
+
+
+pub def event_subject(kind: EventKind, subject: Subject) -> Result[StatementSubject, str]:
+    """
+    Check the signed subject of an ordinary event and frame it as its statement signs it.
+
+    A trusted-publisher event may name only its scope, with an empty name and version; every other event names one
+    exact package version.
+    """
+    if kind == EventKind.TrustedPublisher and subject.name == "":
+        if subject.version != "" or subject.scope == "" or "/" in subject.scope:
+            return Err("a registry scope-only event subject is malformed")
+        return Ok(StatementSubject(package=subject.scope + "/", version=""))
+    package = subject.scope + "/" + subject.name
+    validate_loaf_identity(package)?
+    if kind != EventKind.TrustedPublisher:
+        _ = parse_version(subject.version)?
+    elif subject.version != "":
+        _ = parse_version(subject.version)?
+    return Ok(StatementSubject(package=package, version=subject.version))
+
+
+def withdrawn_advisory(action: AdvisoryAction, withdraws: Option[str]) -> Result[Option[str], str]:
+    """A withdrawal names the advisory event it clears; a publication names none."""
+    match withdraws:
+        Some(value) =>
+            if action != AdvisoryAction.Withdraw:
+                return Err("a registry advisory publication cannot name an advisory it withdraws")
+            return Ok(Some(event_digest(value)?))
+        None =>
+            if action == AdvisoryAction.Withdraw:
+                return Err("a registry advisory withdrawal does not name the advisory it withdraws")
+            return Ok(None)
+
+
+def reason(value: str) -> Result[None, str]:
+    """Bound the UTF-8 bytes of security findings without allowing empty or multiline preimages."""
+    if value == "" or "\n" in value or "\r" in value or len(value.encode("utf-8")) > REASON_BYTES:
+        return Err("the registry reason is empty, multiline or oversized")
+    return Ok(None)

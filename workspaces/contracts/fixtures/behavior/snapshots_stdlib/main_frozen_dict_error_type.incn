@@ -1,0 +1,17 @@
+# behavior: a unit Result entry admits permanent dictionary error keys and a real Err payload (#4694)
+# expect-stdout:
+#   completed
+
+"""Check a frozen error type at the program entry."""
+
+const ERRORS: FrozenDict[str, int] = {"sample": 7}
+
+
+def main() -> Result[None, FrozenDict[str, int]]:
+    """Inspect a permanent dictionary error, then complete the original successful entry."""
+    failure: Result[None, FrozenDict[str, int]] = Err(ERRORS)
+    match failure:
+        Err(error) => assert error["sample"] == 7
+        Ok(_) => assert false
+    println("completed")
+    return Ok(None)

@@ -1,0 +1,222 @@
+"""A check of a Loaf with its own Rust crate reads that crate's signatures, as its build does."""
+
+from rust::std::process import Command
+from rust::incan_std_testing import TestEnv
+from std.environ import get_or
+from std.fs import Path
+from driver_command import driver_command
+from compiler_rust_records import bind_request_rust_records
+from engine_capture import CaptureRequest, InputSelection, capture, selected_home
+from engine_endpoint import stop_engines
+from features import FeatureRequest
+from files import make_directory, read, write
+from mixed_macro_compiler import capture_mixed_compiler, dependency_path
+from mixed_rust_inputs import mixed_rust_arguments
+from rust_freshness import dependency_inputs
+from pub::incan_platform.error_text import io_result
+from rust_target import decoded
+from scratch import scratch_directory
+from unit import describe
+from unit_rust import prepare_native
+from unit_transport import CompilerSourceCapture, captured_check_arguments, descriptor_path, publish_unit_document
+
+
+const MANIFEST: str = """
+[project]
+name = "checked_pair"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[incan.source]
+root = "src"
+
+[rust]
+name = "checked_pair_native"
+type = "lib"
+build-script = false
+
+[rust.source]
+root = "rust"
+"""
+
+const INCAN: str = """
+from rust::checked_pair_native import from_rust
+
+
+pub def from_incan() -> int:
+    \"\"\"Return the contribution from Incan.\"\"\"
+    return 17
+
+
+def main() -> None:
+    \"\"\"Print a value that crosses both languages.\"\"\"
+    println(from_rust(2))
+"""
+
+const RUST: str = (
+    "pub fn from_rust(added: i64) -> i64 {\n"
+    + '    let _included = include_str!("../value.txt");\n    crate::from_incan() + added\n}\n'
+)
+
+
+model Checked:
+    """One check's exit status, what it reported, and what the engine recorded about it."""
+
+    passed: bool
+    report: str
+    trace: str
+
+
+pub def test_a_check_reads_the_signatures_of_the_loafs_own_rust_crate(mut env: TestEnv) -> Result[None, str]:
+    """
+    Prove checks and read evidence for a Loaf whose two languages call each other.
+
+    1. Create a mixed Loaf with an included Rust input and an unread neighbor.
+    2. Compare discovery with actual compilation, replay unchanged inputs, refuse errors in both languages, and keep
+       the module and program entry contracts apart.
+    3. Stop the fixture's engines before releasing its scratch directory.
+    """
+    # 1. The source root contains both an observed input and an unobserved neighbor.
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    make_directory(project.joinpath("src"))?
+    make_directory(project.joinpath("rust/src"))?
+    write(project.joinpath("loaf.toml"), MANIFEST)?
+    write(project.joinpath("src/main.incn"), INCAN)?
+    write(project.joinpath("rust/src/lib.rs"), RUST)?
+    write(project.joinpath("rust/value.txt"), "seven")?
+    write(project.joinpath("rust/unused.txt"), "unread")?
+    store = project.joinpath("bakery")
+    env.set("INCAN_BAKERY", store.0)
+    # 2. Keep the outcome so cleanup also runs after a refused command.
+    result = checks(project, store)
+    # 3. The test owns the store and every engine it started for it.
+    if store.joinpath("CURRENT").is_file():
+        _ = stop_engines(store).map_err((refusal) => refusal.detail)?
+    return result
+
+
+def checks(project: Path, store: Path) -> Result[None, str]:
+    """Prove the mixed read inventory, included and unread file edits, both language refusals and restored sources."""
+    first = check(project, store, "first")?
+    assert first.passed, first.report
+    assert "check: checked" in first.trace, first.trace
+    evidence = mixed_evidence(project)?
+    paths, _ = dependency_inputs(evidence)?
+    assert any([path.endswith("rust/src/lib.rs") for path in paths]), evidence
+    assert any([path.endswith("rust/value.txt") for path in paths]), evidence
+    assert not any([path.endswith("rust/unused.txt") for path in paths]), evidence
+    compiled_paths, _ = dependency_inputs(compilation_evidence(project)?)?
+    assert sorted(compiled_paths) == sorted(paths), "mixed compilation and discovery read different Rust files"
+    unchanged = check(project, store, "unchanged")?
+    assert unchanged.passed, unchanged.report
+    assert "check: replayed" in unchanged.trace and "check: checked" not in unchanged.trace, unchanged.trace
+
+    # An include edit invalidates the report; a file outside the observed reach does not.
+    write(project.joinpath("rust/unused.txt"), "still unread")?
+    unread = check(project, store, "unread")?
+    assert unread.passed and "check: replayed" in unread.trace, unread.report + unread.trace
+    write(project.joinpath("rust/value.txt"), "changed")?
+    included = check(project, store, "included")?
+    assert included.passed and "check: checked" in included.trace, included.report + included.trace
+    changed_paths, _ = dependency_inputs(mixed_evidence(project)?)?
+    assert sorted(changed_paths) == sorted(paths), "an include edit changed the inventory's file reach"
+
+    write(project.joinpath("src/main.incn"), INCAN.replace("from_rust(2)", 'from_rust("two")'))?
+    call = check(project, store, "call")?
+    assert not call.passed and "src/main.incn" in call.report, call.report
+    assert "from_rust" in call.report and "INCAN-T0139" not in call.report, call.report
+    write(project.joinpath("src/main.incn"), INCAN)?
+
+    write(project.joinpath("rust/src/lib.rs"), RUST.replace("+ added", "+ missing"))?
+    body = check(project, store, "body")?
+    assert not body.passed and "E0425" in body.report, body.report
+    structured = check(project, store, "body-json", format="json")?
+    assert not structured.passed and '"schema_version": 2' in structured.report, structured.report
+    assert '"ok": false' in structured.report and '"code": "E0425"' in structured.report, structured.report
+    assert '"explain": "incan explain E0425"' in structured.report, structured.report
+    assert "rust/src/lib.rs" in structured.report and '"line": 2' in structured.report, structured.report
+    write(project.joinpath("rust/src/lib.rs"), RUST)?
+
+    restored = check(project, store, "restored")?
+    assert restored.passed, restored.report
+    return module_checks(project, store)
+
+
+def module_checks(project: Path, store: Path) -> Result[None, str]:
+    """An undeclared module needs no main, but its Rust crate is still analyzed; a declared program needs main."""
+    write(project.joinpath("loaf.toml"), MANIFEST.replace('[project.scripts]\nmain = "src/main.incn"', ""))?
+    module = INCAN.split("\ndef main()")[0]
+    write(project.joinpath("src/main.incn"), module)?
+    accepted = check(project, store, "module", "src/main.incn")?
+    assert accepted.passed, accepted.report
+    write(project.joinpath("rust/src/lib.rs"), RUST.replace("+ added", "+ missing"))?
+    refused = check(project, store, "module-rust", "src/main.incn")?
+    assert not refused.passed and "E0425" in refused.report, refused.report
+    write(project.joinpath("rust/src/lib.rs"), RUST)?
+    write(project.joinpath("loaf.toml"), MANIFEST)?
+    declared = check(project, store, "declared", "src/main.incn")?
+    assert not declared.passed and "main entrypoint" in declared.report, declared.report
+    return Ok(None)
+
+
+def check(project: Path, store: Path, name: str, source: str = ".", format: str = "text") -> Result[Checked, str]:
+    """Run one check from the installed entry point and keep the engine's record of it."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    record = project.joinpath(name + ".trace")
+    mut command = Command.new(binary)
+    command.args(["check", source, "--format", format]).current_dir(project.0)
+    command.env("INCAN_BAKERY", store.0).env("OVEN_TRACE", record.0)
+    result = command.output().map_err((error) => str(error))?
+    return Ok(Checked(
+        passed=result.status.success(), report=decoded(result.stderr) + decoded(result.stdout), trace=read(record)?,
+    ))
+
+
+def mixed_evidence(project: Path) -> Result[str, str]:
+    """Read the single scoped Rust dependency inventory this test's one mixed build selection publishes."""
+    root = project.joinpath("target/incan/mixed")
+    directories = io_result(root.iterdir())?
+    mut inventories: list[str] = []
+    for directory in directories:
+        inventory = directory.joinpath("inputs.d")
+        if directory.is_dir() and inventory.is_file():
+            inventories.append(read(inventory)?)
+    assert len(inventories) == 1, f"expected one mixed read inventory below {root.0}, got {len(inventories)}"
+    return Ok(inventories[0])
+
+
+def compilation_evidence(project: Path) -> Result[str, str]:
+    """Capture and prepare the mixed unit before retaining its analysis-only compiler's dependency evidence."""
+    # Capture owns the source readings and their staged directory through the compiler's last read.
+    home = selected_home()?
+    mut toolchain = home.toolchain.clone()
+    source = project.joinpath("src/main.incn")
+    captured_sources = capture(
+        CaptureRequest(roots=[source.0], selection=InputSelection(command="run"), whole_unit=true), None, home.admitted,
+    )?
+    assert captured_sources.epoch is not None, "mixed source capture did not settle"
+    assert captured_sources.readings is not None, "mixed source capture retained no Incan source readings"
+    mut asked = describe(
+        source, "debug", FeatureRequest(), selected_toolchain=Some(toolchain), selected_standard=Some(home.standard),
+    )?
+    asked.source_readings = captured_sources.readings
+    staged = CompilerSourceCapture.stage_check(toolchain, captured_sources.readings)?
+    toolchain.captured_source_directory = staged.path
+    # Match check_unit's native preparation and check_prepared's request-specific Rust binding.
+    prepared = prepare_native(asked, toolchain, declared_program=true)?
+    unit = bind_request_rust_records(prepared, toolchain)?
+    assert unit.mixed_rust is not None, "native preparation did not select the fixture's own Rust crate"
+    private = scratch_directory()?
+    output = private.path().joinpath("analysis")
+    description = descriptor_path(private.path(), "mixed-check")
+    publish_unit_document(description, unit, Some(toolchain))?
+    mixed = mixed_rust_arguments(unit, output, analysis_only=true)?
+    mut command = driver_command(toolchain)?
+    command.args(["--check", description.0, toolchain.sysroot] + captured_check_arguments(toolchain) + mixed.arguments)
+    captured = capture_mixed_compiler(command, unit, toolchain, description, output, analysis_only=true)?
+    report = decoded(captured.stderr) + decoded(captured.stdout)
+    assert captured.terminal.succeeded(), report
+    return read(dependency_path(output))

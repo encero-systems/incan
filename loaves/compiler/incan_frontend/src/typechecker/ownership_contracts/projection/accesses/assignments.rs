@@ -24,7 +24,8 @@ impl SourceAccesses<'_, '_> {
             .flatten();
         // A closure binding reads or borrows its captures where it is built; those events are its retained record's.
         if let Expr::Closure(params, body) = &assignment.value.node {
-            return self.closure_binding(&root, &assignment.value, params, body);
+            self.closure_binding(&root, &assignment.value, params, body)?;
+            return self.name_write(root, assignment.binding, assignment.name_span);
         }
         if mode.is_none() && self.local_element_reference(assignment, &root)? {
             return Ok(());
@@ -123,12 +124,19 @@ impl SourceAccesses<'_, '_> {
         {
             return self.unpack_stored_slots(unpack, &source, through);
         }
+        let aggregate = self
+            .proof
+            .facts
+            .selected_aggregate_view(crate::typechecker::ownership_contracts::builtins::view_call(&unpack.value).span)
+            .is_some();
         let carried = unpack.name_spans.iter().zip(&unpack.names).any(|(&span, name)| {
             self.proof
                 .facts
                 .resolved_write_identity(span, name)
                 .is_some_and(|identity| {
-                    identity.declaration_span == span && self.proof.graph.local_loans.contains_key(identity)
+                    identity.declaration_span == span
+                        && (self.proof.graph.local_loans.contains_key(identity)
+                            || (aggregate && self.proof.graph.dependent_locals.contains_key(identity)))
                 })
         });
         if !carried {
@@ -156,6 +164,9 @@ impl SourceAccesses<'_, '_> {
                     }
                 }
                 None => {
+                    // Fresh aggregate views use the same initializer proof as whole bindings. A carrier extraction
+                    // retains its existing source dependency, which its expression replay already validates.
+                    let _ = self.proof.aggregate_view_local(&identity, &unpack.value)?;
                     self.known.insert(flow::Root::Binding(identity));
                 }
             }
@@ -195,10 +206,11 @@ impl SourceAccesses<'_, '_> {
                 .ok_or("source assignment alias loan is absent")?;
             return self.access(span, &loan.source, Some(*id), flow::Access::Write);
         }
+        let declaration = root.declaration_span == span;
         let binding = flow::Root::Binding(root);
         let known = self.known.contains(&binding);
         self.known.insert(binding.clone());
-        if known || matches!(binding_kind, BindingKind::Reassign) {
+        if declaration || known || matches!(binding_kind, BindingKind::Reassign) {
             self.access(
                 span,
                 &flow::Place {

@@ -1,5 +1,7 @@
 """Admit the one immutable Rust runtime selected by the ordinary toolchain installer."""
 
+from rust::std::path import MAIN_SEPARATOR_STR
+from pub::incan_platform.names import folder_name_target
 from pub::incan_platform.directory_retention import (
     RetainedRuntimeReceipt,
     portable_tree_digest,
@@ -11,14 +13,16 @@ from pub::incan_platform.directory_retention import (
     verify_retained_runtime,
 )
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
+from pub::incan_platform.trace import Operation
 from rust::std::env::consts import OS
-from rust::std::fs import Permissions, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::incan_std_primitives::file_mode import set_file_mode
+from rust::std::path import Path as RustPath
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path
 from frozen_inputs import Document
 from home_paths import home
+from jec import begin, record
 from json_fields import required_text
 from observation import file_digest, observe
 from target_selection import TARGET_SUPPORT
@@ -56,7 +60,9 @@ pub def retain_install_runtime(
             # A release still authenticates the relocated distribution that supplies the other runtime members.
             _ = read_retained_runtime_receipt(carrier.0, source.0, scope)?
             member = darwin_std_member(source.0)?
+            clock = begin()
             layout.digest = portable_tree_digest_replacing(source.0, member, asset.0)?
+            record(Operation.InstallationRuntime, source.0, clock)
             layout.dispatch = Some((member, asset))
         None =>
             if asset.exists() or asset.is_symlink():
@@ -65,7 +71,9 @@ pub def retain_install_runtime(
                 # The release claims this home's install root before the installer reserves its private generation.
                 receipt.install_scope = directory.0
                 return Ok(receipt)
+            clock = begin()
             layout.digest = portable_tree_digest(source.0)?
+            record(Operation.InstallationRuntime, source.0, clock)
     generation = retain_directory[RuntimeLayout](
         carrier.joinpath(LOCAL_CACHE).0,
         layout.digest,
@@ -84,7 +92,7 @@ def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, st
         library = destination.joinpath(member)
         # A release's source runtime is read-only. Only this privately copied directory needs to be writable.
         directory = library.parent()
-        set_permissions(directory.0, Permissions.from_mode(493)).map_err((error) => f"{directory.0}: {error}")?
+        set_file_mode(RustPath.new(directory.0), 493).map_err((error) => f"{directory.0}: {error}")?
         io_result(library.unlink())?
         _ = io_result(asset.copy(library, true, true))?
     return Ok(None)
@@ -93,7 +101,10 @@ def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, st
 def verify_runtime(generation: str, layout: Borrowed[RuntimeLayout]) -> Result[None, str]:
     """Check the complete member from the shared generation before it can become live."""
     selected = Path(generation).joinpath(LOCAL_MEMBER)
-    if portable_tree_digest(selected.0)? != layout.digest:
+    clock = begin()
+    digest = portable_tree_digest(selected.0)?
+    record(Operation.InstallationRuntime, selected.0, clock)
+    if digest != layout.digest:
         return Err(f"{selected.0}: retained Rust runtime differs from its configured source")
     return Ok(None)
 
@@ -109,7 +120,7 @@ pub def rebind_install_runtime(directory: Path, alias: Path) -> Result[Option[Re
     """Authenticate the runtime retained by the physical installation, including an installation shared by a link."""
     if not alias.is_symlink():
         return Ok(None)
-    root = io_result(alias.resolve())?
+    root = Path(folder_name_target(alias.0, home()?.0)?)
     parent = root.parent()
     # Target components and linked toolchains use the physical release generation's runtime cache.
     generation = match directory.parent().name() == TARGET_SUPPORT:
@@ -128,18 +139,24 @@ pub def rebind_install_runtime(directory: Path, alias: Path) -> Result[Option[Re
 
 
 def bind_existing(generation: Path, member: str, directory: Path) -> Result[Option[RetainedRuntimeReceipt], str]:
-    """Open the same publisher claim for an alias whose retained producer layout is known."""
+    """
+    Open the same publisher claim for an alias whose retained producer layout is known. Verification reads every byte
+    of the retained tree, so the trace shows it as one runtime span on that tree.
+    """
     receipt = retained_runtime(generation.0, member, generation.name(), directory.0)?
-    return Ok(Some(verify_retained_runtime(receipt)?))
+    clock = begin()
+    verified = verify_retained_runtime(receipt)?
+    record(Operation.InstallationRuntime, verified.root(), clock)
+    return Ok(Some(verified))
 
 
 pub def runtime_document(directory: Path, alias: Path, runtime: RetainedRuntimeReceipt) -> Result[Document, str]:
     """Bind a verified placement to the final installed alias and its observed metadata."""
-    root = io_result(alias.resolve())?
+    root = Path(folder_name_target(alias.0, home()?.0)?)
     if runtime.install_scope != directory.0 or root.0 != runtime.root() or root_stamp(root.0)? != runtime.root_stamp:
         return Err(f"{alias.0}: the installed Rust runtime differs from the verified selection")
     stamp = observe(alias)?.stamp
-    if io_result(alias.resolve())?.0 != root.0 or root_stamp(root.0)? != runtime.root_stamp:
+    if folder_name_target(alias.0, home()?.0)? != root.0 or root_stamp(root.0)? != runtime.root_stamp:
         return Err(f"{alias.0}: the installed Rust runtime changed during observation")
     value = JsonValue.object(
         {
@@ -169,6 +186,11 @@ pub def installed_runtime(
     return Ok(selected)
 
 
+def slashed(path: str) -> str:
+    """A host path with each of its separators spelled `/`: on Windows `\\` is one too."""
+    return path.replace(str(MAIN_SEPARATOR_STR), "/")
+
+
 def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str) -> Result[InstalledRuntime, str]:
     """Decode normalized placement fields without reopening the installation or its selected tree."""
     root = required_text(document.value, "root")?
@@ -177,14 +199,13 @@ def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str
     scope = required_text(document.value, "install_scope")?
     if schema != PROFILE or len(document.value.keys()) != 5 or document.path != toolchain.sysroot or document.stamp == "":
         return Err(f"{document.path}: invalid installed Rust runtime document")
-    if scope != Path(toolchain.sysroot).parent().0 or not root.startswith("/") or len(digest) != 64:
+    if scope != Path(toolchain.sysroot).parent().0 or not RustPath.new(root).is_absolute() or len(digest) != 64:
         return Err(f"{document.path}: invalid retained Rust runtime scope or identity")
     for character in digest:
         if character not in "0123456789abcdef":
             return Err(f"{document.path}: invalid retained Rust runtime digest")
-    for part in member.split("/"):
-        if names_no_entry(part):
-            return Err(f"{document.path}: invalid retained Rust runtime member")
-    if not root.endswith(f"/{digest}/{member}"):
+    if not is_portable_relative_path(member):
+        return Err(f"{document.path}: invalid retained Rust runtime member")
+    if not slashed(root).endswith(f"/{digest}/{member}"):
         return Err(f"{document.path}: retained Rust runtime root differs from its generation and member")
     return Ok(InstalledRuntime(root=root, member=member, digest=digest, install_scope=scope))

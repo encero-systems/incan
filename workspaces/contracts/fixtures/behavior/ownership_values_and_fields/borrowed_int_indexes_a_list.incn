@@ -1,0 +1,22 @@
+# behavior: A borrowed int, from an occupied map entry or a Borrowed parameter, indexes a list as the int it lends
+# expect-stdout:
+#   b
+#   c
+
+from rust::std::collections import HashMap
+from rust::std::collections::hash_map import Entry
+
+
+def pick(items: list[str], at: Borrowed[int]) -> str:
+    return items[at]
+
+
+def main() -> None:
+    mut positions: dict[str, int] = {}
+    positions["b"] = 1
+    items = ["a", "b", "c"]
+    match HashMap.entry(positions, "b"):
+        Entry.Occupied(found) => println(items[found.get()])
+        Entry.Vacant(_) => println("none")
+    at = 2
+    println(pick(items, at))

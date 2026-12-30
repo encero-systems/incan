@@ -1,0 +1,10 @@
+"""Governance text about the exact package version named by an event header."""
+
+from common import EventHeader
+
+
+pub model AdvisoryEvent:
+    """Governance text about the exact version identified by the event header."""
+
+    pub header: EventHeader
+    pub text: str

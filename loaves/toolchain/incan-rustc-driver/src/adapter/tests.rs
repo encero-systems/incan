@@ -1,6 +1,7 @@
 //! Native adapter fixtures and supported build profiles.
 
-use super::{PrivateOutput, UnitKind, debuginfo, native_incremental, optimization_level, split_debuginfo};
+use super::{OutputScope, PrivateOutput, UnitKind, debuginfo, native_incremental, optimization_level, split_debuginfo};
+use crate::native_timing::Timing;
 use std::path::{Path, PathBuf};
 
 const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
@@ -110,7 +111,42 @@ pub def owned(limit: int) -> bool:
     """Call an erased closure that captures an owned scalar."""
     permits: Callable[(int) -> bool] = (item) => limit < item
     return permits(5)
+
+pub def tuple_result(value: int) -> tuple[int, Option[int]]:
+    """Return a captured scalar in a tuple through an erased callback."""
+    callback: Callable[() -> tuple[int, Option[int]]] = () => (value, Some(value))
+    return callback()
+
+pub def nested_result(value: int) -> Option[Result[tuple[int, Option[int]], str]]:
+    """Keep the nested result carrier through a captured callback."""
+    callback: Callable[() -> Option[Result[tuple[int, Option[int]], str]]] = () => Some(Ok((value, Some(value))))
+    return callback()
+
+pub def frozen_result(value: FrozenList[int]) -> FrozenList[int]:
+    """Copy a frozen handle as an ordinary function result."""
+    callback: Callable[() -> FrozenList[int]] = () => value
+    return callback()
+
 "#;
+
+/// The issued artifacts of an ordinary Oven build, read directly from its existing report.
+#[derive(serde::Deserialize)]
+struct NativeFixtureBuild {
+    artifacts: Vec<NativeFixtureArtifact>,
+}
+
+/// One output whose kind and exact location are owned by Oven, not reconstructed by the fixture.
+#[derive(serde::Deserialize)]
+struct NativeFixtureArtifact {
+    kind: String,
+    path: PathBuf,
+}
+
+/// The store folder reported by Oven; its remaining inventory fields are skipped during decoding.
+#[derive(serde::Deserialize)]
+struct NativeFixtureStore {
+    store: PathBuf,
+}
 
 /// Compile direct writable, lent shared, and cloneable erased callable environments.
 #[test]
@@ -180,7 +216,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         .current_dir(project)
         .arg("build")
         .arg(&file)
-        .args(["--profile", "release"])
+        .args(["--profile", "release", "--report", "json"])
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -189,10 +225,15 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         )
         .into());
     }
+    let report: NativeFixtureBuild = serde_json::from_slice(&output.stdout)?;
+    let [archive] = report.artifacts.as_slice() else {
+        return Err("the callable fixture build must issue exactly one archive".into());
+    };
+    assert_eq!(archive.kind, "library");
     assert!(
-        project
-            .join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib")
-            .is_file()
+        archive.path.is_file(),
+        "missing callable archive: {}",
+        archive.path.display()
     );
     Ok(())
 }
@@ -411,6 +452,27 @@ pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error
     Ok(native_fixture_home()?.join("bin/oven"))
 }
 
+/// Ask the describing Oven for its store folder, whose layout belongs to that executable's generation.
+pub(super) fn native_fixture_bakery() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let oven = native_fixture_oven()?;
+    let output = std::process::Command::new(&oven)
+        .args(["bakery", "status", "--format", "json"])
+        .output()
+        .map_err(|error| format!("cannot ask {} for the fixture's store folder: {error}", oven.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not query the fixture's store folder: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let status: NativeFixtureStore = serde_json::from_slice(&output.stdout)?;
+    if status.store.as_os_str().is_empty() {
+        return Err("the describing Oven reported an empty store folder".into());
+    }
+    Ok(status.store)
+}
+
 /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
 pub(crate) fn describe_native_fixture(source: &Path, profile: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let oven = native_fixture_oven()?;
@@ -497,13 +559,81 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// The scope of a fixture unit of `crate_name` that asks for `output`.
+fn scope<'a>(crate_name: &'a str, kind: UnitKind, output: &'a Path) -> OutputScope<'a> {
+    OutputScope {
+        crate_name,
+        kind,
+        output,
+        toolchain: "pinned-rustc",
+    }
+}
+
+/// Prepare a fixture compile of the unit `crate_name` that asks for the output its arguments name.
+fn prepare_unit(
+    args: &mut Vec<String>,
+    crate_name: &str,
+    kind: UnitKind,
+    state: Option<&Path>,
+) -> Result<Option<PrivateOutput>, super::DriverError> {
+    let output = PathBuf::from(&args[args.iter().position(|argument| argument == "-o").map_or(0, |at| at + 1)]);
+    native_incremental(
+        args,
+        &scope(crate_name, kind, &output),
+        "target",
+        state,
+        "producer",
+        &[],
+        &mut Timing::requested(),
+    )
+}
+
+/// Only compiles that share a session wait on each other: a package's records library and each of its programs keep
+/// their own private output, so one compiles while another holds its own.
+#[test]
+fn the_units_of_one_package_do_not_wait_on_each_other() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let root = units.path();
+    let unit = |output: &str, kind| {
+        let mut args = vec!["-o".to_owned(), output.to_owned()];
+        prepare_unit(&mut args, "oven", kind, Some(root)).map(|held| (held, args))
+    };
+    let (program, program_args) = unit("/staging/one/oven", UnitKind::Program)?;
+    std::thread::scope(|threads| -> Result<(), Box<dyn std::error::Error>> {
+        let (prepared, done) = std::sync::mpsc::channel();
+        let others = threads.spawn(move || {
+            let held = [
+                unit("/staging/two/second", UnitKind::Program),
+                unit("/staging/three/liboven.rlib", UnitKind::Library),
+            ];
+            let _ = prepared.send(());
+            held
+        });
+        let ended = done.recv_timeout(std::time::Duration::from_secs(60));
+        drop(program);
+        let held = others.join().map_err(|_| "a unit's compile panicked")?;
+        assert!(ended.is_ok(), "a unit waited for another unit of its package");
+        for result in held {
+            let (held, args) = result?;
+            assert!(held.is_some(), "a unit kept no private output");
+            assert_ne!(
+                args[1], program_args[1],
+                "two units of one package share a private output"
+            );
+        }
+        Ok(())
+    })
+}
+
 /// Two builds of one program compile to the same private output whatever output each was asked for, so rustc's
 /// output filenames, an input of every codegen unit, are the same between edits; one compilation holds it at a
-/// time. Two builds of one library whose plans differ, as after an edit, keep one crate identity and one session:
-/// the library's whole-plan metadata stays out of rustc's crate identity.
+/// time, and a second waits for it rather than compiling another way. Two builds of one library whose plans differ,
+/// as after an edit, keep one crate identity and one session: the library's whole-plan metadata stays out of rustc's
+/// crate identity.
 #[test]
 fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Box<dyn std::error::Error>> {
     let units = tempfile::tempdir()?;
+    let root = units.path();
     let arguments = |requested: &str| {
         vec![
             "incan-rustc-driver".to_owned(),
@@ -512,13 +642,8 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
             "lib.incn".to_owned(),
         ]
     };
-    let prepare =
-        |args: &mut Vec<String>| native_incremental(args, "oven", "pinned-rustc", "target", Some(units.path()), &[]);
-    let (mut first, mut contender, mut second) = (
-        arguments("/staging/one/oven"),
-        arguments("/staging/contender/oven"),
-        arguments("/staging/two/oven"),
-    );
+    let prepare = |args: &mut Vec<String>| prepare_unit(args, "oven", UnitKind::Program, Some(root));
+    let (mut first, mut second) = (arguments("/staging/one/oven"), arguments("/staging/two/oven"));
     let held = prepare(&mut first)?.ok_or("the private output is free")?;
     let incremental_arguments = |args: &[String]| {
         args.iter()
@@ -526,14 +651,25 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
             .count()
     };
     assert_eq!(incremental_arguments(&first), 1);
-    assert!(prepare(&mut contender)?.is_none());
-    assert_eq!(contender[2], "/staging/contender/oven");
-    assert_eq!(
-        incremental_arguments(&contender),
-        0,
-        "a compilation without the native output lease must not write its predecessor's incremental root"
-    );
-    drop(held);
+    std::thread::scope(|threads| -> Result<(), Box<dyn std::error::Error>> {
+        let (prepared, waited) = std::sync::mpsc::channel();
+        let contender = threads.spawn(move || {
+            let mut contender = arguments("/staging/contender/oven");
+            let held = prepare_unit(&mut contender, "oven", UnitKind::Program, Some(root));
+            let _ = prepared.send(());
+            held.map(|held| (held.is_some(), contender))
+        });
+        assert!(
+            waited.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "a second compile of the unit went on while the first held its output"
+        );
+        drop(held);
+        let (kept, contender) = contender.join().map_err(|_| "the waiting compile panicked")??;
+        assert!(kept, "the waiting compile did not hold the output");
+        assert_eq!(contender[2], first[2], "the waiting compile wrote elsewhere");
+        assert_eq!(incremental_arguments(&contender), 1);
+        Ok(())
+    })?;
     let _again = prepare(&mut second)?.ok_or("the private output is free again")?;
     assert_eq!(first, second);
     assert!(Path::new(&first[2]).starts_with(units.path()));
@@ -544,21 +680,17 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
     };
     let (mut before, mut after) = (library("before-edit"), library("after-edit"));
     let libraries = units.path().join("library");
-    drop(native_incremental(
+    drop(prepare_unit(
         &mut before,
         "oven_project_library",
-        "pinned-rustc",
-        "target",
+        UnitKind::Library,
         Some(&libraries),
-        &[],
     )?);
-    drop(native_incremental(
+    drop(prepare_unit(
         &mut after,
         "oven_project_library",
-        "pinned-rustc",
-        "target",
+        UnitKind::Library,
         Some(&libraries),
-        &[],
     )?);
     assert_eq!(before, after, "an edited library changed its crate identity or session");
     assert!(!before.iter().any(|argument| argument.starts_with("-Cmetadata=incan-")));
@@ -585,7 +717,7 @@ fn a_contained_program_keeps_its_native_state_only_in_its_granted_directory() ->
             format!("{exchange}/out/products/hello"),
             format!("-Clink-arg=-Wl,-oso_prefix,{exchange}/out/"),
         ];
-        native_incremental(&mut args, "hello", "pinned-rustc", "target", state, &[])?;
+        prepare_unit(&mut args, "hello", UnitKind::Program, state)?;
         Ok(args)
     };
     let kept = compile("/exchange/one", Some(granted.path()))?;
@@ -619,8 +751,8 @@ fn a_contained_program_keeps_its_native_state_only_in_its_granted_directory() ->
 fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error::Error>> {
     let units = tempfile::tempdir()?;
     let compile = |finish: Option<&str>| -> Result<bool, Box<dyn std::error::Error>> {
-        let mut held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
-        let session = held.incremental_session(units.path(), "oven", "abc", &[])?;
+        let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
+        let session = held.incremental_session(units.path(), "oven.abc", "producer", &[])?;
         let finished = session.join("oven-crate/s-one-svh");
         let kept = finished.join("unit.o").is_file();
         held.session = Some(session);
@@ -676,7 +808,7 @@ fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error
 #[test]
 fn a_private_output_publishes_its_executable_and_keeps_no_stored_objects() -> Result<(), Box<dyn std::error::Error>> {
     let (units, staging) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let mut arguments = vec!["-o".to_owned(), String::new()];
     held.redirect(&mut arguments);
     let executable = Path::new(&arguments[1]).to_path_buf();
@@ -701,37 +833,75 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     let library = crates.path().join("libfacet.rlib");
     std::fs::write(&library, b"facet built under one metadata")?;
     let linked = vec![("facet".to_owned(), library.clone())];
-    let legacy = units.path().join(".oven.abc.0000000000000000.rustc-incremental");
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
+    let legacy = held.incremental_session(units.path(), "oven.abc", "previous producer", &linked)?;
     let working = legacy.join("crate/session-working");
     std::fs::create_dir_all(&working)?;
-    let held =
-        PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("could not hold the fixture's private output")?;
-    let first = held.incremental_session(units.path(), "oven", "abc", &linked)?;
+    let first = held.incremental_session(units.path(), "oven.abc", "producer", &linked)?;
     assert!(first.is_dir());
     assert!(legacy.is_dir(), "the legacy session was still working");
     std::fs::remove_dir(working)?;
-    let outside = units.path().join(".oven.abc.1111111111111111.rustc-incremental");
+    let outside = units.path().join(format!(
+        ".{}.rustc-incremental",
+        super::component("unindexed linked generation")
+    ));
     std::fs::create_dir(&outside)?;
-    assert_eq!(held.incremental_session(units.path(), "oven", "abc", &linked)?, first);
+    assert_eq!(
+        held.incremental_session(units.path(), "oven.abc", "producer", &linked)?,
+        first
+    );
     assert!(!legacy.exists(), "the indexed legacy session finished");
     assert!(outside.is_dir(), "an entry outside the index was inspected");
     std::fs::write(&library, b"facet built under another metadata")?;
-    let second = held.incremental_session(units.path(), "oven", "abc", &linked)?;
+    let second = held.incremental_session(units.path(), "oven.abc", "producer", &linked)?;
     assert_ne!(second, first, "a changed linked crate kept the earlier session");
     assert!(second.is_dir());
     assert!(!first.exists(), "the session named for the earlier crates was kept");
     Ok(())
 }
 
-/// Debug tests keep line tables. Other debug units retain full metadata, and release units emit none.
+/// Rustc keeps a session's objects by the inputs it tracks, and a frame's tracked input is its checked meaning, not the
+/// lowering that produced it. A compile under another compiler generation therefore never opens the session that
+/// another generation left, even with the same linked crates: it finds none of that session's objects, and neither does
+/// the development link, which looks for its predecessor's objects only in the current session. The session it left
+/// is retired like any other finished session of the scope, so the scope keeps one finished session.
 #[test]
-fn debug_metadata_follows_unit_kind_and_profile() {
-    assert_eq!(debuginfo(UnitKind::Program, true), "2");
-    assert_eq!(debuginfo(UnitKind::Library, true), "2");
-    assert_eq!(debuginfo(UnitKind::Test, true), "line-tables-only");
-    for kind in [UnitKind::Program, UnitKind::Library, UnitKind::Test] {
-        assert_eq!(debuginfo(kind, false), "0");
-    }
+fn another_compiler_generation_never_opens_the_session_one_left() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let mut held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
+    let first = held.incremental_session(units.path(), "oven.abc", "first", &[])?;
+    let finished = first.join("oven-crate/s-one-svh");
+    std::fs::create_dir_all(&finished)?;
+    std::fs::write(finished.join("unit.o"), b"lowered by the first generation")?;
+    held.session = Some(first.clone());
+    held.record_session();
+    assert_eq!(held.incremental_session(units.path(), "oven.abc", "first", &[])?, first);
+    assert!(
+        finished.join("unit.o").is_file(),
+        "the same generation lost its own session"
+    );
+    let second = held.incremental_session(units.path(), "oven.abc", "second", &[])?;
+    assert_ne!(
+        second, first,
+        "another compiler generation opened the first one's session"
+    );
+    assert!(
+        !second.join("oven-crate").exists(),
+        "the second generation's session holds the first one's objects"
+    );
+    assert!(
+        !first.exists(),
+        "the first generation's finished session outlived the switch: sessions would pile up"
+    );
+    Ok(())
+}
+
+/// Every debug unit keeps line tables; Oven's profile table selects full debug information as an explicit flag, and
+/// release units emit none.
+#[test]
+fn debug_metadata_follows_the_profile() {
+    assert_eq!(debuginfo(true), "line-tables-only");
+    assert_eq!(debuginfo(false), "0");
 }
 
 /// Only Apple targets split a development executable's debug information: elsewhere the split names would make a
@@ -763,4 +933,148 @@ fn split_debug_information_follows_the_target() {
 fn optimization_follows_unit_profile() {
     assert_eq!(optimization_level(true), "0");
     assert_eq!(optimization_level(false), "3");
+}
+
+/// A private output's compiler record is written whole under another name and renamed into place: a first claim
+/// records it and leaves no staged file, the same compiler is admitted again, and another is refused.
+#[test]
+fn a_private_output_records_its_compiler_whole() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    super::claim_compiler(directory.path(), "abc").map_err(|error| format!("{error:?}"))?;
+    assert!(std::fs::read(directory.path().join("compiler"))?.starts_with(b"CRMB"));
+    assert_eq!(
+        super::output_records::decode_owner(&std::fs::read(directory.path().join("compiler"))?)?,
+        "abc"
+    );
+    assert_eq!(
+        std::fs::read_dir(directory.path())?.count(),
+        1,
+        "a staged record was left behind"
+    );
+    super::claim_compiler(directory.path(), "abc").map_err(|error| format!("{error:?}"))?;
+    let other = super::claim_compiler(directory.path(), "abd");
+    assert!(format!("{:?}", other.err().ok_or("another compiler was admitted")?).contains("belongs to another"));
+    let root = tempfile::tempdir()?;
+    let output = Path::new("program");
+    let first = scope("first", UnitKind::Program, output);
+    let second = scope("second", UnitKind::Program, output);
+    let same_placement = first.name()?;
+    drop(PrivateOutput::acquire(
+        root.path(),
+        &same_placement,
+        "program",
+        &first.identity()?,
+    )?);
+    let refused = PrivateOutput::acquire(root.path(), &same_placement, "program", &second.identity()?);
+    assert!(
+        refused.is_err(),
+        "one physical name admitted another complete scope identity"
+    );
+    Ok(())
+}
+
+/// Long crate and output identities fit every generated component, keep exact ownership and distinguish equal
+/// readable prefixes. Staging paths stay outside the identity, while output, kind and compiler all separate scopes.
+#[test]
+fn long_native_names_keep_the_complete_scope_and_session_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let public = "program".repeat(28);
+    let output = PathBuf::from(&public);
+    for name in [
+        "a".repeat(200),
+        incan_loaf_names::native_crate_name(&format!("{}name", "scope/".repeat(100))),
+    ] {
+        let scope = scope(&name, UnitKind::Program, &output);
+        let named = scope.name()?;
+        let mut args = vec!["-o".to_owned(), public.clone()];
+        let mut held = native_incremental(
+            &mut args,
+            &scope,
+            "target",
+            Some(root.path()),
+            &"producer".repeat(100),
+            &[],
+            &mut Timing::requested(),
+        )?
+        .ok_or("the long scope kept no private output")?;
+        let session = held.session.as_deref().ok_or("the long scope kept no session")?;
+        for path in [&held.path, session, held.path.parent().ok_or("no private directory")?] {
+            assert!(
+                path.file_name().ok_or("no generated name")?.len() <= 143,
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            super::output_records::decode_owner(&std::fs::read(
+                held.path.parent().ok_or("no owner")?.join("compiler")
+            )?)?,
+            scope.identity()?
+        );
+        held.record_session();
+        let first = session.to_owned();
+        assert_eq!(
+            held.incremental_session(root.path(), &scope.identity()?, &"producer".repeat(100), &[])?,
+            first
+        );
+        let other_crate = format!("{}_", &name[..name.len() - 1]);
+        assert_ne!(
+            named,
+            super::OutputScope {
+                crate_name: &other_crate,
+                ..scope
+            }
+            .name()?
+        );
+        assert_eq!(
+            &named[..16],
+            &super::OutputScope {
+                crate_name: &other_crate,
+                ..scope
+            }
+            .name()?[..16],
+            "the two crate identities should share their decorative prefix"
+        );
+        let other_output = PathBuf::from(format!("{public}b"));
+        assert_ne!(
+            named,
+            super::OutputScope {
+                output: &other_output,
+                ..scope
+            }
+            .name()?
+        );
+        assert_ne!(
+            named,
+            super::OutputScope {
+                kind: UnitKind::Library,
+                ..scope
+            }
+            .name()?
+        );
+        assert_ne!(
+            named,
+            super::OutputScope {
+                toolchain: "another compiler",
+                ..scope
+            }
+            .name()?
+        );
+        let new_session = held.incremental_session(root.path(), &scope.identity()?, "another producer", &[])?;
+        assert_ne!(first, new_session);
+        held.session = Some(new_session);
+    }
+    let too_long = PathBuf::from("é".repeat(128));
+    let error = scope("crate", UnitKind::Program, &too_long)
+        .name()
+        .err()
+        .ok_or("public name was shortened")?;
+    assert!(error.to_string().contains("256 bytes; the limit is 255 bytes"));
+    let companion = PathBuf::from(format!("{}.rust.incngraph", "x".repeat(245)));
+    let error = super::output_file_name(&companion)
+        .err()
+        .ok_or("an overlong graph name was accepted")?;
+    assert!(error.to_string().contains(&companion.to_string_lossy()[..]));
+    assert!(error.to_string().contains("260 bytes; the limit is 255 bytes"));
+    Ok(())
 }

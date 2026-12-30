@@ -40,7 +40,11 @@ fn complete_records(value: &mut Value, shape: &NamespaceShape) -> Result<(), Str
                 if shape.result_dependencies
                     && tag.as_slice() == FUNCTION_ALTERNATIVE
                     && field.identity == ARGUMENT_ZERO
+                    && let Value::Record(members) = &field.value
+                    && members.iter().any(|member| member.identity == PARAMETERS)
                 {
+                    // A resolved function type uses the same alternative with a parameter-list payload; only a
+                    // declaration record owns the result-dependency extension.
                     supply_empty(&mut field.value, CALLABLE_RESULT_DEPENDENCY)?;
                 }
                 complete_records(&mut field.value, shape)?;
@@ -72,8 +76,11 @@ fn complete_field(field: &mut ValueField, shape: &NamespaceShape) -> Result<(), 
             {
                 supply_empty(&mut field.value, CALLABLE_RESULT_DEPENDENCY)?;
             }
-            (CALLABLE_HEADER_FUNCTION, value) => {
-                supply_empty(value, CALLABLE_RESULT_DEPENDENCY)?;
+            (CALLABLE_HEADER_FUNCTION, Value::Record(members))
+                if members.iter().any(|member| member.identity == PARAMETERS) =>
+            {
+                // A retained entry's `function` is an enum, rather than a callable header's declaration record.
+                supply_empty(&mut field.value, CALLABLE_RESULT_DEPENDENCY)?;
             }
             (DECORATED_CALLABLE, Value::Some(items)) => {
                 for item in items {

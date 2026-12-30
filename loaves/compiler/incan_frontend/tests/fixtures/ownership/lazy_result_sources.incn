@@ -1,0 +1,18 @@
+# behavior: list-reader loans survive a return boundary and forbid local destruction or buffer relocation
+# expect-diagnostic: INCAN-T0001
+
+def gen(xs: list[int]) -> Iterator[int]:
+    return xs.iter()
+
+
+def make() -> Iterator[int]:
+    values = [1, 2, 3]
+    return gen(values)
+
+
+def mutate() -> int:
+    mut values = [1, 2, 3]
+    g = gen(values)
+    for i in range(5000):
+        values.append(i)
+    return g.take(3).sum()

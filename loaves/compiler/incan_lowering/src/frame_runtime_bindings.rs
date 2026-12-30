@@ -93,6 +93,7 @@ fn declare_runtime_frame_call(
     let symbol = function_name(module, frame);
     // 2. The compiled callee itself owns the checked ABI rustc must verify; its callee is that declaration's.
     let compiled = ExternalFunction {
+        loan_contract: Default::default(),
         path: native,
         type_arguments: Vec::new(),
         parameters,
@@ -143,20 +144,23 @@ pub(crate) fn declare_compiled_runtime_frames(
     };
     let mut linked = Vec::new();
     let mut positions = BTreeMap::<String, usize>::new();
-    for external in externals.take() {
+    // Every decision keys on the path and the type arguments, so it is taken once per declared row. A kept row keeps
+    // the call sites folded into it, and a row bound away takes them along.
+    for declared in externals.take_rows() {
+        let external = &declared.row;
         if program
             .runtime
             .body_position(module, &program.body_indices, &external.path)?
             .is_some()
         {
-            externals.merge(vec![external])?;
+            externals.merge(declared.with_sites().collect())?;
             continue;
         }
-        if redirects.binds(&external) {
+        if redirects.binds(external) {
             continue;
         }
-        let Some(binding) = declare_runtime_frame_call(&tables, &external)? else {
-            externals.merge(vec![external])?;
+        let Some(binding) = declare_runtime_frame_call(&tables, external)? else {
+            externals.merge(declared.with_sites().collect())?;
             continue;
         };
         if let Some(adapter) = binding.adapter {
@@ -170,7 +174,7 @@ pub(crate) fn declare_compiled_runtime_frames(
                 adapters.push(adapter);
             }
         }
-        redirects.retain(&external, binding.target, &binding.symbol)?;
+        redirects.retain(external, binding.target, &binding.symbol)?;
         linked.push(binding.external);
     }
     externals.merge(linked)?;

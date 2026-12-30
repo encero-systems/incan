@@ -1,0 +1,129 @@
+"""
+What a file group printed, read line by line: each case's output, verdict and duration between its markers, the
+output after its last case, and whether the group reported that it stopped.
+"""
+
+from rust::std::mem import take
+from runner_options import count
+
+# The line a file group prints when it stops itself: it runs no later case.
+pub const GROUP_STOP: str = "incan-group-stop"
+
+
+pub model GroupCase:
+    """What a file group printed for one case: its own output, whether it finished, and its failure message."""
+
+    pub output: str = ""
+    pub finished: bool = false
+    pub passed: bool = false
+    pub message: str = ""
+    # The case's own duration, as the group measured it.
+    pub duration_ms: int = 0
+    pub timed_out: bool = false
+
+
+pub def group_case(printed: str, entry: str, native: str) -> GroupCase:
+    """Return one grouped case's captures and verdict for the indicated harness entry."""
+    return group_transcript(printed, native).cases.get(entry, GroupCase())
+
+
+pub model GroupTranscript:
+    """
+    Assign output and verdicts to cases while retaining the final fixture teardown, and note a stop the group reported:
+    a group that stops itself, at a case's time limit or its exit-first verdict, says so on its output stream and runs
+    no later case.
+    """
+
+    pub cases: Dict[str, GroupCase] = {}
+    pub active: str = ""
+    pub last: str = ""
+    pub stopped: bool = false
+    pending: list[str] = []
+    lines: list[str] = []
+
+    pub def push(mut self, line: str, native: str) -> Option[str]:
+        """Accept one line, returning the marker of a completed case."""
+        text = harness_free(line, native)
+        start = "incan-case-start "
+        end = "incan-case-end "
+        if self.active == "" and text == GROUP_STOP:
+            self.stopped = true
+        elif self.active == "" and text.startswith(start):
+            self.active = text[len(start):]
+            self.lines = take(self.pending)
+        elif self.active != "" and text.startswith(end + self.active + " "):
+            self.last = self.active
+            verdict = text[len(end) + len(self.active) + 1:]
+            self.cases[self.active] = completed_group_case(joined(self.lines), verdict)
+            self.active = ""
+            return Some(self.last)
+        elif self.active != "":
+            self.lines.append(text)
+        elif text.startswith(end):
+            self.pending = []
+        else:
+            self.pending.append(line)
+        return None
+
+    pub def close(mut self) -> None:
+        """Keep the output of the last started case even if its process had to be killed."""
+        if self.active != "":
+            self.last = self.active
+            self.cases[self.active] = GroupCase(output=joined(self.lines))
+
+    pub def tail(self) -> str:
+        """The output following the last verdict, including shared fixture teardown."""
+        return joined(self.pending)
+
+
+pub def group_transcript(printed: str, native: str) -> GroupTranscript:
+    """Decode a complete capture through the same parser as the live runner."""
+    mut result = GroupTranscript()
+    for line in printed_lines(printed):
+        _ = result.push(line, native)
+    result.close()
+    return result
+
+
+def completed_group_case(output: str, verdict: str) -> GroupCase:
+    """Decode a case's verdict and optional duration without including the marker in its captured output."""
+    parts = verdict.split(" ")
+    mut found = GroupCase(
+        output=output, finished=true, passed=parts[0] == "passed", timed_out=parts[0] == "timed-out",
+    )
+    if len(parts) > 1:
+        found.duration_ms = count("duration", parts[1]).unwrap_or(0)
+    if len(parts) > 2:
+        found.message = " ".join(parts[2:])
+    return found
+
+
+pub def group_tail(printed: str, native: str) -> str:
+    """
+    What a file group printed after its last case ended, such as a shared fixture's teardown and the native harness's
+    own closing lines; the last case's output ends with it.
+    """
+    return group_transcript(printed, native).tail()
+
+
+def printed_lines(printed: str) -> list[str]:
+    """A process's printed text as lines, without the empty one after its final line feed."""
+    mut lines = printed.split("\n")
+    if len(lines) > 0 and lines[len(lines) - 1] == "":
+        lines = lines[0:len(lines) - 1]
+    return lines
+
+
+def harness_free(line: str, native: str) -> str:
+    """A printed line without the `test NAME ... ` prefix the native harness writes before a test's own output."""
+    prefix = f"test {native} ... "
+    if line.startswith(prefix):
+        return line[len(prefix):]
+    return line
+
+
+def joined(lines: list[str]) -> str:
+    """Lines as printed text, each ending its line."""
+    if len(lines) == 0:
+        return ""
+    return "\n".join(lines) + "\n"

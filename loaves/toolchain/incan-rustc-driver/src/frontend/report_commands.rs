@@ -1,31 +1,161 @@
 // Report commands for checked graph products, settled dependency closures, and source interfaces.
 // Included by `frontend.rs`.
 
-/// Publish the ordinary program checker's products without planning or compiling the executable again.
-pub(crate) fn publish_checked_program(
-    unit: UnitDescription,
-    dependencies: Dependencies,
+/// Check a unit through the build's checking, publishing the checked output a build's checking publishes when the
+/// dependencies ask for it, and stop before lowering. Returns the check's presentation and the bodies it restored or
+/// checked. A library check publishes its checking output when checking ends.
+///
+/// With `entry`, a module of the unit, the check reports and fails only on diagnostics in the modules that entry
+/// reaches. A declared program selection requires main, while a module selection does not. Every module is still
+/// checked. A declared program that selected test dependencies still checks authored program source, not generated test
+/// case entries. With `document`, the report carries the editor document of the unit's root module.
+///
+/// A unit with its own Rust crate is checked in the rustc session its build uses, `sysroot`'s, which supplies the
+/// crate's signatures and analyzes its bodies too.
+pub(crate) fn check_through_build(
+    mut unit: UnitDescription,
+    mut dependencies: Dependencies,
+    sysroot: &Path,
     resident: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if unit.kind != UnitKind::Program || dependencies.library {
-        return Err("checked graph output requires a program unit".into());
-    }
+    entry: Option<check_observation::CheckSelection>,
+    document: bool,
+    document_module: Option<PathBuf>,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
+    if dependencies.library {
+        unit.kind = UnitKind::Library;
+    }
+    // A script declaration selects program semantics even when its filename selected the test dependency environment.
+    if unit.kind == UnitKind::Test && matches!(&entry, Some(check_observation::CheckSelection::Program(_))) {
+        unit.kind = UnitKind::Program;
+    }
+    let observation = check_observation::CheckObservation::new(entry, document, document_module);
+    if let Some(source) = dependencies.mixed_rust.take() {
+        return unit_compilation::check_mixed(unit, dependencies, sysroot, resident, source, observation);
+    }
+    let project_root = unit.project_root.clone();
     let rust = dependencies.rust_facts();
-    let mut program = check_compilation_source(
+    let checked = check_compilation_source(
         unit,
         rust,
         resident,
         RefusalReceipt(None),
         dependencies.graph_body_records(),
-        dependencies.graph_body_output,
+        dependencies.graph_body_output.clone(),
         false,
         None,
         None,
-    )?;
-    checked_program::return_retained_namespaces(&mut program, &dependencies.graph_body_records);
-    dependencies.graph_body_records.settle_namespace_retention();
-    Ok(())
+        Some(observation),
+    );
+    let checked_source = match checked.result {
+        Ok(checked_program::CheckedProduct::Check(mut planning)) => {
+            if let (Some(pages), Some(output), Some(planning)) = (
+                &dependencies.namespace_pages,
+                &dependencies.graph_body_output,
+                planning.as_mut(),
+            ) {
+                let written = pages.publish_checked_layouts(planning, &project_root, output)?;
+                tracing::debug!(target: "incan::invocation", written, "incan_driver::checked_planning_companions");
+            }
+            Ok(())
+        }
+        Ok(checked_program::CheckedProduct::Program(_)) => return Err("a check prepared an executable program".into()),
+        Err(failure) => Err(failure),
+    };
+    checked_report(checked_source, checked.observation.unwrap_or_default())
+}
+
+/// The presentation of a finished check and the bodies it restored or checked: what `checked` ended with, held
+/// against the entry and editor document its observation was asked for.
+fn checked_report(
+    checked: Result<(), CheckFailure>,
+    observation: check_observation::CheckObservation,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    checked_report_with_native(checked, observation, Vec::new(), None)
+}
+
+/// Join the authored native diagnostics to the Incan report once the shared session has ended. The ordinary Rust
+/// emitter already printed these diagnostics; only the structured report is extended here.
+fn checked_report_with_native(
+    checked: Result<(), CheckFailure>,
+    mut observation: check_observation::CheckObservation,
+    native: Vec<incan_frontend::diagnostics::StableDiagnostic>,
+    mut native_failure: Option<String>,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    use incan_driver::check::{CheckOutput, DiagnosticReport};
+
+    let bodies = std::mem::take(&mut observation.bodies);
+    let report = match checked {
+        Ok(()) => {
+            let mut warnings = std::mem::take(&mut observation.warnings);
+            observation.retain_reported(&mut warnings);
+            if observation.missing_entry {
+                return missing_program_entry_check(&mut observation, bodies, warnings, native, native_failure);
+            }
+            DiagnosticReport::passed(&warnings, bodies)
+        }
+        Err(CheckFailure::Diagnostics(mut failure)) => {
+            observation.retain_reported(&mut failure.diagnostics);
+            observation.retain_reported(&mut failure.warnings);
+            if failure.diagnostics.is_empty() {
+                if observation.missing_entry {
+                    return missing_program_entry_check(
+                        &mut observation,
+                        bodies,
+                        failure.warnings,
+                        native,
+                        native_failure,
+                    );
+                }
+                DiagnosticReport::passed(&failure.warnings, bodies)
+            } else {
+                DiagnosticReport::refused(*failure, bodies)
+            }
+        }
+        Err(CheckFailure::Refused(message)) if native.is_empty() => {
+            return Ok((CheckOutput::refused(message, 1, Vec::new()), bodies));
+        }
+        Err(CheckFailure::Refused(message)) => {
+            native_failure.get_or_insert(message);
+            DiagnosticReport::passed(&observation.warnings, bodies)
+        }
+    };
+    let report = report
+        .with_native_diagnostics(native, native_failure)
+        .with_editor_document(observation.editor_document.take());
+    let output = report.presentation(Vec::new())?;
+    Ok((output, report.into_bodies()))
+}
+
+/// Report a missing declared entry through the ordinary diagnostic envelope, preserving the build's human wording.
+/// The absent function has no source span; the selected module owns the diagnostic at its start.
+fn missing_program_entry_check(
+    observation: &mut check_observation::CheckObservation,
+    bodies: incan_driver::check::CheckedBodies,
+    warnings: Vec<incan_driver::diagnostics::CliDiagnostic>,
+    native: Vec<incan_frontend::diagnostics::StableDiagnostic>,
+    native_failure: Option<String>,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    use incan_driver::check::DiagnosticReport;
+    use incan_frontend::diagnostics::{CompileError, DiagnosticPhase};
+
+    let message = MissingProgramEntry.to_string();
+    let mut failure = CliDiagnosticFailure::single(
+        observation
+            .selected_path()
+            .ok_or("missing entry refusal has no selected source")?
+            .to_string_lossy(),
+        "",
+        CompileError::new(message.clone(), Default::default()),
+        DiagnosticPhase::Typecheck,
+    );
+    failure.warnings = warnings;
+    let report = DiagnosticReport::refused(failure, bodies)
+        .with_native_diagnostics(native, native_failure)
+        .with_editor_document(observation.editor_document.take());
+    let mut output = report.presentation(Vec::new())?;
+    output.human_message = Some(message);
+    Ok((output, report.into_bodies()))
 }
 
 /// Print the unit's settled dependency closure. Checking and planning run exactly as for compilation, so the report
@@ -36,6 +166,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
     };
     crate::identity::verify(Path::new(sysroot))?;
     let mut unit = UnitDescription::read(Path::new(unit_path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let dependencies = dependencies(&unit, options)?;
     if dependencies.library {
         unit.kind = UnitKind::Library;
@@ -55,7 +186,10 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         dependencies.collect_codegraph,
         None,
         None,
-    )?;
+        None,
+    )
+    .result?
+    .into_program()?;
     let linked_static_exports = prepare_native_executable_surface(&program)?
         .map_or_else(Arc::default, |surface| Arc::new(surface.fragments.linked_statics));
     let plan = lower_compilation_plan(
@@ -100,6 +234,13 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         }
         tracing::trace!(target: "incan::invocation", phase = "dependency_roots_complete", source = %source.display(), roots);
     }
+    // A runtime operation's site is shown with its column in characters, read from its file's checked text.
+    let sources = program
+        .files
+        .iter()
+        .cloned()
+        .zip(program.sources.iter().map(String::as_str))
+        .collect();
     print!(
         "{}",
         crate::dependency_report::render(
@@ -109,6 +250,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
             &program.dependencies.origins,
             &native_runtime,
             &project_root,
+            &sources,
         )
     );
     Ok(())
@@ -183,10 +325,11 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
     // ---- Checking inputs without an existing native publication ----
     crate::identity::verify(Path::new(sysroot))?;
     let unit = UnitDescription::read(unit_path).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     if unit.kind != UnitKind::Library {
         return Err("a source interface requires a library unit".into());
     }
-    let library = directory.join(format!("lib{}.rlib", native_crate_name(&unit.package)));
+    let library = directory.join(format!("lib{}.rlib", unit.native_crate));
     if library.exists() {
         return Err("a source interface cannot replace a compiled library's publication".into());
     }
@@ -199,7 +342,7 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
         })?;
         return write_checked_source_interface(directory, report);
     }
-    let loaf_links = unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect();
+    let loaf_links = unit.loaves.iter().map(|loaf| loaf.native_crate.clone()).collect();
     let mut closure = LoafNativeClosure {
         externs: dependencies.externs,
         search: unit.own_search.clone(),
@@ -236,16 +379,27 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Write the checked report under its normal metadata names, with the manifest as the last publication.
+/// Print the established public metadata JSON view from an already published typed checked interface.
+/// No source is checked and no private metadata sidecar is written by this report.
+pub fn source_metadata_report(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let [manifest] = arguments else {
+        return Err("usage: --source-metadata-report MANIFEST".into());
+    };
+    let report = incan_frontend::library_manifest::compiler_records::source_metadata_report(Path::new(manifest))?;
+    std::io::stdout().lock().write_all(&report)?;
+    Ok(())
+}
+
+/// Write the checked graph and declared library records, with the manifest as the last publication.
 fn write_checked_source_interface(
     directory: &Path,
     report: checked_program::CheckedSourceMetadata,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stem = incan_loaf_names::artifact_stem(&report.manifest.name);
-    let metadata = report.manifest.source_metadata_json()?;
     std::fs::create_dir_all(directory)?;
     std::fs::write(directory.join(format!("{stem}.incngraph")), report.graph)?;
-    std::fs::write(directory.join(format!("{stem}.metadata.json")), metadata)?;
     report
         .manifest
         .write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;

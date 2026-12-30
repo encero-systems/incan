@@ -38,13 +38,13 @@ use crate::unit_cells::{is_unit_keyed_runtime_call, rebind_cell_argument};
 use crate::wire::{Wire, admit_root_view, read_wire, write_wire};
 
 /// The root selector of a keyed function product.
-const PRODUCT_ROOT: &[u8] = b"G\xc7\x7f$\xca!\x00";
+pub(crate) const PRODUCT_ROOT: &[u8] = b"G\xc7\x7f$\xca!\x00";
 /// The root selector of one runtime dependency signature.
 const EXTERNAL_ROOT: &[u8] = b"t\xaa^\x89\x16D\x00";
 /// The root selector of a bare function record that names no model or enum.
 const FUNCTION_ROOT: &[u8] = b"\x03\xa6%\x81$\xed\x00";
 /// The private product schema version.
-const SCHEMA: i64 = 7;
+pub(crate) const SCHEMA: i64 = 9;
 /// Source import prefixes retained by the scalar product.
 const RUST_BINDING: &str = "rust::";
 const PACKAGE_BINDING: &str = "pub::";
@@ -813,6 +813,8 @@ fn store_external(value: &ExternalFunction, remap: &mut NominalRemap) -> Result<
     Ok(StoredExternal {
         path: store_binding(&value.path)?,
         arguments: store_types(&value.type_arguments, remap)?,
+        payloads: value.loan_contract.container_payloads.clone(),
+        result_source: value.loan_contract.result_source.unwrap_or(-1),
         parameters: store_types(&value.parameters, remap)?,
         result: store_type(&value.return_type, remap)?,
         span: store_span(&value.span),
@@ -822,6 +824,10 @@ fn store_external(value: &ExternalFunction, remap: &mut NominalRemap) -> Result<
 /// Select the native implementation only after the Incan-facing record has been accepted.
 fn restore_external(value: &StoredExternal, remap: &mut NominalRemap) -> Result<ExternalFunction, String> {
     Ok(ExternalFunction {
+        loan_contract: crate::ExternalLoanContract {
+            container_payloads: value.payloads.clone(),
+            result_source: (value.result_source >= 0).then_some(value.result_source),
+        },
         path: restore_runtime_binding(&value.path, remap)?,
         type_arguments: restore_types(&value.arguments, remap)?,
         parameters: restore_types(&value.parameters, remap)?,
@@ -927,7 +933,7 @@ pub(crate) fn restore_named_binding(identity: &str, remap: &mut NominalRemap) ->
 }
 
 /// Restore a call whose exact recorded demand the consumer will still resolve, or require its linked crate.
-fn restore_runtime_binding(identity: &str, remap: &mut NominalRemap) -> Result<String, String> {
+pub(crate) fn restore_runtime_binding(identity: &str, remap: &mut NominalRemap) -> Result<String, String> {
     if let Some(paths) = &remap.pending_runtime
         && let Some(path) = identity.strip_prefix(RUST_BINDING)
         && paths.contains(path)
@@ -1146,7 +1152,13 @@ fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result
         CalleeKind::ClosureBody(name, captures) => StoredTarget::ClosureBody(name.clone(), *captures),
         CalleeKind::ClosureBodyOnce(name, captures) => StoredTarget::ClosureBodyOnce(name.clone(), *captures),
         CalleeKind::CallClosure(signature) => StoredTarget::CallClosure(store_types(signature, remap)?),
+        CalleeKind::CallBorrowingClosureOnce(signature) => {
+            StoredTarget::CallBorrowingClosureOnce(store_types(signature, remap)?)
+        }
         CalleeKind::CallClosureOnce(signature) => StoredTarget::CallClosureOnce(store_types(signature, remap)?),
+        CalleeKind::CallNativeClosureOnce(signature, send, sync) => {
+            StoredTarget::CallNativeClosureOnce(store_types(signature, remap)?, *send, *sync)
+        }
         CalleeKind::CallBorrowingClosure(signature) => {
             StoredTarget::CallBorrowingClosure(store_types(signature, remap)?)
         }
@@ -1191,7 +1203,13 @@ pub(super) fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) ->
         StoredTarget::ClosureBody(name, captures) => CalleeKind::ClosureBody(name.clone(), *captures),
         StoredTarget::ClosureBodyOnce(name, captures) => CalleeKind::ClosureBodyOnce(name.clone(), *captures),
         StoredTarget::CallClosure(signature) => CalleeKind::CallClosure(restore_types(signature, remap)?),
+        StoredTarget::CallBorrowingClosureOnce(signature) => {
+            CalleeKind::CallBorrowingClosureOnce(restore_types(signature, remap)?)
+        }
         StoredTarget::CallClosureOnce(signature) => CalleeKind::CallClosureOnce(restore_types(signature, remap)?),
+        StoredTarget::CallNativeClosureOnce(signature, send, sync) => {
+            CalleeKind::CallNativeClosureOnce(restore_types(signature, remap)?, *send, *sync)
+        }
         StoredTarget::CallBorrowingClosure(signature) => {
             CalleeKind::CallBorrowingClosure(restore_types(signature, remap)?)
         }

@@ -3,9 +3,17 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
+from bootstrap_check import BOOTSTRAP_RECORD_MISS, check_home_bootstrap
 from options import RelinkLocation
-from projection import prepare_bootstrap, prepare_seed_scripts
+from projection import platform_copy, prepare_bootstrap, prepare_seed_scripts
 from release_git import command_text
+
+const RUNNER: str = "workspaces/contracts/src/main.incn"
+# The scripts' manifest reaches the two Loaves they share with the checkout.
+const SCRIPTS_MANIFEST: str = """[dependencies]
+incan_loaf_names = { path = "../loaves/kernel/incan_loaf_names" }
+incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract" }
+"""
 
 
 def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Result[None, str]:
@@ -17,66 +25,183 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     platform = root.joinpath("generation-a/platform")
     newer = root.joinpath("generation-b/platform")
     for path in [
-        "scripts/main.incn", "scripts/removed.incn", "loaves/kernel/incan_loaf_names/loaf.toml",
-        "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/oven/src/rust_release_pin.incn",
+        "scripts/main.incn", "scripts/removed.incn", "workspaces/oven/src/rust_release_pin.incn",
+        "workspaces/contracts/src/main.incn",
     ]:
         fixture_file(repo.joinpath(path), path)?
+    shared_manifests(repo)?
     for selected in [platform, newer]:
-        fixture_file(selected.joinpath("loaf.toml"), selected.0)?
+        fixture_file(selected.joinpath("loaf.toml"), f"# {selected.0}\n")?
+    # The scripts keep their own copies of the shared seed search and the Rust pin, as the checkout does.
     fixture_file(repo.joinpath("scripts/relink_start/relink_seed_search.incn"), "shared search")?
-    link_fixture(repo, "relink_seed_search.incn", "relink_start/relink_seed_search.incn")?
-    link_fixture(repo, "rust_release_pin.incn", "../workspaces/oven/src/rust_release_pin.incn")?
+    fixture_file(repo.joinpath("scripts/relink_seed_search.incn"), "shared search")?
+    fixture_file(repo.joinpath("scripts/rust_release_pin.incn"), "rust pin")?
     git(repo, ["init", "-q"])?
     git(repo, ["add", "."])?
     git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
-    prepare_seed_scripts(repo, project, platform, "")?
-    # The seed reads the modules the scripts link to as files of their own.
-    for name, contents in [
-        ("relink_seed_search.incn", "shared search"),
-        ("rust_release_pin.incn", "workspaces/oven/src/rust_release_pin.incn"),
-    ]:
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
+    # The seed reads the scripts' copies of the shared modules as the files they are, and needs no Oven source.
+    for name, contents in [("relink_seed_search.incn", "shared search"), ("rust_release_pin.incn", "rust pin")]:
         projected = project.joinpath("scripts").joinpath(name)
-        assert not projected.is_symlink(), f"the seed projection kept scripts/{name} as a link"
+        assert not projected.is_symlink(), f"the seed projection holds scripts/{name} as a link"
         assert read(projected)? == contents
+    assert not project.joinpath("workspaces/oven").exists(), "the seed projection carried an Oven source"
+    assert read(project.joinpath("workspaces/contracts/src/main.incn"))? == "workspaces/contracts/src/main.incn"
+    # The projected source Loaves form one workspace, so the seed builds each from its sources, not a copy it admitted
+    # for an earlier projection.
+    workspace = read(project.joinpath("loaf.toml"))?
+    for member in [
+        "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
+        "workspaces/contracts",
+    ]:
+        assert f"    \"{member}\",\n" in workspace, workspace
     witness = project.joinpath("projection.comic")
     original = read(witness).unwrap_or("")
     marker = project.joinpath("scripts/source-identity")
     target = project.joinpath("scripts/target/reused-unit")
     fixture_file(marker, "existing projection")?
     fixture_file(target, "reusable unit")?
-    prepare_seed_scripts(repo, project, platform, "")?
+    runner_target = project.joinpath("workspaces/contracts/target/reused-runner")
+    fixture_file(runner_target, "reusable runner")?
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
     assert marker.is_file(), "identical input replaced the projected sources"
     assert read(marker)? == "existing projection"
     assert read(witness)? == original
 
+    # A runner-only edit is itself an input change, independently of any release-script change.
+    fixture_file(repo.joinpath("workspaces/contracts/src/main.incn"), "edited runner")?
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
+    assert read(project.joinpath("workspaces/contracts/src/main.incn"))? == "edited runner"
+    assert read(witness)? != original
+    assert read(target)? == "reusable unit" and read(runner_target)? == "reusable runner"
+
     fixture_file(repo.joinpath("scripts/main.incn"), "edited")?
+    fixture_file(repo.joinpath("scripts/rust_release_pin.incn"), "edited pin")?
     fixture_file(repo.joinpath("scripts/new.incn"), "added")?
     io_result(repo.joinpath("scripts/removed.incn").unlink())?
-    prepare_seed_scripts(repo, project, platform, "")?
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
     assert read(project.joinpath("scripts/main.incn"))? == "edited"
+    assert read(project.joinpath("workspaces/contracts/src/main.incn"))? == "edited runner"
+    assert read(runner_target)? == "reusable runner"
+    assert read(project.joinpath("scripts/rust_release_pin.incn"))? == "edited pin"
     assert read(project.joinpath("scripts/new.incn"))? == "added"
     assert not project.joinpath("scripts/removed.incn").exists()
     assert read(target)? == "reusable unit"
     edited = read(witness)?
     assert edited != original
-    prepare_seed_scripts(repo, project, newer, "")?
-    assert io_result(project.joinpath("loaves/platform").resolve())? == io_result(newer.resolve())?
+    prepare_seed_scripts(repo, project, newer, [RUNNER])?
+    # The projection builds its own copy of the selected Platform, so no build writes into the installed sources.
+    selected_platform = io_result(project.joinpath("loaves/platform").resolve())?
+    assert read(selected_platform.joinpath("loaf.toml"))? == f"# {newer.0}\n"
+    assert not selected_platform.0.startswith(io_result(newer.resolve())?.0), selected_platform.0
     assert read(witness)? != edited
     assert read(target)? == "reusable unit"
 
-    # A projection that still links a shared module, as one made before they were copied, is made again.
-    stale = project.joinpath("scripts/rust_release_pin.incn")
-    io_result(stale.unlink())?
-    io_result(stale.symlink_to(Path("../workspaces/oven/src/rust_release_pin.incn")))?
-    prepare_seed_scripts(repo, project, newer, "")?
-    assert not stale.is_symlink(), "an identical request kept a projection that links a shared module"
+    # A projection made before it was a workspace is made again.
+    io_result(project.joinpath("loaf.toml").unlink())?
+    prepare_seed_scripts(repo, project, newer, [RUNNER])?
+    assert project.joinpath("loaf.toml").is_file(), "an identical request kept a projection without its workspace"
+    return Ok(None)
+
+
+def test_seed_projection_links_a_loaf_the_installation_holds() -> Result[None, str]:
+    """
+    Offer a source Loaf once: the installed copy where the installed generation holds it, the checkout's otherwise,
+    and project again when the installation starts holding one the projection exported.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repo = root.joinpath("repo")
+    project = root.joinpath("seed-script-source")
+    generation = root.joinpath("generation-a")
+    platform = generation.joinpath("platform")
+    for path in ["scripts/main.incn", "workspaces/contracts/src/main.incn"]:
+        fixture_file(repo.joinpath(path), path)?
+    shared_manifests(repo)?
+    fixture_file(platform.joinpath("loaf.toml"), "# installed Platform\n")?
+    git(repo, ["init", "-q"])?
+    git(repo, ["add", "."])?
+    git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
+    names = project.joinpath("loaves/kernel/incan_loaf_names")
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
+    assert not names.is_symlink(), "a Loaf the installation does not hold was not exported"
+    assert read(names.joinpath("loaf.toml"))? == "# loaves/kernel/incan_loaf_names\n"
+    # The installation now holds the Loaf, which its standard library reaches: the projection links that copy.
+    fixture_file(generation.joinpath("kernel/incan_loaf_names/loaf.toml"), "installed names")?
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
+    assert names.is_symlink(), "the projection offered a second copy of a Loaf the installation holds"
+    assert read(names.joinpath("loaf.toml"))? == "installed names"
+    workspace = read(project.joinpath("loaf.toml"))?
+    assert "loaves/kernel/incan_loaf_names" not in workspace, workspace
+    assert "    \"loaves/toolchain/incan_registry_contract\",\n" in workspace, workspace
+    return Ok(None)
+
+
+def test_seed_projection_follows_the_dependencies_of_its_programs() -> Result[None, str]:
+    """
+    Carry every source Loaf a program's manifest reaches by path, committed or not, and drop it when the program drops
+    the edge. A Loaf no projected program reaches stays out, also one another project below the scripts names.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repo = root.joinpath("repo")
+    project = root.joinpath("seed-script-source")
+    platform = root.joinpath("generation-a/platform")
+    fixture_file(platform.joinpath("loaf.toml"), "# installed Platform\n")?
+    fixture_file(repo.joinpath("scripts/main.incn"), "scripts\n")?
+    fixture_file(repo.joinpath("scripts/other/loaf.toml"),
+        '[dependencies]\nunused = { path = "../../loaves/compiler/unused" }\n')?
+    fixture_file(repo.joinpath("loaves/compiler/unused/loaf.toml"), "# unused\n")?
+    fixture_file(repo.joinpath(RUNNER), "runner\n")?
+    shared_manifests(repo)?
+    git(repo, ["init", "-q"])?
+    git(repo, ["add", "."])?
+    git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
+    records = project.joinpath("loaves/compiler/records")
+    values = project.joinpath("loaves/kernel/values")
+    assert not records.exists() and not project.joinpath("loaves/compiler/unused").exists()
+
+    # The runner gains an edge to a Loaf that has one of its own.
+    manifest = repo.joinpath("workspaces/contracts/loaf.toml")
+    fixture_file(manifest, '[dependencies]\nrecords = { path = "../../loaves/compiler/records" }\n')?
+    fixture_file(repo.joinpath("loaves/compiler/records/loaf.toml"),
+        '[dependencies]\nvalues = { path = "../../kernel/values" }\n')?
+    fixture_file(repo.joinpath("loaves/compiler/records/src/lib.incn"), "records\n")?
+    fixture_file(repo.joinpath("loaves/kernel/values/loaf.toml"), "# values\n")?
+    for committed in [false, true]:
+        if committed:
+            git(repo, ["add", "."])?
+            git(repo, ["commit", "--quiet", "-m", "a new dependency"])?
+        prepare_seed_scripts(repo, project, platform, [RUNNER])?
+        assert read(records.joinpath("src/lib.incn"))? == "records\n"
+        assert read(values.joinpath("loaf.toml"))? == "# values\n"
+        workspace = read(project.joinpath("loaf.toml"))?
+        assert "    \"loaves/compiler/records\",\n    \"loaves/kernel/incan_loaf_names\",\n" in workspace, workspace
+        assert "    \"loaves/kernel/values\",\n" in workspace and "unused" not in workspace, workspace
+
+    fixture_file(manifest, "# contracts\n")?
+    prepare_seed_scripts(repo, project, platform, [RUNNER])?
+    assert not records.exists() and not values.exists(), "the projection kept a Loaf no program reaches"
+    return Ok(None)
+
+
+def shared_manifests(repo: Path) -> Result[None, str]:
+    """Write the scripts' and the runner's manifests with the Loaves the scripts reach."""
+    fixture_file(repo.joinpath("scripts/loaf.toml"), SCRIPTS_MANIFEST)?
+    for project in [
+        "workspaces/contracts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
+    ]:
+        fixture_file(repo.joinpath(project).joinpath("loaf.toml"), f"# {project}\n")?
     return Ok(None)
 
 
 def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[None, str]:
     """
-    Include transitive bindings from the seed and link shipped Platform without staging its Git tree. The bootstrap is
-    the projection's one program, so it links no shared library of the seed's Oven project.
+    Include transitive bindings from the seed and bind the installation's Platform without staging its Git tree. The
+    bootstrap is the projection's one program, so it links no shared library of the seed's Oven project. A Loaf it
+    reaches by path that the installed generation holds is the installed one: a standard Loaf, as Oven reserves the
+    `std` scope to the installed standard library, and a kernel Loaf, which that library reaches itself.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
@@ -87,36 +212,220 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     scripts = '[project.scripts]\nmain = "src/main.incn"\ntoolchain-native = "src/toolchain_native.incn"\n'
     fixture_file(repo.joinpath("workspaces/oven/loaf.toml"),
         '[project]\nname = "oven"\n' + scripts + '[dependencies]\nhelper = { path = "../../loaves/helper" }\n'
-        + 'platform = { path = "../../loaves/platform" }\n')?
+        + 'platform = { path = "../../loaves/platform" }\n'
+        + 'contract = { path = "../../loaves/toolchain/incan_registry_contract" }\n')?
+    contract = repo.joinpath("loaves/toolchain/incan_registry_contract")
+    fixture_file(contract.joinpath("loaf.toml"), "# contract\n")?
+    fixture_file(contract.joinpath("src/lib.incn"), "seed contract\n")?
     fixture_file(repo.joinpath("workspaces/oven/src/toolchain_native.incn"), "def main() -> Result[None, str]:\n")?
     fixture_file(repo.joinpath("scripts/relink_bootstrap/main.incn.in"), "bootstrap entry\n")?
-    fixture_file(repo.joinpath("loaves/helper/loaf.toml"), '[dependencies]\nbinding = { path = "../binding" }\n')?
+    fixture_file(repo.joinpath("workspaces/oven/src/registry_index_reader.incn"), "seed index reader\n")?
+    fixture_file(repo.joinpath("scripts/registry_index_reader.incn"), "current index reader\n")?
+    installed_edges = (
+        'primitives = { loaf = "std/primitives", path = "../stdlib/primitives" }\n'
+        + 'authority = { path = "../kernel/authority" }\n'
+    )
+    fixture_file(repo.joinpath("loaves/helper/loaf.toml"),
+        '[dependencies]\nbinding = { path = "../binding" }\n' + installed_edges)?
+    fixture_file(repo.joinpath("loaves/stdlib/primitives/loaf.toml"), "# checkout primitives\n")?
+    fixture_file(repo.joinpath("loaves/kernel/authority/loaf.toml"), "# checkout authority\n")?
     for folder in ["binding", "platform", "unrelated"]:
         fixture_file(repo.joinpath(f"loaves/{folder}/loaf.toml"), f"# {folder}\n")?
     fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "binding source\n")?
     git(repo, ["init", "-q"])?
     git(repo, ["add", "."])?
     git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
+    # The installed Platform reaches a kernel Loaf the bootstrap reaches too.
+    platform_manifest = '[dependencies]\nauthority = { path = "../kernel/authority" }\n'
+    fixture_file(installed.joinpath("loaf.toml"), platform_manifest)?
+    fixture_file(root.joinpath("installed/stdlib/primitives/loaf.toml"), "# installed primitives\n")?
+    fixture_file(root.joinpath("installed/kernel/authority/loaf.toml"), "# installed authority\n")?
+    # Build output an earlier projection wrote into the installation is not copied as a source.
+    fixture_file(installed.joinpath("target/stale"), "build output\n")?
     location = RelinkLocation(repo=repo, home=root, lane=lane, builder=root, helper_home=root)
     project = prepare_bootstrap(location, installed, "HEAD")?
+    assert read(project.joinpath("src/registry_index_reader.incn"))? == "current index reader\n"
     manifest = read(project.joinpath("loaf.toml"))?
     one_program = '[project]\nname = "incan_relink_bootstrap"\n[project.scripts]\nmain = "src/main.incn"\n['
     assert manifest.startswith(one_program), manifest
     projected = lane.joinpath("relink-bootstrap/loaves")
     assert read(projected.joinpath("binding/src/lib.rs"))? == "binding source\n"
-    assert read(projected.joinpath("platform/loaf.toml"))? == "# platform\n"
+    assert read(projected.joinpath("platform/loaf.toml"))? == platform_manifest
     assert not projected.joinpath("unrelated").exists()
+    standard = projected.joinpath("stdlib/primitives")
+    assert standard.is_symlink(), "the bootstrap took the checkout's standard Loaf"
+    assert read(standard.joinpath("loaf.toml"))? == "# installed primitives\n"
+    assert projected.joinpath("kernel/authority").is_symlink(), "the bootstrap took a second copy of a kernel Loaf"
+    assert read(projected.joinpath("kernel/authority/loaf.toml"))? == "# installed authority\n"
+    # The Platform's edge and the bootstrap's own reach one directory, so its lock names the Loaf once.
+    own = io_result(projected.joinpath("kernel/authority").resolve())?
+    through = io_result(projected.joinpath("platform").resolve())?.joinpath("../kernel/authority")
+    assert io_result(through.resolve())?.0 == own.0, "the Platform reaches a second copy of a kernel Loaf"
 
-    fixture_file(installed.joinpath("loaf.toml"), "# installed\n")?
+    # The scripts are the checkout's, so the registry contract they import is too, committed or not; every other Loaf
+    # still comes from the named seed commit.
+    shared = projected.joinpath("toolchain/incan_registry_contract/src")
+    fixture_file(contract.joinpath("src/lib.incn"), "later contract\n")?
+    fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "later binding\n")?
+    git(repo, ["commit", "--quiet", "-am", "later sources"])?
+    fixture_file(contract.joinpath("src/added.incn"), "live addition\n")?
+    _ = prepare_bootstrap(location, installed, "HEAD~1")?
+    assert read(shared.joinpath("lib.incn"))? == "later contract\n"
+    assert read(shared.joinpath("added.incn"))? == "live addition\n"
+    assert read(projected.joinpath("binding/src/lib.rs"))? == "binding source\n"
+
     fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "live binding\n")?
     fixture_file(repo.joinpath("loaves/helper/loaf.toml"),
-        '[dependencies]\nbinding = { path = "../binding" }\nadded = { path = "../new-binding" }\n')?
+        '[dependencies]\nbinding = { path = "../binding" }\nadded = { path = "../new-binding" }\n' + installed_edges)?
     fixture_file(repo.joinpath("loaves/new-binding/loaf.toml"), "# new binding\n")?
     _ = prepare_bootstrap(location, installed, "")?
-    assert projected.joinpath("platform").is_symlink()
-    assert read(projected.joinpath("platform/loaf.toml"))? == "# installed\n"
+    platform = io_result(projected.joinpath("platform").resolve())?
+    assert read(platform.joinpath("loaf.toml"))? == platform_manifest
+    assert not platform.0.startswith(io_result(installed.resolve())?.0), "the bootstrap links the installed Platform"
+    assert not platform.joinpath("target").exists(), "the Platform copy took the installation's build output"
     assert read(projected.joinpath("binding/src/lib.rs"))? == "live binding\n"
     assert read(projected.joinpath("new-binding/loaf.toml"))? == "# new binding\n"
+    assert read(projected.joinpath("stdlib/primitives/loaf.toml"))? == "# installed primitives\n"
+    bootstrap_check_outcomes(location)?
+    return Ok(None)
+
+
+def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
+    """Use current sources, the writer's store folder and the new driver; refuse a missing folder and remove scratch."""
+    home = location.lane.joinpath("provider-home")
+    oven = home.joinpath("toolchains/.generation-check/bin/incan")
+    fixture_file(oven, "#!/bin/sh\n"
+        + '[ "$OVEN_ENGINE_BINARY" = "$0" ] || exit 2\n'
+        + '[ "$INCAN_BAKERY" = "$INCAN_HOME/bakery" ] || exit 2\n'
+        + 'if [ "$1" = bakery ]; then\n'
+        + '  [ "$2" = status ] && [ "$3" = --format ] && [ "$4" = json ] && [ "$#" = 4 ] || exit 2\n'
+        + '  printf "query\\n" >> "$INCAN_HOME/store-queries"\n'
+        + '  cat "$INCAN_HOME/store-response"\n'
+        + '  exit "$(cat "$INCAN_HOME/store-query-code")"\nfi\n'
+        + '[ "$1" = describe-unit ] || exit 2\n'
+        + 'root=${2%/workspaces/oven/src/main.incn}\n'
+        + '[ "$(cat "$root/loaves/platform/loaf.toml")" = "# current Platform" ] || exit 2\n'
+        + '[ "$(cd "$root/loaves/platform" && pwd -P)" = "$(cd "$INCAN_STDLIB/../platform" && pwd -P)" ] || exit 2\n'
+        + '[ "$(cat "$INCAN_STDLIB/primitives/loaf.toml")" = "# checkout primitives" ] || exit 2\n'
+        + "printf 'described unit\\n'\n")?
+    _ = command_text("chmod", ["755", oven.0])?
+    # A decoy sibling refuses: the describing program is selected explicitly.
+    fixture_file(oven.parent().joinpath("oven"), "#!/bin/sh\nexit 99\n")?
+    _ = command_text("chmod", ["755", oven.parent().joinpath("oven").0])?
+    make_directory(home.joinpath("bin"))?
+    io_result(home.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-check/bin/incan")))?
+    driver = location.lane.joinpath("new-driver")
+    observed = location.lane.joinpath("driver-arguments")
+    # The current Platform, rather than the old installation's copy, is projected on this route.
+    fixture_file(location.repo.joinpath("loaves/platform/loaf.toml"), "# current Platform\n")?
+    for store, code in [(home.joinpath("bakery"), 0), (home.joinpath("writer store"), 1)]:
+        fixture_file(home.joinpath("store-response"), f'{{"store": "{store.0}"}}\n')?
+        fixture_file(home.joinpath("store-query-code"), "0\n")?
+        fixture_file(home.joinpath("store-queries"), "")?
+        fixture_file(driver, "#!/bin/sh\n"
+            + f"[ \"$INCAN_HOME\" = '{home.0}' ] || exit 2\n"
+            + '[ "$SELFBUILD_HOME" = "$INCAN_HOME" ] || exit 2\n'
+            + f"[ \"$OVEN_ENGINE_BINARY\" = '{oven.0}' ] || exit 2\n"
+            + '[ "$SELFBUILD_OVEN" = "$OVEN_ENGINE_BINARY" ] || exit 2\n'
+            + '[ "$INCAN_BAKERY" = "$INCAN_HOME/bakery" ] || exit 2\n'
+            + '[ -z "$SELFBUILD_SEED_DRIVER_HOME" ] || exit 2\n'
+            + "if [ \"$1\" = --library-forms ]; then echo current; exit 0; fi\n"
+            + "[ \"$1\" = --check ] || exit 2\n"
+            + f"printf '%s\\n' \"$@\" > '{observed.0}'\n"
+            + f"[ \"$(cat \"$2\")\" = 'described unit' ] || exit 2\nexit {code}\n")?
+        _ = command_text("chmod", ["755", driver.0])?
+        request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
+        assert check_home_bootstrap(location, request)? == code
+        assert read(home.joinpath("store-queries"))? == "query\n", "the store folder was queried more than once"
+        arguments = read(observed)?.strip().split("\n")
+        assert arguments[0] == "--check" and arguments[2] == "pinned-sysroot", str(arguments)
+        assert arguments[3] == "--entry-module", str(arguments)
+        assert arguments[4].endswith("/workspaces/oven/src/main.incn"), str(arguments)
+        assert arguments[5:] == ["--toolchain-root", oven.parent().parent().0,
+                                 "--bakery-root", store.0], str(arguments)
+        assert not Path(arguments[1]).exists(), "the check retained its unit description"
+        assert not Path(arguments[1]).parent().exists(), "the check retained its projection"
+    # A missing answer never guesses the location or reaches the driver's check command.
+    for response, code in [('not a document\n', 0), ('{"store": ""}\n', 0), ('query refused\n', 1)]:
+        fixture_file(home.joinpath("store-response"), response)?
+        fixture_file(home.joinpath("store-query-code"), f"{code}\n")?
+        fixture_file(observed, "not checked\n")?
+        request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
+        match check_home_bootstrap(location, request):
+            Ok(result) => assert false, f"a missing store folder reached the driver: {result}"
+            Err(_) => pass
+        assert read(observed)? == "not checked\n", "a missing store folder reached the driver's check"
+    fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --library-forms ] || exit 2\necho absent\n")?
+    _ = command_text("chmod", ["755", driver.0])?
+    request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
+    assert check_home_bootstrap(location, request)? == BOOTSTRAP_RECORD_MISS
+    # A refused current-form admission is preserved; it never becomes a missing producer or a checker retry.
+    fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --library-forms ] || exit 99\n"
+        + "echo 'current library form is malformed' >&2\nexit 1\n")?
+    _ = command_text("chmod", ["755", driver.0])?
+    assert check_home_bootstrap(location, request)? == 1
+    assert len([entry for entry in io_result(location.lane.iterdir())?
+                if entry.name().startswith(".bootstrap-check-")]) == 0, "a form miss retained its projection"
+    return Ok(None)
+
+
+def test_platform_copy_links_the_installed_path_dependencies() -> Result[None, str]:
+    """
+    The Platform's copy links each installed Loaf its manifest reaches by path, where the installed generation holds
+    it, so every edge resolves to the installation's one copy; a dependency the installation does not hold is refused
+    by its name.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    generation = root.joinpath("toolchains/.generation-a")
+    fixture_file(generation.joinpath("platform/loaf.toml"),
+        '[dependencies]\nhelper = { path = "../loaves/helper" }\nlibc = { version = "0.2" }\n'
+        + 'primitives = { loaf = "std/primitives", path = "../stdlib/primitives" }\n')?
+    fixture_file(generation.joinpath("loaves/helper/loaf.toml"),
+        '[dependencies]\nauthority = { path = "../../kernel/authority" }\n')?
+    fixture_file(generation.joinpath("kernel/authority/loaf.toml"), "# authority\n")?
+    fixture_file(generation.joinpath("stdlib/primitives/loaf.toml"), "# primitives\n")?
+    projection = root.joinpath("projection")
+    copy = platform_copy(projection, generation.joinpath("platform"))?
+    assert copy.0 == projection.joinpath("installed-platform/generation-a/platform").0, copy.0
+    copied = copy.parent()
+    assert not copy.is_symlink(), "a build would write into the installed Platform"
+    linked_to_installation(copied, generation)?
+    # A linked Loaf's own edges resolve in the installation, so the copy names none of them.
+    assert read(copied.joinpath("loaves/helper/../../kernel/authority/loaf.toml"))? == "# authority\n"
+    assert not copied.joinpath("kernel").exists(), "the copy took a dependency's own dependency"
+
+    # A complete copy is kept as it is.
+    fixture_file(copy.joinpath("marker"), "kept\n")?
+    assert platform_copy(projection, generation.joinpath("platform"))?.0 == copy.0
+    assert copy.joinpath("marker").is_file(), "a complete Platform copy was made again"
+
+    # A copy of an earlier shape is made again: one that holds a dependency as a copy, or the Platform alone.
+    helper = copied.joinpath("loaves/helper")
+    io_result(helper.unlink())?
+    fixture_file(helper.joinpath("loaf.toml"), "# copied helper\n")?
+    assert platform_copy(projection, generation.joinpath("platform"))?.0 == copy.0
+    linked_to_installation(copied, generation)?
+    io_result(copied.remove_tree())?
+    fixture_file(copied.joinpath("loaf.toml"), "# platform alone\n")?
+    assert platform_copy(projection, generation.joinpath("platform"))?.0 == copy.0
+    linked_to_installation(copied, generation)?
+
+    missing = root.joinpath("toolchains/.generation-b")
+    fixture_file(missing.joinpath("platform/loaf.toml"),
+        '[dependencies]\nprimitives = { path = "../stdlib/primitives" }\n')?
+    match platform_copy(projection, missing.joinpath("platform")):
+        Ok(path) => assert false, f"a copy without its dependency was made at {path.0}"
+        Err(error) => assert "`primitives`" in error, error
+    assert not projection.joinpath("installed-platform/generation-b").exists()
+    return Ok(None)
+
+
+def linked_to_installation(copied: Path, generation: Path) -> Result[None, str]:
+    """Each direct path dependency beside the Platform's copy is the installed Loaf itself."""
+    for place in ["loaves/helper", "stdlib/primitives"]:
+        assert copied.joinpath(place).is_symlink(), f"the copy took {place}"
+        assert io_result(copied.joinpath(place).resolve())?.0 == io_result(generation.joinpath(place).resolve())?.0
     return Ok(None)
 
 
@@ -124,11 +433,6 @@ def fixture_file(path: Path, contents: str) -> Result[None, str]:
     """Create one file in the fixture's Git view or projected output."""
     make_directory(path.parent())?
     return write(path, contents)
-
-
-def link_fixture(repo: Path, name: str, target: str) -> Result[None, str]:
-    """Link one script to a module elsewhere in the fixture, as the checkout links its shared modules."""
-    return io_result(repo.joinpath("scripts").joinpath(name).symlink_to(Path(target)))
 
 
 def git(repo: Path, arguments: list[str]) -> Result[None, str]:

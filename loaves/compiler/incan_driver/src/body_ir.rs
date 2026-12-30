@@ -77,6 +77,9 @@ pub enum BodyIrError {
     /// A source use requires a callable's input to lend a value that the selected frame cannot lend.
     #[error("source callable input check refused")]
     CallableInputs(Box<crate::diagnostics::CliDiagnosticFailure>),
+    /// Settlement was given restored-namespace flags that do not match its modules.
+    #[error(transparent)]
+    RestoredFlags(#[from] incan_frontend::body_ir::RestoredFlagsMismatch),
     /// The selected graph could not supply a namespace's authenticated executable frame.
     #[error("retained namespace Body IR refused")]
     NamespaceBody(Box<crate::diagnostics::CliDiagnosticFailure>),
@@ -170,7 +173,7 @@ fn lower_with_namespaces(
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
     let mut provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
     let unit = session.unit();
-    let library_package = (unit.kind == UnitKind::Library).then_some(unit.package.as_str());
+    let library_package = unit.source_package();
     let imports = Arc::clone(&analysis.get().imports);
     let cycle_peers = imports.cycle_peers();
     let components = authored_components(&imports, cycle_peers);
@@ -267,7 +270,7 @@ fn lower_with_namespaces(
         &selected,
         &restored,
         &type_infos,
-    );
+    )?;
     analysis
         .callable_inputs
         .validate(modules, bodies)
@@ -799,7 +802,7 @@ fn check_selected_frames(
     session: &CompilationSession,
     namespaces: Vec<Option<RetainedNamespace>>,
 ) -> Result<(), BodyIrError> {
-    let requested = required_loaf_identities(modules, analysis, &session.unit().package)?;
+    let requested = required_loaf_identities(modules, analysis, session.unit().source_package())?;
     let mut dependencies = incan_frontend::executable_resolution::resolve_loaf_declarations(
         session.loaves(),
         &requested,
@@ -816,14 +819,22 @@ fn check_selected_frames(
     .map(|_| ())
 }
 
-/// Project exact public package requirements reachable from accepted module facts, including private re-export calls.
-/// The current package's declarations compile from this unit and never resolve through a dependency artifact.
-/// Trait-wide default inventories are not execution roots: unused adaptor bodies must not instantiate for every
-/// adopter. Native comparison bridges add their selected slots from checked Body IR in `complete_dependency_context`.
+/// Whether a declaration needs an artifact instead of this unit's authored source. `source_package` is the declared
+/// owner of source being compiled by a program or library; a unit linking its project library still requires that
+/// library's artifact.
+pub fn requires_package_artifact(identity: &CanonicalSymbolId, source_package: Option<&str>) -> bool {
+    matches!(&identity.origin, SymbolOrigin::Package { library, .. } if Some(library.as_str()) != source_package)
+}
+
+/// Project exact package requirements reachable from accepted module facts, including private re-export calls.
+/// `source_package` excludes only the declared owner of this unit's authored source. A linked project library remains a
+/// dependency even when its declared package matches this unit's manifest. Trait-wide default inventories are not
+/// execution roots: unused adaptor bodies must not instantiate for every adopter. Native comparison bridges add their
+/// selected slots from checked Body IR in `complete_dependency_context`.
 pub fn required_loaf_identities(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
-    package_identity: &str,
+    source_package: Option<&str>,
 ) -> Result<BTreeSet<CanonicalSymbolId>, BodyIrError> {
     let checked = modules
         .iter()
@@ -835,12 +846,16 @@ pub fn required_loaf_identities(
             Ok::<_, BodyIrError>((module.path_segments.as_slice(), info))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut requested = checked_package_roots(&checked, package_identity);
-    requested.extend(analysis.callable_inputs.targets().filter(|identity| {
-        matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity)
-    }).cloned());
+    let mut requested = checked_package_roots(&checked, source_package);
+    requested.extend(
+        analysis
+            .callable_inputs
+            .targets()
+            .filter(|identity| requires_package_artifact(identity, source_package))
+            .cloned(),
+    );
     for identity in &analysis.namespace_package_roots {
-        if !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+        if !requires_package_artifact(identity, source_package) {
             return Err(BodyIrError::NonDependencyRoot);
         }
         requested.insert(identity.clone());
@@ -851,12 +866,12 @@ pub fn required_loaf_identities(
 /// Project the checked roots before a namespace discards its transient type information. Publication
 /// and ordinary dependency resolution use the same semantic facts and compiler-specific requirements.
 /// Every checked declaration is a root here, so all owning edges are already in the selected closure.
-/// Read each module's requirements once and retain only external package identities.
+/// Read each module's requirements once, excluding the exact owner of its authored source.
 pub fn checked_package_roots(
     checked: &[(&[String], &TypeCheckInfo)],
-    package_identity: &str,
+    source_package: Option<&str>,
 ) -> BTreeSet<CanonicalSymbolId> {
-    let is_dependency = |identity: &CanonicalSymbolId| matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity);
+    let is_dependency = |identity: &CanonicalSymbolId| requires_package_artifact(identity, source_package);
     let mut requested = BTreeSet::new();
     for (path, info) in checked {
         let declarations = info

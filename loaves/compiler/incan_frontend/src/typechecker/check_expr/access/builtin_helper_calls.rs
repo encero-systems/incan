@@ -112,12 +112,22 @@ impl TypeChecker {
     /// Type-check the built-in `list.repeat(value, count)` helper.
     ///
     /// The receiver is the built-in `list` collection surface, not a runtime list value, so this has to run before
-    /// ordinary receiver expression checking would report `list` as an unknown value symbol.
-    pub(super) fn check_builtin_list_repeat_call(&mut self, args: &[CallArg], span: Span) -> ResolvedType {
+    /// ordinary receiver expression checking would report `list` as an unknown value symbol. A unique declared list
+    /// destination supplies the repeated value's expected element type before that value is checked.
+    pub(super) fn check_builtin_list_repeat_call(
+        &mut self,
+        args: &[CallArg],
+        span: Span,
+        expected: Option<&ResolvedType>,
+    ) -> ResolvedType {
+        let errors_before = self.errors.len();
         let (value_arg, count_arg, valid_args) = self.bind_builtin_list_repeat_args(args, span);
 
+        let expected_value = expected
+            .and_then(|expected| self.literal_destination_type(expected, &|ty| Self::list_element_type(ty).is_some()))
+            .and_then(Self::list_element_type);
         let value_ty = value_arg
-            .map(|expr| self.check_expr(expr))
+            .map(|expr| self.check_expr_with_expected(expr, expected_value))
             .unwrap_or(ResolvedType::Unknown);
 
         if let Some(count_arg) = count_arg {
@@ -128,19 +138,108 @@ impl TypeChecker {
             }
         }
 
-        if !matches!(value_ty, ResolvedType::Unknown) && !self.is_copy_type(&value_ty) && !self.is_clone_type(&value_ty)
-        {
-            self.errors.push(errors::list_repeat_requires_clone(
-                &self.diagnostic_type(&value_ty),
-                span,
-            ));
-        }
+        self.validate_list_repeat_clone(&value_ty, span);
 
         if !valid_args {
             return ResolvedType::Unknown;
         }
 
+        if self.errors.len() == errors_before {
+            if let Some(value) = value_arg {
+                self.retain_open_list_repeat(value, &value_ty, span);
+            }
+        }
         list_ty(value_ty)
+    }
+
+    /// Revalidate the repetition contract once its value's type is known; repetition copies or clones that value.
+    fn validate_list_repeat_clone(&mut self, value: &ResolvedType, span: Span) {
+        if !matches!(value, ResolvedType::Unknown) && !self.is_copy_type(value) && !self.is_clone_type(value) {
+            self.errors
+                .push(errors::list_repeat_requires_clone(&self.diagnostic_type(value), span));
+        }
+    }
+
+    /// Retain a selected repetition's late element context through its value's literal carrier. Its count keeps its
+    /// original checked facts, and the canonical selected member prevents a later same-spelled binding from taking
+    /// over the call. Only open results and a unique settled list destination request this work.
+    pub(in crate::typechecker::check_expr) fn retain_list_repeat_context(
+        &mut self,
+        expression: &Spanned<Expr>,
+        settled: &ResolvedType,
+    ) -> bool {
+        if !self
+            .body_ir_checked_value_type(expression.span)
+            .is_some_and(|ty| Self::list_element_type(ty).is_some() && ty.has_inference_hole())
+        {
+            return false;
+        }
+        let Some(value) = self.checked_list_repeat_value(expression) else {
+            return false;
+        };
+        let Some(element) = self
+            .literal_destination_type(settled, &|ty| Self::list_element_type(ty).is_some())
+            .and_then(Self::list_element_type)
+            .filter(|ty| Self::is_settled_type_argument(ty))
+        else {
+            return true;
+        };
+
+        // ---- Payload: fill the value once and preserve the already checked count ----
+        self.retain_literal_carrier_types(value, element);
+        let Some(value_ty) = self
+            .body_ir_checked_value_type(value.span)
+            .filter(|ty| Self::is_settled_type_argument(ty) && self.types_compatible(ty, element))
+            .cloned()
+        else {
+            return true;
+        };
+        let result = list_ty(value_ty);
+        self.validate_list_repeat_result(expression.span, &result);
+        self.retain_body_ir_value_type(expression.span, result.clone());
+        self.record_expr_type(expression.span, result.clone());
+        self.retain_body_ir_value_destination(expression, &result, Some(settled));
+        self.retain_declared_conversion(expression, &result, Some(settled));
+        true
+    }
+
+    /// The registry-selected identity of the static helper, independent of later lexical shadowing.
+    pub(in crate::typechecker::check_expr) fn list_repeat_identity() -> incan_semantics_core::CanonicalSymbolId {
+        Self::compiler_builtin_member_identity(
+            incan_lang::lang::types::collections::as_str(CollectionTypeId::List),
+            collection_helpers::member(BuiltinCollectionHelperId::ListRepeat),
+        )
+    }
+
+    /// Read the already validated value slot only for the selected intrinsic; this never resolves a name again.
+    pub(in crate::typechecker::check_expr) fn checked_list_repeat_value<'a>(
+        &mut self,
+        expression: &'a Spanned<Expr>,
+    ) -> Option<&'a Spanned<Expr>> {
+        let Expr::MethodCall(_, _, type_args, args) = &expression.node else {
+            return None;
+        };
+        if !type_args.is_empty()
+            || self.type_info.resolved_identity(expression.span) != Some(&Self::list_repeat_identity())
+        {
+            return None;
+        }
+        let (value, _, valid) = self.bind_builtin_list_repeat_args(args, expression.span);
+        valid.then_some(value).flatten()
+    }
+
+    /// Revalidate Clone only for a late, canonically selected repetition result. Its builtin read policy supplies
+    /// input access without inventing a source declaration or an explicit source-call contract.
+    pub(in crate::typechecker::check_expr) fn validate_list_repeat_result(
+        &mut self,
+        span: Span,
+        result: &ResolvedType,
+    ) {
+        if self.type_info.resolved_identity(span) == Some(&Self::list_repeat_identity())
+            && let Some(value) = Self::list_element_type(result)
+        {
+            self.validate_list_repeat_clone(value, span);
+        }
     }
 
     /// Return whether `base` resolves to the built-in `list` collection type surface.
@@ -183,11 +282,11 @@ impl TypeChecker {
             if let CallArg::Positional(expr) = arg
                 && !self.types_compatible(actual, &ResolvedType::Int)
             {
-                self.errors.push(errors::call_argument_type_mismatch(
+                self.errors.push(self.call_argument_type_mismatch(
                     callee.as_str(),
                     None,
-                    &self.diagnostic_type(&ResolvedType::Int),
-                    &self.diagnostic_type(actual),
+                    &ResolvedType::Int,
+                    actual,
                     expr.span,
                 ));
             }
@@ -256,13 +355,8 @@ impl TypeChecker {
                 continue;
             };
             if !self.types_compatible(actual, &expected) {
-                self.errors.push(errors::call_argument_type_mismatch(
-                    callee.as_str(),
-                    None,
-                    &self.diagnostic_type(&expected),
-                    &self.diagnostic_type(actual),
-                    expr.span,
-                ));
+                self.errors
+                    .push(self.call_argument_type_mismatch(callee.as_str(), None, &expected, actual, expr.span));
                 valid = false;
             }
         }
@@ -300,42 +394,38 @@ impl TypeChecker {
             // A numeric probe of a narrower type is widened to the member type where it is lowered (RFC 009).
             self.record_read_destination_if_compatible(expr.span, actual, member_ty);
         } else {
-            self.errors.push(errors::call_argument_type_mismatch(
-                callee,
-                None,
-                &self.diagnostic_type(member_ty),
-                &self.diagnostic_type(actual),
-                expr.span,
-            ));
+            self.errors
+                .push(self.call_argument_type_mismatch(callee, None, member_ty, actual, expr.span));
         }
     }
 
-    /// Validate `dict.get(key, default)`: two positional arguments, a key of the key type and a default of the value
-    /// type, since the call is the value itself (the entry's, or `default` when no entry holds `key`).
-    pub(super) fn validate_dict_get_with_default(
+    /// Validate `dict.get(key, default)`, `dict.pop(key, default)` or `dict.setdefault(key, default)`: two positional
+    /// arguments, a key of the key type and a default of the value type, since the call yields the entry's value or
+    /// `default` when no entry holds `key`. `callee` names the method in a refusal.
+    pub(super) fn validate_dict_key_and_default(
         &mut self,
+        callee: &'static str,
         key_ty: &ResolvedType,
         value_ty: &ResolvedType,
         args: &[CallArg],
         arg_types: &[ResolvedType],
     ) {
-        const CALLEE: &str = "Dict.get";
         for ((arg, actual), expected) in args.iter().zip(arg_types).zip([key_ty, value_ty]) {
             let expr = match arg {
                 CallArg::Positional(expr) => expr,
                 CallArg::Named(name, _) => {
                     self.errors
-                        .push(errors::unknown_keyword_argument(CALLEE, &name.node, name.span));
+                        .push(errors::unknown_keyword_argument(callee, &name.node, name.span));
                     continue;
                 }
                 CallArg::PositionalUnpack(expr) => {
                     self.errors
-                        .push(errors::call_unpack_without_rest(CALLEE, "*", expr.span));
+                        .push(errors::call_unpack_without_rest(callee, "*", expr.span));
                     continue;
                 }
                 CallArg::KeywordUnpack(expr) => {
                     self.errors
-                        .push(errors::call_unpack_without_rest(CALLEE, "**", expr.span));
+                        .push(errors::call_unpack_without_rest(callee, "**", expr.span));
                     continue;
                 }
             };
@@ -345,13 +435,8 @@ impl TypeChecker {
             if self.types_compatible(actual, expected) {
                 self.record_value_destination_if_compatible(expr.span, actual, expected);
             } else {
-                self.errors.push(errors::call_argument_type_mismatch(
-                    CALLEE,
-                    None,
-                    &self.diagnostic_type(expected),
-                    &self.diagnostic_type(actual),
-                    expr.span,
-                ));
+                self.errors
+                    .push(self.call_argument_type_mismatch(callee, None, expected, actual, expr.span));
             }
         }
     }

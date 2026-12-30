@@ -1,0 +1,14 @@
+# behavior: a local Rust Loaf whose literal include names no file is refused when it is admitted, naming the Rust file and line (#3731)
+# fresh-project:
+# cli-commands:
+#   oven build .
+# expect-exit: 1
+# expect-stderr-contains:
+#   <project>/leaf: src/lib.rs:3: Rust input `../data/value.txt` names no file; add the file inside the Loaf at that path
+
+from rust::leaf import value
+
+
+def main() -> None:
+    """Reach the Rust Loaf that is admitted by copy."""
+    println(value())

@@ -93,6 +93,7 @@ published_defaults!(ModelDeclaration {
 });
 
 published_defaults!(ExternalFunction {
+    __incan_default_loan_contract -> crate::ExternalLoanContract = Default::default(),
     __incan_default_type_arguments -> Vec<PlanType> = Vec::new(),
 });
 

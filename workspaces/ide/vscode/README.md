@@ -13,11 +13,13 @@ The extension includes support for the Incan Language Server, providing:
 - **Go-to-definition** - Jump to function, model, class, and trait definitions
 - **Autocomplete** - Keywords and symbols from your code
 
-**Requirements:** Install `incan` and `incan-lsp` from the same release. The extension resolves `incan-lsp` from `incan.lsp.path`, then beside the `incan` found on PATH (including its symlink target), then directly on PATH.
+**Requirements:** Install `incan` and `incan-lsp` from the same release. The extension resolves `incan-lsp` from `incan.lsp.path`, then beside the `incan` found on PATH (including its symlink target), then directly on PATH. It resolves `incan` from `incan.compiler.path`, then the installed home's `bin` (`INCAN_HOME`, or `~/.incan`), then PATH.
 
 **Tip (development):** Build the server with `incan build loaves/toolchain/incan-lsp --profile release` and set `incan.lsp.path` to `loaves/toolchain/incan-lsp/target/incan/rust/release/bin/incan-lsp` in that checkout. Workspace build directories do not override the release server.
 
 Run **Incan: Doctor** from the command palette to see which `incan` and `incan-lsp` binaries the extension resolved, whether configured paths exist and are executable, and each selected binary's symlink target.
+
+**Run Incan File** and **Check Incan File** start `incan run FILE` and `incan check FILE` as a task in the file's directory. The compiler gets the file as one argument, never as shell text, so they work in every terminal shell and a file name is never read as a command.
 
 ### Syntax Highlighting
 

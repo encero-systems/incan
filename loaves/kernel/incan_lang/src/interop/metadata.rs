@@ -40,6 +40,30 @@ pub fn rust_display_is_owned_string(display: &str) -> bool {
     matches!(base, "String" | "std::string::String" | "alloc::string::String")
 }
 
+/// A canonical native path destination selected at a text argument boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustTextPathTarget {
+    /// Public native owner; a view lends this referent and an owned conversion constructs it.
+    pub path: &'static str,
+    /// Whether the callee takes one newly constructed native owner instead of a view of the existing text.
+    pub owned: bool,
+}
+
+/// Select only shared path views and owned path values. Mutable path references cannot be made from immutable text.
+/// Canonical paths and metadata's unqualified spellings share this one boundary registry.
+#[must_use]
+pub fn rust_text_path_target(display: &str) -> Option<RustTextPathTarget> {
+    let normalized = display.trim().replace(' ', "");
+    let (path, owned) = match normalized.as_str() {
+        "&Path" | "&std::path::Path" => ("std::path::Path", false),
+        "&OsStr" | "&std::ffi::OsStr" | "&std::ffi::os_str::OsStr" => ("std::ffi::OsStr", false),
+        "PathBuf" | "std::path::PathBuf" => ("std::path::PathBuf", true),
+        "OsString" | "std::ffi::OsString" | "std::ffi::os_str::OsString" => ("std::ffi::OsString", true),
+        _ => return None,
+    };
+    Some(RustTextPathTarget { path, owned })
+}
+
 /// Whether an item is visible across crate boundaries for ordinary `pub` Rust APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RustVisibility {

@@ -18,7 +18,7 @@ use crate::adapter::{CheckedNativeCompilation, CheckedNativeInputs, CompilationS
 use crate::frontend::{
     LoafNativeClosure, LoafSurfaceFragments, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program,
     macro_externs, prepare_native_executable_surface, prepare_runtime_layouts, prepare_runtime_requirements,
-    publication_sources, reached_names, report_uncovered_declarations,
+    publication_keys, publication_sources, reached_names, report_uncovered_declarations,
 };
 use crate::library_exports::{FacadeDeclarations, resolve_facades};
 use crate::native_declarations::CallableDeclarations;
@@ -37,12 +37,29 @@ pub(super) struct PreparedCheckedNative {
     pub(super) publication: Option<StagedLoafPublication>,
     pub(super) captured_texts: std::collections::BTreeMap<String, String>,
     pub(super) native_documentation: Arc<crate::spans::NativeDocumentation>,
+    pub(super) published_sources: Arc<crate::spans::PublishedSources>,
     pub(super) staging: tempfile::TempDir,
-    tests: Option<serde_json::Value>,
+    tests: Option<Vec<u8>>,
     capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
     externs: Vec<(String, PathBuf)>,
     pub(super) library_facades: Vec<crate::library_exports::LibraryFacade>,
     pub(super) body_evaluations: usize,
+}
+
+impl PreparedCheckedNative {
+    /// Hand the settled bodies to the rustc session that also compiles the unit's own Rust crate.
+    pub(super) fn into_mixed(self, archive: Option<crate::adapter::MixedArchive>) -> crate::adapter::MixedBodies {
+        crate::adapter::MixedBodies {
+            checked: self.native,
+            report: self.report,
+            products: self.products.map(|records| records.root),
+            staging: Some(self.staging),
+            source_texts: self.captured_texts,
+            native_documentation: self.native_documentation,
+            published_sources: self.published_sources,
+            archive,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +101,8 @@ impl CheckedUnit<'_> {
             (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
             _ => Arc::default(),
         };
+        let body_reads = Arc::new(PlanDependencies::new(&program.dependencies.loaves));
+        Arc::make_mut(&mut recorded).select_dependencies(body_reads.clone());
         let file = program
             .files
             .get(program.entry)
@@ -91,14 +110,20 @@ impl CheckedUnit<'_> {
             .clone();
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
         prepare_runtime_layouts(program, layouts)?;
+        if program.manifest.is_some() {
+            recorded.prepare_publication_bodies(&mut program.modules[program.own..])?;
+        }
         let fragments = prepare_native_executable_surface(program)?;
+        let publication_bodies = fragments
+            .as_ref()
+            .map(|_| recorded.detach_publication_bodies(&mut program.modules[program.own..]))
+            .transpose()?;
         crate::frontend::native_loaf_receipt::install_resident_loaf_receipts(program, Arc::make_mut(&mut recorded))?;
         let mut retained = program
             .retained_namespaces
             .iter()
             .map(|module| module.authored_offset())
             .peekable();
-        let selected_native_meanings = std::mem::take(&mut program.native_meanings);
         let outgoing = program.modules[program.own..]
             .iter_mut()
             .zip(&program.sources[program.own..])
@@ -109,36 +134,41 @@ impl CheckedUnit<'_> {
                 keep_resident: retained.next_if_eq(&offset).is_some(),
                 retained_meanings: self.dependencies.namespace_pages.as_ref().and_then(|pages| {
                     let file = std::path::Path::new(&program.files[program.own + offset]);
-                    let source = file.strip_prefix(&self.project_root).ok()?.to_str()?;
-                    pages.native_meanings(source)
+                    let source = crate::frontend::source_keys::source_key(&self.project_root, file)?;
+                    pages.native_meanings(&source)
                 }),
-                native_meanings: Some(&selected_native_meanings),
             });
         let custody = match fragments {
             Some(_) => BodyCustody::Publication,
             None => BodyCustody::Lowering,
         };
         let bodies = Arc::make_mut(&mut recorded).admit_authored_modules(outgoing, custody)?;
-        drop(selected_native_meanings);
-        if let Some(output) = program.pending_graph_output.take() {
-            output.publish(
-                &self.dependencies.graph_body_records,
-                program.signature_documentation.as_deref(),
-                Some(&recorded),
-            )?;
-        }
         if let Some(pages) = &self.dependencies.namespace_pages {
             for retained in &program.retained_namespaces {
                 let offset = program.own + retained.authored_offset();
                 if let Some(meanings) = recorded.authored_frame_meanings(program.modules[offset].module_id.path())
-                    && let Ok(source) = std::path::Path::new(&program.files[offset]).strip_prefix(&self.project_root)
-                    && let Some(source) = source.to_str()
+                    && let Some(source) = crate::frontend::source_keys::source_key(
+                        &self.project_root,
+                        std::path::Path::new(&program.files[offset]),
+                    )
                 {
-                    pages.retain_native_meanings(source, meanings);
+                    pages.retain_native_meanings(&source, meanings);
                 }
             }
         }
-        self.prepare_settled_native(arguments, recorded, bodies.as_deref(), fragments)
+        let prepared = self.prepare_settled_native(
+            arguments,
+            recorded,
+            [bodies.as_deref(), publication_bodies.as_ref()],
+            fragments,
+        )?;
+        let directory = self.output.parent().ok_or("native output has no staging directory")?;
+        let certificate = body_reads.bodies.certificate()?;
+        std::fs::write(
+            directory.join(internal_models_native::native_body_reads::NATIVE_BODY_READS_FILE),
+            certificate.encode()?,
+        )?;
+        Ok(prepared)
     }
 
     /// Settle the checked declarations and every native frame, then give up the checked program they came from.
@@ -146,18 +176,24 @@ impl CheckedUnit<'_> {
         &mut self,
         arguments: &[String],
         recorded: Arc<RecordedLayouts>,
-        bodies: Option<&ResidentExecutables>,
+        bodies: [Option<&ResidentExecutables>; 2],
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         // rustc reuses this unit's MIR from its previous build under the same reports, so the frames' headers join it.
-        // A library compiled without records only reports what it did, and keeps nothing for a next build.
-        let keeps_state = self.kind != UnitKind::Library || self.dependencies.plan_record_products.is_some();
+        // A unit compiled without records only reports what it did, and keeps nothing for a next build.
+        let keeps_state = self.kind != UnitKind::Test && self.dependencies.plan_record_products.is_some();
+        let scope = crate::adapter::OutputScope {
+            crate_name: &arguments[1],
+            kind: self.kind,
+            output: self.output,
+            toolchain: &self.identity.toolchain,
+        };
         let incremental = self
             .dependencies
             .plan_record_report
             .as_deref()
             .filter(|_| self.overflow_checks && keeps_state)
-            .map(|report| crate::adapter::native_state_directory(report, &arguments[1], &self.identity.toolchain))
+            .map(|report| crate::adapter::native_state_directory(report, &scope))
             .transpose()?
             .flatten();
         let staging = prepare_handoff_directory(self.output)?;
@@ -170,6 +206,7 @@ impl CheckedUnit<'_> {
         let TrialDeclarations {
             native,
             published_unions,
+            published_sources,
         } = self.prepare_trial_declarations(recorded, publication_surface.as_mut(), stores)?;
         self.timing.mark("native_declarations_prepared");
         let program = &mut self.program;
@@ -214,7 +251,7 @@ impl CheckedUnit<'_> {
             closure,
         )?;
         let tests = (self.kind == UnitKind::Test)
-            .then(|| crate::test_unit::report(&program.tests, &declarations.tests))
+            .then(|| crate::test_unit::report(std::mem::take(&mut program.tests), &declarations.tests))
             .transpose()?;
         let body_evaluations = program.body_evaluations;
         if let Some(documentation) = program.signature_documentation.take() {
@@ -235,6 +272,7 @@ impl CheckedUnit<'_> {
         dependencies.rustc_args.extend(crate::foreign::clove_link_arguments(
             &requirements.foreign,
             &self.cloves,
+            &self.identity.target,
         )?);
         Ok(PreparedCheckedNative {
             native,
@@ -248,6 +286,7 @@ impl CheckedUnit<'_> {
             publication,
             captured_texts,
             native_documentation,
+            published_sources,
             staging,
             tests,
             capabilities,
@@ -273,10 +312,6 @@ impl CheckedUnit<'_> {
             self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
         }
         let program = &mut self.program;
-        if self.native_products.is_some() {
-            let dependencies = Arc::new(PlanDependencies::new(&program.dependencies.loaves));
-            Arc::make_mut(&mut recorded).select_dependencies(dependencies);
-        }
         let file = program
             .files
             .get(program.entry)
@@ -357,9 +392,17 @@ impl CheckedUnit<'_> {
         } else {
             Vec::new()
         };
+        let published_sources = Arc::new(
+            program
+                .dependencies
+                .diagnostics
+                .native_sources()
+                .map_err(|error| error.to_string())?,
+        );
+        let positions = crate::spans::native_positions(&program.native_documentation, &published_sources);
         let library = (self.kind == UnitKind::Library).then(|| LibraryProjection {
             root: &self.project_root,
-            positions: &program.native_documentation,
+            positions: &positions,
         });
         let native = CheckedNativeInputs::prepare(frames, tables, library.as_ref(), source_span(&file, 1, 1))?
             .ok_or_else(|| self.receipt.missing_entrypoint(&self.source_path))?
@@ -367,6 +410,7 @@ impl CheckedUnit<'_> {
         Ok(TrialDeclarations {
             native,
             published_unions,
+            published_sources,
         })
     }
 
@@ -415,6 +459,7 @@ impl CheckedUnit<'_> {
                     directory: self.captured_sources.clone(),
                     texts: std::mem::take(&mut prepared.captured_texts),
                     documentation: Arc::clone(&prepared.native_documentation),
+                    published: Arc::clone(&prepared.published_sources),
                     ..Default::default()
                 },
                 project_root: &self.project_root,
@@ -439,7 +484,7 @@ impl CheckedUnit<'_> {
         }
         publish_companions(
             self.output,
-            prepared.tests.as_ref().map(serde_json::to_vec).transpose()?,
+            prepared.tests,
             prepared.capabilities.as_ref().map(serde_json::to_vec).transpose()?,
         )?;
         if let Some(receipt) = archive_receipt {
@@ -493,6 +538,7 @@ impl DeferredTrial<'_> {
             installed_native,
             publication,
             native_documentation,
+            published_sources,
             staging,
             tests,
             capabilities,
@@ -504,7 +550,8 @@ impl DeferredTrial<'_> {
         let records = products.as_ref().map(|records| records.root.as_path());
         let roots = native.declarations().2.roots().collect();
         let packet = self.output.with_extension("rustc-handoff");
-        let linked_archives = crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args);
+        let linked_archives =
+            crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args, &self.identity.target);
         let macro_receipt = crate::rustc_process::MacroHandoff {
             packet: &packet,
             checked_stage: Some(staging.path()),
@@ -531,7 +578,7 @@ impl DeferredTrial<'_> {
             descriptor: stage_descriptor(staging.path(), description)?,
             arguments: arguments.to_vec(),
             native: native.stage(staging.path())?,
-            // This serialization borrows the selected invocation below until the macro proof settles.
+            // The typed packet retains the selected invocation until the macro proof settles.
             externs: externs.clone(),
             directories: directories.clone(),
             rustc_args: rustc_args.clone(),
@@ -546,11 +593,13 @@ impl DeferredTrial<'_> {
             capture: self.capture.map(std::path::Path::to_path_buf),
             native_documentation: Arc::try_unwrap(native_documentation)
                 .map_err(|_| "native source documentation still has a live reader")?,
+            published_sources: Arc::try_unwrap(published_sources)
+                .map_err(|_| "published source positions still have a live reader")?,
             project_root: self.project.to_path_buf(),
             staging: staging.path().to_owned(),
             governed,
-            tests: tests.as_ref().map(serde_json::to_vec).transpose()?,
-            capabilities: capabilities.as_ref().map(serde_json::to_vec).transpose()?,
+            tests,
+            capabilities,
             publication: publication.as_ref(),
             archive_receipt: archive_receipt.as_ref(),
             checked_sources: crate::spans::checked_texts()?,
@@ -578,6 +627,7 @@ impl DeferredTrial<'_> {
 struct TrialDeclarations {
     native: CheckedNativeCompilation,
     published_unions: Vec<incan_semantics_core::body_ir::NativeUnionDeclaration>,
+    published_sources: Arc<crate::spans::PublishedSources>,
 }
 
 /// The trace span of one lowering attempt over the checked modules, named as the plan route names its attempts.
@@ -592,7 +642,7 @@ fn stage_trial_publication(
     project: &std::path::Path,
     publication_surface: Option<LoafSurfaceFragments>,
     declarations: &crate::plan::Plan,
-    bodies: Option<&ResidentExecutables>,
+    bodies: [Option<&ResidentExecutables>; 2],
 ) -> Result<Option<(PreparedSurface, LoafPublicationStage)>, String> {
     publication_surface
         .zip(program.manifest.as_ref())
@@ -601,15 +651,17 @@ fn stage_trial_publication(
             let mut stage = LoafPublicationStage::new(directory).map_err(|why| why.to_string())?;
             let authored = program.own..;
             let mut modules = std::mem::take(&mut program.modules).split_off(program.own);
-            if let Some(bodies) = bodies {
-                bodies.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
+            for held in bodies.into_iter().flatten() {
+                held.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
             }
+            let keys = publication_keys(&program.files[authored.clone()], project);
             let sources = publication_sources(
                 &modules,
-                &program.files[authored.clone()],
+                &keys,
                 &program.sources[authored.clone()],
-                project,
-            );
+                &program.files[authored.clone()],
+                &program.native_documentation,
+            )?;
             let native_exports: std::collections::BTreeMap<_, _> = declarations
                 .exports
                 .iter()

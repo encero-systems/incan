@@ -1,0 +1,122 @@
+"""
+The files a Rust unit reads through literal paths: its contained compile's grant and its freshness name the same ones.
+
+Source admission carries these files with the Loaf (`loaf_archive_entries`). This is the same discovery over the unit's
+own Rust sources, so what travels, what a contained compile may read and what makes the unit stale are one list. The
+list names files, never a folder. A place the discovery cannot prove is left out: outside the Loaf, reached through a
+link, missing, or the generated lock. The compiler is then refused that read; admission is where it is an error.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from json_fields import array_value, string_value
+from observation import Observation, ObservationClock, observe
+from pub::incan_platform.path_components import place_below
+from pub::incan_platform.path_places import folded_path
+from retained_reading_records import ReadingKind
+from retained_readings import recall, retain_content
+from rust_source_literals import rust_literals
+from source_file_names import SourceFileNames
+from unit_freshness import fingerprint
+
+# The selection under which the literal places of one unit's Rust sources are retained.
+const LITERAL_PLACES: str = "rust-literal-places/1"
+
+
+pub def literal_unit_inputs(owner: Path, unit: str, selected: list[str]) -> Result[list[str], str]:
+    """
+    The files, beyond `selected`, that the unit's Rust sources reach through literal paths, sorted.
+
+    `owner` is the Loaf's physical directory and `selected` its already granted files below it. A Rust file reached
+    this way is scanned in turn, so the walk scans each file once and ends when a round reaches no new Rust file.
+    """
+    names = SourceFileNames()
+    names.archive_owner(owner)
+    mut known = set(selected)
+    mut found: list[str] = []
+    mut pending = [path for path in selected if path.endswith(".rs")]
+    mut round = 0
+    while len(pending) > 0:
+        mut reached: list[str] = []
+        for place in literal_places(owner, f"{LITERAL_PLACES}\t{unit}\t{round}", pending)?:
+            if let Some(path) = literal_input(owner, place, names):
+                if path not in known:
+                    known.add(path)
+                    found.append(path)
+                    if path.endswith(".rs"):
+                        reached.append(path)
+        pending = sorted(reached)
+        round += 1
+    return Ok(sorted(found))
+
+
+def literal_places(owner: Path, selection: str, files: list[str]) -> Result[list[str], str]:
+    """
+    The places the literals of `files` name, whether or not a file is there.
+
+    1. The files' observations identify the answer, and an unchanged unit recalls it without opening a source.
+    2. Otherwise each file is read and scanned once, and must still be the file that was observed.
+    3. The answer is retained when every observation was proved before its file was read.
+    """
+    # 1. No content is digested here: the unit's freshness does that once for the same files.
+    mut clock = ObservationClock()
+    mut observed: list[Observation] = []
+    mut facts: list[str] = []
+    mut proved = true
+    for file in files:
+        observation = observe(Path(file))?
+        facts.append(f"{file} {observation.stamp}")
+        observed.append(observation)
+    manifest = owner.joinpath("loaf.toml")
+    identity = "sha256:" + fingerprint(facts)?
+    if let Some(value) = recall(manifest, selection, identity, ReadingKind.RustLiteralPlaces):
+        return Ok([string_value(place)? for place in array_value(value)?])
+    # 2. A file rustc may never open, or that is not Rust text, names no input. rustc reports it when it compiles it.
+    mut places: list[str] = []
+    mut seen: set[str] = set()
+    for index, file in enumerate(files):
+        proved = observed[index].retained(clock) != "" and proved
+        data = Path(file).read_bytes().map_err((error) => f"{file}: {error.message()}")?
+        if not observed[index].current(Path(file))?:
+            return Err(f"{file}: changed while its literal inputs were read")
+        for literal in rust_literals(file, data).unwrap_or([]):
+            if literal.absolute:
+                continue
+            for place in literal.places:
+                if place not in seen:
+                    seen.add(place)
+                    places.append(place)
+    # 3. An unproved stamp could also stand for a later edit, so its answer serves this call only.
+    if proved:
+        retained = JsonValue.array([JsonValue.string(place) for place in places])
+        retain_content(manifest, selection, identity, retained, ReadingKind.RustLiteralPlaces)
+    return Ok(places)
+
+
+pub def absolute_literals(files: list[str]) -> Dict[str, str]:
+    """Where the Rust files among `files` name a place by an absolute path: each folded place with its file and line."""
+    mut named: Dict[str, str] = {}
+    for file in files:
+        if file.endswith(".rs"):
+            if let Ok(data) = Path(file).read_bytes():
+                for literal in rust_literals(file, data).unwrap_or([]):
+                    if literal.absolute:
+                        for place in literal.places:
+                            named[folded_path("", place)] = f"{file}:{literal.line}"
+    return named
+
+
+def literal_input(owner: Path, place: str, names: SourceFileNames) -> Option[str]:
+    """The regular file a literal place names inside the Loaf, spelled by its one physical path."""
+    original = owner.joinpath(place).0
+    path = folded_path("", original)
+    if place_below(path, owner.0) is None or path == owner.joinpath("oven.lock").0:
+        return None
+    if not names.literal_file(owner, original, place).unwrap_or(false):
+        return None
+    match Path(path).resolve():
+        Ok(physical) =>
+            if physical.0 == path and Path(path).is_file():
+                return Some(path)
+        Err(_) => pass
+    return None

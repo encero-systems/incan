@@ -87,6 +87,14 @@ where
     expr_has(expr, None, &mut |expr, _| pred(expr))
 }
 
+/// Visit one expression and its evaluated syntax slots with exact checked source spans.
+pub fn any_spanned_expr_in_expr<F>(expr: &Spanned<Expr>, mut pred: F) -> bool
+where
+    F: FnMut(&Expr, Span) -> bool,
+{
+    spanned_expr_has(expr, &mut |expr, span| span.is_some_and(|span| pred(expr, span)))
+}
+
 /// Returns `true` if the expression of an `if` or `while` condition, or any expression nested in it, satisfies
 /// `pred`.
 ///

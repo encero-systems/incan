@@ -25,6 +25,22 @@ pub class RowSet:
         """Retain one natively admitted envelope, the descriptions supplied for it, and its shared backing view."""
         return RowSet(native=native, supplied=supplied, backing=backing)
 
+    pub def item(self, view: MappedView, mut budget: Budget) -> Result[RowSet, BinaryError]:
+        """
+        Admit one bare item, as `write_encoded_item` writes it, under this set's descriptions.
+
+        The item reads as a one-record set. It is refused when its root is not one of these descriptions, or when any
+        description its root reaches differs from the one it was written with.
+        """
+        bytes_left, elements_left = budget.codec_allowance()
+        # The native admission retains a shared mapping anchor; the original view remains available below.
+        admission = self.native.item_view(view.0.clone(), bytes_left, elements_left, budget.depth_allowance())
+        budget.charge_bytes(admission.bytes_charged).map_err((e) => primitive(e, admission.offset))?
+        budget.charge_elements(admission.elements_charged).map_err((e) => primitive(e, admission.offset))?
+        if not admission.admitted():
+            return Err(refusal(admission.category, admission.offset, admission.field, admission.variant, admission.cause))
+        return Ok(RowSet.create(admission, self.supplied, view))
+
     pub def len(self) -> int:
         """Return the admitted record count, which also matched the trailer for a sealed set."""
         return self.native.records
@@ -134,7 +150,8 @@ def admit(
     mut budget: Budget,
 ) -> Result[tuple[RowSet, int], BinaryError]:
     """Hand the native codec the view's bytes, each supplied description D-encoded, and the registered kinds."""
-    mut request = RowRequest.from_view(view.0, require_sealed, exact)
+    # Clone the shared anchor, without copying the mapped bytes the request retains.
+    mut request = RowRequest.from_view(view.0.clone(), require_sealed, exact)
     # Native admission receives only the allowance left after preparing the caller's descriptions.
     for description in supplied:
         budget.charge_elements(1).map_err((e) => primitive(e, 0))?

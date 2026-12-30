@@ -5,10 +5,11 @@ into it and its standard sources are this tree's, and an Oven built for this tre
 that generation in a candidate home beside the installation and commits it last, as a release install does.
 """
 
+from host_programs import program_name
 from rust_release_pin import RUST_RELEASE
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from pub::incan_platform.resident_processes import remove_resident_scratch
+from pub::incan_platform.resident_processes import process_rows, remove_resident_scratch, resident_within
 from check_support import io_result, make_directory, write
 from native_build import (
     NativeBuildPlan,
@@ -16,11 +17,17 @@ from native_build import (
     build_tools_beside,
     common_environment,
     require_native_step,
+    readmit_build_home,
     shared_support_plan,
     step,
     tool_build_plan,
 )
 from release_support import digest
+from release_residents import ReleaseResidents
+from installed_registry_files import select_seed_registry
+from relink_registry import declare_tree_registry, registry_publication_context
+from release_registry_supply import publish_registry_supply
+from release_helpers import host_target
 
 # The program the round trip builds and runs through the home's Oven and compiler.
 const ROUND_TRIP_PROGRAM: str = "def main() -> None:\n    println(\"one generation\")\n"
@@ -31,6 +38,65 @@ pub model RelinkTools:
 
     pub conductor: Option[Path] = None
     pub support: Option[Path] = None
+    # Completed publications stay owned by this private home through qualification and installation.
+    pub provider_home: Option[Path] = None
+    # The BASE-built driver's provenance and linked immutable registry inputs remain leased until qualification ends.
+    pub provider_seed: Option[ReleaseResidents] = None
+
+
+pub model RelinkCustody:
+    """The conducting scope owns the current pair and its BASE input lease until a successful return transfers it."""
+
+    pub current: ReleaseResidents
+    pub seed: Option[ReleaseResidents] = None
+
+    pub def remove_seed(mut self) -> Result[None, str]:
+        """Retire the BASE input home after its last current-pair consumer has stopped."""
+        if let Some(seed) = self.seed:
+            if seed.home.is_dir():
+                remove_resident_scratch(seed.oven, seed.home)?
+        self.seed = None
+        return Ok(None)
+
+    pub def finish[T](mut self, outcome: Result[T, str], release: bool) -> Result[T, str]:
+        """Transfer leases only on success; a refusal retires the current consumer before reclaiming BASE inputs."""
+        if outcome.is_ok():
+            if release and self.current.home.is_dir():
+                retired = self.current.retire()
+                if retired.is_err():
+                    return self.kept_inputs(outcome, retired)
+            self.seed = None
+            return outcome
+        retired = self.retire_current()
+        if retired.is_err():
+            return self.kept_inputs(outcome, retired)
+        return after_cleanup(outcome, self.remove_seed())
+
+    def retire_current(self) -> Result[None, str]:
+        """Retire only live consumers; a nested failure may already have removed or quiesced the private home."""
+        if not self.current.home.is_dir():
+            return Ok(None)
+        home = io_result(self.current.home.resolve())?
+        for process in process_rows()?:
+            if resident_within(process.command, home.0):
+                return self.current.retire()
+        return Ok(None)
+
+    def kept_inputs[T](self, outcome: Result[T, str], retired: Result[None, str]) -> Result[T, str]:
+        """A refused retirement cannot release provider inputs still borrowed by its named live consumers."""
+        if let Some(seed) = self.seed:
+            kept = retired.map_err((reason) => reason + f"\nBASE provider inputs kept at {seed.home.0}")
+            return after_cleanup(outcome, kept)
+        return after_cleanup(outcome, retired)
+
+
+pub def after_cleanup[T](outcome: Result[T, str], cleanup: Result[None, str]) -> Result[T, str]:
+    """Preserve the operation's refusal and its cleanup refusal together, without replacing either diagnostic."""
+    if let Err(message) = cleanup:
+        match outcome:
+            Ok(_) => return Err(message)
+            Err(reason) => return Err(reason + "\n" + message)
+    return outcome
 
 
 pub def build_relink_tools(context: NativeContext, support: bool) -> Result[RelinkTools, str]:
@@ -101,9 +167,10 @@ pub def place_tool(built: Path, destination: Path) -> Result[None, str]:
 pub def pack_release_home(context: NativeContext, archive: Path, seed_home: str) -> Result[None, str]:
     """
     Pack the home's toolchain into `archive` with the home's Oven, as a release packs its bundle: `incan toolchain pack`
-    relocates the standard Loaves' native closures into the archive, with this tree's standard sources beside them.
+    relocates the standard Loaves' native closures into the archive, with this tree's standard sources beside them. A
+    relink's `archive` is a packed tree, the archive's members as a directory, since it never leaves the home.
     """
-    oven = context.home.joinpath("bin/incan")
+    oven = context.home.joinpath(program_name("bin/incan"))
     mut environment = tool_environment(context, oven)
     environment["INCAN_RELEASE_GRAPH_SEED_HOME"] = seed_home
     packing = step(
@@ -139,10 +206,11 @@ pub def install_release_archive(context: NativeContext, oven: Path, archive: Pat
 
 pub def commit_candidate(candidate: NativeContext, home: NativeContext, archive: Path) -> Result[None, str]:
     """
-    Commit the archive the candidate installed and ran. Its Oven runs the installer from the candidate while the
+    Commit the packed tree the candidate installed and ran, cloned again into the home's new generation, so the tree
+    and the candidate stay whole if the commit stops. Its Oven runs the installer from the candidate while the
     destination keeps using its own Oven until the complete new generation is selected.
     """
-    built = candidate.home.joinpath("bin/incan")
+    built = candidate.home.joinpath(program_name("bin/incan"))
     return install_release_archive(home, built, archive, "relink-commit")
 
 
@@ -155,7 +223,7 @@ pub def require_one_generation(context: NativeContext, commit: str, driver: str,
     scratch = temporary.path()
     program = scratch.joinpath("round_trip.incn")
     write(program, ROUND_TRIP_PROGRAM)?
-    oven = context.home.joinpath("bin/incan")
+    oven = context.home.joinpath(program_name("bin/incan"))
     mut environment: Dict[str, str] = {}
     environment["INCAN_HOME"] = context.home.0
     environment["INCAN_BAKERY"] = scratch.joinpath("bakery").0
@@ -207,3 +275,36 @@ def tool_environment(context: NativeContext, oven: Path) -> Dict[str, str]:
     environment["OVEN_ENGINE_BINARY"] = oven.0
     environment["SELFBUILD_OVEN"] = oven.0
     return environment
+
+
+pub def publish_candidate_registry(
+    context: NativeContext, seed: Path, seed_source: str, helper: Path,
+) -> Result[None, str]:
+    """Complete the retained provider home's registry supply without republishing its support or standard closure."""
+    # The pair ran on its home's own copy of the seed's registry; the candidate's is prepared from the seed's.
+    select_seed_registry(context.toolchain_directory(), seed)?
+    supply, index, scratch = declare_tree_registry(context, seed, seed_source)?
+    publication = registry_publication_context(context, scratch)
+    if publish_registry_supply(publication, host_target()?, supply, index)?:
+        readmit_build_home(context, helper, "registry-supply-readmit")?
+    return Ok(None)
+
+
+pub def remove_pair_home(tools: RelinkTools, oven: Path) -> Result[None, str]:
+    """Retire the consuming home before its leased BASE provider inputs, after their final consumer finishes."""
+    executable = tools.conductor.unwrap_or(oven)
+    if let Some(home) = tools.provider_home:
+        remove_resident_scratch(executable, home)?
+    if let Some(seed) = tools.provider_seed:
+        remove_resident_scratch(seed.oven, seed.home)?
+    return Ok(None)
+
+
+pub def prepare_pair_destination(destination: Path) -> Result[Path, str]:
+    """Retire the preceding candidate with its own Oven before allocating the next matched home at that path."""
+    if destination.is_symlink():
+        io_result(destination.unlink())?
+    elif destination.exists():
+        remove_resident_scratch(destination.joinpath(program_name("bin/oven")), destination)?
+    make_directory(destination)?
+    return Ok(destination)

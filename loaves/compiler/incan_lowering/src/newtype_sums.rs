@@ -13,6 +13,7 @@ pub(crate) const ADD_NEWTYPE_SUM: &str = "incan_native_runtime::add_newtype_sum"
 /// Declare the overflow-checking integer addition used by a checked newtype sum.
 pub(crate) fn int_sum_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: ADD_NEWTYPE_SUM.into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int, PlanType::Int],

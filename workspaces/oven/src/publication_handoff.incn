@@ -1,0 +1,177 @@
+"""
+The release assets `oven publish` and `oven yank` prepare, and the hand-off that names them (RFC 125).
+
+One folder holds what one release of the publisher's repository carries. Its `publication.comic` is the registry
+contract's `PublicationHandoff`: the registry reads it from the release and admits the assets it names, each against
+its digest. A folder without it is not ready to be released, so it is removed first and written last. A workflow
+attaches the whole folder, so no asset of a stopped run may stay in it.
+"""
+
+from std.fs import Path
+from pub::incan_registry_contract import HandoffAsset, PublicationHandoff, RecordCodec
+from pub::incan_platform.error_text import io_result
+from files import make_directory, read_bytes, remove
+from publication import publish_binary
+from registry_mirror import content_digest
+from revocation_targets import archive_digest
+
+pub const HANDOFF_FILE: str = "publication.comic"
+pub const CLOSURE_FILE: str = "closure.comic"
+pub const UNIT_SUFFIX: str = ".loaf"
+const SOURCE_SUFFIX: str = ".tar"
+const YANK_SUFFIX: str = ".yank.comic"
+const TEMPORARY_SUFFIX: str = ".tmp"
+const LETTERS_AND_DIGITS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+const ASSET_PUNCTUATION: str = "._+-"
+
+
+pub model ReleaseFolder:
+    """The folder one release's assets are written to."""
+
+    pub root: Path
+
+    @staticmethod
+    pub def open(root: Path, name: str, version: str) -> Result[ReleaseFolder, str]:
+        """
+        Start the folder of this version over: remove an earlier hand-off with the assets it names, and the assets a
+        stopped run left. Files of another kind stay.
+
+        1. An earlier hand-off that does not read is refused, since what it left behind is then unknown. So is one of
+           another version: `1.0.0-RC` and `1.0.0-rc` are one folder where the file system ignores case.
+        2. Every file is judged before the first one is removed, so a refusal leaves the folder as it was.
+        3. The hand-off goes first, so an interrupted run leaves no hand-off that names a missing asset.
+        """
+        stem = asset_stem(name, version)
+        make_directory(root)?
+        handoff = root.joinpath(HANDOFF_FILE)
+        # 1. Every name is checked before it is joined to the folder.
+        mut names: set[str] = set()
+        if handoff.exists() or handoff.is_symlink():
+            earlier = RecordCodec.one[PublicationHandoff](read_bytes(handoff)?).map_err(
+                (reason) => f"{handoff.0}: not a publication hand-off ({reason}); remove it and run the command again",
+            )?
+            if earlier.package != name or earlier.version != version:
+                return Err(
+                    f"{root.0}: holds the release of {earlier.package} {earlier.version}, whose assets those of {name} "
+                    + f"{version} would replace; write this release to another `--output`",
+                )
+            for asset in named_assets(earlier):
+                require_asset_name(asset.name)?
+                names.add(asset.name)
+        # 2. An asset someone already removed is not an error; one no hand-off names is known by its exact name.
+        mut removed: list[Path] = []
+        for file in io_result(root.iterdir())?:
+            found = file.name()
+            if found == HANDOFF_FILE:
+                continue
+            if found in names or (left_behind(found, stem) and file.is_file() and not file.is_symlink()):
+                removed.append(file)
+            elif resembles_asset(found, stem):
+                return Err(
+                    f"{file.0}: no hand-off names this file, and it could be taken for an asset of {stem}; move it "
+                    + "out of the release folder and run the command again",
+                )
+        # 3. What is left holds nothing of the earlier release.
+        if handoff.exists() or handoff.is_symlink():
+            remove(handoff)?
+        for file in removed:
+            remove(file)?
+        return Ok(ReleaseFolder(root=root))
+
+    pub def add(self, name: str, data: bytes) -> Result[HandoffAsset, str]:
+        """Write one asset and return its name and digest, as the hand-off records them."""
+        require_asset_name(name)?
+        publish_binary(self.root.joinpath(name), data)?
+        return Ok(HandoffAsset(name=name, digest=content_digest(data)))
+
+    pub def hand_off(self, record: PublicationHandoff) -> Result[Path, str]:
+        """Write the hand-off once every asset it names is in the folder."""
+        require_complete(record)?
+        path = self.root.joinpath(HANDOFF_FILE)
+        publish_binary(path, RecordCodec.comic([record])?)?
+        return Ok(path)
+
+
+pub def asset_stem(name: str, version: str) -> str:
+    """
+    How the assets of one published version start: the Loaf's name without its scope, and the version. A `+` becomes
+    `_`, which no version holds, because GitHub renames an asset with a `+`; the hand-off states the version itself.
+    """
+    return f"{name.split("/")[-1]}-{version.replace("+", "_")}"
+
+
+pub def require_asset_name(name: str) -> Result[None, str]:
+    """
+    A release asset's name holds letters, digits, `.`, `_`, `+` and `-`, starts with a letter or digit, and is not the
+    hand-off's own name.
+    """
+    if name == "" or name[0] not in LETTERS_AND_DIGITS:
+        return Err(f"`{name}`: a release asset's name starts with a letter or digit")
+    for character in name:
+        if character not in LETTERS_AND_DIGITS and character not in ASSET_PUNCTUATION:
+            return Err(f"`{name}`: a release asset's name holds letters, digits, `.`, `_`, `+` and `-` only")
+    if name == HANDOFF_FILE:
+        return Err(f"`{name}` names the hand-off itself, not one of its assets")
+    return Ok(None)
+
+
+pub def attested_line(record: PublicationHandoff) -> str:
+    """The report line that lists what the publishing workflow attests: every asset the hand-off names, not itself."""
+    return "  attest: " + ", ".join([asset.name for asset in named_assets(record)])
+
+
+def left_behind(name: str, stem: str) -> bool:
+    """Whether a stopped run of this version wrote `name`: an asset, or the temporary file one is published from."""
+    if not name.endswith(TEMPORARY_SUFFIX):
+        return own_asset(name, stem)
+    # `NAME.ID.tmp` is moved to `NAME` once it is complete.
+    parts = name.split(".")
+    published = ".".join(parts[:len(parts) - 2])
+    return published == HANDOFF_FILE or own_asset(published, stem)
+
+
+def own_asset(name: str, stem: str) -> bool:
+    """Whether `name` is exactly how this version's source Loaf, unit, closure or yank request is called."""
+    if name == CLOSURE_FILE or name == f"{stem}{SOURCE_SUFFIX}" or name == f"{stem}{YANK_SUFFIX}":
+        return true
+    prefix = f"{stem}-"
+    if not name.startswith(prefix) or not name.endswith(UNIT_SUFFIX):
+        return false
+    digits = name[len(prefix):len(name) - len(UNIT_SUFFIX)]
+    return archive_digest(f"sha256:{digits}")
+
+
+def resembles_asset(name: str, stem: str) -> bool:
+    """Whether a workflow, or a reader of the release, could take `name` for an asset of this version."""
+    return name.startswith(stem) or name.endswith(UNIT_SUFFIX) or name.endswith(SOURCE_SUFFIX)
+
+
+def named_assets(record: PublicationHandoff) -> list[HandoffAsset]:
+    """Every asset the hand-off names: the source Loaf, the units and their closure, or the yank request."""
+    mut assets: list[HandoffAsset] = []
+    if let Some(source) = record.archive:
+        assets.append(source)
+    assets.extend(record.units)
+    for optional in [record.closure, record.yank]:
+        if let Some(asset) = optional:
+            assets.append(asset)
+    return assets
+
+
+def require_complete(record: PublicationHandoff) -> Result[None, str]:
+    """
+    A hand-off carries a yank request alone, or the source Loaf or units; `closure.comic` comes exactly with units. No
+    two assets share a name.
+    """
+    subject = f"{record.package} {record.version}"
+    if record.closure.is_some() != (len(record.units) > 0):
+        return Err(f"{subject}: a hand-off names `closure.comic` exactly when it names compiled units")
+    published = record.archive.is_some() or len(record.units) > 0
+    if record.yank.is_some() == published:
+        return Err(f"{subject}: a hand-off carries either a publication or a yank request")
+    mut seen: set[str] = set()
+    for asset in named_assets(record):
+        if asset.name in seen:
+            return Err(f"{subject}: two release assets are named `{asset.name}`")
+        seen.add(asset.name)
+    return Ok(None)

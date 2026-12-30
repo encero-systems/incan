@@ -1,0 +1,41 @@
+"""Scalar option contracts for private compiler query facts."""
+
+from std.primitives.crumb.values import Value, IntegerValue
+from graph_crumb_fields import text
+from source_discovery_types import optional_field
+
+
+pub def boolean(value: Value) -> Result[bool, str]:
+    """Require a declared boolean rather than infer one from missing metadata."""
+    if let Value.Boolean(selected) = value:
+        return Ok(selected)
+    return Err("expected compiler query boolean")
+
+
+pub def optional_text_value(value: Option[str]) -> Value:
+    """Preserve absent and present text, including an empty signature or reason."""
+    match value:
+        None => return Value.NoneValue
+        Some(found) => return Value.Some([Value.Text(found)])
+
+
+pub def optional_text(value: Value) -> Result[Option[str], str]:
+    """Read an admitted optional string without treating malformed content as absence."""
+    match optional_field(value)?:
+        None => return Ok(None)
+        Some(found) => return Ok(Some(text(found)?))
+
+
+pub def optional_timeout_value(value: Option[u64]) -> Value:
+    """Keep the collector's complete unsigned time-limit domain."""
+    match value:
+        None => return Value.NoneValue
+        Some(found) => return Value.Some([Value.Integer(IntegerValue.Unsigned(found.saturating_resize[u128]()))])
+
+
+pub def optional_timeout(value: Value) -> Result[Option[u64], str]:
+    """Restore the unsigned carrier after its u64 schema has already admitted its range."""
+    match optional_field(value)?:
+        None => return Ok(None)
+        Some(Value.Integer(IntegerValue.Unsigned(found))) => return Ok(Some(found.saturating_resize[u64]()))
+        _ => return Err("expected unsigned test time limit")

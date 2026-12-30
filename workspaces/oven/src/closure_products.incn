@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from bakery_records import Fact, decode_fact
-from bakery_views import ViewSelection, layout_identity, read_view
+from bakery_views import ViewSelection, read_view
 from closure_compile import ProductFile
 from closure_sources import archive_digest
 from observation import file_digest, observe
@@ -49,7 +49,7 @@ pub def native_products(
     fact = decode_fact(marker.snapshot).map_err(
         (reason) => f"{directory.0}: invalid native library membership: {reason}",
     )?
-    if fact.kind != "rust" or fact.identity != marker.identity or layout_identity(fact, marker.legacy)? != marker.layout:
+    if fact.kind != "rust" or fact.identity != marker.identity or marker.scheme.layout(fact)? != marker.layout:
         return Err(f"{directory.0}: native library names another payload set")
     graph = directory.joinpath(built.crate_name + ".incngraph")
     portable = directory.joinpath("library.portable-inputs")

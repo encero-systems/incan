@@ -5,13 +5,15 @@ from rust::std::collections import VecDeque
 from pub::incan_mir_plan import LoweringDemands, LoweringEvent, decode_plan_function_record
 from pub::incan_platform.store import Snapshot, Transaction
 from pub::incan_platform.trace import enter_producer, finish_producer
-from pub::internal_models import CompiledBodyFallback, CompiledNamespaceValue, ProducerRank, ProducerStage
+from pub::internal_models import CompiledBodyFallback, ProducerRank, ProducerStage
 from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
 from compiler_body_keys import body_key
 from compiler_body_values import CoveredBodyOwners
-from compiler_graph_records import EditCutoff, prepare_evaluation
+from compiler_graph_records import EditCutoff, prepare_staged_evaluation
+from pub::incan_platform.store.segment_data import StagedValue
 from compiler_lowering_order import LoweringOrders
 from compiler_lowering_sources import LoweringBody, lowering_event_source
+from compiler_publication_owners import NamespaceLoweringInputs
 from compiler_plan_modules import StagedPlan, staged_plan
 from compiler_plan_reads import PlanReads
 from compiler_plan_values import carried_lowering_demand
@@ -42,18 +44,11 @@ pub def stage_scalar_lowering(
     bodies: Dict[str, LoweringBody],
     rechecked: list[str],
     fallbacks: list[CompiledBodyFallback],
-    namespaces: list[CompiledNamespaceValue],
+    namespaces: Borrowed[NamespaceLoweringInputs],
     covered: Borrowed[CoveredBodyOwners],
     plan_reads: PlanReads,
 ) -> Result[StagedScalarLowering, str]:
     """Consume scalar events in producer order before the entry binding reads their staged suppliers."""
-    namespace_files = [namespace.module for namespace in namespaces]
-    mut member_inputs: Dict[str, tuple[str, str]] = {}
-    for namespace in namespaces:
-        for witness in namespace.member_witnesses:
-            if len(witness) != 3 or witness[0] in member_inputs:
-                return Err("ambiguous compiled namespace member in the lowering request")
-            member_inputs[witness[0]] = (namespace.module, witness[1])
     mut demands = LoweringDemands.new()
     mut staged = StagedScalarLowering()
     # Scalar demand and plan suppliers settle before the entry-binding contribution reads main's demand.
@@ -74,8 +69,8 @@ pub def stage_scalar_lowering(
             bodies,
             rechecked,
             fallbacks,
-            namespace_files,
-            member_inputs,
+            namespaces.files,
+            namespaces.members,
             covered.namespace_demands,
             plan_reads,
         )?:
@@ -108,29 +103,31 @@ pub def stage_scalar_lowering(
                 finish_producer(attempt, "produced")
                 staged.evaluations += 1
         demand_receipt = source.receipt(scope, demand_key, witness.body_reads, position.evidence)?
-        _ = prepare_evaluation(
+        staged_demand = StagedValue.create(demand_value)
+        _ = prepare_staged_evaluation(
             prepared,
             "lowering-demand-" + identity,
             ProducerRank(namespace=position.rank, stage=ProducerStage.LoweringDemand, dependency=0),
-            demand_value,
+            staged_demand,
             demand_receipt,
             expected_value_digest=expected_digest,
         )?
-        source.add(encode_record_key(demand_key)?, demand_value)
+        source.add_staged(encode_record_key(demand_key)?, staged_demand)
         plan_receipt = source.receipt(
             scope,
             plan_key,
             [prepared_product_request(demand_key)] + witness.signature_reads,
             position.evidence,
         )?
-        _ = prepare_evaluation(
+        staged_product = StagedValue.create(product)
+        _ = prepare_staged_evaluation(
             prepared,
             "plan-function-" + identity,
             ProducerRank(namespace=position.rank, stage=ProducerStage.PlanFunction, dependency=0),
-            product,
+            staged_product,
             plan_receipt,
         )?
-        source.add(encode_record_key(plan_key)?, product)
+        source.add_staged(encode_record_key(plan_key)?, staged_product)
         staged.keys.append(plan_key)
         staged.plans.append(staged_plan(witness.module, event, identity, event_identity, function, key, plan_key, position)?)
     return Ok(staged)

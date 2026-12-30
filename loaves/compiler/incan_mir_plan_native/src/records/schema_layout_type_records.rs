@@ -1003,3 +1003,44 @@ pub(crate) const OPEN_TYPE_VARIANTS: &[ShapeVariant] = &[
     OPEN_PARAMETER_VARIANT,
     OPEN_APPLIED_VARIANT,
 ];
+
+/// Canonical member identity of a consuming environment with a retained capture lifetime.
+pub(crate) const BORROWING_CLOSURE_ONCE: &[u8] = b"\x7b\xdc\x23\x68\x0b\x6d";
+/// Add the scoped consuming carrier without changing any earlier row's description.
+pub(crate) const BORROWING_ONCE_TYPE_VARIANTS: &[ShapeVariant] = &[
+    OPEN_TYPE_VARIANTS[0],
+    OPEN_TYPE_VARIANTS[1],
+    OPEN_TYPE_VARIANTS[2],
+    OPEN_TYPE_VARIANTS[3],
+    OPEN_TYPE_VARIANTS[4],
+    OPEN_TYPE_VARIANTS[5],
+    OPEN_TYPE_VARIANTS[6],
+    variant(
+        BORROWING_CLOSURE_ONCE,
+        "BorrowingClosureOnce",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];
+
+/// Canonical member identity of the native consuming callback and its exact auto traits.
+pub(crate) const NATIVE_CLOSURE_ONCE: &[u8] = b"\x29\x7b\x51\xdf\xfe\x10";
+/// Append the native consuming contract without changing descriptions used by earlier records.
+pub(crate) const NATIVE_ONCE_TYPE_VARIANTS: &[ShapeVariant] = &[
+    BORROWING_ONCE_TYPE_VARIANTS[0],
+    BORROWING_ONCE_TYPE_VARIANTS[1],
+    BORROWING_ONCE_TYPE_VARIANTS[2],
+    BORROWING_ONCE_TYPE_VARIANTS[3],
+    BORROWING_ONCE_TYPE_VARIANTS[4],
+    BORROWING_ONCE_TYPE_VARIANTS[5],
+    BORROWING_ONCE_TYPE_VARIANTS[6],
+    BORROWING_ONCE_TYPE_VARIANTS[7],
+    variant(
+        NATIVE_CLOSURE_ONCE,
+        "NativeClosureOnce",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>"),
+            field(b"k\x86\xb2s\xff4", "1", "boolean"),
+            field(b"\xd4s^:&^", "2", "boolean"),
+        ],
+    ),
+];

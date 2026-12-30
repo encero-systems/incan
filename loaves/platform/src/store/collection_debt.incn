@@ -1,0 +1,29 @@
+"""One physical rewrite threshold, independent of logical retention and total store size."""
+
+from loaf.store.segment_data import DIRECTORY_HEADER_BYTES
+
+# The measured copy and write-once location index cost approximately four-thirds of each moved byte.
+# Existing key order needs no sorting writes. The same cost rule governs segments and index packs.
+pub const REWRITE_DEAD_RATIO: tuple[int, int] = (4, 7)
+
+
+pub def worth_rewriting(size: int, live: int) -> bool:
+    """
+    Rewrite when dead bytes cover the copied survivors and their location index. Counts shared by different leaves may
+    overstate live bytes, which conservatively postpones rewriting rather than copying a mostly live file.
+    """
+    dead_parts, total_parts = REWRITE_DEAD_RATIO
+    live_parts = total_parts - dead_parts
+    # Divide before multiplying so a valid file length never overflows the ratio comparison.
+    allowed_live = (size // total_parts) * live_parts + (size % total_parts) * live_parts // total_parts
+    return size > 0 and live <= allowed_live
+
+
+pub def deferred_frame_bytes(size: int, live: int) -> int:
+    """
+    The known dead frame bytes in a retained segment, excluding its fixed header. Shared leaves can overstate live
+    bytes, so this is a lower bound; a raw shared value occupies its whole backing and contributes no debt.
+    """
+    if live >= size:
+        return 0
+    return max([0, size - live - DIRECTORY_HEADER_BYTES])

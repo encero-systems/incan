@@ -1,0 +1,17 @@
+# behavior: A local partial borrows a place preset of a borrowed parameter, so a returned partial that would outlive the place is refused and names the copy the partial could own instead
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   This partial borrows `name` and outlives it
+#   Preset a copy the partial owns, `name=name.clone()`, or take the value as `Owned[...]`
+
+
+def label(name: Borrowed[str], width: int) -> int:
+    """Read an explicitly borrowed input."""
+    return len(name) + width
+
+
+def held_label(name: Borrowed[str]) -> Callable[(int) -> int]:
+    """The returned partial would borrow `name` past this call."""
+    return partial label(name=name)

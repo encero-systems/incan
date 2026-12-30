@@ -1,0 +1,86 @@
+n_628a96b5ee0700.ClosureRoots = Record { lock: string, entries: list<string> }
+
+n_8f8a4c96437100.NativeOwner = Record { recorded: string, substitute: string? = None, library: string }
+
+n_92c01e138e3c00.ClosureUnit = Record {
+    kind: string
+    profile: string
+    dependencies: list<n_a68b35c4647400.ClosureDependency>
+    revision: i64
+    target: string
+    unit: string
+    payload_digest: string
+    refusal: string? = None
+    features: list<string>
+    version: string
+    name: string
+    registry: string
+    entry: string
+    checksum: string
+    native_owners: list<n_8f8a4c96437100.NativeOwner>? = None
+    artifact: string
+    crate_hash: string
+    loaf: string
+    domain: string
+}
+
+n_a24796c869f000.ClosureCompiler = Record { target: string, rustc: string, compiler: string }
+
+n_a68b35c4647400.ClosureDependency = Record { entry: string }
+
+n_a9e50b435fd700.ClosureExtern = Record { unit: string, payload_digest: string, path: string }
+
+n_bbcc2cf6bb5100.ClosureRefusal = Record { version: string, reason: string, loaf: string }
+
+n_f9966d8f3efb00.ClosureResult = Record {
+    toolchain: n_a24796c869f000.ClosureCompiler
+    profile: string
+    release_roots: list<n_628a96b5ee0700.ClosureRoots>? = None
+    refused: list<n_bbcc2cf6bb5100.ClosureRefusal>
+    externs: list<n_a9e50b435fd700.ClosureExtern>
+    units: list<n_92c01e138e3c00.ClosureUnit>
+    locks: list<string>
+}
+
+n_f9966d8f3efb00.ClosureResult << (
+    toolchain=(target="fixture-target", rustc="fixture-rustc", compiler="id"),
+    profile="release",
+    release_roots=[(
+        lock="sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        entries=["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    )],
+    refused=[(version="1.0.0", reason="a | b", loaf="crates-io/refused")],
+    externs=[(
+        unit="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        payload_digest="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        path="entries/fixture/artifacts/libfixture.dylib",
+    )],
+    units=[(
+        kind="proc-macro",
+        profile="debug",
+        dependencies=[(entry="sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")],
+        revision=2,
+        target="fixture-host",
+        unit="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        payload_digest="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        features=["a", "b"],
+        version="1.0.0",
+        name="fixture",
+        registry="sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        entry="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        checksum="sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        native_owners=[
+            ("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", library="first"),
+            (
+                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "second",
+            ),
+        ],
+        artifact="entries/fixture/artifacts/libfixture.dylib",
+        crate_hash="hash",
+        loaf="crates-io/fixture",
+        domain="host",
+    )],
+    locks=["sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],
+)

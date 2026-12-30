@@ -1,0 +1,8 @@
+"""The Loaf interfaces a keyed namespace was checked against. Implemented in Rust by `internal_models_native`; this module keeps the import path."""
+
+pub from rust::internal_models_native import (
+    NAMESPACE_LOAF_INTERFACES_MODEL,
+    encode_namespace_loaf_interfaces,
+    keyed_namespace_page,
+    namespace_loaf_interfaces_page,
+)

@@ -1,8 +1,10 @@
 """Capture installed producer records and native linking descriptions for the installation's single typed page."""
 
 from std.fs import Path
+from pub::incan_platform.target_names import DYNAMIC_LIBRARY_SUFFIXES
 from files import read_json
 from frozen_inputs import Document
+from installed_registry_record import registry_links, selection_links
 from json_fields import required_text
 from observation import file_digest, observe
 from toolchain_types import Toolchain
@@ -77,13 +79,13 @@ pub def capture(directory: Path, toolchain: Toolchain) -> Result[Captured, str]:
     if toolchain.registry_lock != "":
         lock = Path(toolchain.registry_lock)
         before = observe(lock)?.stamp
-        documents[lock.0] = Document(path=lock.0, stamp=before, value=read_json(lock)?)
+        documents[lock.0] = Document(path=lock.0, stamp=before, value=selection_links(lock)?)
         if observe(lock)?.stamp != before:
             return Err(f"{lock.0}: installed registry selection changed during admission")
     if toolchain.registry_units != "":
         closure = Path(toolchain.registry_units)
         before = observe(closure)?.stamp
-        documents[closure.0] = Document(path=closure.0, stamp=before, value=read_json(closure)?)
+        documents[closure.0] = Document(path=closure.0, stamp=before, value=registry_links(closure)?)
         if observe(closure)?.stamp != before:
             return Err(f"{closure.0}: installed registry closure changed during admission")
     paths = sorted([path for path in directories.keys()])
@@ -106,13 +108,22 @@ def selected(name: str, standard: bool) -> bool:
     return (
         standard
         or ".rlib." in name
-        or ".dylib." in name
-        or ".so." in name
+        # A producer record is named after its payload: a dynamic library of any platform.
+        or any_dynamic_record(name)
         or ".incnlib." in name
         or ".incnbody." in name
-        or ".rustabi." in name
+        or ".incnfacts." in name
+        or ".incnrecords." in name
         or name == "vocab-worker.oven-unit"
     )
+
+
+def any_dynamic_record(name: str) -> bool:
+    """Whether the producer record `name` belongs to a dynamic library of any platform, `.dll` included."""
+    for suffix in DYNAMIC_LIBRARY_SUFFIXES:
+        if f"{suffix}." in name:
+            return true
+    return false
 
 
 def legacy_payload(payload: Path, record: Path) -> Result[PayloadAdmission, str]:

@@ -5,16 +5,16 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation, Operand};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::checked_values::line_starts;
 use crate::classes::body_module_identity;
 use crate::namespace_executable::{BodyExecution, BodyReaders, NamespaceBodyDemand, NamespaceExecutableSource};
 use crate::nominal_records::RecordedLayouts;
-use crate::plan_product_inputs::plan_frame;
+use crate::plan_product_inputs::{FrameDigests, plan_frame};
 
 /// Who still reads a body after lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,46 +202,13 @@ pub struct AuthoredModule<'a> {
     pub keep_resident: bool,
     /// Meanings held by this exact authenticated resident namespace, never another source revision.
     pub retained_meanings: Option<Arc<AuthoredFrameMeanings>>,
-    /// Native proofs from individual source owners whose current physical inputs the checker admitted.
-    pub native_meanings: Option<&'a AdmittedNativeMeanings>,
 }
 
-/// Request-owned handles captured from physically admitted source records before checker facts retire.
-pub type AdmittedNativeMeanings =
-    BTreeMap<CompilerNodeId, Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>;
-
-#[cfg(test)]
-thread_local! {
-    static SCOPE_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Count scope-only proof computations, separately from complete frame hashing.
-#[cfg(test)]
-pub(crate) fn computed_scope_digests() -> usize {
-    SCOPE_DIGESTS.with(std::cell::Cell::get)
-}
-
-/// One exact immutable scope owns its digest. Every body sharing it shares the computation and payload allocation.
+/// One immutable nominal scope shared by all frames that prepared it. The address-keyed admission map retains this
+/// owner until its frames have been visited; resident meanings then keep it for their exact source revision.
 #[derive(Debug)]
 struct PreparedScopeMeaning {
     scope: incan_semantics_core::body_ir::SharedIdentities,
-    digest: std::sync::OnceLock<Result<String, String>>,
-}
-
-impl PreparedScopeMeaning {
-    /// Compute once for this immutable owner; publication and selection share the same result.
-    fn digest(&self) -> Result<&str, String> {
-        self.digest
-            .get_or_init(|| {
-                #[cfg(test)]
-                SCOPE_DIGESTS.with(|count| count.set(count.get() + 1));
-                incan_semantics_core::semantic_digest::semantic_digest(self.scope.as_ref())
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map(String::as_str)
-            .map_err(Clone::clone)
-    }
 }
 
 /// The meanings produced at native preparation, held with their unchanged resident namespace and exact prepared
@@ -251,10 +218,15 @@ impl PreparedScopeMeaning {
 pub struct AuthoredFrameMeanings {
     pub(crate) frames: Vec<PlanFrameWitness>,
     scopes: Vec<Arc<PreparedScopeMeaning>>,
-    documentation: Vec<Option<String>>,
 }
 
 impl AuthoredFrameMeanings {
+    /// Lend the producer's positioned frame witnesses to a namespace companion published after native admission.
+    /// The caller selects its admitted owners and copies only these compact witnesses, never the retired body payload.
+    pub fn frame_witnesses(&self) -> &[PlanFrameWitness] {
+        &self.frames
+    }
+
     /// Match the exact prepared scopes of every role in the unchanged authenticated source owner. One comparison per
     /// distinct immutable scope pair is enough; both source modules keep the pointer identities alive throughout it.
     fn matches_module(&self, module: &BodyIrModule) -> bool {
@@ -281,7 +253,63 @@ impl AuthoredFrameMeanings {
     }
 }
 
+/// Whether a source default reads a value that none of its statements computes. A default is a closed computation: it
+/// cannot read its callable's locals, so a local it returns without any statement was never given a value. A planning
+/// roster keeps an ordinary callable's default in this form until its computation is read.
+fn lacks_statements(default: &CallableParamDefault) -> bool {
+    let CallableParamDefault::Source(computation) = default else {
+        return false;
+    };
+    computation.stmts.is_empty()
+        && matches!(&computation.result, Operand::Place(read) if read.place.local_id().is_some())
+}
+
 impl RecordedLayouts {
+    /// Acquire exactly the authored roles read by the library's publication audit and checked archive, before
+    /// fragment projection. Ordinary callables are archived regardless of visibility; static and decorator roles
+    /// participate in the execution-closure audit. Fresh bodies are already complete. Restored bodies borrow their
+    /// existing authority and transfer their execution into private publication custody after projection. Refuse an
+    /// incomplete non-unit body or parameter default here, before a producer could authenticate it for a consumer.
+    pub fn prepare_publication_bodies(&self, modules: &mut [BodyIrModule]) -> Result<(), String> {
+        for (frame, role) in modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut) {
+            if let Some(source) = self.executable_source(frame, role)? {
+                *frame = source.demand(frame, NamespaceBodyDemand::Publication(role))?;
+            }
+            if frame.return_type != IncanType::Primitive(IncanPrimitiveType::Unit) && frame.block.stmts.is_empty() {
+                return Err(format!(
+                    "error[INCAN-I0105]: cannot publish incomplete non-unit checked body `{}` at {}; \
+                     report this compiler failure with the producer's source and retained-body records",
+                    frame.name,
+                    role.record_owner(&frame.direct_call_id),
+                ));
+            }
+            if let Some(parameter) = frame.params.iter().find(|param| lacks_statements(&param.default)) {
+                return Err(format!(
+                    "error[INCAN-I0105]: cannot publish the incomplete default of `{}` in `{}` at {}; \
+                     report this compiler failure with the producer's source and retained-body records",
+                    parameter.name,
+                    frame.name,
+                    role.record_owner(&frame.direct_call_id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Move restored publication execution out after fragment projection, so lowering sees the same declaration-only
+    /// bodies as a cold compilation. This holder is never registered as an executable authority; the existing selected
+    /// source still supplies native frames. Restore the holder only when encoding the checked archive.
+    pub fn detach_publication_bodies(&self, modules: &mut [BodyIrModule]) -> Result<ResidentExecutables, String> {
+        let mut publication = ResidentExecutables::new(BodyCustody::Publication);
+        for (frame, role) in modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut) {
+            if self.executable_source(frame, role)?.is_some() {
+                let execution = BodyExecution::detach(frame);
+                publication.hold(frame, role, execution)?;
+            }
+        }
+        Ok(publication)
+    }
+
     /// Take the bodies out of the unit's own modules and answer for them in this invocation.
     ///
     /// Each body leaves its declaration's layout facts, its checked meaning and its node placements, by which lowering,
@@ -298,12 +326,12 @@ impl RecordedLayouts {
             self.admit_authored_frames(authored.module);
         }
         let mut resident = ResidentExecutables::new(custody);
-        let mut plan_frames =
-            BTreeMap::<String, Vec<(PlanFrameWitness, Arc<PreparedScopeMeaning>, Option<String>)>>::new();
+        let mut plan_frames = BTreeMap::<String, Vec<(PlanFrameWitness, Arc<PreparedScopeMeaning>)>>::new();
         let mut retained_frames = BTreeMap::new();
         let mut scopes = HashMap::<usize, Arc<PreparedScopeMeaning>>::new();
         for authored in modules {
             let mut lines = None;
+            let mut digests = FrameDigests::default();
             let retained = authored
                 .retained_meanings
                 .as_ref()
@@ -343,36 +371,11 @@ impl RecordedLayouts {
                                 .or_insert_with(|| {
                                     Arc::new(PreparedScopeMeaning {
                                         scope: Arc::clone(&frame.named_type_identities),
-                                        digest: Default::default(),
                                     })
                                 }),
                         );
-                        let native = authored
-                            .native_meanings
-                            .and_then(|meanings| meanings.get(&frame.direct_call_id));
-                        let witness = if let Some(native) = native.filter(|_| role == CheckedBodyRole::Callable) {
-                            if scope.digest()? == native.scope
-                                && incan_semantics_core::semantic_digest::body_docstring(frame)
-                                    == native.documentation.as_deref()
-                            {
-                                crate::plan_product_inputs::plan_frame_with_meaning(
-                                    frame,
-                                    owner.path(),
-                                    lines,
-                                    native.body.clone(),
-                                )
-                            } else {
-                                plan_frame(frame, owner.path(), lines)
-                            }
-                        } else {
-                            plan_frame(frame, owner.path(), lines)
-                        };
-                        if let Some(witness) = witness {
-                            plan_frames.push((
-                                witness,
-                                scope,
-                                incan_semantics_core::semantic_digest::body_docstring(frame).map(str::to_owned),
-                            ));
+                        if let Some(witness) = plan_frame(frame, owner.path(), lines, &mut digests) {
+                            plan_frames.push((witness, scope));
                         }
                     }
                 }
@@ -392,16 +395,13 @@ impl RecordedLayouts {
                 frames.sort_unstable_by(|left, right| left.0.owner.cmp(&right.0.owner));
                 let mut witnesses = Vec::with_capacity(frames.len());
                 let mut scopes = Vec::with_capacity(frames.len());
-                let mut documentation = Vec::with_capacity(frames.len());
-                for (frame, scope, doc) in frames {
+                for (frame, scope) in frames {
                     witnesses.push(frame);
                     scopes.push(scope);
-                    documentation.push(doc);
                 }
                 Arc::new(AuthoredFrameMeanings {
                     frames: witnesses,
                     scopes,
-                    documentation,
                 })
             });
             Arc::make_mut(&mut self.authored_plan_frames).insert(module, meanings);
@@ -409,35 +409,6 @@ impl RecordedLayouts {
         let resident = Arc::new(resident);
         self.supply_authored(resident.clone());
         Ok(Some(resident))
-    }
-
-    /// Lend the complete native frame and scope proofs requested by physical source owners. Scope owners share one
-    /// digest across admission and this publication, without cloning any nominal map or executable payload.
-    pub fn prepared_native_meanings(
-        &self,
-        owners: &std::collections::BTreeSet<&str>,
-    ) -> Result<BTreeMap<String, incan_semantics_core::executable_representation::PreparedNativeMeaning>, String> {
-        let mut result = BTreeMap::new();
-        for meanings in self.authored_plan_frames.values() {
-            for ((frame, scope), documentation) in meanings
-                .frames
-                .iter()
-                .zip(&meanings.scopes)
-                .zip(&meanings.documentation)
-            {
-                if owners.contains(frame.owner.as_str()) {
-                    result.insert(
-                        frame.owner.clone(),
-                        incan_semantics_core::executable_representation::PreparedNativeMeaning {
-                            body: frame.meaning.clone(),
-                            scope: scope.digest()?.to_owned(),
-                            documentation: documentation.clone(),
-                        },
-                    );
-                }
-            }
-        }
-        Ok(result)
     }
 
     /// Share the completed preparation facts with the exact namespace owner that will keep its source bodies.

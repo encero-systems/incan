@@ -356,6 +356,7 @@ impl TypeChecker {
         // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
         if self.validate_source_type_names {
             self.refuse_unhashable_collection_keys(ty, Some(&resolved));
+            self.refuse_ambiguous_decimal_union(&resolved, ty.span);
         }
         resolved
     }
@@ -759,6 +760,7 @@ impl TypeChecker {
             }
             None => errors::unknown_symbol(name, span),
         };
+        let error = self.explain_unbound_name(error, name);
         self.errors.push(error);
     }
 

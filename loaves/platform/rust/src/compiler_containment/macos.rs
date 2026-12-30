@@ -10,7 +10,7 @@ use super::{Grant, capture};
 /// Wrap the already selected executable and its arguments, directory, and explicit environment in the launcher.
 pub(super) fn run(command: &Command, grant: &Grant) -> io::Result<(u32, Output)> {
     let mut wrapped = prepare_compiler(command, grant)?;
-    capture(&mut wrapped).map_err(|error| io::Error::new(error.kind(), format!("sandbox-exec: {error}")))
+    capture(&mut wrapped).map_err(|error| super::start_error(error, "sandbox-exec"))
 }
 
 /// Prepare the compiler launcher before the caller attaches its pipes.
@@ -25,17 +25,23 @@ pub(super) fn prepare_program(command: &Command, grant: &Grant, may_spawn: bool)
 
 /// Construct the common Seatbelt launcher, keeping the compiler profile's runtime requirements separate.
 fn prepare(command: &Command, grant: &Grant, compiler: bool, may_spawn: bool) -> io::Result<Command> {
-    let directory = match command.get_current_dir() {
-        Some(path) => path.canonicalize()?,
-        None => std::env::current_dir()?.canonicalize()?,
+    let directory = if compiler {
+        Some(match command.get_current_dir() {
+            Some(path) => path.canonicalize()?,
+            None => std::env::current_dir()?.canonicalize()?,
+        })
+    } else {
+        None
     };
     let mut wrapped = Command::new("/usr/bin/sandbox-exec");
     wrapped
         .arg("-p")
-        .arg(profile(grant, &directory, compiler, may_spawn)?)
+        .arg(profile(grant, directory.as_deref(), compiler, may_spawn)?)
         .arg(command.get_program())
-        .args(command.get_args())
-        .current_dir(directory);
+        .args(command.get_args());
+    if let Some(directory) = directory.as_deref().or(command.get_current_dir()) {
+        wrapped.current_dir(directory);
+    }
     wrapped.env_clear();
     for (name, value) in command.get_envs() {
         if let Some(value) = value {
@@ -43,9 +49,12 @@ fn prepare(command: &Command, grant: &Grant, compiler: bool, may_spawn: bool) ->
         }
     }
 
-    // SAFETY: the callback only reads the captured numeric bound and calls async-signal-safe fcntl. Marking each
-    // extra descriptor close-on-exec preserves Rust's error pipe if the exec fails.
+    // SAFETY: getdtablesize only reads this process's descriptor table size.
     let ceiling = unsafe { libc::getdtablesize() };
+    let pipe = grant.child_pipe();
+    // SAFETY: the callback runs in the forked child before exec. It only reads the captured numeric bound and plain
+    // pipe numbers and calls async-signal-safe fcntl, then `create_job_pipe` after that sweep. Marking each extra
+    // descriptor close-on-exec preserves Rust's error pipe if the exec fails.
     unsafe {
         wrapped.pre_exec(move || {
             for fd in 3..ceiling {
@@ -56,14 +65,15 @@ fn prepare(command: &Command, grant: &Grant, compiler: bool, may_spawn: bool) ->
                     }
                 }
             }
-            Ok(())
+            // The grant's private job pipe is created here, after the sweep, and is the only descriptor kept.
+            super::create_job_pipe(pipe)
         });
     }
     Ok(wrapped)
 }
 
 /// Spell the grant as a default-deny profile. Path clauses describe physical files and intentional subtrees.
-fn profile(grant: &Grant, directory: &Path, compiler: bool, may_spawn: bool) -> io::Result<String> {
+fn profile(grant: &Grant, directory: Option<&Path>, compiler: bool, may_spawn: bool) -> io::Result<String> {
     let mut profile = String::from(
         "(version 1)\n(deny default)\n(allow sysctl-read)\n(allow file-read-metadata)\n\
          (allow file-read-data (literal \"/\"))\n\
@@ -72,7 +82,7 @@ fn profile(grant: &Grant, directory: &Path, compiler: bool, may_spawn: bool) -> 
     if may_spawn {
         profile.push_str("(allow process-fork)\n");
     }
-    if compiler {
+    if let Some(directory) = directory {
         // Darwin checks a literal data read on the working directory when rustc resolves its absolute spelling.
         rule(&mut profile, "file-read-data", directory, false)?;
     }

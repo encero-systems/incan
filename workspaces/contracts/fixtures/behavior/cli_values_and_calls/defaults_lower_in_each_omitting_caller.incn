@@ -1,0 +1,18 @@
+# behavior: A comprehension default is evaluated at each call that omits it, in a module where nothing else needs its item carrier
+# expect-stdout:
+#   12
+
+
+def doubled(items: list[int] = [x * 2 for x in [1, 2, 3]]) -> int:
+    """Evaluate the comprehension default at each omitted argument boundary."""
+    return sum(items)
+
+
+def alone() -> int:
+    """Omit the default in a frame with no locals of its own."""
+    return doubled()
+
+
+def main() -> None:
+    """Print the sum of the default list."""
+    println(alone())

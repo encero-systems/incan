@@ -240,5 +240,33 @@ fn try_propagation_converts_the_payload_it_keeps() -> Result<(), String> {
         return Err(format!("the destination stores {:?}", value.kind));
     };
     assert_eq!(value_type(&builder, operand)?, carrier_type(SOURCE_OPTION));
+    range_values_materialize_at_list_boundaries()?;
+    Ok(())
+}
+
+/// A checked range owns its lazy producer until a list boundary collects it exactly once.
+fn range_values_materialize_at_list_boundaries() -> Result<(), String> {
+    let mut builder = nested_carrier_builder();
+    let span = source_span("returned_range.incn", 1, 1);
+    builder.locals[1].ty = PlanType::Generator(ListLeaf::Int, 0);
+    let source = incan_mir_plan_native::place(1, &span);
+    let value = boundary_plan_operand(
+        &mut builder,
+        read_place(source, true, &span),
+        &PlanType::List(ListLeaf::Int, 1),
+        &span,
+    )?;
+    assert_eq!(value_type(&builder, &value)?, PlanType::List(ListLeaf::Int, 1));
+    assert!(!builder.owned.contains(&1));
+    assert_eq!(builder.owned.len(), 1);
+    let collected = builder
+        .blocks
+        .iter()
+        .filter(|block| {
+            matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+            if matches!(callee.kind, incan_mir_plan_native::CalleeKind::CollectGenerator(ListLeaf::Int, 0)))
+        })
+        .count();
+    assert_eq!(collected, 1);
     Ok(())
 }

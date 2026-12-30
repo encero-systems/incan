@@ -1,8 +1,8 @@
 """
 Project one source file into independently digestible owner, default-expression and module-header records.
 
-A record holds its slice's semantic text (see `semantic_text`): an edit to comments, blank lines or documentation
-changes no record, so it invalidates no checked body or plan.
+Comments and blank lines leave semantic owner records unchanged. Documentation has separate witnesses so only
+readers that select that prose are invalidated.
 """
 
 from std.encoding.hex import hexlify
@@ -13,12 +13,20 @@ from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.records import RecordKey, encode_record_key
 from semantic_text import (
     LogicalLine, LogicalLines, StatementContinuation, comment_free, documentation_free, positioned_source, split_lines,
+    token_text,
+)
+from compiler_source_documentation_projection import (
+    identifier_prefix, nominal_kind, positioned_member_facet, split_owner_lines,
 )
 from jec import begin as begin_work, record as record_work, text_size
 from pub::incan_platform.trace import Operation
 
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_documentation, encode_source_text
 from pub::incan_platform.error_text import io_result, store_result
+
+
+# The nominal declarations whose signature drops their members' bodies.
+const BODYLESS_NOMINALS: FrozenList[str] = ["class", "model", "enum"]
 
 
 @derive(Eq)
@@ -57,7 +65,8 @@ pub enum SourceFamily(str):
     `source-positioned` digests a module's whole text and `owner-placement` an owner's byte offset and raw bytes,
     comments included, so a comment that moves no code changes both. A plan places each span by line and character
     column, and those change exactly when the module's positioned code does: its text without comments, every line
-    and column of code kept, the digest the unit key reads for programs and tests (`Ledger.code_digest`). So these two
+    and column of code kept, the digest the unit key reads for programs and tests (`Ledger.code_digest`). Selected callable
+    documentation has its own witnesses and invalidates only the signature readers that selected that prose. So these two
     families refuse a hit only when that digest changed.
     """
 
@@ -81,6 +90,7 @@ pub enum SourceFamily(str):
     Comments = "source-comments"
     Documentation = "source-documentation"
     PublishedDocumentation = "published-documentation"
+    ReflectedDocumentation = "reflected-source-documentation"
     Capture = "source-capture"
     CaptureRoot = "source-capture-root"
 
@@ -109,10 +119,16 @@ pub enum SourceFamily(str):
             SourceFamily.Raw => return PlanReading.Unread
             SourceFamily.Comments => return PlanReading.Unread
             SourceFamily.Documentation => return PlanReading.Unread
+            SourceFamily.ReflectedDocumentation => return PlanReading.RecheckedOnHit
             # The executable fact validates only the documentation its selected bodies read.
             SourceFamily.PublishedDocumentation => return PlanReading.Unread
             SourceFamily.Capture => return PlanReading.Unread
             SourceFamily.CaptureRoot => return PlanReading.Unread
+
+
+pub def reflected_documentation_key(origin: str, module: str, owner: str) -> RecordKey:
+    """Name the source witness read only by signatures reflecting this callable's documentation owner."""
+    return source_key(SourceFamily.ReflectedDocumentation, origin, module, owner)
 
 
 pub def source_family(key: Borrowed[RecordKey]) -> Result[SourceFamily, str]:
@@ -137,6 +153,11 @@ pub model SourceProjectionRecord:
     pub def digest(self) -> str:
         """Return the semantic identity of this slice without folding file-wide coordinates into it."""
         return hexlify(sha256.digest(self.text.encode("utf-8")))
+
+    pub def basis_name(self) -> Result[str, str]:
+        """Name the key and the value of a record every receipt reads, as the content those receipts' scope names."""
+        named = encode_record_key(self.key)? + "\n" + self.text
+        return Ok(hexlify(sha256.digest(named.encode("utf-8"))))
 
 
 pub model OwnerSelection:
@@ -174,6 +195,7 @@ pub model SourceProjection:
     pub owners: list[SourceProjectionRecord]
     pub selection: OwnerSelection = OwnerSelection()
     pub documentation: list[tuple[str, str]]
+    pub callable_docs: list[SourceProjectionRecord] = []
     pub placements: Dict[str, SourceProjectionRecord] = {}
     # Each owner's absolute UTF-8 span, without its bytes, for readers that retain its canonical locator.
     pub spans: Dict[str, SourceProjectionRecord] = {}
@@ -185,6 +207,10 @@ pub model SourceProjection:
         """The latest documentation inventory replaces the previous one even when an owner was removed."""
         return RecordKey(family=SourceFamily.Documentation.value(), identity_profile="incan.source-documentation/1",
             origin=self.header.key.origin, identity=self.header.key.identity, facet="module", context="")
+
+    pub def reflected_documentation(self) -> list[SourceProjectionRecord]:
+        """Share the callable change witnesses prepared once with this source projection."""
+        return self.callable_docs
 
     pub def encoded_documentation(self) -> Result[bytes, str]:
         """Encode the `(owner, docstring)` inventory stored at `documentation_key()`; the module's owner is empty."""
@@ -361,9 +387,10 @@ class SourceProjector:
                     header.extend(self.logical.between(boundary.line, last_line))
                 else:
                     first_owner = len(owners)
-                    semantic, documentation = split_lines(self.logical.between(boundary.line, last_line))
-                    if documentation != "":
-                        docs.append((boundary.owner, documentation))
+                    semantic, documentation = split_owner_lines(
+                        boundary.owner, self.logical.between(boundary.line, last_line),
+                    )
+                    docs.extend(documentation)
                     declarations.extend([boundary.owner, "\n", declaration_surface(semantic), "\n"])
                     owners.append(
                         SourceProjectionRecord(
@@ -397,6 +424,7 @@ class SourceProjector:
                     if nominal_kind(boundary.owner.split(":")[0]):
                         marks.mark_member_spans(owners[first_owner].key, text, boundary.start, byte_start)
                 byte_start += len(text.encode("utf-8"))
+        declarations.extend(reexport_surface(header))
         header_semantic, module_docs = split_lines(header)
         if module_docs != "":
             docs.append(("", module_docs))
@@ -407,8 +435,10 @@ class SourceProjector:
                 key=source_key(SourceFamily.FeatureSelection, self.origin, self.path, "module"),
                 text="\n".join(names), start=0, end=0,
             ))
+        callable_docs = callable_documentation(self.origin, self.path, owners, docs)
         return Ok(
             SourceProjection(
+                callable_docs=callable_docs,
                 feature_inputs=feature_inputs,
                 positioned=SourceProjectionRecord(
                     key=positioned_source_key(self.origin, self.path),
@@ -532,6 +562,31 @@ pub def project_source(
     return SourceProjector.open(origin, path, source).projection(declared, active)
 
 
+def callable_documentation(
+    origin: str, module: str, owners: Borrowed[list[SourceProjectionRecord]],
+    documentation: Borrowed[list[tuple[str, str]]],
+) -> list[SourceProjectionRecord]:
+    """Publish change witnesses for callable documentation, including an empty value for absent prose.
+
+    These raw slices invalidate checked readers; only the compiler produces their parsed reflection values.
+    Overloads of one authored name share a documentation owner, as their semantic source projection does.
+    """
+    mut documents: Dict[str, str] = {}
+    for owner in owners:
+        name = owner.key.facet
+        if ":" not in name or name.split(":")[0] in ["model", "class", "enum", "newtype", "trait"]:
+            documents[name] = ""
+    for owner, prose in documentation:
+        if owner.startswith("method:") and owner not in documents:
+            documents[owner] = ""
+        if owner in documents and prose != "":
+            documents[owner] += f"{len(prose)}:{prose}"
+    return [SourceProjectionRecord(
+        key=reflected_documentation_key(origin, module, owner),
+        text=documents[owner], start=0, end=0,
+    ) for owner in sorted([owner for owner in documents.keys()])]
+
+
 pub def project_source_file(
     origin: str, path: str, file: Path, declared: list[str] = [], active: Option[list[str]] = None,
     captured: Option[str] = None,
@@ -574,40 +629,47 @@ pub def compiled_owner_source(
     A stable identity that names a declaration kind selects that kind's owner of the name first, so a field or
     default that shares a type's name never stands in for the type.
     """
+    return Ok(projection.owners[compiled_owner_ordinal(projection.selection, module, name, identity)?])
+
+
+pub def compiled_owner_ordinal(
+    selection: Borrowed[OwnerSelection], module: str, name: str, identity: str,
+) -> Result[int, str]:
+    """Select an owner from either a fresh projection or an authenticated census using the same stable identity."""
     if identity.startswith("member/"):
-        return compiled_member_source(projection, module, name, identity)
+        return compiled_member_ordinal(selection, module, name, identity)
     kind = identity.split(":")[0]
     if nominal_kind(kind) or kind in ["type_alias", "const", "static", "capability"]:
-        if let Some(ordinal) = projection.selection.exact.get(kind + ":" + name):
-            return Ok(projection.owners[ordinal])
-    if let Some(ordinal) = projection.selection.exact.get(name):
-        return Ok(projection.owners[ordinal])
+        if let Some(ordinal) = selection.exact.get(kind + ":" + name):
+            return Ok(ordinal)
+    if let Some(ordinal) = selection.exact.get(name):
+        return Ok(ordinal)
     declaration = stable_member_declaration(identity)
     if declaration != "":
         for prefix in ["default\t", "field\t"]:
-            if let Some(ordinal) = projection.selection.suffixes.get(prefix + declaration + ":" + name):
-                return Ok(projection.owners[ordinal])
+            if let Some(ordinal) = selection.suffixes.get(prefix + declaration + ":" + name):
+                return Ok(ordinal)
         for nominal in ["model", "class", "trait", "enum", "newtype", "rusttype"]:
-            if let Some(ordinal) = projection.selection.exact.get(nominal + ":" + declaration):
-                return Ok(projection.owners[ordinal])
-    default = projection.selection.suffixes.get("default\t" + name)
-    field = projection.selection.suffixes.get("field\t" + name)
+            if let Some(ordinal) = selection.exact.get(nominal + ":" + declaration):
+                return Ok(ordinal)
+    default = selection.suffixes.get("default\t" + name)
+    field = selection.suffixes.get("field\t" + name)
     if declaration == "" and (default is not None or field is not None):
         return Err(f"compiled field body has no stable declaration identity: {module}:{name}")
-    if name in projection.selection.ambiguous_defaults:
+    if name in selection.ambiguous_defaults:
         return Err(f"compiled body output has ambiguous default source: {module}:{name}; identity={identity}")
     if let Some(ordinal) = default:
-        return Ok(projection.owners[ordinal])
+        return Ok(ordinal)
     if let Some(ordinal) = field:
-        return Ok(projection.owners[ordinal])
-    if let Some(ordinal) = projection.selection.suffixes.get(name):
-        return Ok(projection.owners[ordinal])
+        return Ok(ordinal)
+    if let Some(ordinal) = selection.suffixes.get(name):
+        return Ok(ordinal)
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 
-def compiled_member_source(
-    projection: Borrowed[SourceProjection], module: str, name: str, identity: str,
-) -> Result[SourceProjectionRecord, str]:
+def compiled_member_ordinal(
+    selection: Borrowed[OwnerSelection], module: str, name: str, identity: str,
+) -> Result[int, str]:
     """Resolve the compiler's enclosing declaration and select its most specific projected source facet."""
     if let Some(facet) = member_enclosure(identity):
         mut facets = [facet]
@@ -615,8 +677,8 @@ def compiled_member_source(
             field = facet + ":" + name
             facets = ["default:" + field, "field:" + field, facet]
         for candidate in facets:
-            if let Some(ordinal) = projection.selection.exact.get(candidate):
-                return Ok(projection.owners[ordinal])
+            if let Some(ordinal) = selection.exact.get(candidate):
+                return Ok(ordinal)
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 
@@ -666,31 +728,6 @@ def declaration_span_facets(
     return [facet]
 
 
-def positioned_member_facet(owner: str, line: str) -> Option[str]:
-    """Identify an authored variant, method or property without adding a semantic owner to the census."""
-    mut member = line.strip()
-    for modifier in ["pub ", "async "]:
-        if member.startswith(modifier):
-            member = member[len(modifier):]
-    mut kind = ""
-    if member.startswith("def "):
-        kind = "method"
-        member = member[len("def "):]
-    elif member.startswith("property "):
-        kind = "property"
-        member = member[len("property "):]
-    elif owner.startswith("enum:"):
-        kind = "variant"
-    elif " = alias " in member or " = partial " in member:
-        kind = "method"
-    if kind == "":
-        return None
-    name = identifier_prefix(member)
-    if name == "":
-        return None
-    return Some(kind + ":" + owner + ":" + name)
-
-
 def token_end(source: str) -> int:
     """Find the last token's byte end in a leaf declaration without counting its trailing comment or blank lines."""
     positioned, _ = positioned_source(source)
@@ -702,11 +739,6 @@ def token_end(source: str) -> int:
     return terminal
 
 
-def nominal_kind(kind: str) -> bool:
-    """Whether a stable identity's kind names a declaration that can enclose members, as a member's `#in(...)` does."""
-    return kind in ["model", "class", "trait", "enum", "newtype", "rusttype"]
-
-
 def stable_member_declaration(identity: str) -> str:
     """Recover the enclosing nominal from an older declaration-qualified field or default identity."""
     compact = identity.split("|")[0].split("::")
@@ -715,29 +747,26 @@ def stable_member_declaration(identity: str) -> str:
     return ""
 
 
+def reexport_surface(header: list[LogicalLine]) -> list[str]:
+    """
+    The `pub from` lines of a module's header, each a name the module publishes. Every module whose imports reach this
+    one reads its declaration index, so a re-export that changes what it names, or where from, checks those readers
+    again; any other import edit does not.
+    """
+    mut surface: list[str] = []
+    for line in header:
+        statement = line.text.strip()
+        if statement.startswith("pub from "):
+            surface.extend(["reexport", "\n", statement, "\n"])
+    return surface
+
+
 pub def declaration_index_key(origin: str, path: str) -> RecordKey:
-    """Name the body-independent declaration surface used to invalidate project declaration readers before checking."""
+    """
+    Name the body-independent declaration surface, its declarations and its re-exports, used to invalidate project
+    declaration readers before checking.
+    """
     return source_key(SourceFamily.DeclarationIndex, origin, path, "module")
-
-
-pub def import_declaration_indexes(
-    origin: str,
-    project_root: str,
-    namespaces: list[CompiledNamespaceValue],
-    staged: list[str],
-) -> Result[list[SourceProjectionRecord], str]:
-    """Project the declaration index of each namespace import whose module is not among the `staged` projections."""
-    mut indexes: list[SourceProjectionRecord] = []
-    mut projected: list[str] = []
-    for namespace in namespaces:
-        for path in namespace.dependencies:
-            if path not in staged and path not in projected:
-                file = Path(project_root).joinpath(path)
-                source = io_result(file.read_text("utf-8", "strict"))?
-                projection = project_source(origin, path, source)?
-                indexes.append(projection.declarations)
-                projected.append(path)
-    return Ok(indexes)
 
 
 pub def owner_census_key(origin: str, path: str) -> RecordKey:
@@ -746,12 +775,25 @@ pub def owner_census_key(origin: str, path: str) -> RecordKey:
 
 
 pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProjectionRecord:
-    """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
+    """
+    Project one declaration's header without its implementation, preserving its kind-qualified source owner. The record
+    holds the surface's tokens, so respacing the declaration leaves it equal and its readers checked.
+    """
     key = owner_signature_key(owner.key)
-    surface = match key.facet.startswith("class:"):
-        true => class_declaration_surface(owner.text)
-        false => declaration_surface(owner.text)
-    return SourceProjectionRecord(key=key, text=surface, start=owner.start, end=owner.end)
+    return SourceProjectionRecord(key=key, text=token_text(signature_surface(owner)), start=owner.start, end=owner.end)
+
+
+pub def signature_surface(owner: Borrowed[SourceProjectionRecord]) -> str:
+    """
+    One declaration as its readers see it, as written. A class, model or enum keeps its header, decorators, fields,
+    variants and member signatures, but not its members' bodies, so a longer method body leaves its readers checked;
+    a program that calls the method reaches its body through the Loaf it links. Every other declaration keeps its
+    callable header, or the whole declaration when it is not callable: a trait's default bodies and a constant's
+    value are part of what its readers are made from.
+    """
+    if owner.key.facet.split(":")[0] in BODYLESS_NOMINALS:
+        return class_declaration_surface(owner.text)
+    return declaration_surface(owner.text)
 
 
 pub def owner_signature_key(owner: Borrowed[RecordKey]) -> RecordKey:
@@ -795,6 +837,10 @@ pub def publish_source_projection(
             key = encode_record_key(record.key)?
             transaction = put(transaction, key, record.encoded()?)
             published.append(key)
+    for record in projection.reflected_documentation():
+        key = encode_record_key(record.key)?
+        transaction = put(transaction, key, record.encoded()?)
+        published.append(key)
     doc_key = encode_record_key(projection.documentation_key())?
     transaction = put(transaction, doc_key, projection.encoded_documentation()?)
     published.append(doc_key)
@@ -906,16 +952,6 @@ def type_declaration_owner(declaration: str) -> str:
         if target.startswith(kind + " "):
             return kind + ":" + name
     return "type_alias:" + name
-
-
-def identifier_prefix(candidate: str) -> str:
-    """Read one declaration name without interpreting its following type, generic or parameter syntax."""
-    mut end = 0
-    while end < len(candidate) and candidate[end] in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789":
-        end += 1
-    if end == 0:
-        return ""
-    return candidate[:end]
 
 
 def field_default_records(

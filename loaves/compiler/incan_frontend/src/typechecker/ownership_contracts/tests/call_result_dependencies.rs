@@ -45,6 +45,7 @@ def resume(inputs: Owned[Inputs]) -> Outcome:
 /// generic function. Replacing the source before that call conflicts even though its result is a plain scalar.
 #[test]
 fn a_generic_call_result_keeps_its_inputs_stored_loan() -> Result<(), Box<dyn std::error::Error>> {
+    tuple_call_results_keep_their_source_loans()?;
     let source = r#"class Plan:
     pub width: int
 
@@ -96,6 +97,52 @@ def main() -> int:
                 .iter()
                 .any(|error| error.stable_code() == Some("INCAN-T0126")),
             "{invocation}: {:?}",
+            checker.errors
+        );
+    }
+    Ok(())
+}
+
+/// Unpacking a generic retained aggregate uses its call's loans and releases them at the selected value's last use.
+fn tuple_call_results_keep_their_source_loans() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"model Entry:
+    key: str
+
+model Selection[R]:
+    entry: R
+
+def select(entry: Borrowed[Entry]) -> Selection[Borrowed[Entry]] from entry:
+    return Selection[Borrowed[Entry]](entry=entry)
+
+def pair(entry: Borrowed[Entry]) -> tuple[int, Selection[Borrowed[Entry]]] from entry:
+    return (3, select(entry))
+
+def consume(entry: Owned[Entry]) -> int:
+    return len(entry.key)
+
+def inspect() -> int:
+    entry = Entry(key="read")
+    count, selected = pair(entry)
+    ORDER
+"#;
+    for (order, refused) in [
+        (
+            "seen = len(selected.entry.key)\n    return seen + count + consume(entry)",
+            false,
+        ),
+        (
+            "gone = consume(entry)\n    return gone + count + len(selected.entry.key)",
+            true,
+        ),
+    ] {
+        let checker = checked(&source.replace("ORDER", order))?;
+        assert_eq!(!checker.errors.is_empty(), refused, "{order}: {:?}", checker.errors);
+        assert!(
+            checker
+                .errors
+                .iter()
+                .all(|error| error.stable_code() == Some("INCAN-T0126")),
+            "{order}: {:?}",
             checker.errors
         );
     }

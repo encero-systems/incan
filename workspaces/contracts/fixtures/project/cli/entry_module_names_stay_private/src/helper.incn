@@ -1,0 +1,7 @@
+from main import hidden, main
+
+
+pub def reads() -> int:
+    """Read a private name of the program's entry module."""
+    main()
+    return hidden()

@@ -3,6 +3,29 @@
 use super::{LoopContext, LoopContextKind, ResolvedType, Span, TypeChecker, builtins, check_expr, errors};
 
 impl TypeChecker {
+    /// Check one branch value of a match or a value `loop`. A destination the construct is written to is every
+    /// branch's expected type. Without one, a branch value takes its type from itself and the other branches: an
+    /// `Ok(...)`, `Err(...)` or `None` written as the whole value leaves its open side to them, never to the enclosing
+    /// function's return type, so the arms of a bound match agree with each other. A discarded branch uses the
+    /// statement discard boundary while preserving this absence of a destination.
+    pub(in crate::typechecker) fn check_branch_value(
+        &mut self,
+        value: &crate::ast::Spanned<crate::ast::Expr>,
+        expected: Option<&ResolvedType>,
+    ) -> ResolvedType {
+        if expected.is_some() {
+            return self.check_expr_with_expected(value, expected);
+        }
+        let enclosing = self.branch_value_without_destination.replace(value.span);
+        let ty = if self.discarded_value == Some(value.span) {
+            self.check_discarded_expr(value)
+        } else {
+            self.check_expr(value)
+        };
+        self.branch_value_without_destination = enclosing;
+        ty
+    }
+
     /// Reject a source binding that would replace a protected builtin spelling.
     ///
     /// The registry resolves canonical and alias spellings to one stable builtin identity, while the protected policy
@@ -29,6 +52,7 @@ impl TypeChecker {
             break_types: Vec::new(),
             span,
             borrowed_iteration: None,
+            hashed_iteration: None,
         });
     }
 
@@ -46,13 +70,6 @@ impl TypeChecker {
     pub fn is_in_await_operand(&self, span: Span) -> bool {
         self.await_operand_span
             .is_some_and(|operand| operand.start <= span.start && span.end <= operand.end)
-    }
-
-    /// Emit the missing-await warning for a direct async call when the current expression context should report it.
-    pub fn warn_if_unawaited_async_call(&mut self, callable: &str, span: Span) {
-        if !self.is_in_await_operand(span) && self.call_argument_depth == 0 {
-            self.errors.push(errors::async_call_without_await(callable, span));
-        }
     }
 
     /// Resolve the final type of a `loop:` expression from the `break` types observed in its body.
@@ -102,11 +119,7 @@ impl TypeChecker {
         let result_ty = match expected {
             Some(expected) => {
                 if let Some((ty, span)) = participating.find(|(ty, _)| !self.types_compatible(ty, expected)) {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(expected),
-                        &self.diagnostic_type(ty),
-                        *span,
-                    ));
+                    self.errors.push(self.type_mismatch(expected, ty, *span));
                     return Some(ResolvedType::Unknown);
                 }
                 expected.clone()
@@ -125,11 +138,7 @@ impl TypeChecker {
                         result_ty = widened;
                         continue;
                     }
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&result_ty),
-                        &self.diagnostic_type(ty),
-                        *span,
-                    ));
+                    self.errors.push(self.type_mismatch(&result_ty, ty, *span));
                     return Some(ResolvedType::Unknown);
                 }
                 result_ty

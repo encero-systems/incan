@@ -1,0 +1,20 @@
+"""Every asset of one package revision, paired with its binding and ordered by binding and unit identity."""
+
+from common import Binding
+from event_asset import AssetRecord
+
+
+pub model ManifestAsset:
+    """A compiled asset paired with the build binding it satisfies."""
+
+    pub binding: Binding
+    pub asset: AssetRecord
+
+
+pub model AssetManifest:
+    """The assets of one package revision, ordered by binding and unit identity."""
+
+    pub name: str
+    pub version: str
+    pub revision: Option[int]
+    pub assets: list[ManifestAsset]

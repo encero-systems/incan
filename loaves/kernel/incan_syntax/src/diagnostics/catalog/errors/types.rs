@@ -36,6 +36,7 @@ pub use constructors_and_collections::{
     taken_list_used_again, tuple_annotation_requires_element_types, tuple_index_out_of_bounds,
     tuple_index_requires_int_literal, unknown_match_constructor_pattern, value_clone_requires_clone,
 };
+pub use display_and_capabilities::capability_reserved_namespace;
 pub use display_and_capabilities::{
     DisplayPosition, UndebuggableValue, UnprintableValue, capability_description_must_be_text,
     capability_description_required, capability_requirement_not_a_capability, capability_requirement_not_a_reference,
@@ -68,29 +69,33 @@ pub use fields_and_aliases::{
 };
 pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{
+    CallableDefaultRemedy, absent_payload_needs_context, binding_without_type, expression_type_not_inferred,
+    expression_without_type, local_type_not_inferred, trait_used_as_type_argument, with_callable_default_remedy,
+};
+pub use mismatches_and_functions::{
     assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,
     borrowed_value_needs_explicit_clone, borrowed_value_without_clone, break_outside_loop,
-    break_value_requires_loop_expression, call_argument_type_mismatch, constrained_scalar_value, continue_outside_loop,
-    derive_module_missing_derives, derive_wrong_kind, duplicate_type_token_overload, field_type_mismatch,
-    fixture_timeout_config_not_supported, generator_requires_yield, generator_return_value_not_supported,
-    generator_yield_requires_value, generic_function_reference, incomparable_integer_types, incompatible_error_type,
-    local_partial_type_param_unfixed, loop_expression_requires_break, missing_return_type,
-    mixed_width_integer_arithmetic, module_not_callable, result_wrapped_fallible_iterator_requires_local,
-    return_type_mismatch, testing_marker_runtime_call_not_supported, try_on_non_result, try_without_result_return,
-    type_mismatch, type_name_used_as_value, type_token_operation_not_supported, unknown_derive, value_not_callable,
-    yield_outside_generator,
+    break_value_requires_loop_expression, bytes_and_text_operands, call_argument_type_mismatch,
+    constrained_scalar_value, continue_outside_loop, derive_module_missing_derives, derive_wrong_kind,
+    duplicate_type_token_overload, field_type_mismatch, fixture_timeout_config_not_supported, generator_requires_yield,
+    generator_return_value_not_supported, generator_yield_requires_value, generic_function_reference,
+    incomparable_integer_types, incompatible_error_type, local_partial_type_param_unfixed,
+    loop_expression_requires_break, missing_return_type, mixed_width_integer_arithmetic, module_not_callable,
+    result_wrapped_fallible_iterator_requires_local, return_type_mismatch, testing_marker_runtime_call_not_supported,
+    try_on_non_result, try_without_result_return, type_mismatch, type_name_used_as_value,
+    type_token_operation_not_supported, unknown_derive, value_not_callable, yield_outside_generator,
 };
-pub use mismatches_and_functions::{binding_without_type, expression_without_type, trait_used_as_type_argument};
 pub use mutability::{
-    MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, ReadOnlyScrutinee, SelfMutation,
-    caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, capturing_callable_in_function_slot,
-    change_through_binding_of_read_only_place, change_through_closure_capture, const_reassignment_suggests_static,
-    immutable_argument_to_mut_parameter, imported_static_reassignment_not_allowed, local_partial_method_target_refused,
-    mutable_c_borrow_requires_mut, mutable_rust_borrow_requires_mut, mutation_without_mut, non_exhaustive_match,
+    HookUse, ImmutableBinding, MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel,
+    ReadOnlyScrutinee, SelfMutation, caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding,
+    capturing_callable_in_function_slot, change_through_binding_of_read_only_place, change_through_closure_capture,
+    change_through_immutable_binding, const_reassignment_suggests_static, immutable_argument_to_mut_parameter,
+    imported_static_reassignment_not_allowed, local_partial_method_target_refused, mutable_c_borrow_requires_mut,
+    mutable_callable_lent_shared, mutable_rust_borrow_requires_mut, mutation_without_mut, non_exhaustive_match,
     reassignment_without_mut, rust_callback_capture_missing_auto_trait, self_mutation_requires_mut_self,
-    self_mutation_without_mut, shared_native_field_to_mut_parameter, static_dependency_cycle,
-    static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
+    self_mutation_without_mut, shared_collection_index_assignment, shared_native_field_to_mut_parameter,
+    static_dependency_cycle, static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
     stored_callable_capture_not_thread_safe, uncopyable_argument_to_mut_parameter, writable_binding_of_copied_element,
     writable_binding_of_read_only_place,
 };

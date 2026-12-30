@@ -1,0 +1,287 @@
+"""Close a C facet's quoted includes from its selected payloads, independent of header filename suffixes."""
+
+from rust::std::string import String as RustString
+from std.fs import Path
+from source_file_names import SourceFileNames
+from pub::incan_platform.path_components import place_below
+from pub::incan_platform.path_places import folded_path, is_absolute_path
+
+
+pub class CSourceClosure:
+    """Retain only names of declared C inputs and reached headers for one archive operation."""
+
+    pub root: Path
+    pub files: set[str] = set()
+
+    pub def inputs(mut self, file: str, data: Borrowed[bytes], names: SourceFileNames) -> Result[list[str], str]:
+        """
+        Select the Loaf's quoted includes from one borrowed payload and mark each for preprocessing in turn.
+
+        1. Scan only C inputs, including headers with no conventional suffix.
+        2. Check original include paths, refusing nonportable inputs and leaving missing names to the compiler.
+        """
+        # 1. Only declared C inputs and reached includes are scanned, including complete declared include trees.
+        if folded_path("", file) not in self.files:
+            return Ok([])
+        mut selected: list[str] = []
+        mut scanner = CDirectives()
+        # C text need not be UTF-8; an undecodable byte cannot supply part of a portable name.
+        text = str(RustString.from_utf8_lossy(data).into_owned())
+        # 2. Physical raw-string contents survive splicing; only actual directives select inputs.
+        for number, name in scanner.includes(text):
+            origin = f"{file}:{number}: C include `{name}`"
+            if is_absolute_path(name):
+                return Err(
+                    f"OVEN-SOURCE-PATH: {origin}: an absolute source path cannot move with a copied Loaf; "
+                    + "use paths relative to the containing C file",
+                )
+            place = Path(file).parent().joinpath(name).0
+            path = folded_path("", place)
+            if place_below(path, folded_path("", self.root.0)) is None:
+                if names.has_file(place) or names.is_dir(place):
+                    return Err(
+                        f"OVEN-SOURCE-PATH: {origin} resolves outside the Loaf at {self.root.0}; move the input inside the Loaf",
+                    )
+                continue
+            if not names.literal_file(self.root, place, origin)?:
+                continue
+            if path == folded_path(self.root.0, "oven.lock"):
+                return Err(
+                    f"OVEN-SOURCE-PATH: {origin} selects oven.lock, which is generated "
+                    + "from the Loaf's closure; move this input to an authored file inside the Loaf",
+                )
+            if path not in self.files:
+                self.files.add(path)
+                selected.append(path)
+        return Ok(selected)
+
+
+class CDirectives:
+    """Keep comments and C++ raw strings across logical lines without interpreting conditions or macros."""
+
+    comment: bool = false
+    raw_end: list[str] = []
+    raw_index: int = 0
+
+    pub def includes(mut self, source: str) -> list[tuple[int, str]]:
+        """
+        Read quoted directives with their first physical line, ignoring comment and literal contents.
+
+        1. Index one payload and retain only the current logical line and a bounded raw terminator.
+        2. Splice ordinary source before recognizing comments; raw payloads keep physical newlines and backslashes.
+        3. Judge each completed logical line and the final unterminated line once.
+        """
+        # 1. The scalar index and line buffer die with this payload; no source is retained by the closure.
+        characters = [character for character in source]
+        mut text: list[str] = []
+        mut found: list[tuple[int, str]] = []
+        mut quote = ""
+        mut escaped = false
+        mut line_comment = false
+        mut word = CTokenPrefix()
+        mut index = 0
+        mut number = 1
+        mut first_line = 1
+        # 2. A raw terminator never matches across a physical newline, even one preceded by a backslash.
+        while index < len(characters):
+            if len(self.raw_end) == 0:
+                next, skipped = after_splices(characters, index)
+                index = next
+                number += skipped
+            if index == len(characters):
+                break
+            character = characters[index]
+            if character == "\n":
+                append_directive(text, first_line, found)
+                text = []
+                if len(self.raw_end) > 0:
+                    text.append('""')
+                    self.raw_index = 0
+                quote = ""
+                escaped = false
+                line_comment = false
+                word.reset()
+                number += 1
+                first_line = number
+                index += 1
+                continue
+            next_index, spliced = after_splices(characters, index + 1)
+            following = match next_index < len(characters):
+                true => characters[next_index]
+                false => ""
+            if len(self.raw_end) > 0:
+                self.raw_character(character)
+                if len(self.raw_end) == 0:
+                    word.literal()
+                index += 1
+            elif line_comment:
+                index += 1
+            elif self.comment:
+                if character == "*" and following == "/":
+                    self.comment = false
+                    number += spliced
+                    index = next_index + 1
+                else:
+                    index += 1
+            elif quote != "":
+                text.append(character)
+                if escaped:
+                    escaped = false
+                elif character == "\\":
+                    escaped = true
+                elif character == quote:
+                    quote = ""
+                    word.literal()
+                index += 1
+            elif character == "/" and following == "/":
+                line_comment = true
+                word.reset()
+                number += spliced
+                index = next_index + 1
+            elif character == "/" and following == "*":
+                text.append(" ")
+                self.comment = true
+                word.reset()
+                number += spliced
+                index = next_index + 1
+            elif character == "R" and following == '"' and word.raw_prefix():
+                if let Some((after, ending)) = raw_delimiter(characters, next_index + 1):
+                    text.append('""')
+                    self.raw_end = ending
+                    self.raw_index = 0
+                    number += spliced
+                    index = after
+                else:
+                    text.append(character)
+                    word.observe(character, following)
+                    index += 1
+            else:
+                if character in ["\"", "'"] and not word.digit_separator(character, following):
+                    quote = character
+                word.observe(character, following)
+                text.append(character)
+                index += 1
+        # 3. A file need not end in a newline.
+        append_directive(text, first_line, found)
+        return found
+
+    def raw_character(mut self, character: str) -> None:
+        """Match one raw-string terminator without rescanning or copying its payload; delimiters cannot contain `)`."""
+        if character == self.raw_end[self.raw_index]:
+            self.raw_index += 1
+            if self.raw_index == len(self.raw_end):
+                self.raw_end = []
+                self.raw_index = 0
+        elif character == ")":
+            self.raw_index = 1
+        else:
+            self.raw_index = 0
+
+
+class CTokenPrefix:
+    """Retain a bounded identifier prefix and preprocessing-number state, never a whole token or line copy."""
+
+    prefix: str = ""
+    number: bool = false
+    previous: str = ""
+
+    pub def reset(mut self) -> None:
+        """Whitespace, comments and punctuation end a possible raw-string prefix."""
+        self.prefix = ""
+        self.number = false
+        self.previous = ""
+
+    pub def literal(mut self) -> None:
+        """An adjacent word after a literal is its suffix, not a new raw-string prefix."""
+        self.prefix = "invalid"
+        self.number = false
+        self.previous = ""
+
+    pub def raw_prefix(self) -> bool:
+        """Only complete R, LR, uR, UR and u8R tokens can start a raw string."""
+        return self.prefix in ["", "L", "u", "U", "u8"] and not self.number
+
+    pub def digit_separator(self, character: str, following: str) -> bool:
+        """A C++ digit separator continues a preprocessing number rather than opening a character literal."""
+        return self.number and character == "'" and c_word_character(following)
+
+    pub def observe(mut self, character: str, following: str) -> None:
+        """Advance one ordinary source character, preserving dot and exponent-sign continuations of numbers."""
+        if self.number and (
+            character == "." or self.digit_separator(character, following)
+            or (character in ["+", "-"] and self.previous in ["e", "E", "p", "P"])
+        ):
+            self.previous = character
+            return
+        if c_word_character(character):
+            if self.prefix == "" and character in "0123456789":
+                self.number = true
+            if len(self.prefix) < 2:
+                self.prefix += character
+            elif self.prefix != "invalid":
+                self.prefix = "invalid"
+            self.previous = character
+        elif character == "." and following != "" and following in "0123456789":
+            self.number = true
+            self.prefix = "invalid"
+            self.previous = character
+        else:
+            self.reset()
+
+
+def c_word_character(character: str) -> bool:
+    """Keep whole preprocessing words together, including non-ASCII and extended identifier characters."""
+    return character != "" and character not in " \t\r\n\x0b\x0c!#[]{}()=;:,.+-*/%&|^~<>?\\\"'"
+
+
+def raw_delimiter(characters: list[str], start: int) -> Option[tuple[int, list[str]]]:
+    """Recognize a C++ raw opener and retain only its at-most-16-character delimiter, never the literal payload."""
+    mut delimiter: list[str] = []
+    mut index = start.clone()
+    while index < len(characters) and len(delimiter) <= 16:
+        character = characters[index]
+        if character == "(":
+            return Some((index + 1, [")"] + delimiter + ['"']))
+        if character in [" ", "\t", "\r", "\n", "\x0b", "\x0c", "\\", ")"]:
+            return None
+        delimiter.append(character)
+        index += 1
+    return None
+
+
+def after_splices(characters: list[str], start: int) -> tuple[int, int]:
+    """Skip escaped LF/CRLF pairs outside raw payloads and return their physical newline count."""
+    mut index = start.clone()
+    mut lines = 0
+    while index + 1 < len(characters) and characters[index] == "\\":
+        if characters[index + 1] == "\n":
+            index += 2
+        elif index + 2 < len(characters) and characters[index + 1] == "\r" and characters[index + 2] == "\n":
+            index += 3
+        else:
+            break
+        lines += 1
+    return (index, lines)
+
+
+def append_directive(line: list[str], number: int, mut found: list[tuple[int, str]]) -> None:
+    """Retain a quoted include's name and its logical line's first physical line."""
+    if let Some(name) = quoted_include("".join(line)):
+        found.append((number, name))
+
+
+def quoted_include(line: str) -> Option[str]:
+    """The path of a logical `#include "..."` directive; angle-bracket and macro includes name no local file."""
+    directive = line.strip()
+    if not directive.startswith("#"):
+        return None
+    words = directive[1:].strip()
+    if not words.startswith("include"):
+        return None
+    target = words[len("include"):].strip()
+    if not target.startswith("\""):
+        return None
+    parts = target.split("\"")
+    if len(parts) < 3 or parts[1] == "":
+        return None
+    return Some(parts[1])

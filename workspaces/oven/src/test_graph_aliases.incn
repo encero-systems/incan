@@ -1,0 +1,310 @@
+"""An alias is a declaration of its own in the checked graph, beside the declaration it resolves to."""
+
+from rust::incan_std_testing import TestEnv
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from std.testing import fixture as test_fixture
+from pub::incan_platform.program_name import named_program
+from driver_command import driver_command
+from files import json_text, make_directory, parse_json, write
+from graph_exports import portable_artifact
+from graph_incan import inspect_incan
+from graph_queries import nested, text
+from graph_store import ROWS_ENTRY, owner_view, prepare_rows, project_rows
+from home_paths import BAKERY_OVERRIDE
+from pub::incan_platform.error_text import store_result
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from store_path_conversion import snapshot
+from toolchain import Toolchain, load_toolchain
+
+
+const MINIMAL: str = "pub def one() -> int:\n    return 1\n\n\npub other = alias one\n"
+
+const EVERY_KIND: str = """from rust::std::time import Duration
+from inner import far
+pub from inner import far as shared
+
+
+pub def one() -> int:
+    return 1
+
+
+pub def pick(value: int) -> int:
+    return value
+
+
+pub def pick(value: str) -> str:
+    return value
+
+
+pub model Point:
+    pub x: int
+
+
+pub trait Shape:
+    def area(self) -> int: ...
+
+
+pub static TOTAL: int = 3
+
+
+pub other = alias one
+pub again = alias other
+pub choose = alias pick
+pub Spot = alias Point
+pub Form = alias Shape
+pub COUNT = alias TOTAL
+pub Wait = alias Duration
+pub near = alias far
+pub nearer = alias far
+pub type Place = Point
+
+
+pub def add(left: int, right: int) -> int:
+    return left + right
+
+
+pub increment = partial add(left=1)
+
+
+pub def total() -> int:
+    return one() + other() + again() + near()
+"""
+
+
+pub def test_an_alias_and_its_target_are_two_rows_with_one_identity(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Publish one function and one alias of it, the smallest package whose rows share an identity.
+    2. Keep both rows under their own IDs, and select only the original by the identity they share.
+    3. Keep the original's ID when the alias is absent.
+    """
+    # 1. A refused selector stops this inspection before it has an entry.
+    package = AliasedPackage.publish(env, MINIMAL)?
+    original = package.declaration("one")?
+    alias = package.declaration("other")?
+    # 2. The alias carries the identity it resolves to; the point lookup names the declaration that owns it.
+    assert text(alias, "kind") == "alias" and text(alias, "id") != text(original, "id")
+    assert package.identity(alias)? == package.identity(original)?
+    assert package.selected(package.identity(original)?)? == ["one"]
+    # 3. Writing an alias of a declaration does not rename that declaration.
+    plain = AliasedPackage.publish(env, "pub def one() -> int:\n    return 1\n")?
+    assert text(plain.declaration("one")?, "id") == text(original, "id")
+    return Ok(None)
+
+
+pub def test_every_alias_kind_keeps_its_own_declaration(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Publish an alias of each kind of declaration, of an alias, and two of one import, beside a type alias, a
+       partial and a re-export, which are declarations or bindings of another form.
+    2. Match every local alias to the identity of its target, which selects the target alone.
+    3. Keep each imported alias by its name, without making it the owner of a declaration of another module.
+    4. Resolve calls through an alias to the original's record and identity.
+    """
+    # 1. Every name is a row, and no two rows share an ID.
+    package = AliasedPackage.publish(env, EVERY_KIND)?
+    mut ids: set[str] = set()
+    for record in package.records:
+        if text(record, "record") == "declaration":
+            assert text(record, "id") not in ids, json_text(record)?
+            ids.add(text(record, "id"))
+    # 2. An alias of an alias resolves to the declaration at the end of the chain.
+    for alias, target in [
+        ("other", "one"), ("again", "one"), ("Spot", "Point"), ("Form", "Shape"), ("COUNT", "TOTAL"),
+        ("near", "far"), ("nearer", "far"),
+    ]:
+        record = package.declaration(alias)?
+        assert text(record, "kind") == "alias", alias
+        identity = package.identity(record)?
+        assert text(nested(record, "canonical_identity"), "declaration_name") == target, identity
+        assert identity == package.identity(package.declaration(target)?)?, alias
+        assert package.selected(identity)? == [target], alias
+    for alias in ["choose", "Wait"]:
+        assert text(package.declaration(alias)?, "kind") == "alias", alias
+    # 3. A type alias and a partial declare identities of their own.
+    for name, kind in [("Place", "type_alias"), ("increment", "partial")]:
+        record = package.declaration(name)?
+        assert text(record, "kind") == kind and package.selected(package.identity(record)?)? == [name], name
+    # 4. The original's record is the target of all three calls that reach it.
+    original = package.declaration("one")?
+    mut reached = 0
+    for record in package.records:
+        if text(record, "record") == "call" and text(record, "target_id") == text(original, "id"):
+            assert package.identity(record)? == package.identity(original)?
+            reached += 1
+    assert reached == 3, f"{reached} calls reach the original"
+    return Ok(None)
+
+
+pub def test_two_declarations_of_one_identity_or_id_stay_refused(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Transfer the published records unchanged as the accepted control.
+    2. Refuse a second declaration of the identity, and a second row under one declaration ID.
+    """
+    # 1. The records and the codec are the producer's own.
+    package = AliasedPackage.publish(env, MINIMAL)?
+    package.transferred("control", package.records)?
+    # 2. A function that claims the alias's identity is a real duplicate, as is another row under the same ID.
+    mut claimed: list[JsonValue] = []
+    mut repeated: list[JsonValue] = []
+    for record in package.records:
+        claimed.append(changed(record, "other", "kind", "function")?)
+        repeated.append(record)
+        if text(record, "record") == "declaration" and text(record, "name") == "other":
+            repeated.append(changed(record, "other", "signature", "other = alias two")?)
+    for name, records in [("claimed", claimed), ("repeated", repeated)]:
+        match package.transferred(name, records):
+            Ok(_) => return Err(f"{name}: a duplicate declaration was published")
+            Err(refusal) => assert "duplicate checked graph key or selector" in refusal, refusal
+    return Ok(None)
+
+
+pub def test_a_consumer_finds_an_alias_by_name_and_its_target_by_identity() -> Result[None, str]:
+    """
+    1. Inspect a consumer that aliases its own function and an item of a package that holds an alias.
+    2. Find each alias by its own name, in the consumer and in the package.
+    3. Select the original alone by its name and by its identity, and find the callers that reach it by an alias.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    consumer = Consumer(
+        root=root, binary=get_or("OVEN_ENGINE_BINARY", f"{get_or('INCAN_HOME', '')}/bin/incan"),
+    )
+    # 1. The provider and the consumer each hold two rows of one identity.
+    consumer.prepare()?
+    graph = consumer.inspect(["--format", "jsonl"])?
+    assert "\"name\":\"local\"" in graph, graph
+    # 2. The displayed name is the alias's own.
+    for name, file in [("other", "provider/src/lib.incn"), ("local", "src/main.incn"), ("uno", "src/main.incn")]:
+        assert consumer.query("defs", name)? == [f"declaration {name} {file}"], name
+    # 3. `through` calls the provider's function by two aliases and `main` calls nothing of it.
+    assert consumer.query("defs", "one")? == ["declaration provider::lib::one provider/src/lib.incn"]
+    original = parse_json(consumer.inspect(["--query", "defs", "one", "--format", "json"])?)?
+    records = match original.as_array():
+        Some(found) => found
+        None => return Err("the definition query gave no records")
+    assert len(records) == 2
+    identity = json_text(nested(records[1], "canonical_identity"))?
+    assert consumer.query("defs", identity)? == ["declaration provider::lib::one provider/src/lib.incn"]
+    callers = consumer.query("callers", "one")?
+    assert "call consumer::main::through src/main.incn" in callers, str(callers)
+    assert "call consumer::main::main src/main.incn" not in callers, str(callers)
+    return Ok(None)
+
+
+model AliasedPackage:
+    """One library whose graph was published to the store, with the records its projection returns."""
+
+    root: Path
+    entry: Path
+    toolchain: Toolchain
+    records: list[JsonValue]
+
+    @staticmethod
+    def publish(mut env: BorrowedMut[TestEnv], source: str) -> Result[AliasedPackage, str]:
+        """Inspect the library in a Bakery of its own and read the whole published graph back."""
+        root = scratch_directory()?.path()
+        env.set(BAKERY_OVERRIDE, root.joinpath("bakery").0)
+        package = root.joinpath("package")
+        make_directory(package.joinpath("src"))?
+        write(package.joinpath("loaf.toml"), "[project]\nname = \"aliased\"\nversion = \"0.1.0\"\n")?
+        write(package.joinpath("src/lib.incn"), source)?
+        write(package.joinpath("src/inner.incn"), "pub def far() -> int:\n    return 1\n")?
+        toolchain = load_toolchain()?
+        entry = inspect_incan(package.joinpath("src/lib.incn"), "release", toolchain)?
+        assert entry.name() == ROWS_ENTRY, entry.0
+        lines = project_rows(entry, package, "", {}, toolchain)?.split("\n")
+        records = [parse_json(line)? for line in lines if line != ""]
+        return Ok(AliasedPackage(root=package, entry=entry, toolchain=toolchain, records=records))
+
+    def declaration(self, name: str) -> Result[JsonValue, str]:
+        """The one declaration row under this name."""
+        found = [
+            record for record in self.records
+            if text(record, "record") == "declaration" and text(record, "name") == name
+        ]
+        if len(found) != 1:
+            return Err(f"{len(found)} declarations are named {name}")
+        return Ok(found[0])
+
+    def identity(self, record: JsonValue) -> Result[str, str]:
+        """The canonical identity a row carries, in the spelling a point lookup takes."""
+        return json_text(nested(record, "canonical_identity"))
+
+    def selected(self, identity: str) -> Result[list[str], str]:
+        """The names of the declarations the committed identity index selects."""
+        lines = project_rows(self.entry, self.root, "declaration", {}, self.toolchain, identity)?.split("\n")
+        records = [parse_json(line)? for line in lines if line != ""]
+        return Ok([text(record, "name") for record in records if text(record, "record") == "declaration"])
+
+    def transferred(self, name: str, records: list[JsonValue]) -> Result[None, str]:
+        """Encode records with the graph codec and stage their rows against an empty owner."""
+        lines = self.root.joinpath(f"{name}.jsonl")
+        graph = self.root.joinpath(f"{name}.incngraph")
+        write(lines, "".join([json_text(record)? + "\n" for record in records]))?
+        mut command = driver_command(self.toolchain)?
+        output = command.args(["--reencode-codegraph", lines.0, graph.0]).output().map_err((error) => str(error))?
+        assert output.status.success(), str(from_utf8(output.stderr).map_err((error) => str(error))?)
+        selected = store_result(snapshot(Path(get_or(BAKERY_OVERRIDE, "")), owner_view(name)?))?
+        _ = prepare_rows(selected, graph, name, name, self.toolchain)?
+        return Ok(None)
+
+
+def changed(record: JsonValue, name: str, field: str, value: str) -> Result[JsonValue, str]:
+    """Give the declaration of this name another value in one field, and return every other record as it is."""
+    if text(record, "record") != "declaration" or text(record, "name") != name:
+        return Ok(record)
+    mut fields = record.expect_object().map_err((error) => error.message())?
+    fields[field] = JsonValue.string(value)
+    return Ok(JsonValue.object(fields))
+
+
+model Consumer:
+    """A program and the local package it depends on, inspected through the public command."""
+
+    root: Path
+    binary: str
+
+    def prepare(self) -> Result[None, str]:
+        """Write both packages: each holds an alias of a function of its own."""
+        for folder in ["src", "provider/src"]:
+            make_directory(self.root.joinpath(folder))?
+        provider = self.root.joinpath("provider")
+        write(provider.joinpath("loaf.toml"), "[project]\nname = \"provider\"\nversion = \"0.1.0\"\n")?
+        write(provider.joinpath("src/lib.incn"), MINIMAL)?
+        write(
+            self.root.joinpath("loaf.toml"),
+            "[project]\nname = \"consumer\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n\n"
+            + "[dependencies]\nprovider = { path = \"provider\" }\n",
+        )?
+        return write(
+            self.root.joinpath("src/main.incn"),
+            "from pub::provider import one, other\n\nuno = alias one\n\n\n"
+            + "def through() -> int:\n    return uno() + other()\n\n\nlocal = alias through\n\n\n"
+            + "def main() -> None:\n    println(local())\n",
+        )
+
+    def query(self, kind: str, term: str) -> Result[list[str], str]:
+        """The hits of one query, each without its line number."""
+        lines = self.inspect(["--query", kind, term])?.strip().split("\n")
+        return Ok([":".join(line.split(":")[:-1]) for line in lines])
+
+    def inspect(self, arguments: list[str]) -> Result[str, str]:
+        """Run the public inspection in the consumer's own Bakery."""
+        mut command = named_program(self.binary, "incan")
+        output = command.args(["inspect", "codegraph", "."] + arguments).current_dir(self.root.0)
+            .env("INCAN_BAKERY", self.root.joinpath("bakery").0).env_remove("INCAN_ENGINE_TRACE")
+            .output().map_err((error) => str(error))?
+        errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+        assert output.status.success(), f"{arguments}: {errors}"
+        return Ok(str(from_utf8(output.stdout).map_err((error) => str(error))?))
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire each case's resident engine and stores at teardown, also after a failed assertion."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

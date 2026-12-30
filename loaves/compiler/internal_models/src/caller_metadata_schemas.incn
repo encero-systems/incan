@@ -1,0 +1,192 @@
+"""The single referenced declaration closure for typed native caller surfaces."""
+
+from std.primitives.crumb.descriptions import Description
+from crumb_rows import ModelField, model_description
+from caller_eligibility import anchor_descriptions
+
+
+pub def metadata_descriptions() -> list[Description]:
+    """The referenced declaration closure shared by caller anchors and eligibility."""
+    return [
+        model_description(b"clbind\x00", "incan.caller-native-binding/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"path__", name="path", storage="string"),
+        ]),
+        model_description(b"clpkge\x00", "incan.caller-package/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"versio", name="version", storage="string"),
+            ModelField(identity=b"digest", name="digest", storage="string"),
+            ModelField(identity=b"featur", name="features", storage="list<string>"),
+        ]),
+        model_description(b"clsymb\x00", "incan.caller-symbol/1", [
+            ModelField(identity=b"anchor", name="anchor", storage="record@636c616e6368"),
+            ModelField(identity=b"scope_", name="scope", storage="option<i128>"),
+            ModelField(identity=b"other_", name="other_kind", storage="option<string>"),
+        ]),
+        model_description(b"clnorg\x00", "incan.caller-nominal-origin/1", [
+            ModelField(identity=b"provid", name="provider", storage="record@636c706b6765"),
+            ModelField(identity=b"canoni", name="canonical", storage="record@636c616e6368"),
+        ]),
+        model_description(b"clsepa\x00", "incan.caller-semantic-parameter/1", [
+            ModelField(identity=b"name__", name="name", storage="option<string>"),
+            ModelField(identity=b"types_", name="types", storage="list<record@636c73657479>"),
+            ModelField(identity=b"kind__", name="kind", storage="string"),
+            ModelField(identity=b"defaul", name="has_default", storage="boolean"),
+            ModelField(identity=b"preset", name="is_partial_preset", storage="boolean"),
+            ModelField(identity=b"mutabl", name="is_mut", storage="boolean"),
+            ModelField(identity=b"owned_", name="native_owned", storage="boolean"),
+            ModelField(identity=b"access", name="input_access", storage="string"),
+        ]),
+        model_description(b"clsety\x00", "incan.caller-semantic-type/1", [
+            ModelField(identity=b"kind__", name="kind", storage="string"),
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"child_", name="children", storage="list<record@636c73657479>"),
+            ModelField(identity=b"params", name="parameters", storage="list<record@636c73657061>"),
+            ModelField(identity=b"primit", name="primitive", storage="string"),
+            ModelField(identity=b"numeri", name="numeric", storage="string"),
+            ModelField(identity=b"precis", name="precision", storage="i128"),
+            ModelField(identity=b"scale_", name="scale", storage="i128"),
+            ModelField(identity=b"length", name="length", storage="i128"),
+            ModelField(identity=b"mutabl", name="mutable", storage="boolean"),
+            ModelField(identity=b"send__", name="send", storage="boolean"),
+            ModelField(identity=b"sync__", name="sync", storage="boolean"),
+            ModelField(identity=b"identi", name="identity", storage="option<record@636c73796d62>"),
+        ]),
+        model_description(b"clunio\x00", "incan.caller-native-union/1", [
+            ModelField(identity=b"owner_", name="owner", storage="option<record@636c706b6765>"),
+            ModelField(identity=b"rustnm", name="rust_name", storage="string"),
+            ModelField(identity=b"member", name="members", storage="list<record@636c64657479>"),
+            ModelField(identity=b"closur", name="closure_members", storage="list<record@636c73657479>"),
+            ModelField(identity=b"clitem", name="closure_items", storage="list<string>"),
+            ModelField(identity=b"semant", name="semantic_type", storage="list<record@636c73657479>"),
+            ModelField(identity=b"locals", name="local_nominals", storage="map<string,record@636c616e6368>"),
+        ]),
+        model_description(b"cldety\x00", "incan.caller-declaration-type/1", [
+            ModelField(identity=b"kind__", name="kind", storage="string"),
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"origin", name="origin", storage="option<record@636c6e6f7267>"),
+            ModelField(identity=b"child_", name="children", storage="list<record@636c64657479>"),
+            ModelField(identity=b"params", name="parameters", storage="list<record@636c64657479>"),
+            ModelField(identity=b"identi", name="identity", storage="option<record@636c73796d62>"),
+            ModelField(identity=b"union_", name="union", storage="list<record@636c756e696f>"),
+            ModelField(identity=b"owners", name="ownership", storage="string"),
+            ModelField(identity=b"pname_", name="parameter_name", storage="option<string>"),
+            ModelField(identity=b"pkind_", name="parameter_kind", storage="string"),
+            ModelField(identity=b"defaul", name="has_default", storage="boolean"),
+            ModelField(identity=b"mutabl", name="is_mut", storage="boolean"),
+        ]),
+        model_description(b"classo\x00", "incan.caller-associated-type/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"types_", name="types", storage="list<record@636c64657479>"),
+        ]),
+        model_description(b"climbo\x00", "incan.caller-implementation-bound/1", [
+            ModelField(identity=b"trait_", name="trait_path", storage="string"),
+            ModelField(identity=b"args__", name="type_args", storage="list<record@636c64657479>"),
+            ModelField(identity=b"associ", name="associated_types", storage="list<record@636c6173736f>"),
+            ModelField(identity=b"origin", name="origin", storage="string"),
+        ]),
+        model_description(b"climpa\x00", "incan.caller-implementation-parameter/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"bounds", name="bounds", storage="list<record@636c696d626f>"),
+        ]),
+        model_description(b"clbond\x00", "incan.caller-type-bound/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"source", name="source_name", storage="option<string>"),
+            ModelField(identity=b"module", name="module_path", storage="option<list<string>>"),
+            ModelField(identity=b"args__", name="type_args", storage="list<record@636c64657479>"),
+            ModelField(identity=b"implpa", name="implementation_type_params", storage="list<record@636c696d7061>"),
+            ModelField(identity=b"inferr", name="inferred", storage="boolean"),
+        ]),
+        model_description(b"cltypa\x00", "incan.caller-type-parameter/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"bounds", name="bounds", storage="list<record@636c626f6e64>"),
+        ]),
+        model_description(b"clpara\x00", "incan.caller-parameter/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"type__", name="type_name", storage="string"),
+        ]),
+        model_description(b"clfunc\x00", "incan.caller-function/1", [
+            ModelField(identity=b"mode__", name="mode", storage="string"),
+            ModelField(identity=b"runtim", name="runtime", storage="string"),
+            ModelField(identity=b"owners", name="ownership", storage="string"),
+            ModelField(identity=b"hostcp", name="host_capability", storage="option<string>"),
+            ModelField(identity=b"params", name="parameters", storage="list<record@636c70617261>"),
+            ModelField(identity=b"return", name="return_type", storage="string"),
+            ModelField(identity=b"domain", name="domain_error", storage="option<string>"),
+            ModelField(identity=b"error_", name="error", storage="string"),
+        ]),
+        model_description(b"clexpt\x00", "incan.caller-export/1", [
+            ModelField(identity=b"functi", name="function", storage="option<record@636c66756e63>"),
+        ]),
+        model_description(b"clvari\x00", "incan.caller-enum-variant/1", [
+            ModelField(identity=b"name__", name="name", storage="string"),
+            ModelField(identity=b"textvl", name="text_value", storage="option<string>"),
+            ModelField(identity=b"intval", name="integer_value", storage="option<i128>"),
+            ModelField(identity=b"fields", name="fields", storage="list<string>"),
+        ]),
+        model_description(b"clrecs\x00", "incan.caller-record-shape/1", [
+            ModelField(identity=b"fields", name="fields", storage="list<record@636c70617261>"),
+            ModelField(identity=b"derive", name="derives", storage="list<string>"),
+            ModelField(identity=b"params", name="type_parameters", storage="list<record@636c74797061>"),
+            ModelField(identity=b"constr", name="constructible", storage="boolean"),
+        ]),
+        model_description(b"clenms\x00", "incan.caller-enum-shape/1", [
+            ModelField(identity=b"varian", name="variants", storage="list<record@636c76617269>"),
+            ModelField(identity=b"derive", name="derives", storage="list<string>"),
+            ModelField(identity=b"carrie", name="carrier", storage="option<string>"),
+        ]),
+        model_description(b"clnews\x00", "incan.caller-newtype-shape/1", [
+            ModelField(identity=b"carrie", name="carrier", storage="string"),
+            ModelField(identity=b"derive", name="derives", storage="list<string>"),
+            ModelField(identity=b"valida", name="validated", storage="boolean"),
+        ]),
+        model_description(b"clshap\x00", "incan.caller-nominal-shape/1", [
+            ModelField(identity=b"record", name="record", storage="option<record@636c72656373>"),
+            ModelField(identity=b"enum__", name="enumeration", storage="option<record@636c656e6d73>"),
+            ModelField(identity=b"newtyp", name="newtype_shape", storage="option<record@636c6e657773>"),
+        ]),
+    ] + anchor_descriptions()
+
+
+
+pub def library_shape_descriptions() -> list[Description]:
+    """Declare the library caller's typed ABI projection independently of generated implementation source."""
+    return [model_description(b"clabis\x00", "incan.caller-abi-shape/1", [
+        ModelField(identity=b"export", name="exports", storage="map<string,record@636c65787074>"),
+        ModelField(identity=b"types_", name="types", storage="map<string,record@636c73686170>"),
+    ])] + metadata_descriptions()
+
+
+pub def standard_shape_descriptions() -> list[Description]:
+    """Declare the standard caller's native ABI and checked capability map."""
+    return [model_description(b"clsabi\x00", "incan.standard-caller-abi-shape/1", [
+        ModelField(identity=b"native", name="native", storage="string"),
+        ModelField(identity=b"capabi", name="capabilities", storage="map<string,string>"),
+    ])]
+
+
+pub def caller_descriptions() -> list[Description]:
+    """Add the two process reply roots to their directly nested metadata closure."""
+    return [
+        model_description(b"clsurf\x00", "incan.library-caller-surface/1", [
+            ModelField(identity=b"packag", name="package", storage="string"),
+            ModelField(identity=b"versio", name="version", storage="string"),
+            ModelField(identity=b"compil", name="compiler", storage="string"),
+            ModelField(identity=b"manife", name="manifest_format", storage="i128"),
+            ModelField(identity=b"srcmap", name="source_map", storage="map<string,record@636c616e6368>"),
+            ModelField(identity=b"export", name="exports", storage="map<string,record@636c65787074>"),
+            ModelField(identity=b"types_", name="types", storage="map<string,record@636c73686170>"),
+            ModelField(identity=b"source", name="source", storage="string"),
+            ModelField(identity=b"native", name="native_externs", storage="list<record@636c62696e64>"),
+            ModelField(identity=b"callee", name="callee_extern", storage="string"),
+        ]),
+        model_description(b"clssrf\x00", "incan.standard-caller-surface/1", [
+            ModelField(identity=b"source", name="source", storage="string"),
+            ModelField(identity=b"srcmap", name="source_map", storage="map<string,record@636c616e6368>"),
+            ModelField(identity=b"modes_", name="modes", storage="map<string,string>"),
+            ModelField(identity=b"compil", name="compiler", storage="string"),
+            ModelField(identity=b"hostcp", name="host_capabilities", storage="map<string,string>"),
+            ModelField(identity=b"abisha", name="abi_shape", storage="string"),
+            ModelField(identity=b"native", name="native_externs", storage="list<record@636c62696e64>"),
+        ]),
+    ] + metadata_descriptions()

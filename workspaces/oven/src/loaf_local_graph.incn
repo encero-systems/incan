@@ -23,7 +23,7 @@ from rust_activation import (
     activate_unit,
     version_matches,
 )
-from intake import ManifestReader, read_project
+from intake import ManifestReader, read_project, registry_dependency_source, registry_source_of
 from manifest_intent import LocalDependency, ProjectIntent
 from rust_caller_graph import CallerIntake
 from rust_caller_receipt import StandardCaller
@@ -65,12 +65,12 @@ pub model LocalDemand:
         intent = project.intent.clone()
         # The Loaf found is the package the edge asked for, so a path that now holds another Loaf is refused.
         if declaration.identity_declared and intent.name != declaration.package:
-            return Err(f"local dependency {declaration.alias} has a different Loaf identity")
+            return Err(dependency_refusal(self.project, declaration.alias, path.0, reader, "has a different Loaf identity"))
         # An edge that states a version accepts only a Loaf of that version.
         if let Some(requirement) = declaration.version_requirement:
             version = intent.version
             if not intake_result(version_matches(requirement, version, declaration.alias))?:
-                return Err(f"local dependency {declaration.alias} does not satisfy {requirement}")
+                return Err(dependency_refusal(self.project, declaration.alias, path.0, reader, f"does not satisfy {requirement}"))
         # A procedural macro runs in the compiler, so it is built for the host, whatever the edge's own domain.
         mut domain = self.domain.clone()
         if intent.rust_type == "proc-macro":
@@ -170,7 +170,7 @@ pub model LocalDemand:
 
         1. Activate the facet's edges.
         2. A path edge reaches another local facet, which becomes a self of its own.
-        3. A registry edge becomes a request of the resolver's grammar.
+        3. A registry edge reads its locked source, or requests an installed compiled unit.
         """
         # 1. Only the edges the demanded features activate take part in the facet.
         intent, features, active = self.activated(configuration, reader)?
@@ -197,24 +197,28 @@ pub model LocalDemand:
                 RustDependencySource.Registry(_) =>
                     match issued:
                         Some(provider) =>
-                            if (
-                                self.domain == DependencyDomain.Target
-                                and self.project in provider.selection.installed_target_edges
-                                and edge.alias in provider.selection.installed_target_edges[self.project]
-                            ):
-                                registry.append(request(edge, edge_features, defaults, edge.alias)?)
-                                aliases.append(edge.alias)
-                            else:
-                                select = provider.select
-                                located = select(provider.selection, self, edge, edge_features, defaults)?
-                                selected = self.selected_child(edge, edge_features, defaults, located, reader)?
-                                local.append(
-                                    LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain),
-                                )
-                                children.append(selected)
+                            select = provider.select
+                            located = select(provider.selection, self, edge, edge_features, defaults)?
+                            selected = self.selected_child(edge, edge_features, defaults, located, reader)?
+                            local.append(LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain))
+                            children.append(selected)
                         None =>
-                            registry.append(request(edge, edge_features, defaults, edge.alias)?)
-                            aliases.append(edge.alias)
+                            source = registry_dependency_source(
+                                reader, self.project, edge.alias, edge.package, self.domain.value(),
+                            )?
+                            match source:
+                                Some(located) =>
+                                    selected = self.selected_child(edge, edge_features, defaults, located.root, reader)?
+                                    if selected.domain.value() != located.domain:
+                                        return Err(f"INCAN-C0005: {self.project}: dependency {edge.alias}: "
+                                            + "its native domain differs from oven.lock; run `oven lock`")
+                                    local.append(LocalEdge(
+                                        alias=edge.alias, project=selected.project, domain=selected.domain,
+                                    ))
+                                    children.append(selected)
+                                None =>
+                                    registry.append(request(edge, edge_features, defaults, edge.alias)?)
+                                    aliases.append(edge.alias)
                 _ => return Err(f"unsupported native local source for {edge.alias}")
         mut clove: Option[CloveCompileSelection] = None
         if let Some(facet) = intent.c_facet:
@@ -245,6 +249,10 @@ pub model IssuedSourceCandidate:
     pub loaf: str
     pub version: str
     pub root: Path
+    # Why this version cannot be selected; empty for one that can.
+    pub refusal: str = ""
+    # Whether the lock being kept records this version, so its refusal stops the lock instead of moving it.
+    pub recorded: bool = false
 
 
 pub model IssuedSourceSelection:
@@ -254,8 +262,6 @@ pub model IssuedSourceSelection:
     pub mode: str
     pub candidates: list[IssuedSourceCandidate]
     pub edges: Dict[str, Path] = {}
-    # The staged release identifies a compiled target edge by its admitted physical parent and alias.
-    pub installed_target_edges: Dict[str, list[str]] = {}
 
 
 pub model IssuedSourceResolver:
@@ -618,3 +624,9 @@ def borrowed_selection(
     """Borrow a row whose nonnegative index was issued by this session's append-only activation registry."""
     slot: usize = position.wrapping_resize()
     return Index.index(selections, slot)
+
+def dependency_refusal(project: str, alias: str, selected: str, reader: ManifestReader, reason: str) -> str:
+    """A locked registry mismatch names the consuming project and lock remedy; local edges retain their contract."""
+    if registry_source_of(reader, selected) is not None:
+        return f"INCAN-C0005: {project}: registry dependency {alias} {reason}; run `oven lock`"
+    return f"local dependency {alias} {reason}"

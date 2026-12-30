@@ -126,3 +126,27 @@ fn a_loaf_module_republishes_a_dependency_overload_set_with_one_entry_per_overlo
     bridge.validate_contract()?;
     Ok(())
 }
+
+/// A package root may alias its own alias: the chain names its next hop, and the identity the declaration it reaches.
+#[test]
+fn a_package_root_publishes_an_alias_of_its_own_alias() -> TestResult {
+    let chained = published(
+        "chained",
+        "lib",
+        "pub def one() -> int:\n    return 1\n\n\npub other = alias one\npub again = alias other\n",
+        LoafIndex::default(),
+    )?;
+    chained.validate_contract()?;
+    let reached = chained
+        .contract_metadata
+        .identity_graph
+        .exports
+        .iter()
+        .filter(|entry| entry.public_path.first().is_some_and(|package| package == "chained"))
+        .map(|entry| (entry.public_name.as_str(), entry.canonical.as_ref()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(reached.keys().copied().collect::<Vec<_>>(), ["again", "one", "other"]);
+    assert_eq!(reached["again"], reached["one"]);
+    assert_eq!(reached["other"], reached["one"]);
+    Ok(())
+}

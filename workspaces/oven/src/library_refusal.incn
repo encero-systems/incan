@@ -1,0 +1,45 @@
+"""The compiler's own reason for refusing a shared library, kept for the build that goes on without that library."""
+
+from compiler_worker import collect_console
+
+# A diagnostic names its place on the line below its headline, after this arrow.
+const PLACE: str = "--> "
+# A headline is one source sentence; a longer one is a generated type or path that no report line needs whole.
+const HEADLINE_LIMIT: int = 400
+
+
+pub def take_library_refusal(code: i32, console: str) -> Result[str, str]:
+    """The first error a refused library's compiler wrote below the console prefix, whose streams are withdrawn."""
+    streams = collect_console(console)?
+    return Ok(first_error(streams[1], code))
+
+
+pub def first_error(diagnostics: str, code: i32) -> str:
+    """
+    The first error of a compiler's text diagnostics with the place it names, on one line. Warnings before it are
+    passed over. A refusal without an error headline is named by its first line, a silent one by its exit code.
+    """
+    lines = diagnostics.split("\n")
+    written = [index for index in range(len(lines)) if lines[index].strip() != ""]
+    if len(written) == 0:
+        return f"the compiler exited with {code} and printed no diagnostic"
+    errors = [index for index in written if is_error_headline(lines[index])]
+    first = match len(errors) > 0:
+        true => errors[0]
+        false => written[0]
+    mut headline = lines[first].strip()
+    if len(headline) > HEADLINE_LIMIT:
+        headline = headline[:HEADLINE_LIMIT] + "..."
+    if first + 1 < len(lines):
+        place = lines[first + 1].strip()
+        if place.startswith(PLACE):
+            return f"{headline} at {place[len(PLACE):]}"
+    return headline
+
+
+def is_error_headline(line: str) -> bool:
+    """Whether a line opens an error, such as `error: ...`, `type error: ...` or `error[E0308]: ...`."""
+    if line.startswith(" ") or line.startswith("="):
+        return false
+    kind = line.split(":")[0]
+    return kind == "error" or kind.startswith("error[") or kind.endswith(" error")

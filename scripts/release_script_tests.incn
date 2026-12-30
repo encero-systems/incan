@@ -1,23 +1,28 @@
 """Verify the exact release-script test inventory with the installed compiler."""
 
-from rust::std::env import temp_dir
+from rust::std::env import join_paths, split_paths, temp_dir
 from rust::std::env::consts import OS
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from release_trace import ReleaseSpan, ReleaseTrace, finish_traced_result
+from release_trace import RELEASE_PROGRESS, ReleaseSpan, ReleaseTrace, finish_traced_result
 from release_support import begin_step_trace
 from check_support import io_result, make_directory, read, write
 from oven_test_ids import file_lines
+from oven_test_sources import listed_tests
 from oven_test_program import (
-    Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, host_memory, listed_tests, release_builder_bakery,
+    Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, host_memory, release_builder_bakery,
     run_script_pool, shared_memory,
 )
 from release_script_prerequisites import PrerequisiteCheck
 from shared_residents import shared_places
+from verification_options import loaf_test_environment
+from verification_gate_records import GATE_BUNDLE, GATE_IDENTITY, GATE_OUTPUT, REUSED_GATES
 
 pub const INVENTORY: str = "release-script-tests.tsv"
 pub const GATE: str = "release-script-tests"
+# The variables a test reads its temporary folder from: `TMPDIR` on Unix, `TMP` and then `TEMP` on Windows.
+const TEMPORARY_FOLDER_VARIABLES: FrozenList[str] = ["TMPDIR", "TMP", "TEMP"]
 # The Oven gate's test-state root, which the installed verifier selects for itself.
 pub const OVEN_TEST_STATE_ROOT: str = "OVEN_TEST_STATE_ROOT"
 
@@ -57,7 +62,13 @@ pub model ScriptTests:
                 "linux" => "/proc/meminfo MemTotal"
                 _ => OS
             return Err(f"{GATE}: host memory prerequisite {probe} could not report capacity above the release headroom")
-        search = self.oven.parent().0 + ":" + get_or("PATH", "")
+        # The candidate's folder first, then each folder of the caller's PATH, joined with the host's separator.
+        mut folders = [self.oven.parent().0]
+        for folder in split_paths(get_or("PATH", "")):
+            folders.append(str(folder.to_string_lossy()))
+        search = match join_paths(folders):
+            Ok(joined) => str(joined.to_string_lossy())
+            Err(error) => return Err(f"{GATE}: the candidate's folder cannot join the PATH: {error}")
         checked = PrerequisiteCheck(root=self.root, oven=self.oven, search=search)
         prerequisites = check_prerequisites(checked, declared)?
 
@@ -89,21 +100,26 @@ pub model ScriptTests:
     pub def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:
         """One installed compiler command, one test worker, one deadline and one scratch directory per test file."""
         bakery = release_builder_bakery()
-        mut environment = {
+        mut shared = {
             "INCAN": self.oven.0,
             "OVEN_ENGINE_BINARY": self.oven.0,
             "INCAN_STDLIB": "",
             "PATH": search,
         }
         if bakery != "":
-            environment["INCAN_BAKERY"] = bakery
-        shared = shared_places(get_or("INCAN_HOME", ""), bakery)
+            shared["INCAN_BAKERY"] = bakery
+        # The scripts reach the checkout's Platform, and through it a standard Loaf, by path: that admits only under
+        # the checkout's standard library, the one the candidate was built from.
+        environment = loaf_test_environment(shared, self.root, self.root.joinpath("scripts"))
+        residents = shared_places(get_or("INCAN_HOME", ""), bakery)
         mut planned: list[Invocation] = []
         for source in sources:
             private = scratch.joinpath(str(len(planned)))
             make_directory(private)?
             mut selected = environment.clone()
-            selected["TMPDIR"] = private.0
+            # Unix reads its temporary folder from `TMPDIR`, Windows from `TMP` and then `TEMP`.
+            for name in TEMPORARY_FOLDER_VARIABLES:
+                selected[name] = private.0
             selected["OVEN_TEST_SCRATCH"] = private.0
             planned.append(
                 Invocation(
@@ -116,14 +132,16 @@ pub model ScriptTests:
                     # This outer pool applies the release memory guard.
                     # The verifier's test-state root is the Oven gate's; a script test that plans Oven tests reads
                     # its own default from the checkout, and none may plan into or remove the verifier's root.
+                    # A test never records into, or reuses from, the release that runs it.
                     remove_environment=[
-                        "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT",
+                        "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT", str(RELEASE_PROGRESS),
                         "INCAN_ENGINE_TRACE", "INCAN_NATIVE_TIMING", "INCAN_RELEASE_ARCHIVE", "RUSTC_BOOTSTRAP",
                         str(OVEN_TEST_STATE_ROOT),
+                        str(GATE_OUTPUT), str(GATE_IDENTITY), str(GATE_BUNDLE), str(REUSED_GATES),
                     ],
                     timeout_seconds=self.timeout_seconds,
                     name=source.name(),
-                    shared=shared + [private.0],
+                    shared=residents + [private.0],
                     scratch=private.0,
                 ),
             )
@@ -156,6 +174,7 @@ def inventory_requirements(manifest: Path) -> Result[Dict[str, list[str]], str]:
     platform = match str(OS):
         "macos" => 2
         "linux" => 3
+        "windows" => 4
         _ => return Err(f"{GATE}: unsupported prerequisite platform {OS}")
     mut requirements: Dict[str, list[str]] = {}
     lines = file_lines(read(manifest)?)
@@ -164,8 +183,8 @@ def inventory_requirements(manifest: Path) -> Result[Dict[str, list[str]], str]:
         if text.startswith("#"):
             continue
         fields = text.split("\t")
-        if len(fields) != 4 or len([field for field in fields if field.strip() == ""]) > 0:
-            return Err(f"{manifest.0}:{index + 1}: expected a test file and three host-prerequisite fields")
+        if len(fields) != 5 or len([field for field in fields if field.strip() == ""]) > 0:
+            return Err(f"{manifest.0}:{index + 1}: expected a test file and four prerequisite fields")
         name = fields[0]
         if name in requirements:
             return Err(f"{manifest.0}:{index + 1}: duplicate inventory entry for {name}")

@@ -1,0 +1,30 @@
+"""
+The native crate an Incan library is compiled as: the one rule its producer applies, for a dependency Loaf and for a
+project's shared library alike. The unit description records the result, and every other site reads that record.
+"""
+
+from rust::incan_loaf_names import native_crate_name
+from intake import ManifestReader
+from rust_manifest import RustFacet, rust_facet
+
+# The prefix of an Incan library's crate when the Loaf's own Rust crate already takes the package's native crate name.
+# No admitted package's native crate name starts with `__` but a scoped one's `__incan_loaf_`, so the name is no other
+# Loaf's library; an authored `rust.name` that takes it is refused as a conflicting artifact where both are linked.
+pub const DISTINCT_LIBRARY_PREFIX: str = "__incan_lib_"
+
+
+pub def incan_library_crate(package: str, own: Borrowed[RustFacet]) -> str:
+    """
+    The crate the Incan library of `package` is compiled as: the package's native crate name, unless the Loaf's own
+    Rust library, compiled as a crate of its own, has that name; then the distinct name, so one unit can link both.
+    """
+    native = native_crate_name(package)
+    if own.kind not in ["", "incan"] and not own.mixed and own.crate_name == native:
+        return f"{DISTINCT_LIBRARY_PREFIX}{native}"
+    return native
+
+
+pub def project_library_crate(package: str, project_root: str, reader: ManifestReader) -> Result[str, str]:
+    """The crate of a project's Incan library, from the project's own Rust facet as its manifest declares it."""
+    own = rust_facet(project_root, false, reader)?
+    return Ok(incan_library_crate(package, own))

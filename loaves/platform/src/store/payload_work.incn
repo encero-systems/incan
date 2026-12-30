@@ -1,0 +1,34 @@
+"""Constant-size accounting shared by payload preparation and deferred extent readers."""
+
+@derive(Clone)
+pub model PayloadWork:
+    """Logical storage reads/writes and preparation locks/leases; a filesystem clone charges its full extent."""
+
+    pub read_bytes: int = 0
+    pub written_bytes: int = 0
+    pub registrations: int = 0
+    pub leases: int = 0
+
+
+static PAYLOAD_WORK: PayloadWork = PayloadWork()
+
+
+pub def payload_work() -> PayloadWork:
+    """The payload storage work this process has done."""
+    return PAYLOAD_WORK
+
+
+pub def record_payload_io(read_bytes: int = 0, written_bytes: int = 0) -> None:
+    """Attribute completed payload preparation/promotion extents, including direct writes, copies and digest reads."""
+    PAYLOAD_WORK.read_bytes += read_bytes
+    PAYLOAD_WORK.written_bytes += written_bytes
+
+
+pub def record_payload_registration() -> None:
+    """Count one completed preparation registration lock without retaining its owner."""
+    PAYLOAD_WORK.registrations += 1
+
+
+pub def record_payload_lease() -> None:
+    """Count one installed shared preparation lease without retaining its owner."""
+    PAYLOAD_WORK.leases += 1

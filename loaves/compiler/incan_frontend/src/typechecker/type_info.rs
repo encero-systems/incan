@@ -42,6 +42,7 @@ impl TypeCheckInfo {
     /// and overlapping call targets. Dependency refusals can still point at an exact checked source reference.
     pub fn release_body_ir_facts(&mut self) {
         let facts = std::mem::take(self);
+        self.declarations.invalid_exit_status = facts.declarations.invalid_exit_status;
         self.protocols.explicit_input_flow = facts.protocols.explicit_input_flow;
         self.protocols.call_input_overlaps = facts.protocols.call_input_overlaps;
         self.references.resolved_identities = facts.references.resolved_identities;
@@ -121,9 +122,12 @@ pub use rust_interop_facts::{
     RustCheckedCall, RustCheckedEnum, RustCheckedFieldValue, RustCheckedLayout, RustCheckedSignature,
     RustInteropArtifacts, RustIterationHooks, rust_field_default_function,
 };
-pub(crate) use semantic_artifacts::{BodyIrEmptyCollectionRequirement, BodyIrOpenCall, BodyIrOpenValue};
+pub(crate) use semantic_artifacts::{
+    BodyIrEmptyCollectionRequirement, BodyIrLiteralProjection, BodyIrOpenCall, BodyIrOpenLiteralInput, BodyIrOpenValue,
+};
 pub use semantic_artifacts::{
-    BoundMethodValue, ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
+    BoundMethodValue, ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, PresetHold, ReferenceArtifacts,
+    TraitArtifacts,
 };
 use semantic_facts::callable_param_needs_boundary_snapshot;
 pub(in crate::typechecker) use semantic_facts::semantic_callable_param_from_resolved;
@@ -308,7 +312,4 @@ pub(crate) struct SelectedCallableBody {
     pub(crate) body: incan_semantics_core::body_ir::Body,
     /// The producer's docstring-free checked meaning, absent in older graph frames.
     pub(crate) meaning: Option<String>,
-    /// The same owner's final native meaning and exact prepared scope, admitted with its physical inputs.
-    pub(crate) native_meaning:
-        Option<std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
 }

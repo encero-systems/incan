@@ -43,12 +43,22 @@ impl MappedFile {
     /// The backing inode must not be modified or truncated until this mapping and every view derived from it have been
     /// dropped; `std.primitives.fs` states this as the contract of `map_read`. Replacing the path with another inode
     /// does not change this mapping.
+    ///
+    /// Windows refuses to shorten the file or to write it anew while the mapping lives, whichever
+    /// program does it, and to rename a folder that holds it. It refuses no write into the file, so the contract is the
+    /// caller's there too. Replacing, renaming and removing the file work, and so does removing its folder.
     pub fn open(path: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| error.to_string())?;
+        Self::map_open(&File::open(path).map_err(|error| error.to_string())?)
+    }
+
+    /// Map a file the caller already holds open, so the mapping reads exactly the inode that descriptor names and no
+    /// second open, by path or through `/dev/fd`, is needed. The same immutability contract as [`MappedFile::open`]
+    /// applies; the caller may close its descriptor afterwards, since the mapping keeps the pages itself.
+    pub fn map_open(file: &File) -> Result<Self, String> {
         // SAFETY: the inode is not modified or truncated while any handle or view of this mapping lives. That is the
         // documented contract of every caller; the bakery store meets it because its objects are content-named and
         // never rewritten in place.
-        let mapping = unsafe { Mmap::map(&file) }.map_err(|error| error.to_string())?;
+        let mapping = unsafe { Mmap::map(file) }.map_err(|error| error.to_string())?;
         if i64::try_from(mapping.len()).is_err() {
             return Err("mapping length exceeds the supported signed offset range".into());
         }
@@ -206,6 +216,64 @@ mod tests {
         Ok((file, mapping))
     }
 
+    /// A file mapped through the descriptor its caller holds reads that inode, even after its name names another file
+    /// and the descriptor is closed.
+    #[test]
+    fn an_open_file_maps_the_inode_it_names() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let path = directory.path().join("pack");
+        std::fs::write(&path, b"first")?;
+        let file = std::fs::File::open(&path)?;
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"second inode")?;
+        let mapping = MappedFile::map_open(&file)?;
+        drop(file);
+        assert_eq!(mapping.as_bytes(), b"first");
+        assert_eq!(mapping.len(), 5);
+        Ok(())
+    }
+
+    /// While a file is mapped, Windows refuses to write it anew, to shorten it and to rename its folder. The file can
+    /// be replaced by a rename, and its folder can be removed; the mapping keeps the old bytes throughout.
+    #[cfg(windows)]
+    #[test]
+    fn a_mapped_file_is_replaced_and_removed_but_not_rewritten() -> Result<(), Box<dyn std::error::Error>> {
+        /// `ERROR_ACCESS_DENIED` and `ERROR_USER_MAPPED_FILE`.
+        const REFUSALS: [i32; 2] = [5, 1224];
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let folder = directory.path().join("folder");
+        std::fs::create_dir(&folder)?;
+        let (path, staged) = (folder.join("pack"), folder.join("staged"));
+        std::fs::write(&path, "first")?;
+        std::fs::write(&staged, "second")?;
+        let mapping = MappedFile::open(path.to_str().ok_or("test path is not UTF-8")?)?;
+        let shortened = std::fs::OpenOptions::new().write(true).open(&path)?.set_len(1);
+        let refused = [
+            (std::fs::write(&path, "again"), REFUSALS[1]),
+            (std::fs::copy(&staged, &path).map(|_| ()), REFUSALS[1]),
+            (shortened, REFUSALS[1]),
+            (std::fs::rename(&folder, directory.path().join("moved")), REFUSALS[0]),
+        ];
+        for (step, code) in refused {
+            assert_eq!(step.err().and_then(|error| error.raw_os_error()), Some(code));
+        }
+        std::fs::rename(&staged, &path)?;
+        assert_eq!(std::fs::read(&path)?, b"second");
+        assert_eq!(mapping.as_bytes(), b"first");
+        // The replaced file has no name now, so what is mapped next is what the folder holds.
+        let mapping = (
+            mapping,
+            MappedFile::open(path.to_str().ok_or("test path is not UTF-8")?)?,
+        );
+        std::fs::remove_dir_all(&folder)?;
+        assert!(!folder.exists());
+        assert_eq!(
+            (mapping.0.as_bytes(), mapping.1.as_bytes()),
+            (&b"first"[..], &b"second"[..])
+        );
+        Ok(())
+    }
+
     /// Views share addresses and keep the mapping alive after the original handle and parent view are dropped.
     #[test]
     fn shared_backing_survives_handle_and_parent() -> Result<(), Box<dyn std::error::Error>> {
@@ -279,6 +347,23 @@ mod tests {
             double_mapping.view(0, 8).ok_or("missing double")?.read_f64_le(0),
             Some(1.5)
         );
+        Ok(())
+    }
+
+    /// An empty file, which Windows itself refuses to map, is a mapping without bytes on every host.
+    #[test]
+    fn an_empty_file_is_mapped() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let path = directory.path().join("empty");
+        std::fs::write(&path, "")?;
+        let mapped = MappedFile::open(path.to_str().ok_or("not Unicode")?)?;
+        assert!(mapped.is_empty() && mapped.len() == 0);
+        assert!(
+            mapped
+                .view(0, 0)
+                .is_some_and(|view| view.is_empty() && view.read_u8(0).is_none())
+        );
+        assert!(mapped.view(0, 1).is_none());
         Ok(())
     }
 }

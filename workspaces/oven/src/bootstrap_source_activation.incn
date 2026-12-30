@@ -1,48 +1,30 @@
-"""Resolve the seed-built release's admitted source candidates through shared Loaf feature activation."""
+"""Choose an enrolled issuer's compatible source version for shared Loaf feature activation."""
 
 from std.fs import Path
-from closure_sources import IssuedManifest
-from intake import ManifestReader
-from loaf_local_graph import IssuedSourceCandidate, IssuedSourceResolver, IssuedSourceSelection, LocalDemand, local_facets
-from registry_source_lock import IssuedSourceGraph
-from rust_activation import DependencyDomain, TargetConfiguration, version_matches
+from loaf_local_graph import IssuedSourceCandidate, IssuedSourceSelection, LocalDemand
+from registry_units import recorded_refusal
+from rust_activation import version_matches
 from rust_source import RustDependencyDeclaration
 from semver_req import compare_version_order, parse_version
 from error_text import intake_result
 
 
-pub def activate_bootstrap_sources(
-    root: Path, configuration: TargetConfiguration, mode: str, sources: Dict[str, IssuedManifest],
-) -> Result[IssuedSourceGraph, str]:
-    """Select ordinary manifest edges and unify their feature demands once from this root."""
-    candidates = [
-        IssuedSourceCandidate(loaf=unit.source.loaf, version=unit.source.version, root=unit.root) for unit in sources.values()
-    ]
-    mut installed_edges: Dict[str, list[str]] = {}
-    for unit in sources.values():
-        if unit.source.loaf == "crates-io/object" and unit.source.version == "0.39.1":
-            installed_edges[unit.root.0] = ["memchr"]
-    selection = IssuedSourceSelection(
-        project=root.0, mode=mode, candidates=candidates, installed_target_edges=installed_edges,
-    )
-    resolver = IssuedSourceResolver(selection=selection, select=source_for)
-    demand = LocalDemand(project=root.0, domain=DependencyDomain.Target, features=[], defaults=true)
-    mut manifests: Dict[str, str] = {}
-    for unit in sources.values():
-        manifests[unit.root.joinpath("loaf.toml").0] = unit.manifest_digest
-    facets = local_facets(demand, configuration, reader=ManifestReader.for_issued(manifests), issued=Some(resolver))?
-    return Ok(IssuedSourceGraph(facets=facets, sources=sources))
-
-
 pub def source_for(
     selection: IssuedSourceSelection, parent: LocalDemand, edge: RustDependencyDeclaration, _features: list[str], _defaults: bool,
 ) -> Result[Path, str]:
-    """Choose from the enrolled issuer's compatible source versions before ordinary feature activation."""
+    """
+    Choose from the enrolled issuer's compatible source versions before ordinary feature activation. A version the lock
+    records is kept while it satisfies the requirement; the mode decides among the rest. A refused version is passed
+    over; when no other satisfies the requirement, or the refused version is the one the lock records for it, the
+    error names its refusal.
+    """
     requirement = match edge.version_requirement:
         Some(stated) => stated
         None => return Err(f"{parent.project}: registry dependency `{edge.alias}` has no version requirement")
     mut selected: Option[IssuedSourceCandidate] = None
     mut versions: set[str] = set()
+    mut refused = ""
+    mut locked_refusal = ""
     mode = selection.mode
     lowest = mode == "lowest" or (mode == "lowest-direct" and parent.project == selection.project)
     for candidate in selection.candidates:
@@ -53,13 +35,24 @@ pub def source_for(
         if candidate.version in versions:
             return Err(f"{edge.package} {candidate.version}: more than one admitted source revision was offered")
         versions.add(candidate.version)
+        if candidate.refusal != "":
+            refused = f"; {candidate.refusal}"
+            if candidate.recorded:
+                locked_refusal = candidate.refusal
+            continue
         match selected:
             Some(previous) =>
                 order = compare_version_order(parse_version(candidate.version)?, parse_version(previous.version)?)
-                if (lowest and order < 0) or (not lowest and order > 0):
+                preferred = (lowest and order < 0) or (not lowest and order > 0)
+                if candidate.recorded != previous.recorded:
+                    if candidate.recorded:
+                        selected = Some(candidate)
+                elif preferred:
                     selected = Some(candidate)
             None =>
                 selected = Some(candidate)
+    if locked_refusal != "":
+        return Err(f"{parent.project}: {recorded_refusal(locked_refusal)}")
     match selected:
         Some(found) => return Ok(found.root)
-        None => return Err(f"{parent.project}: no admitted source of {edge.package} satisfies {requirement}")
+        None => return Err(f"{parent.project}: no admitted source of {edge.package} satisfies {requirement}{refused}")

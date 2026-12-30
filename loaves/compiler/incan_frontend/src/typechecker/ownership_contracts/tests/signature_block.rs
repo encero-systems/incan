@@ -361,7 +361,7 @@ fn signature_block_refuses_open_or_dependent_call_result_fields() -> Result<(), 
     require_unavailable(
         "@derive(Clone)\nmodel Metadata:\n    value: str\n@derive(Clone)\nmodel Description:\n    raw: Metadata\n    property metadata -> Metadata:\n        return Metadata(value=self.raw.value)\ndef make() -> Description:\n    return Description(raw=Metadata(value=\"value\"))\ndef observe(value: Metadata) -> int:\n    return 1\ndef inspect(seed: Owned[int]) -> int:\n    return observe(make().metadata)\n",
         "inspect",
-        "computed property access",
+        "ordinary argument requires inferred access or mutable binding facts",
         "make().metadata",
     )?;
     require_unavailable(
@@ -668,31 +668,56 @@ fn signature_block_admits_only_exact_mutable_cloneable_local_reads() -> Result<(
         "ordinary argument requires inferred access or mutable binding facts",
         "budget",
     )?;
-    require_unavailable(
-        "@derive(Clone)\nmodel Budget:\n    value: int\n@derive(Clone)\nmodel Holder:\n    budget: Budget\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut holder = Holder(budget=Budget(value=1))\n    return charge(holder.budget)\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "holder.budget",
-    )?;
-    require_unavailable(
-        "def numbers() -> Generator[int]:\n    yield 1\ndef charge(mut values: Generator[int]) -> int:\n    return 1\ndef inspect(seed: Owned[int]) -> int:\n    mut values = numbers()\n    return charge(values)\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "values",
-    )?;
+    Ok(())
+}
 
-    require_unavailable(
+/// A caller-visible `mut` slot whose argument is a place the caller may change borrows that place exclusively in a
+/// body that makes an explicit call, as in any other body (RFC 129): the callee's writes reach the place. A live
+/// shared borrow or an earlier transfer of that place is then an ordinary conflict.
+#[test]
+fn signature_block_lends_a_mutable_place_to_a_write_through_mut_slot() -> Result<(), Box<dyn std::error::Error>> {
+    for (source, place) in [
+        (
+            "@derive(Clone)\nmodel Budget:\n    value: int\n@derive(Clone)\nmodel Holder:\n    budget: Budget\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut holder = Holder(budget=Budget(value=1))\n    return charge(holder.budget)\n",
+            "holder",
+        ),
+        (
+            "def numbers() -> Generator[int]:\n    yield 1\ndef charge(mut values: Generator[int]) -> int:\n    return 1\ndef inspect(seed: Owned[int]) -> int:\n    mut values = numbers()\n    return charge(values)\n",
+            "values",
+        ),
+    ] {
+        let graph = checked_graph(source, "inspect")?;
+        let argument = graph
+            .invocations
+            .values()
+            .find(|invocation| invocation.callee.declaration_name == "charge")
+            .and_then(|invocation| invocation.arguments.first())
+            .ok_or("missing charge argument")?;
+        assert_eq!(argument.access, incan_semantics_core::IncanInputAccess::Exclusive);
+        let loan = argument
+            .loan
+            .and_then(|loan| graph.loans.get(loan.0))
+            .ok_or("write-through argument has no loan")?;
+        assert!(loan.writable && loan.kind == flow::LoanKind::Exclusive, "{loan:?}");
+        assert!(
+            matches!(&loan.source.root, flow::Root::Binding(identity) if identity.declaration_name == place),
+            "{loan:?}"
+        );
+    }
+    for source in [
         "@derive(Clone)\nmodel Budget:\n    value: int\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut budget = Budget(value=1)\n    held: Borrowed[Budget] = budget\n    result = charge(budget)\n    return result + held.value\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "budget",
-    )?;
-    require_unavailable(
         "@derive(Clone)\nmodel Budget:\n    value: int\ndef take(value: Owned[Budget]) -> None:\n    pass\ndef charge(mut budget: Budget) -> int:\n    return budget.value\ndef inspect(seed: Owned[int]) -> int:\n    mut budget = Budget(value=1)\n    take(budget)\n    return charge(budget)\n",
-        "inspect",
-        "ordinary argument requires inferred access or mutable binding facts",
-        "budget",
-    )?;
+    ] {
+        let checker = checked(source)?;
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|error| error.stable_code() == Some("INCAN-T0126")),
+            "{source}\n{:?}",
+            checker.errors
+        );
+    }
     Ok(())
 }
 
@@ -736,8 +761,8 @@ fn signature_block_refuses_payload_variant_callback_fresh_ordinary_route() -> Re
     )
 }
 
-/// Constructor fields consume exact whole transferable values once. Borrowed inputs remain refused, and a second
-/// use after either an explicit or inferred move remains a checked T0126 conflict.
+/// Constructor fields transfer declared owners once and preserve ordinary parameter copy adaptation. A call
+/// temporary ends at invocation; escaping it or reusing an explicitly moved owner remains refused.
 #[test]
 fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<(), Box<dyn std::error::Error>> {
     let enum_value = checked(
@@ -750,20 +775,39 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
         "model Record:\n    profile: str\ndef collect(seed: Owned[int]) -> Record:\n    mut profile = \"\"\n    if seed > 0:\n        profile = \"positive\"\n    else:\n        profile = \"other\"\n    return Record(profile=profile)\n",
     )?;
 
-    require_unavailable(
+    // A shared borrowed input is stored as a copy (RFC 164).
+    let borrowed_value = checked(
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(family: Borrowed[Family], proof: Owned[int] = 0) -> Field:\n    return Field(family=family)\n",
-        "collect",
-        source::BORROWED_VALUE_IN_OWNED_FIELD,
-        "family",
     )?;
+    require_checked(&borrowed_value, "collect")?;
     let owned_value = checked(
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    return Field(family=family)\n",
     )?;
     require_checked(&owned_value, "collect")?;
+    let owned_local = checked(
+        "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    held: Owned[str] = value\n    return Field(value=held)\n",
+    )?;
+    require_checked(&owned_local, "collect")?;
+    let ordinary_parameter = checked(
+        "@derive(Clone)\nmodel Path:\n    value: str\nmodel Holder:\n    path: Path\ndef read(pending: Path) -> str:\n    return pending.value\ndef collect(seed: Owned[int], pending: Path) -> str:\n    first = read(pending)\n    holder = Holder(path=pending)\n    return first + pending.value\n",
+    )?;
+    require_checked(&ordinary_parameter, "collect")?;
+    let buffer = checked(
+        "def write(data: Borrowed[list[int]]) -> int:\n    return len(data)\ndef collect(seed: Owned[int]) -> int:\n    return write([0 for _ in range(2)])\n",
+    )?;
+    require_checked(&buffer, "collect")?;
+    let escaped_buffer = checked(
+        "def view(data: Borrowed[list[int]]) -> Borrowed[list[int]] from data:\n    return data\ndef collect(seed: Owned[int]) -> list[int]:\n    held = view([0 for _ in range(2)])\n    return held\n",
+    )?;
+    assert!(
+        !escaped_buffer.errors.is_empty(),
+        "a call temporary escaped its invocation"
+    );
 
     for source in [
-        "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n",
+        "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n",
         "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    first = Field(value=value)\n    return Field(value=value)\n",
+        "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    held: Owned[str] = value\n    first = Field(value=held)\n    return Field(value=held)\n",
     ] {
         let checker = checked(source)?;
         assert!(
@@ -782,7 +826,8 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
     require_checked(&mutable_final_value, "collect")
 }
 
-/// Matching a closed, nominal error from a direct call retains the evaluation of its argument and both arms.
+/// Matching a closed call retains its input evaluation and both arms. A fresh carrier can supply an owned match
+/// result while a terminating fallback preserves the error path.
 #[test]
 fn match_admits_a_closed_nominal_error_from_an_ordinary_call() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"model Fault:
@@ -793,8 +838,27 @@ def inspect(seed: Owned[int]) -> bool:
     match create(seed):
         Ok(_) => return true
         Err(_) => return false
+
+def produce(value: int) -> Result[str, Fault]:
+    return Ok("value")
+def unwrap(seed: Owned[int]) -> Result[str, Fault]:
+    text = match (produce(seed)):
+        Ok(value) => value
+        Err(_) => return Err(Fault(detail="failed"))
+    return Ok(text)
+
+def lifted(value: int) -> Result[Result[str, Fault], Fault]:
+    return Ok(produce(value))
+def unwrap_tried(seed: Owned[int]) -> Result[str, Fault]:
+    text = match (lifted(seed)?):
+        Ok(value) => value
+        Err(_) => return Err(Fault(detail="failed"))
+    return Ok(text)
 "#;
-    require_checked(&checked(source)?, "inspect")
+    let checker = checked(source)?;
+    require_checked(&checker, "inspect")?;
+    require_checked(&checker, "unwrap")?;
+    require_checked(&checker, "unwrap_tried")
 }
 
 /// A selected dependency-free `Result` call may provide an exact constructor field through `?`. Stored carriers,

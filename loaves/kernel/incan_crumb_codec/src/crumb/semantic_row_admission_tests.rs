@@ -92,5 +92,138 @@ fn reference_admission_remains_bounded_and_preserves_refusal_order() -> Result<(
         admit_written(duplicate, &[], &mut budget).err(),
         Some("duplicate_selector")
     );
+    prepared_root_checks_only_each_selected_row()?;
+    borrowed_ranges_do_not_spend_materialization_allowance()?;
+    Ok(())
+}
+
+/// Retaining nested ranges is free, while hostile lengths, counts, depth and materialization still fail early.
+fn borrowed_ranges_do_not_spend_materialization_allowance() -> Result<(), &'static str> {
+    // ---- Retained ranges share their backing ----
+    let encoded = [4, 1, 2, 3, 4];
+    let mut budget = Budget::new(1, 16, 8);
+    let mut cursor = Span::new(&encoded, 0);
+    assert_eq!(
+        cursor.frame(&mut budget).map_err(|error| error.category)?,
+        &[1, 2, 3, 4]
+    );
+    assert_eq!(budget.left(), (0, 15));
+    let mut nested = Span::new(&encoded[1..], 1);
+    assert_eq!(
+        nested.take(4, &mut budget).map_err(|error| error.category)?,
+        &[1, 2, 3, 4]
+    );
+    assert_eq!(budget.left(), (0, 15));
+
+    // ---- Hostile declarations refuse before allocation ----
+    let mut budget = Budget::new(64, 64, 8);
+    let mut hostile = Span::new(&[127], 0);
+    assert_eq!(hostile.frame(&mut budget).err(), Some(at("truncated", 1)));
+    let mut hostile = Span::new(&[1, 0], 0);
+    assert_eq!(
+        crate::crumb::row_cursor::read_index(&mut hostile, 4_000_000_000, &mut budget).err(),
+        Some(at("limit_exceeded", 0)),
+    );
+    let nested = [5, 1, 5, 1, 5, 1, 0];
+    let mut budget = Budget::new(64, 64, 2);
+    assert_eq!(
+        super::read_node(&mut Span::new(&nested, 0), &mut budget).err(),
+        Some(at("limit_exceeded", 4))
+    );
+
+    // ---- Materialized text and mapped binary have distinct ownership ----
+    let mut budget = Budget::new(4, 16, 8);
+    assert_eq!(
+        crate::crumb::row_cursor::read_text(&mut Span::new(&[3, 65, 66, 67], 0), &mut budget)
+            .map_err(|error| error.category)?,
+        "ABC"
+    );
+    assert_eq!(budget.left(), (0, 15));
+    let backing = hash::RowView::new(vec![3, 65, 66, 67]);
+    let mut budget = Budget::new(1, 16, 8);
+    let value = crate::crumb::row_cells::cell(
+        &hash::Node::Scalar("binary".into()),
+        backing.as_bytes(),
+        0,
+        &[],
+        Some(&backing),
+        &mut budget,
+    )
+    .map_err(|error| error.category)?;
+    assert!(matches!(value, hash::Value::Binary(hash::Binary::Mapped(_))));
+    assert_eq!(budget.left(), (0, 14));
+    let mut budget = Budget::new(2, 16, 8);
+    assert_eq!(
+        crate::crumb::row_cursor::read_text(&mut Span::new(&[3, 65, 66, 67], 0), &mut budget).err(),
+        Some(at("limit_exceeded", 0))
+    );
+    Ok(())
+}
+
+/// A large fixed description is charged once; repeated rows spend only envelope and field-index work.
+fn prepared_root_checks_only_each_selected_row() -> Result<(), &'static str> {
+    let source = described_at(0, "x".repeat(8192));
+    let mut budget = Budget::new(u64::MAX, u64::MAX, 128);
+    let dictionary = admit_written(vec![(source.clone(), false)], &[], &mut budget)?;
+    let root = dictionary[0].key.clone();
+    let rows = super::Rows {
+        dictionary: dictionary.into(),
+        records: vec![super::Record {
+            slot: 0,
+            value: hash::Value::Record(Vec::new()),
+            read_allowance: None,
+            origin: 0,
+            length: 0,
+        }],
+        sealed: false,
+        consumed: 0,
+    };
+    let encoded = row_write::write_rows(&rows).ok_or("cannot encode prepared-root control")?;
+    let prepared = super::PreparedRecordRoot::prepare(vec![source.clone()], &root, &mut budget)?;
+    for _ in 0..3 {
+        let mut selected = Budget::new(512, 32, 128);
+        prepared
+            .admit(&encoded, &mut selected)
+            .map_err(|error| error.category)?;
+    }
+    let inputs = super::ReadInputs {
+        supplied: std::slice::from_ref(&source),
+        encoded_descriptions: None,
+        kinds: &[],
+        require_sealed: false,
+        exact: true,
+    };
+    let mut ordinary = Budget::new(1_048_576, 65536, 128);
+    super::admit_record_root(&encoded, &inputs, &root, &mut ordinary).map_err(|error| error.category)?;
+    assert!(
+        1_048_576 - ordinary.left().0 > 8192,
+        "ordinary admission repeats description work"
+    );
+    let mut description_bytes = Vec::new();
+    super::encode_metadata(&source, &mut description_bytes, &mut budget)?;
+    let supplied = vec![description_bytes];
+    let metadata: std::sync::Arc<[Meta]> = vec![source].into();
+    let cached = super::ReadInputs {
+        supplied: &metadata,
+        encoded_descriptions: Some((&supplied, &metadata)),
+        kinds: &[],
+        require_sealed: false,
+        exact: true,
+    };
+    super::admit_record_root(&encoded, &cached, &root, &mut budget).map_err(|error| error.category)?;
+    let retained = super::cached_reference_metadata(&supplied).ok_or("singleton description was not retained")?;
+    assert!(std::sync::Arc::ptr_eq(&metadata, &retained));
+    let mut changed = encoded.clone();
+    changed[20] ^= 1;
+    assert!(
+        prepared.admit(&changed, &mut budget).is_err(),
+        "the exact dictionary still binds every row"
+    );
+    let mut trailing = encoded;
+    trailing.push(0);
+    assert!(
+        prepared.admit(&trailing, &mut budget).is_err(),
+        "the selected extent must finish exactly"
+    );
     Ok(())
 }

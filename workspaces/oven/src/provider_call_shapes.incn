@@ -5,7 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
-from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record
+from pub::internal_models.checker_records import CheckedFamily, admitted_fields
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
 from bakery import fact_file
@@ -45,11 +45,8 @@ pub def stage_provider_call_shapes(checked_output: Path, library: Path) -> Resul
     for owner in checked.values:
         if owner.module not in sources:
             return Err(f"library call shape owner is outside the checked sources: {owner.module}")
-        local = decode_owned_record(owner.local, CHECKER_PROFILE, owner.identity).map_err((error) => f"{error:?}")?
-        if local.family != CheckedFamily.Local:
-            return Err(f"{owner.module}/{owner.name}: expected a Local checker record")
         mut fields: list[Value] = []
-        for field in local.fields:
+        for field in admitted_fields(owner, CheckedFamily.Local)?:
             if field.family == "artifact-rust" and field.selector in ["checked_calls", "arg_coercions"]:
                 fields.append(Value.Tuple([
                     Value.Text(field.node),

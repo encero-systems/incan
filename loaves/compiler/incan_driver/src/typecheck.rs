@@ -10,11 +10,12 @@ use std::sync::Arc;
 use crate::backend::c_abi::{CAbiVerificationPlan, ClangToolchain, verify_checked_c_binding};
 use crate::body_ir::CallableInputChecks;
 use crate::diagnostics::{
-    CliDiagnostic, CliDiagnosticFailure, CliDiagnosticSource, parser_warning_diagnostics, render_module_warnings,
-    typecheck_diagnostic_phase, typecheck_warning_diagnostics,
+    CliDiagnostic, CliDiagnosticFailure, CliDiagnosticSource, module_file_name, parser_warning_diagnostics,
+    render_module_warnings, typecheck_diagnostic_phase, typecheck_warning_diagnostics,
 };
 use crate::modules::{SourceModuleImports, register_module_path_segments};
-use crate::unit::UnitDescription;
+use crate::unit::{ProgramEntryCheck, UnitDescription};
+use incan_frontend::checker_records::{NamespaceLoafInterfaces, RecordAdapterFault};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::module::{ExportedSymbol, exported_symbols};
 use incan_frontend::parsed_module::ParsedModule;
@@ -25,9 +26,16 @@ use incan_frontend::typechecker::{
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_semantics_core::SymbolOrigin;
+use loaf_interfaces::{LoadedInterfaces, loaded_loaf_interface};
+use namespace_restore::{restore_namespaces, trace_refused};
 
 #[cfg(test)]
 mod collection_tests;
+mod loaf_interfaces;
+mod namespace_restore;
+#[cfg(test)]
+mod namespace_restore_tests;
+mod program_entries;
 pub(crate) mod receiver_inheritance;
 use receiver_inheritance::SourceReceivers;
 
@@ -56,24 +64,66 @@ pub struct TypecheckedModules {
     pub warnings: Vec<CliDiagnostic>,
 }
 
+/// A pass that ended with diagnostics, and the products of every module it checked or restored. A module whose
+/// check failed holds an empty type record; a caller keeps only modules that neither failed nor read a failed one.
+pub struct TypecheckFailure {
+    /// The diagnostics, as a pass without products reports them.
+    pub failure: CliDiagnosticFailure,
+    /// The products of the pass, aligned with its modules; absent when the pass stopped before checking them.
+    pub partial: Option<Box<TypecheckedModules>>,
+}
+
+impl From<CliDiagnosticFailure> for TypecheckFailure {
+    /// A failure with no products: the pass stopped before checking its modules.
+    fn from(failure: CliDiagnosticFailure) -> Self {
+        Self { failure, partial: None }
+    }
+}
+
+impl TypecheckedModules {
+    /// The products of the modules `kept` selects, in their order. A kept module reads only kept modules, so its
+    /// facts are unchanged; settled storage guarantees and admitted namespaces stay as the whole pass settled them.
+    pub fn retain_modules(self, kept: &[bool]) -> Self {
+        /// Move the retained products from a module-aligned list in their original module order.
+        fn kept_items<T>(items: Vec<T>, kept: &[bool]) -> Vec<T> {
+            items
+                .into_iter()
+                .zip(kept)
+                .filter(|(_, keep)| **keep)
+                .map(|(item, _)| item)
+                .collect()
+        }
+        Self {
+            type_infos: kept_items(self.type_infos, kept),
+            callable_inputs: self.callable_inputs.retain_modules(kept),
+            stored_callable_contracts: self.stored_callable_contracts,
+            source_receivers: kept_items(self.source_receivers, kept),
+            namespace_bodies: kept_items(self.namespace_bodies, kept),
+            namespace_package_roots: self.namespace_package_roots,
+            lowering_namespaces: self.lowering_namespaces,
+            header_admitted: kept_items(self.header_admitted, kept),
+            warnings: self.warnings,
+        }
+    }
+}
+
 /// Which products the caller consumes after checking each module.
-pub(crate) enum TypecheckOutput<'a> {
-    /// Preserve the full checked facts for compilation and interactive source analysis.
-    Full,
+pub(crate) enum TypecheckOutput {
+    /// Preserve the full checked facts for compilation and interactive source analysis. `observed` names the module
+    /// whose own checker the observer must see, for its editor document: no namespace header stands in for it.
+    Full { observed: Option<usize> },
     /// Preserve checked source facts without verifying C bindings against the native toolchain.
     SourceMetadata,
-    /// Retain the editor's checked interfaces and optionally observe a specific source module.
+    /// Report diagnostics and optionally observe a specific source module.
     Diagnostics {
-        /// The editor's retained module checks, when it keeps them.
-        retained: Option<&'a mut crate::check::RetainedModuleChecks>,
-        /// The module whose own checker the observer must see: neither its namespace header nor a retained check
-        /// stands in for it.
+        /// The module whose own checker the observer must see: no namespace header stands in for it.
         observed: Option<usize>,
     },
 }
 
 /// Typecheck a collected graph in dependency-safe order against the program's Loaves, retaining one result for every
-/// input module. Full and diagnostic checks verify C bindings against `c_abi_plan` (the host when absent).
+/// input module. Full and diagnostic checks verify C bindings against `c_abi_plan` (the host when absent). The
+/// request's entry contract controls process-signature validation without changing module checking or reuse.
 /// A library unit passes its `package`, the identity of every declaration it checks (DD-0007). `visit` sees each
 /// module's checker once it is checked and receives the exact sealed dependency interface on success. Editors also
 /// receive partial facts from checks that report errors.
@@ -84,6 +134,7 @@ pub(crate) fn typecheck_modules(
     modules: &[ParsedModule],
     imports: &SourceModuleImports,
     unit: &UnitDescription,
+    entry_check: ProgramEntryCheck,
     loaves: &Arc<LoafIndex>,
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
     package: Option<&str>,
@@ -91,22 +142,27 @@ pub(crate) fn typecheck_modules(
     visit: &mut dyn FnMut(&ParsedModule, &typechecker::TypeChecker, Option<&ModuleDependencyInterface>),
     body_reuse: &dyn crate::session::CallableBodySource,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-    output: TypecheckOutput<'_>,
-) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+    output: TypecheckOutput,
+) -> Result<TypecheckedModules, TypecheckFailure> {
     let defer_warnings = matches!(&output, TypecheckOutput::Diagnostics { .. });
-    let (verify_c_bindings, mut retained, observed) = match output {
-        TypecheckOutput::Full => (true, None, None),
-        TypecheckOutput::SourceMetadata => (false, None, None),
-        TypecheckOutput::Diagnostics { retained, observed } => (true, retained, observed),
+    let (verify_c_bindings, observed) = match output {
+        TypecheckOutput::Full { observed } => (true, observed),
+        TypecheckOutput::SourceMetadata => (false, None),
+        TypecheckOutput::Diagnostics { observed } => (true, observed),
     };
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::typecheck_modules").entered();
+    // A stored value names package declarations by path, resolved against these Loaves, before any namespace is read.
+    let package_paths = graph_body_records.bind_loaves(loaves);
     let mut context = CheckContext {
+        program_entries: program_entries::selected_sources(unit, &entry_check),
+        package_paths,
         modules,
         unit,
         loaves,
         own_standard_package,
         vocabulary_package: vocabulary_package(unit, modules, own_standard_package),
         package,
+        diagnostic_package_name: (!unit.standalone_script).then(|| Arc::from(unit.package.as_str())),
         graph_body_records,
         body_reuse,
         cycle_peers: imports.cycle_peers(),
@@ -124,31 +180,50 @@ pub(crate) fn typecheck_modules(
     if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
         *record = None;
     }
-    let restored = restored_components(&namespace_records, context.cycle_peers);
-    let mut skipped = restored.clone();
-    if let Some(cache) = retained.as_deref() {
-        for (index, interface) in products.dependency_interfaces.iter_mut().enumerate() {
-            if Some(index) != observed
-                && let Some(entry) = cache.get(index)
-            {
-                *interface = Some(Arc::clone(&entry.interface));
-                skipped[index] = true;
+    // A namespace that cannot be restored leaves the reused set and its module is checked again, which can make
+    // another reused namespace read; each round only shrinks the set, so this ends.
+    let (restored, checked_dependencies, last_readers) = loop {
+        let restored = restored_components(&namespace_records, context.cycle_peers);
+        for interface in products.dependency_interfaces.iter_mut() {
+            *interface = None;
+        }
+        let (checked_dependencies, last_readers) = imports.checker_dependencies(&restored);
+        // Only a namespace a checked module reads, or a library publishes, is restored before checking. Lowering
+        // restores the rest when it reads them, and sends a module whose restore it refuses back to be checked.
+        let selected = namespace_records
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| restored[*index])
+            .filter_map(|(index, row)| {
+                let admitted = row.as_ref()?;
+                let read = last_readers[index].is_some();
+                (read || package.is_some())
+                    .then(|| (index, modules[index].file_path.as_path(), admitted.interface(), read))
+            })
+            .collect::<Vec<_>>();
+        let mut refused = Vec::new();
+        for (index, outcome) in restore_namespaces(&selected, loaves).map_err(typecheck_failure)? {
+            match outcome {
+                // Source declarations have the same exact owner in every request that compiles them.
+                Ok(Some(installed)) if !installed.declares_only_package(unit.source_package().or(package)) => {
+                    refused.push((
+                        index,
+                        "the stored namespace declares another package than this build".into(),
+                    ));
+                }
+                Ok(Some(installed)) => products.dependency_interfaces[index] = Some(installed),
+                Ok(None) => {}
+                Err(reason) => refused.push((index, reason)),
             }
         }
-    }
-    let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
-    let selected = namespace_records
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| restored[*index] && last_readers[*index].is_some())
-        .filter_map(|(index, row)| {
-            row.as_ref()
-                .map(|admitted| (index, modules[index].file_path.as_path(), admitted.interface()))
-        })
-        .collect::<Vec<_>>();
-    for (index, interface) in restore_dependency_interfaces(&selected, loaves).map_err(typecheck_failure)? {
-        products.dependency_interfaces[index] = Some(interface);
-    }
+        if refused.is_empty() {
+            break (restored, checked_dependencies, last_readers);
+        }
+        for (index, reason) in refused {
+            trace_refused(&modules[index].file_path, &reason);
+            namespace_records[index] = None;
+        }
+    };
     let interfaces_to_release = interface_release_points(&last_readers, context.cycle_peers);
     for (((idx, module), namespace), dep_indexes) in modules
         .iter()
@@ -162,14 +237,40 @@ pub(crate) fn typecheck_modules(
         if let Some(admitted) = namespace
             && restored[idx]
         {
-            products.admit_namespace(idx, module, admitted);
-        } else if Some(idx) != observed
-            && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
-        {
-            tracing::trace!(target: "incan::invocation", module = %module.file_path.display(), "editor retained checked module");
-            products.reuse_retained(idx, module, entry);
+            if context.program_entries.contains(module.file_path.as_path()) {
+                let errors = program_entries::retained_signature_errors(module, &admitted, unit.source_package())
+                    .map_err(typecheck_failure)?;
+                products.diagnostics.extend(
+                    errors
+                        .into_iter()
+                        .map(|error| CliDiagnostic::in_module(module, error, diagnostics::DiagnosticPhase::Typecheck)),
+                );
+            }
+            let publication_info = if package.is_some() {
+                admitted
+                    .interface()
+                    .publication_type_info(loaves)
+                    .map_err(typecheck_failure)?
+            } else {
+                None
+            };
+            products.admit_namespace(idx, module, admitted, publication_info.unwrap_or_default());
         } else {
-            context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
+            context.check_module(&mut products, idx, dep_indexes, visit);
+        }
+        if !restored[idx] && context.program_entries.contains(module.file_path.as_path()) {
+            products.diagnostics.extend(
+                program_entries::signature_errors(module, &products.type_infos[idx])
+                    .into_iter()
+                    .map(|error| CliDiagnostic::in_module(module, error, diagnostics::DiagnosticPhase::Typecheck)),
+            );
+        }
+        if context.program_entries.contains(module.file_path.as_path()) {
+            products.diagnostics.extend(
+                program_entries::linked_signature_errors(module, unit, loaves)
+                    .into_iter()
+                    .map(|error| CliDiagnostic::in_module(module, error, diagnostics::DiagnosticPhase::Typecheck)),
+            );
         }
         let retired = release_checked_interfaces(
             &interfaces_to_release[idx],
@@ -198,7 +299,7 @@ pub(crate) fn typecheck_modules(
             );
         }
     }
-    products.finish(modules, package)
+    products.finish(modules, unit.source_package().or(package))
 }
 
 /// Publish conflicts that can be seen only across the unit's authored declarations.
@@ -213,12 +314,8 @@ fn record_rename_conflicts(modules: &[ParsedModule], unit: &UnitDescription, dia
         typechecker::declaration_rename_conflicts(module_asts, unit.record_package_identity().as_ref(), true)
     {
         let module = &modules[index];
-        diagnostics.push(CliDiagnostic {
-            file_path: module.file_path.to_string_lossy().to_string(),
-            source: module.source.clone(),
-            phase: typecheck_diagnostic_phase(module, &error),
-            error,
-        });
+        let phase = typecheck_diagnostic_phase(module, &error);
+        diagnostics.push(CliDiagnostic::in_module(module, error, phase));
     }
 }
 
@@ -245,7 +342,6 @@ fn release_checked_interfaces(
 }
 
 /// Keep each pass-owned interface through its observer, its import cycle, and its last transitive reader.
-/// The editor owns any independently retained interface. Releasing the pass's reference preserves that reuse.
 fn interface_release_points(last_readers: &[Option<usize>], cycle_peers: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut releases = vec![Vec::new(); last_readers.len()];
     for (provider, (reader, peers)) in last_readers.iter().zip(cycle_peers).enumerate() {
@@ -293,13 +389,19 @@ fn restored_components(namespace_records: &[Option<NamespaceAdmission>], cycle_p
 
 /// The inputs one typecheck pass reads, and the checkers it configures from them.
 struct CheckContext<'a> {
+    /// Borrowed source paths that selected this request's process entries during collection.
+    program_entries: std::collections::HashSet<&'a Path>,
     modules: &'a [ParsedModule],
     unit: &'a UnitDescription,
     loaves: &'a Arc<LoafIndex>,
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
     vocabulary_package: Option<Arc<VocabularyPackage>>,
     package: Option<&'a str>,
+    /// One manifest label shared by this pass's checkers without granting their symbols package ownership.
+    diagnostic_package_name: Option<Arc<str>>,
     graph_body_records: &'a incan_frontend::checker_records::GraphBodyRecords,
+    /// The request's one resolver of package paths, which every stored namespace's table is resolved through.
+    package_paths: Arc<incan_frontend::package_paths::PackagePathResolver>,
     body_reuse: &'a dyn crate::session::CallableBodySource,
     cycle_peers: &'a [Vec<usize>],
     check_receivers: bool,
@@ -361,12 +463,8 @@ struct CheckProducts {
     dependency_interfaces: Vec<Option<Arc<ModuleDependencyInterface>>>,
 }
 
-/// A checked module's checker, its newly sealed interface, and the warnings an editor retains.
-type CheckedModule = (
-    typechecker::TypeChecker,
-    Option<Arc<ModuleDependencyInterface>>,
-    Option<Vec<diagnostics::CompileError>>,
-);
+/// A checked module's checker and its newly sealed interface.
+type CheckedModule = (typechecker::TypeChecker, Option<Arc<ModuleDependencyInterface>>);
 
 impl CheckContext<'_> {
     /// The exported symbols of one module, computed on first use.
@@ -379,10 +477,12 @@ impl CheckContext<'_> {
         let mut checker = typechecker::TypeChecker::new();
         checker.set_declared_crate_names(self.declared.clone());
         checker.set_current_module_path(Some(module.path_segments.clone()));
-        checker.set_current_package_identity(self.package.map(str::to_owned));
+        checker.set_current_package_identity(self.package.or_else(|| self.unit.source_package()).map(str::to_owned));
+        checker.set_diagnostic_package_name(self.diagnostic_package_name.clone());
         checker.set_record_package_identity(self.unit.record_package_identity());
         checker.set_record_identity_absence(self.unit.record_identity_absence());
         checker.set_project_library(self.unit.project_library.clone());
+        checker.set_program_entry_module(self.unit.library_entry_module(&module.file_path));
         register_module_path_segments(&mut checker, self.modules);
         checker.set_loaves(Arc::clone(self.loaves));
         checker.set_dependency_interface_preparation_cache(self.dependency_preparations.clone());
@@ -398,18 +498,35 @@ impl CheckContext<'_> {
         checker
     }
 
-    /// Each module's admitted graph namespace, if the request offers one that belongs to it.
+    /// Each module's admitted graph namespace, if the request offers one that belongs to it. A module path can be
+    /// physical while the project root is spelled as given, so the root is tried in both forms, as a check does; the
+    /// key is the project-relative path with `/` between components.
     fn namespace_records(&self) -> Result<Vec<Option<NamespaceAdmission>>, String> {
+        let project_root = self.unit.project_root.as_path();
+        let physical_root = match incan_loaf_names::physical(project_root) {
+            Ok(root) => Some(root),
+            Err(error) if incan_loaf_names::is_unaddressable(&error) => return Err(error.to_string()),
+            Err(_) => None,
+        };
+        let roots = std::iter::once(project_root)
+            .chain(physical_root.as_deref())
+            .collect::<Vec<_>>();
+        let mut interfaces = LoadedInterfaces::default();
         self.modules
             .iter()
             .map(|module| {
-                let source = module
-                    .file_path
-                    .strip_prefix(&self.unit.project_root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned());
+                let source = roots
+                    .iter()
+                    .find_map(|root| module.file_path.strip_prefix(root).ok())
+                    .map(incan_loaf_names::portable);
                 let Some(source) = source else { return Ok(None) };
                 let refused = |error| format!("graph namespace `{source}` refused: {error:?}");
+                if !self
+                    .offered_loaf_interfaces_current(&source, &mut interfaces)
+                    .map_err(refused)?
+                {
+                    return Ok(None);
+                }
                 // An unchanged namespace is admitted by its header when the request offers one; its frame is opened
                 // only for the interfaces a checked module installs, or by a consumer that lowers it.
                 let admitted = match self.graph_body_records.namespace_admission(&source).map_err(refused)? {
@@ -420,9 +537,36 @@ impl CheckContext<'_> {
                         .map_err(refused)?
                         .map(NamespaceAdmission::Record),
                 };
-                Ok(admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments)))
+                let admitted =
+                    admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments));
+                // Its package roots name rows of its table: one whose path no longer resolves has the module checked.
+                Ok(admitted.filter(|admitted| match admitted.header().resolve_package_roots(&self.package_paths) {
+                    Ok(_) => true,
+                    Err(refusal) => {
+                        tracing::debug!(target: "incan::invocation", module = source.as_str(), reason = refusal.reason(), "incan_driver::package_path_refused");
+                        false
+                    }
+                }))
             })
             .collect()
+    }
+
+    /// Whether every Loaf interface the request names for a namespace it selected by a key alone is the interface this
+    /// unit loaded. A namespace a source graph selected names none, and its receipts witness what it read; a row of
+    /// another model admits nothing. A namespace that fails this is checked, not refused. `interfaces` holds what the
+    /// check already read of each Loaf.
+    fn offered_loaf_interfaces_current(
+        &self,
+        source: &str,
+        interfaces: &mut LoadedInterfaces,
+    ) -> Result<bool, RecordAdapterFault> {
+        Ok(match self.graph_body_records.namespace_loaf_interfaces(source)? {
+            NamespaceLoafInterfaces::NotOffered => true,
+            NamespaceLoafInterfaces::Unreadable => false,
+            NamespaceLoafInterfaces::Named(named) => {
+                interfaces.current(&named, |key| loaded_loaf_interface(self.loaves, key))
+            }
+        })
     }
 
     /// Check one module against its dependencies and record its facts, interface or diagnostics.
@@ -432,7 +576,6 @@ impl CheckContext<'_> {
         idx: usize,
         dep_indexes: &[usize],
         visit: &mut dyn FnMut(&ParsedModule, &typechecker::TypeChecker, Option<&ModuleDependencyInterface>),
-        retained: Option<&mut crate::check::RetainedModuleChecks>,
     ) {
         let module = &self.modules[idx];
         let deps_for_module = dep_indexes
@@ -455,29 +598,23 @@ impl CheckContext<'_> {
         if !self.cycle_peers[idx].is_empty() && products.dependency_interfaces[idx].is_none() {
             self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
         }
-        let checked = self.checked_module(products, idx, dep_indexes, &deps_for_module, visit, retained.is_some());
+        let checked = self.checked_module(products, idx, dep_indexes, &deps_for_module, visit);
         match checked {
-            Ok((checker, interface, warnings)) => {
+            Ok((checker, interface)) => {
                 if let Some(interface) = interface {
                     products.dependency_interfaces[idx] = Some(interface);
                 }
                 visit(module, &checker, products.dependency_interfaces[idx].as_deref());
                 let mut input_checks = checker.callable_input_checks();
-                let receivers = (self.check_receivers || retained.is_some())
+                let receivers = self
+                    .check_receivers
                     .then(|| SourceReceivers::checked(module, &checker))
                     .flatten();
-                products.source_receivers.push(receivers.clone());
+                products.source_receivers.push(receivers);
                 let info = Arc::new(checker.into_type_info());
                 input_checks.extend(info.call_overlap_checks());
                 products.callable_inputs.record(idx, input_checks);
                 products.callable_inputs.record_place_aliases(idx, &info);
-                if products.defer_warnings {}
-                if info.c_abi.bindings.is_empty()
-                    && let (Some(cache), Some(interface), Some(warnings)) =
-                        (retained, products.dependency_interfaces[idx].as_ref(), warnings)
-                {
-                    cache.stage(idx, interface, warnings, receivers, Arc::clone(&info));
-                }
                 products.type_infos.push(info);
                 products.namespace_bodies.push(None);
             }
@@ -488,12 +625,11 @@ impl CheckContext<'_> {
                     self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
                 }
                 products.type_infos.push(Arc::default());
+                products.source_receivers.push(None);
                 products.namespace_bodies.push(None);
-                products.diagnostics.extend(errs.into_iter().map(|error| CliDiagnostic {
-                    file_path: module.file_path.to_string_lossy().to_string(),
-                    source: module.source.clone(),
-                    phase: typecheck_diagnostic_phase(module, &error),
-                    error,
+                products.diagnostics.extend(errs.into_iter().map(|error| {
+                    let phase = typecheck_diagnostic_phase(module, &error);
+                    CliDiagnostic::in_module(module, error, phase)
                 }));
             }
         }
@@ -507,7 +643,6 @@ impl CheckContext<'_> {
         dep_indexes: &[usize],
         deps_for_module: &[(&str, &incan_frontend::ast::Program)],
         visit: &mut dyn FnMut(&ParsedModule, &typechecker::TypeChecker, Option<&ModuleDependencyInterface>),
-        retain_warnings: bool,
     ) -> Result<CheckedModule, Vec<diagnostics::CompileError>> {
         let module = &self.modules[idx];
         let exports_for_module = dep_indexes
@@ -558,8 +693,7 @@ impl CheckContext<'_> {
                         self.own_standard_package.is_none(),
                     )
                 });
-            let warnings = retain_warnings.then(|| checker.warnings().to_vec());
-            (checker, interface, warnings)
+            (checker, interface)
         })
     }
 
@@ -624,7 +758,13 @@ impl CheckProducts {
     }
 
     /// A module restored whole from its admitted namespace: its Body IR and header, or its header alone.
-    fn admit_namespace(&mut self, idx: usize, module: &ParsedModule, admitted: NamespaceAdmission) {
+    fn admit_namespace(
+        &mut self,
+        idx: usize,
+        module: &ParsedModule,
+        admitted: NamespaceAdmission,
+        publication_info: Arc<TypeCheckInfo>,
+    ) {
         self.stored_callable_evidence[idx] = Some(Arc::clone(match &admitted {
             NamespaceAdmission::Header(header) => &header.stored_callable_evidence,
             NamespaceAdmission::Record(record) => &record.header.stored_callable_evidence,
@@ -633,18 +773,18 @@ impl CheckProducts {
         self.record_typecheck_warnings(
             module,
             match &admitted {
-                NamespaceAdmission::Header(header) => &header.warnings,
-                NamespaceAdmission::Record(record) => &record.header.warnings,
+                NamespaceAdmission::Header(header) => header.current_warnings(),
+                NamespaceAdmission::Record(record) => record.header.current_warnings(),
             },
         );
-        self.type_infos.push(Arc::default());
+        self.type_infos.push(publication_info);
         self.source_receivers.push(None);
         match admitted {
             NamespaceAdmission::Record(record) => {
                 self.namespace_bodies.push(Some(record.body_ir));
                 self.lowering_namespaces.push(Arc::clone(&record.header));
                 self.namespace_package_roots
-                    .extend(record.header.package_roots.iter().cloned());
+                    .extend(record.header.current_package_roots().iter().cloned());
             }
             NamespaceAdmission::Header(header) => {
                 self.namespace_bodies.push(None);
@@ -653,63 +793,56 @@ impl CheckProducts {
         }
     }
 
-    /// A module an editor already checked: its retained warnings and facts for readers that need an input proof.
-    fn reuse_retained(&mut self, index: usize, module: &ParsedModule, entry: &crate::check::RetainedModule) {
-        let warnings = &entry.warnings;
-        self.source_receivers.push(entry.receivers.clone());
-        self.warnings.extend(parser_warning_diagnostics(module));
-        self.record_typecheck_warnings(module, warnings);
-        self.type_infos.push(Arc::clone(&entry.type_info));
-        self.callable_inputs
-            .record(index, entry.type_info.call_overlap_checks().collect());
-        self.callable_inputs.record_place_aliases(index, &entry.type_info);
-        self.namespace_bodies.push(None);
-    }
-
     /// Deliver the selected module warnings to the console and structured report using the current source path.
     fn record_typecheck_warnings(&mut self, module: &ParsedModule, warnings: &[diagnostics::CompileError]) {
         if !self.defer_warnings {
-            render_module_warnings(module.file_path.to_string_lossy().as_ref(), &module.source, warnings);
+            render_module_warnings(&module_file_name(module), &module.source, warnings);
         }
         self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
     }
 
-    /// The pass's products, or its diagnostics with every module's source for rendering them.
+    /// The pass's products, or its diagnostics with every module's source for rendering them, and the products
+    /// beside them.
     fn finish(
         mut self,
         modules: &[ParsedModule],
         package: Option<&str>,
-    ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+    ) -> Result<TypecheckedModules, TypecheckFailure> {
         let evidence = self
             .type_infos
             .iter()
             .zip(&self.stored_callable_evidence)
-            .map(|(info, retained)| retained.as_deref().unwrap_or_else(|| info.stored_callable_evidence()));
+            .zip(modules)
+            .map(|((info, retained), module)| {
+                (
+                    retained.as_deref().unwrap_or_else(|| info.stored_callable_evidence()),
+                    !consumes_stored_callable_guarantees(module),
+                )
+            });
         let (stored_callable_contracts, errors) = StoredCallableContracts::settle(evidence);
         self.diagnostics.extend(errors.into_iter().map(|(index, error)| {
             let module = &modules[index];
-            CliDiagnostic {
-                file_path: module.file_path.to_string_lossy().into_owned(),
-                source: module.source.clone(),
-                phase: typecheck_diagnostic_phase(module, &error),
-                error,
-            }
+            let phase = typecheck_diagnostic_phase(module, &error);
+            CliDiagnostic::in_module(module, error, phase)
         }));
-        if self.diagnostics.is_empty() {
-            return Ok(TypecheckedModules {
-                type_infos: self.type_infos,
-                callable_inputs: self.callable_inputs,
-                stored_callable_contracts,
-                source_receivers: self.source_receivers,
-                namespace_bodies: self.namespace_bodies,
-                lowering_namespaces: self.lowering_namespaces,
-                namespace_package_roots: self.namespace_package_roots,
-                header_admitted: self.header_admitted,
-                warnings: self.warnings,
-            });
+        let diagnostics = std::mem::take(&mut self.diagnostics);
+        let warnings = std::mem::take(&mut self.warnings);
+        let checked = TypecheckedModules {
+            type_infos: self.type_infos,
+            callable_inputs: self.callable_inputs,
+            stored_callable_contracts,
+            source_receivers: self.source_receivers,
+            namespace_bodies: self.namespace_bodies,
+            lowering_namespaces: self.lowering_namespaces,
+            namespace_package_roots: self.namespace_package_roots,
+            header_admitted: self.header_admitted,
+            warnings: Vec::new(),
+        };
+        if diagnostics.is_empty() {
+            return Ok(TypecheckedModules { warnings, ..checked });
         }
-        Err(CliDiagnosticFailure {
-            diagnostics: self.diagnostics,
+        let failure = CliDiagnosticFailure {
+            diagnostics,
             related_sources: modules
                 .iter()
                 .map(|module| {
@@ -719,16 +852,14 @@ impl CheckProducts {
                             module_path: module.path_segments.clone(),
                         })
                         .unwrap_or_else(|| SymbolOrigin::Module(module.path_segments.clone()));
-                    (
-                        origin,
-                        CliDiagnosticSource {
-                            file_path: module.file_path.to_string_lossy().to_string(),
-                            source: module.source.clone(),
-                        },
-                    )
+                    (origin, CliDiagnosticSource::of_module(module))
                 })
                 .collect(),
-            warnings: self.warnings,
+            warnings,
+        };
+        Err(TypecheckFailure {
+            failure,
+            partial: Some(Box::new(checked)),
         })
     }
 }
@@ -793,7 +924,7 @@ fn verify_checked_c_bindings(
         None => selected_plan.cloned().or_else(CAbiVerificationPlan::host),
     };
     let Some(plan) = plan else {
-        let message = "checked C bindings currently require a Linux x86-64 or macOS arm64 host verification target";
+        let message = "checked C bindings currently require a Linux x86-64, Windows x86-64 or macOS arm64 host verification target";
         for (_, module, binding) in bindings {
             diagnostics_out.push(binding_refusal(module, binding.span, message.to_string()));
         }
@@ -849,12 +980,11 @@ fn verify_checked_c_bindings(
 
 /// A checked C binding's refusal at its span in `module`.
 fn binding_refusal(module: &ParsedModule, span: incan_frontend::ast::Span, message: String) -> CliDiagnostic {
-    CliDiagnostic {
-        file_path: module.file_path.to_string_lossy().to_string(),
-        source: module.source.clone(),
-        phase: diagnostics::DiagnosticPhase::Typecheck,
-        error: diagnostics::CompileError::type_error(message, span),
-    }
+    CliDiagnostic::in_module(
+        module,
+        diagnostics::CompileError::type_error(message, span),
+        diagnostics::DiagnosticPhase::Typecheck,
+    )
 }
 
 /// Resolve a `c.loaf_library` binding against the Clove the unit describes (RFC 159).
@@ -947,77 +1077,30 @@ enum NamespaceAdmission {
 }
 
 impl NamespaceAdmission {
+    /// The admitted header.
+    fn header(&self) -> &incan_frontend::checker_records::GraphNamespaceHeader {
+        match self {
+            Self::Header(header) => header,
+            Self::Record(record) => &record.header,
+        }
+    }
+
     /// The admitted declaration surface.
     fn interface(&self) -> &Arc<dyn incan_frontend::checker_records::GraphNamespaceInterface> {
-        match self {
-            Self::Header(header) => &header.interface,
-            Self::Record(record) => &record.header.interface,
-        }
+        &self.header().interface
     }
 }
 
-type SelectedNamespace<'a> = (
-    usize,
-    &'a Path,
-    &'a Arc<dyn incan_frontend::checker_records::GraphNamespaceInterface>,
-);
-type InstalledNamespace = (usize, Arc<ModuleDependencyInterface>);
-
-/// Materialize only the sealed namespaces a checked module reads, admitting the compiled types they name under the
-/// provider instances `loaves` selects. Disjoint immutable interfaces can be decoded independently. The requesting
-/// checker still installs their tables in source dependency order.
-fn restore_dependency_interfaces(
-    selected: &[SelectedNamespace<'_>],
-    loaves: &LoafIndex,
-) -> Result<Vec<InstalledNamespace>, String> {
-    /// Decode one contiguous batch in dependency order and retain its original module indexes.
-    fn restore(
-        batch: &[SelectedNamespace<'_>],
-        parent: &tracing::Span,
-        loaves: &LoafIndex,
-    ) -> Result<Vec<InstalledNamespace>, String> {
-        batch.iter().map(|&(index, path, interface)| {
-            let _install = tracing::trace_span!(target: "incan::invocation", parent: parent, "incan_driver::restore_dependency_interface", module = %path.display()).entered();
-            Ok((index, interface.installable()?.rebound_to(loaves)))
-        }).collect()
-    }
-
-    const MAX_WORKERS: usize = 4;
-    let parent = tracing::Span::current();
-    if selected.len() < MAX_WORKERS * 2 {
-        return restore(selected, &parent, loaves);
-    }
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let jobs = crate::invocation_inputs::setting("INCAN_JOBS")
-        .and_then(|value| value.into_string().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(MAX_WORKERS);
-    let workers = available.min(jobs).clamp(1, MAX_WORKERS);
-    if workers == 1 {
-        return restore(selected, &parent, loaves);
-    }
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    std::thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        for batch in selected.chunks(selected.len().div_ceil(workers)) {
-            let dispatch = &dispatch;
-            let parent = &parent;
-            let task = std::thread::Builder::new()
-                .name(format!("incan-namespace-{}", batch[0].0))
-                .stack_size(incan_frontend::compiler_stack::compiler_stack_bytes())
-                .spawn_scoped(scope, move || {
-                    tracing::dispatcher::with_default(dispatch, || restore(batch, parent, loaves))
-                })
-                .map_err(|error| format!("could not start dependency interface worker: {error}"))?;
-            tasks.push(task);
-        }
-        let mut interfaces = Vec::with_capacity(selected.len());
-        for task in tasks {
-            match task.join() {
-                Ok(result) => interfaces.extend(result?),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        Ok(interfaces)
-    })
+/// Whether a module only consumes the stored callable guarantees of the modules it is checked with: a module that
+/// declares a module-level `main`, a program's entry, or a test module. It is a consumer in every compilation it is
+/// part of, also when another module imports it, so no program or test changes what the library guarantees.
+fn consumes_stored_callable_guarantees(module: &ParsedModule) -> bool {
+    crate::testing::discovery::is_named_test_file(&module.file_path)
+        || module.ast.declarations.iter().any(|declaration| {
+            matches!(
+                &declaration.node,
+                incan_frontend::ast::Declaration::Function(function)
+                    if function.name == incan_lang::lang::conventions::ENTRYPOINT_NAME
+            )
+        })
 }

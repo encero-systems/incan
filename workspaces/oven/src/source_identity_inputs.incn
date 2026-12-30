@@ -3,8 +3,9 @@
 from std.fs import Path
 from std.json import JsonValue
 from error_text import intake_result
-from intake import ManifestReader, admitted_digest, read_manifest_snapshot
-from local_admission import loaf_entries_from_snapshot
+from intake import ManifestReader, admitted_digest, git_source_of, read_manifest_snapshot, registry_source_of
+from local_admission import loaf_entries_from_selection
+from loaf_source_manifest import selection_of
 from source_archive_codec import archive_digest
 
 pub const ARCHIVE_RULE: str = "incan.loaf.source-archive/1"
@@ -26,12 +27,21 @@ pub class SourceReads:
         """Use an already admitted archive or read the same archive from its live directory once."""
         if let Some(found) = self.identities.get(directory):
             return Ok(found)
+        if let Some(source) = registry_source_of(reader, directory):
+            self.identities[directory] = source.checksum
+            return Ok(source.checksum)
         if let Some(admitted) = admitted_digest(reader, directory):
             self.identities[directory] = admitted
             return Ok(admitted)
         root = Path(directory)
         snapshot = intake_result(read_manifest_snapshot(root, reader))?
-        entries = loaf_entries_from_snapshot(root, snapshot)?
+        mut selection = selection_of(root, snapshot)?
+        if git_source_of(reader, directory) is not None:
+            # The verified Git archive carries each reached Loaf's own sliced lock, not a whole workspace lock.
+            own_lock = root.joinpath("oven.lock")
+            if own_lock.exists() or own_lock.is_symlink():
+                selection.lock_source = Some(own_lock)
+        entries = loaf_entries_from_selection(selection, snapshot)?
         self.files += len(entries)
         for entry in entries:
             self.size += len(entry.data)

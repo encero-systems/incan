@@ -21,6 +21,7 @@ def render(items: list[int]) -> str:
 
 
 pub def main() -> None:
+    generic_items()
     xs: list[int] = [1, 2, 3]
     others: list[int] = [10, 20]
     println(render(xs.iter().map(double).collect()))
@@ -41,3 +42,119 @@ pub def main() -> None:
     println(render(xs.iter().take(2).flat_map(twice).collect()))
     batches: list[list[int]] = xs.iter().batch(2).collect()
     println(f"{len(batches)} {len(batches[1])}")
+
+
+model Entry:
+    value: int
+
+def entry_value(value: Entry) -> int:
+    """Read an owned model item's integer field."""
+    return value.value
+
+def keep_entry(value: Entry) -> bool:
+    """Keep model items with a positive field."""
+    return value.value > 0
+
+def narrow(value: i16) -> f32:
+    """Return an exact-width float from an exact-width input."""
+    return 2.0f32
+
+def positive(value: float) -> bool:
+    """Select positive float items."""
+    return value > 0.0
+
+def first(value: tuple[int, int]) -> int:
+    """Read the first field of a tuple item."""
+    return value.0
+
+def present(value: str) -> bool:
+    """Select nonempty text items."""
+    return len(value) > 0
+
+def expand(value: str) -> set[str]:
+    """Expand one text item into an owned set."""
+    return {value}
+
+
+def true_value(value: bool) -> bool:
+    """Return the predicate's bool item."""
+    return value
+
+def append_text(acc: str, item: str) -> str:
+    """Append one item to the owned text accumulator."""
+    return acc + item
+
+
+const NAMES: FrozenList[str] = ["a", "b"]
+const POINTS: FrozenSet[tuple[str, int]] = {("a", 1)}
+
+def names(value: int) -> FrozenList[str]:
+    """Return the baked text expansion."""
+    return NAMES
+
+def points(value: int) -> FrozenSet[tuple[str, int]]:
+    """Return the baked tuple expansion."""
+    return POINTS
+
+def twice_wide(value: int) -> int:
+    """Double an int input."""
+    return value * 2
+
+def twice_narrow(value: i16) -> int:
+    """Convert a narrow item explicitly before calling the wider function."""
+    return twice_wide(int(value))
+
+
+model Seed:
+    value: int
+
+    def clone(self) -> Self:
+        """Show that fold moves its initial accumulator: an authored clone runs only where the source calls it."""
+        return Seed(value=self.value + 10)
+
+def add_seed(acc: Seed, item: int) -> Seed:
+    """Return a fresh accumulated model without another clone."""
+    return Seed(value=acc.value + item)
+
+def fold_owned[U](values: Generator[int], initial: U, combine: Callable[(U, int) -> U]) -> U:
+    """Infer the initial snapshot capability in a generic forwarding function."""
+    return values.fold(initial, combine)
+
+
+def held_map(transform: Callable[(int) -> int]) -> list[int]:
+    """Use a callable parameter as a lazy mapper before collecting its items."""
+    return (value for value in [1, 2]).map(transform).collect()
+
+def generic_items() -> None:
+    """Assert callbacks preserve owned item layouts and frozen expansions convert one polled item."""
+    callback = twice_wide
+    assert (value for value in [1i16]).map(callback).collect() == [2]
+    assert held_map(twice_wide) == [2, 4]
+    assert (value for value in [1] if false).fold(Seed(value=2), add_seed).value == 2
+    assert fold_owned((value for value in [1]), Seed(value=2), add_seed).value == 3
+    assert (value for value in [1]).iter().collect() == [1]
+    assert (value for value in [(1, 2)]).iter().collect() == [(1, 2)]
+    assert zip([1], [2]).iter().collect() == [(1, 2)]
+    assert zip([1], [2]).map(first).collect() == [1]
+    assert zip([1], [2]).collect() == [(1, 2)]
+    assert zip([1], [2]).count() == 1
+    assert (value for value in [1]).flat_map(names).take(1).collect() == ["a"]
+    assert (value for value in [1]).flat_map(points).collect() == [("a", 1)]
+    assert (value for value in [1i16]).map(twice_narrow).collect() == [2]
+    assert (value for value in [1i16]).map(twice_wide).collect() == [2]
+    assert (value for value in [true, true]).all(true_value)
+    assert (value for value in [1.0, 2.0]).any(positive)
+    assert (value for value in ["a", "b"]).fold("x", append_text) == "xab"
+    assert (value for value in ["a", "b"]).reduce("x", append_text) == "xab"
+    assert (value for value in ["", "a"]).find(present) == Some("a")
+    (value for value in ["a"]).fold("", append_text)
+    (value for value in ["a"]).find(present)
+    assert (value for value in [Entry(value=2)]).map(entry_value).collect() == [2]
+    assert len((value for value in [Entry(value=2)]).filter(keep_entry).collect()) == 1
+    assert (value for value in [1i16]).map(narrow).collect() == [2.0f32]
+    assert (value for value in [1.0, 2.0]).take_while(positive).collect() == [1.0, 2.0]
+    assert (value for value in [(1, 2)]).map(first).collect() == [1]
+    assert (value for value in ["a", ""]).filter(present).collect() == ["a"]
+    assert (value for value in ["a"]).flat_map(expand).collect() == ["a"]
+    assert (value for value in [(1, 2)]).enumerate().collect() == [(0, (1, 2))]
+    assert (value for value in [(1, 2)]).zip((value for value in ["a"])).collect() == [((1, 2), "a")]

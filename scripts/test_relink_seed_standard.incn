@@ -1,0 +1,270 @@
+"""
+The seed standard checkout carries the working tree's edits outside the seed's standard module sources, and describes
+those modules with the seed's dependency graph.
+"""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.toml import TomlValue
+from check_support import io_result, make_directory, read, toml_result, write
+from release_git import command_text
+from native_build import NativeContext
+from relink_seed_dependencies import match_seed_dependencies
+from relink_seed_standard import carry_working_changes, clone_relink_source, seed_standard_context
+from relink_tree_standard import TREE_STANDARD, require_tree_standard, tree_standard_changed
+
+# The seed's standard module sources, which the checkout holds from the seed, never from the working tree.
+const SEED_SOURCES: FrozenList[str] = ["loaves/stdlib/primitives/src"]
+
+
+def test_a_working_edit_reaches_the_seed_standard_checkout() -> Result[None, str]:
+    """An edited, a deleted and an untracked file are carried; the seed's module sources and ignored files are not."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repository, checkout = committed_pair(temporary.path())?
+    # The working tree's edits, as a red run makes them, and one in the seed's module sources.
+    put(repository, "loaves/kernel/incan_authority/src/lib.rs", "pub fn red() {}\n")?
+    io_result(repository.joinpath("loaves/kernel/incan_authority/src/old.rs").unlink())?
+    put(repository, "loaves/kernel/incan_authority/src/new.rs", "pub fn new() {}\n")?
+    put(repository, "loaves/stdlib/primitives/src/lib.incn", "def working() -> None:\n    pass\n")?
+    put(checkout, "loaves/stdlib/primitives/target/out.txt", "built\n")?
+
+    carry_working_changes(repository, checkout, [source for source in SEED_SOURCES])?
+
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/lib.rs"))? == "pub fn red() {}\n"
+    assert not checkout.joinpath("loaves/kernel/incan_authority/src/old.rs").exists()
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/new.rs"))? == "pub fn new() {}\n"
+    assert read(checkout.joinpath("loaves/stdlib/primitives/src/lib.incn"))? == "def seed() -> None:\n    pass\n"
+    assert read(checkout.joinpath("loaves/stdlib/primitives/target/out.txt"))? == "built\n"
+    return Ok(None)
+
+
+def test_an_edit_put_back_is_put_back_in_the_seed_standard_checkout() -> Result[None, str]:
+    """Once the working tree is clean again, the checkout holds HEAD's files again outside the seed's sources."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repository, checkout = committed_pair(temporary.path())?
+    put(repository, "loaves/kernel/incan_authority/src/lib.rs", "pub fn red() {}\n")?
+    io_result(repository.joinpath("loaves/kernel/incan_authority/src/old.rs").unlink())?
+    put(repository, "loaves/kernel/incan_authority/src/new.rs", "pub fn new() {}\n")?
+    carry_working_changes(repository, checkout, [source for source in SEED_SOURCES])?
+    # The red run is over: the working tree is HEAD again.
+    _ = git(repository, ["restore", "--staged", "--worktree", "--", "."])?
+    io_result(repository.joinpath("loaves/kernel/incan_authority/src/new.rs").unlink())?
+
+    carry_working_changes(repository, checkout, [source for source in SEED_SOURCES])?
+
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/lib.rs"))? == "pub fn green() {}\n"
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/old.rs"))? == "pub fn old() {}\n"
+    assert not checkout.joinpath("loaves/kernel/incan_authority/src/new.rs").exists()
+    status = git(checkout, ["status", "--porcelain", "--", "loaves/kernel"])?
+    assert status == "", status
+    return Ok(None)
+
+
+def test_modules_without_rust_keep_the_dependency_graph_of_their_seed() -> Result[None, str]:
+    """
+    A Loaf without a Rust library is described with the seed's edges: one only the candidate declares is absent, one
+    only the seed declares is present, and a crate both declare keeps the version the candidate's registry serves.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed, checkout = two_generations(temporary.path(), "vocab",
+        '[project]\nname = "std/vocab"\nversion = "0.1.0"\n\n[dependencies]\n'
+        + 'tables = { loaf = "tables", path = "../../kernel/tables", version = "0.1.0" }\n'
+        + 'snap = { loaf = "crates-io/snap", version = "1", features = ["std"] }\n'
+        + 'gone = { loaf = "crates-io/gone", version = "3" }\n',
+        '[project]\nname = "std/vocab"\nversion = "0.2.0"\n\n[vocab]\nentry = "registration.incn"\n\n[dependencies]\n'
+        + 'codec = { path = "../../kernel/codec" }\nsnap = { loaf = "crates-io/snap", version = "2" }\n'
+        + 'brotli = { loaf = "crates-io/brotli", version = "9" }\n')?
+    for _ in range(2):
+        # A second relink projects the same checkout again.
+        match_seed_dependencies(checkout, seed, ["loaves/stdlib/vocab"])?
+        manifest = toml_result(TomlValue.parse(read(checkout.joinpath("loaves/stdlib/vocab/loaf.toml"))?))?
+        assert aliases(manifest)? == ["gone", "snap", "tables"], str(aliases(manifest)?)
+        assert toml_result(manifest.get[str]("dependencies.snap.version"))? == "2"
+        assert toml_result(manifest.get[list[str]]("dependencies.snap.features"))? == ["std"]
+        # The Loaf the edge reaches was renamed since the seed; the modules still import it by the seed's alias.
+        assert toml_result(manifest.get[str]("dependencies.tables.path"))? == "../../kernel/tables"
+        assert toml_result(manifest.get[str]("dependencies.tables.loaf"))? == "kernel/tables"
+        assert toml_result(manifest.get[str]("dependencies.tables.version"))? == "0.2.0"
+        # Everything but the dependencies is the candidate's.
+        assert toml_result(manifest.get[str]("project.version"))? == "0.2.0"
+        assert toml_result(manifest.get[str]("vocab.entry"))? == "registration.incn"
+    return Ok(None)
+
+
+def test_a_rust_library_keeps_the_candidates_native_graph() -> Result[None, str]:
+    """
+    A Loaf with a Rust library keeps the candidate's registry and Rust edges, which its library was built from. Only
+    its edges to Loaves without a Rust library are the seed's, so a Rust Loaf the candidate removed is not asked for.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    project = '[project]\nname = "std/data"\nversion = "0.1.0"\n\n[rust]\nname = "incan_std_data"\n\n[dependencies]\n'
+    seed, checkout = two_generations(temporary.path(), "data",
+        project + 'tables = { path = "../../kernel/tables" }\nremoved = { path = "../../kernel/removed" }\n'
+        + 'regex = { loaf = "crates-io/regex", version = "1" }\n',
+        project + 'codec = { path = "../../kernel/codec" }\nnative = { path = "../../kernel/native" }\n'
+        + 'serde = { loaf = "crates-io/serde", version = "1" }\n')?
+    match_seed_dependencies(checkout, seed, ["loaves/stdlib/data"])?
+    manifest = toml_result(TomlValue.parse(read(checkout.joinpath("loaves/stdlib/data/loaf.toml"))?))?
+    assert aliases(manifest)? == ["native", "serde", "tables"], str(aliases(manifest)?)
+    assert toml_result(manifest.get[str]("rust.name"))? == "incan_std_data"
+    return Ok(None)
+
+
+def test_an_unchanged_dependency_graph_leaves_the_manifest_as_written() -> Result[None, str]:
+    """A Rust library's proof covers its manifest, so a manifest whose graph is the seed's keeps its bytes."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    project = '[project]\nname = "std/data"\nversion = "0.2.0"\n\n[rust]\nname = "incan_std_data"\n\n'
+    candidate = (
+        project + '# A comment only the authored text holds.\n'
+        + '[dependencies]\nnative={path="../../kernel/native"}\n'
+    )
+    seed, checkout = two_generations(temporary.path(), "data",
+        project + '[dependencies]\nnative = { path = "../../kernel/native" }\n', candidate)?
+    match_seed_dependencies(checkout, seed, ["loaves/stdlib/data"])?
+    assert read(checkout.joinpath("loaves/stdlib/data/loaf.toml"))? == candidate
+    return Ok(None)
+
+
+def two_generations(root: Path, member: str, seed: str, candidate: str) -> Result[tuple[str, Path], str]:
+    """
+    The seed's commit and a checkout of the candidate's, for one standard Loaf with a manifest of each generation. The
+    kernel holds `native`, which has a Rust library, and `codec` and `tables`, which have none. The seed's also holds
+    `removed`, which has one.
+    """
+    repository = root.joinpath("repository")
+    make_directory(repository)?
+    _ = git(repository, ["init", "-q"])?
+    put(repository, "loaves/kernel/native/loaf.toml",
+        '[project]\nname = "native"\nversion = "0.1.0"\n\n[rust]\nname = "native"\n')?
+    removed = repository.joinpath("loaves/kernel/removed/loaf.toml")
+    put(repository, "loaves/kernel/removed/loaf.toml",
+        '[project]\nname = "removed"\nversion = "0.1.0"\n\n[rust]\nname = "removed"\n')?
+    put(repository, "loaves/kernel/codec/loaf.toml", '[project]\nname = "codec"\nversion = "0.1.0"\n')?
+    put(repository, "loaves/kernel/tables/loaf.toml", '[project]\nname = "tables"\nversion = "0.1.0"\n')?
+    put(repository, f"loaves/stdlib/{member}/loaf.toml", seed)?
+    commit_all(repository, "seed")?
+    revision = git(repository, ["rev-parse", "HEAD"])?.strip()
+    io_result(removed.unlink())?
+    put(repository, "loaves/kernel/tables/loaf.toml", '[project]\nname = "kernel/tables"\nversion = "0.2.0"\n')?
+    put(repository, f"loaves/stdlib/{member}/loaf.toml", candidate)?
+    commit_all(repository, "candidate")?
+    checkout = root.joinpath("checkout")
+    clone_relink_source(repository, checkout, git(repository, ["rev-parse", "HEAD"])?.strip())?
+    return Ok((revision, checkout))
+
+
+def aliases(manifest: TomlValue) -> Result[list[str], str]:
+    """The names of a manifest's dependencies in order."""
+    table = toml_result(toml_result(manifest.get_value("dependencies"))?.as_table())?
+    return Ok(sorted([name for name in table.keys()]))
+
+
+def commit_all(repository: Path, message: str) -> Result[None, str]:
+    """Commit every file of the fixture repository with a fixture identity."""
+    _ = git(repository, ["add", "-A"])?
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false"]
+    _ = git(repository, identity + ["commit", "-q", "-m", message])?
+    return Ok(None)
+
+
+def test_a_listed_loaf_comes_from_this_tree_and_any_other_from_the_seed() -> Result[None, str]:
+    """
+    1. The projection gives a listed Loaf this tree's modules, a new one among them, and its manifest.
+    2. An unlisted Loaf has the seed's modules alone.
+    3. The installed library stands in for a listed Loaf only while its modules are the installed ones.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repository = root.joinpath("repository")
+    make_directory(repository)?
+    _ = git(repository, ["init", "-q"])?
+    loaves = [loaf for loaf in TREE_STANDARD] + ["loaves/stdlib/primitives"]
+    installed = root.joinpath("installed")
+    for loaf in loaves:
+        name = loaf.split("/")[2]
+        for place in [repository.joinpath(loaf), installed.joinpath("stdlib").joinpath(name)]:
+            put(place, "loaf.toml", f'[project]\nname = "std/{name}"\nversion = "0.1.0"\n')?
+            put(place, "src/lib.incn", "def seed() -> None:\n    pass\n")?
+    commit_all(repository, "seed")?
+    seed = git(repository, ["rev-parse", "HEAD"])?.strip()
+    assert not tree_standard_changed(repository, installed)?
+    for loaf in loaves:
+        name = loaf.split("/")[2]
+        put(repository, f"{loaf}/loaf.toml", f'[project]\nname = "std/{name}"\nversion = "0.2.0"\n')?
+        put(repository, f"{loaf}/src/lib.incn", "def tree() -> None:\n    pass\n")?
+        put(repository, f"{loaf}/src/records.incn", "def record() -> None:\n    pass\n")?
+    commit_all(repository, "tree")?
+    context = NativeContext(
+        repo=repository, lane=root.joinpath("lane"), home=root.joinpath("home"), builder="",
+        stdlib=repository.joinpath("loaves/stdlib").0, evidence=root, timings=root.joinpath("timings.tsv"),
+        jobs=1, memory=0, timeout_seconds=1,
+    )
+    projected = seed_standard_context(context, seed, installed.joinpath("stdlib"))?.repo
+    # 1. One generation for a listed Loaf: modules and manifest are both this tree's.
+    for loaf in TREE_STANDARD:
+        assert "def tree()" in read(projected.joinpath(loaf).joinpath("src/lib.incn"))?
+        assert projected.joinpath(loaf).joinpath("src/records.incn").is_file()
+        assert 'version = "0.2.0"' in read(projected.joinpath(loaf).joinpath("loaf.toml"))?
+    # 2. The tree's new module of any other Loaf is absent.
+    assert "def seed()" in read(projected.joinpath("loaves/stdlib/primitives/src/lib.incn"))?
+    assert not projected.joinpath("loaves/stdlib/primitives/src/records.incn").exists()
+    # 3. The change asks for a rebuilt library.
+    assert tree_standard_changed(repository, installed)?
+    return Ok(None)
+
+
+def test_a_listed_loaf_the_seed_cannot_compile_alone_is_refused_by_name() -> Result[None, str]:
+    """A listed Loaf with a dependency, or one the seed's check refuses, stops the bootstrap and says how to go on."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repository = temporary.path().joinpath("repository")
+    home = temporary.path().joinpath("home")
+    installed = home.joinpath("installed")
+    make_directory(installed)?
+    loaf = TREE_STANDARD[0]
+    seed = home.joinpath("bin/incan")
+    put(home, "bin/incan", "#!/bin/sh\necho 'unknown form' >&2\nexit 1\n")?
+    _ = command_text("chmod", ["+x", seed.0])?
+    put(repository, f"{loaf}/loaf.toml", '[project]\nname = "std/listed"\n')?
+    put(repository, f"{loaf}/src/lib.incn", "def tree() -> None:\n    pass\n")?
+    unread = refused_text(require_tree_standard(repository, home, installed))
+    assert loaf in unread and "unknown form" in unread and "TREE_STANDARD" in unread, unread
+    put(repository, f"{loaf}/loaf.toml", '[project]\nname = "std/listed"\n\n[dependencies]\ncodec = "1"\n')?
+    linked = refused_text(require_tree_standard(repository, home, installed))
+    assert loaf in linked and "[dependencies]" in linked and "unknown form" not in linked, linked
+    return Ok(None)
+
+
+def refused_text(outcome: Result[None, str]) -> str:
+    """The refusal's text, or nothing when the call was accepted."""
+    match outcome:
+        Ok(_) => return ""
+        Err(reason) => return reason
+
+
+def committed_pair(root: Path) -> Result[tuple[Path, Path], str]:
+    """A repository with one commit, and its private checkout with the seed's module sources in place of HEAD's."""
+    repository = root.joinpath("repository")
+    make_directory(repository)?
+    _ = git(repository, ["init", "-q"])?
+    put(repository, ".gitignore", "target/\n")?
+    put(repository, "loaves/kernel/incan_authority/src/lib.rs", "pub fn green() {}\n")?
+    put(repository, "loaves/kernel/incan_authority/src/old.rs", "pub fn old() {}\n")?
+    put(repository, "loaves/stdlib/primitives/src/lib.incn", "def head() -> None:\n    pass\n")?
+    commit_all(repository, "base")?
+    revision = git(repository, ["rev-parse", "HEAD"])?.strip()
+    checkout = root.joinpath("checkout")
+    clone_relink_source(repository, checkout, revision)?
+    put(checkout, "loaves/stdlib/primitives/src/lib.incn", "def seed() -> None:\n    pass\n")?
+    return Ok((repository, checkout))
+
+
+def put(root: Path, name: str, text: str) -> Result[None, str]:
+    """Write one fixture file, making its directories."""
+    path = root.joinpath(name)
+    make_directory(path.parent())?
+    return write(path, text)
+
+
+def git(repository: Path, arguments: list[str]) -> Result[str, str]:
+    """Run git in the fixture repository."""
+    return command_text("git", ["-C", repository.0] + arguments)

@@ -168,7 +168,9 @@ impl TypeChecker {
             .filter(|property| self.member_binding_is_active(property.span))
             .collect::<Vec<_>>();
         for property in active_trait_properties {
-            let _ = self.resolve_type_checked(&property.node.return_type);
+            let result = self
+                .resolve_callable_return_annotation(&property.node.return_type, property.node.result_source.is_some());
+            self.record_property_ownership(&property.node, property.span, &result, &ResolvedType::SelfType);
             if property.node.body.is_some() {
                 self.errors.push(errors::trait_property_body_not_supported(
                     &tr.name,
@@ -214,7 +216,9 @@ impl TypeChecker {
         });
     }
 
-    /// Return Rust trait metadata for a direct `rust::...` import used in a `with` clause.
+    /// Resolve a Rust trait used in a `with` clause through its selected import and admitted facts. A forwarded
+    /// binding can retain its checked identity without an attached metadata projection; read that projection from
+    /// the current unit's admitted index. An attached projection remains the selected import's authority.
     pub(super) fn imported_rust_trait_candidate(
         &self,
         trait_name: &str,
@@ -223,11 +227,11 @@ impl TypeChecker {
         let SymbolKind::RustItem(info) = &sym.kind else {
             return None;
         };
-        let metadata = match &info.metadata {
-            Some(metadata) if matches!(metadata.kind, RustItemKind::Trait(_)) => Some(metadata.clone()),
-            Some(_) => None,
-            None => None,
-        };
+        let metadata = info
+            .metadata
+            .clone()
+            .or_else(|| self.rust_item_metadata_for_path(&info.path))
+            .filter(|metadata| matches!(metadata.kind, RustItemKind::Trait(_)));
         Some((info.path.clone(), metadata))
     }
 
@@ -278,6 +282,20 @@ impl TypeChecker {
     /// Return the path suffix used when comparing re-exported Rust trait paths.
     pub(in crate::typechecker) fn rust_trait_path_suffix(path: &str) -> &str {
         path.split_once("::").map(|(_, suffix)| suffix).unwrap_or(path)
+    }
+
+    /// Return whether a Rust type implements a trait: from its own implementation list first, otherwise through the
+    /// native trait evidence every trait proof reads, which also reads the trait's own implementations. A library's
+    /// impl of its own trait for a type another library defines is listed only on that trait.
+    pub(in crate::typechecker) fn rust_type_proves_trait(
+        &self,
+        owner: &ResolvedType,
+        type_metadata: &RustItemMetadata,
+        trait_path: &str,
+        trait_definition_path: Option<&str>,
+    ) -> bool {
+        Self::rust_type_metadata_implements_trait(type_metadata, trait_path, trait_definition_path)
+            || self.native_trait_evidence(owner, trait_path) == Some(true)
     }
 
     /// Return whether Rust type metadata proves the backing type implements the requested trait path.
@@ -352,7 +370,12 @@ impl TypeChecker {
                     }
                 }
             } else {
-                Self::rust_type_metadata_implements_trait(&backing_metadata, trait_path, trait_definition_path)
+                self.rust_type_proves_trait(
+                    &ResolvedType::RustPath(backing_path.to_owned()),
+                    &backing_metadata,
+                    trait_path,
+                    trait_definition_path,
+                )
             };
             if implemented {
                 self.type_info

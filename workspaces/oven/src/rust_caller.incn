@@ -6,15 +6,18 @@ from std.tempfile import TemporaryDirectory
 from rust::incan_loaf_names import artifact_stem
 from rust::incan_lang::lang::stdlib::facets import PRIMITIVES
 from codegen import remap_arguments, rust_arguments, unit_metadata
-from error_text import json_result
-from files import json_text, parse_json, write
+from files import json_text, write
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from pub::internal_models.caller_metadata import LibraryCallerSurface, CallerNativeBinding, library_caller_shape
+from pub::internal_models.caller_receipt_models import CallerReceipt, LibraryCallerReceipt
 from home import standard_packages
 from home_paths import release_directory, toolchain_directory
 from json_fields import field, required_text
 from loaf_local_graph import LocalFacet
-from native_closure_input import native_binding_pairs, native_bindings
+from native_closure_input import native_bindings
 from native_references import closure_reference, native_anchors, rust_native_document
-from publication import publish
+from publication import publish, publish_binary
 from pub::incan_platform.error_text import io_result
 from registry_units import is_dynamic_library
 from rust_activation import DependencyDomain, TargetConfiguration
@@ -22,10 +25,12 @@ from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal
 from rust_build import (
     BuiltUnit, RustBuild, extern_arguments, invoke_rustc, native_compiler_fingerprint, selected_toolchain,
 )
-from rust_caller_graph import caller_driver
+from rust_caller_graph import caller_driver_bytes
+from pub::internal_models.caller_protocol import CallerNativeSelection as NativeSelectionRecord
 from rust_caller_plan import CallerPlan
 from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
 from rust_target import target_configuration
+from target_link import target_code_options
 from target_selection import rustc_target_arguments
 from toolchain import NativeCrate, Toolchain
 from unit_freshness import fingerprint
@@ -148,25 +153,25 @@ def prepare_projection(
         bindings=bindings, search=search,
     )
     native.bindings.append(NativeCrate(name=callee.crate_name, path=callee.artifact))
-    selection = stage.joinpath("selection.json")
-    write(selection, json_text(caller_native_document(
+    selection = stage.joinpath("selection.crumb")
+    publish_binary(selection, caller_native_document(
         native, standard_interfaces(bake, request)?, bake.target, toolchain,
-    ))?)?
+    ).encode()?)?
     arguments = ["--rust-caller-exports", manifest.0, bake.key, selection.0, callee.crate_name] + bake.items
-    surface = parse_json(caller_driver(toolchain, arguments).map_err(
+    surface = LibraryCallerSurface.decode(caller_driver_bytes(toolchain, arguments).map_err(
         (reason) => projection_refusal(facet, sites, bake.items, reason),
     )?)?
-    if required_text(surface, "package")? != facet.package or required_text(surface, "version")? != facet.version:
+    if surface.package != facet.package or surface.version != facet.version:
         return Err(projection_refusal(facet, sites, bake.items, "the checked callee publication names a different Loaf"))
     # 2. The carrier imports its callee under the private implementation alias.
     source = stage.joinpath("caller.rs")
     artifact = stage.joinpath(artifact_name(bake))
-    write(source, required_text(surface, "source")?)?
-    callee_alias = required_text(surface, "callee_extern")?
+    write(source, surface.source)?
+    callee_alias = surface.callee_extern
     native.bindings[len(native.bindings) - 1] = NativeCrate(name=callee_alias, path=callee.artifact)
-    native.bindings.extend(projection_bindings(surface)?)
+    native.bindings.extend(projection_bindings(surface.native_externs))
     receipt = stage.joinpath(CALLER_RECEIPT)
-    publish(receipt, json_text(projection_receipt(bake, surface)?)?)?
+    publish_binary(receipt, projection_receipt(bake, surface)?.encode()?)?
     compile_caller(native, source, artifact, request.rustc, toolchain).map_err(
         (reason) => projection_refusal(facet, sites, bake.items, reason),
     )?
@@ -182,12 +187,9 @@ def prepare_projection(
     return Ok(None)
 
 
-pub def projection_bindings(surface: JsonValue) -> Result[list[NativeCrate], str]:
+pub def projection_bindings(bindings: list[CallerNativeBinding]) -> list[NativeCrate]:
     """Link the exact transitive crates that the pinned signature reader made directly nameable."""
-    return Ok([
-        NativeCrate(name=name, path=path)
-        for name, path in native_binding_pairs(surface, "native_externs", "Rust caller projection")?
-    ])
+    return [NativeCrate(name=binding.name, path=binding.path) for binding in bindings]
 
 
 def caller_bindings(path: Path, support: NativeCrate, toolchain: Toolchain) -> Result[list[NativeCrate], str]:
@@ -222,18 +224,12 @@ def standard_interfaces(bake: CallerBake, request: RustBuild) -> Result[list[str
 
 pub def caller_native_document(
     selected: CallerNativeSelection, manifests: list[str], target: str, toolchain: Toolchain,
-) -> JsonValue:
+) -> NativeSelectionRecord:
     """Pass the same admitted native closure to the compiler's header reader and to the caller linker."""
-    return JsonValue.object({
-        "sysroot": JsonValue.string(toolchain.sysroot),
-        "target": JsonValue.string(target),
-        "manifests": JsonValue.array([JsonValue.string(path) for path in manifests]),
-        "externs": JsonValue.array([
-            JsonValue.array([JsonValue.string(binding.name), JsonValue.string(binding.path)])
-            for binding in selected.bindings
-        ]),
-        "search": JsonValue.array([JsonValue.string(path) for path in selected.search]),
-    })
+    return NativeSelectionRecord(
+        sysroot=toolchain.sysroot, target=target, manifests=manifests,
+        externs=[(binding.name, binding.path) for binding in selected.bindings], search=selected.search,
+    )
 
 
 pub def compile_caller(
@@ -248,7 +244,7 @@ pub def compile_caller(
     for path in selected.search:
         arguments.extend(["-L", f"dependency={path}"])
     arguments.extend(rust_arguments(selected.profile))
-    arguments.extend(rustc_target_arguments(selected.host))
+    arguments.extend(rustc_target_arguments(selected.host) + target_code_options(selected.host)?)
     arguments.extend(remap_arguments(source.parent().0, [], Path(rustc).parent().parent().0)?)
     environment = {"CARGO_MANIFEST_DIR": source.parent().0}
     return invoke_rustc(rustc, arguments, environment, false, selected.crate_name)
@@ -280,42 +276,22 @@ def artifact_name(bake: CallerBake) -> str:
     return "libincan_caller-" + bake.key + ".rlib"
 
 
-def projection_receipt(bake: CallerBake, surface: JsonValue) -> Result[JsonValue, str]:
-    """Name the carrier, its exact producer input, the checked source map, and compiler and target compatibility."""
-    compiler = required_text(surface, "compiler")?
-    exports = json_result(surface.require("exports"))?
-    types = json_result(surface.require("types"))?
-    shape = fingerprint([CALLER_ABI, json_text(exports)?, json_text(types)?])?
-    return Ok(JsonValue.object({
-        "schema": JsonValue.string(CALLER_RECEIPT_SCHEMA),
-        "abi": JsonValue.string(CALLER_ABI),
-        "package_name": json_result(surface.require("package"))?,
-        "package_version": json_result(surface.require("version"))?,
-        "compiler_version_range": JsonValue.string(f"={compiler}"),
-        "manifest_schema_version": JsonValue.string(CALLER_RECEIPT_SCHEMA),
-        "caller_abi_version": JsonValue.string(f"{CALLER_ABI}:{shape}"),
-        "manifest_format": json_result(surface.require("manifest_format"))?,
-        "support_unit": JsonValue.string(bake.support_unit),
-        "support_version": JsonValue.string("1"),
-        "target": JsonValue.string(bake.target),
-        "profile": JsonValue.string(bake.profile),
-        "caller_facet_id": JsonValue.string(bake.facet),
-        "caller_unit": JsonValue.string(bake.key),
-        "oven_receipt": JsonValue.string(bake.key),
-        "asset": JsonValue.string(f"{bake.key}.loaf"),
-        "callee_unit": JsonValue.string(bake.callee_identity),
-        "callee_payload": JsonValue.string(bake.callee_payload),
-        "features": JsonValue.array([JsonValue.string(feature) for feature in bake.features]),
-        "exports": exports,
-        "types": types,
-        "panic_policy": JsonValue.string(bake.panic_policy),
-        "no_std": JsonValue.string("unsupported"),
-        "c_abi": JsonValue.string("unsupported"),
-        "dynamic_plugins": JsonValue.string("unsupported"),
-        "allocator": JsonValue.string("host"),
-        "items": JsonValue.array([JsonValue.string(item) for item in bake.items]),
-        "source_map": json_result(surface.require("source_map"))?,
-    }))
+def projection_receipt(bake: CallerBake, surface: LibraryCallerSurface) -> Result[CallerReceipt, str]:
+    """Retain typed library facts and compute the ABI shape independently of implementation source."""
+    shape = hexlify(sha256.digest(library_caller_shape(surface.exports, surface.types)?))
+    abi = fingerprint([CALLER_ABI, shape])?
+    return Ok(CallerReceipt(
+        schema=CALLER_RECEIPT_SCHEMA, abi=CALLER_ABI, package_name=surface.package,
+        package_version=surface.version, compiler_version_range=f"={surface.compiler}",
+        caller_facet_id=bake.facet, caller_abi_version=f"{CALLER_ABI}:{abi}", caller_unit=bake.key,
+        target=bake.target, profile=bake.profile, standard=None,
+        library=Some(LibraryCallerReceipt(
+            manifest_format=surface.manifest_format, support_unit=bake.support_unit,
+            callee_unit=bake.callee_identity, callee_payload=bake.callee_payload, features=bake.features,
+            exports=surface.exports, types=surface.types, panic_policy=bake.panic_policy,
+            items=bake.items, source_map=surface.source_map,
+        )),
+    ))
 
 
 def projection_refusal(facet: LocalFacet, sites: JsonValue, items: list[str], reason: str) -> str:

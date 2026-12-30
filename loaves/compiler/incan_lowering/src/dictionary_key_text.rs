@@ -58,6 +58,7 @@ impl<'a> DictionaryProbe<'a> {
             _ => return None,
         };
         Some(ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: Vec::new(),
             parameters: vec![self.reference.clone()],

@@ -2,6 +2,7 @@
 
 from pub::incan_platform.trace import Operation, enter_producer, finish_producer
 from rust::std::mem import take
+from rust::std::collections import HashMap, VecDeque
 from std.fs import Path
 from std.encoding.hex import hexlify, unhexlify
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, LoweringEvent, decode_lowering_event, encode_lowering_event, placed_admission, read_module_admission
@@ -16,6 +17,7 @@ from pub::incan_mir_plan import (
     PlanModuleFunction,
     PlanModuleValue,
     WholeModuleAdmission,
+    decode_plan_module,
     encode_plan_module,
     encode_plan_module_with_reuse,
 )
@@ -24,15 +26,16 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_staged_evaluation,
-    retire_output,
+    EditCutoff, OutputSlots, decode_record_key, evaluation_record_key, family_outputs, matching_plan_evaluation,
+    prepare_staged_evaluation, retire_output,
 )
 from compiler_plan_frames import canonical_digest, positioned_admission_at
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan
+from compiler_plan_summaries import stage_produced_summary
 from compiler_plan_reads import PlanReads
 from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
-from jec import begin as begin_work, record as record_work
+from jec import begin as begin_work, record_staged
 from error_text import encoding_result
 from files import read_bytes
 from pub::incan_platform.error_text import io_result
@@ -58,10 +61,11 @@ def staged_module_key(origin: str, file: str, value: StagedValue) -> RecordKey:
     return body_key(PLAN_MODULE_FAMILY, origin, file, "checked", hexlify(value.payload_digest()))
 
 
-pub def folded_modules(staged: list[StagedPlan]) -> Dict[str, list[StagedPlan]]:
-    """Group this request's keyed functions by the file that owns their aggregate."""
+pub def folded_modules(mut staged: BorrowedMut[list[StagedPlan]]) -> Dict[str, list[StagedPlan]]:
+    """Move keyed functions to their owning module; the scalar staging list retains no encoded events."""
     mut modules: Dict[str, list[StagedPlan]] = {}
-    for plan in staged:
+    mut pending: VecDeque[StagedPlan] = VecDeque.from(take(staged))
+    while let Some(plan) = pending.pop_front():
         if plan.file == "" or plan.module == "":
             continue
         if plan.file not in modules:
@@ -287,15 +291,18 @@ def restored_plans(
     Rebind only the functions restored in this compile to their selected scalar products and rank evidence. A
     function the edit's `cutoff` leaves valid by the snapshot is not validated again.
     """
-    page = admitted_plan(graph, module, plan_reads)?
+    page = admitted_plan(graph, module, plan_reads).map_err(
+        (reason) => module_restore_refusal(module, reason),
+    )?
     if page.module != module.plan.module:
-        return Err("admitted module differs from its selected plan page")
+        return Err(module_restore_refusal(module, "the selected page names another module"))
     reported = set([plan.function.function for plan in keyed])
     mut stored: Dict[str, int] = {}
     for index in range(len(page.functions)):
         name = page.functions[index].function
         if name in stored:
-            return Err("two module functions have the same native name")
+            return Err(restored_plan_refusal(page.module, page.functions[index].identity,
+                "two selected functions have the same native name"))
         stored[name] = index
     compact = note is None
     mut scalar: list[AdmittedFunction] = []
@@ -312,42 +319,89 @@ def restored_plans(
             if name in reported:
                 continue
             if name not in stored:
-                return Err("admitted function has no selected module event")
+                return Err(restored_plan_refusal(
+                    page.module, scalar[position].identity, "the admission names no selected module event",
+                ))
             members.append((stored[name], Some(position)))
     owners = [page.functions[index].identity for index, _ in members]
     slots = OutputSlots(origin=module.key.origin, identity_profile=IDENTITY_PROFILE, included=Some(owners))
-    current = set(family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots), plan_reads)?)
+    current = set(family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots), plan_reads).map_err(
+        (reason) => module_restore_refusal(module, reason),
+    )?)
     mut result: list[StagedPlan] = []
     for index, placement in members:
         function = page.functions[index]
-        mut event = decode_lowering_event(function.event)?
+        mut event = decode_lowering_event(function.event).map_err(
+            (reason) => restored_plan_refusal(page.module, function.identity, reason),
+        )?
         key = body_key("plan-function", module.key.origin, function.identity, "body:" + function.function, function.key)
-        output = encode_record_key(key)?
-        if output not in current or event.key != function.key or event.module != page.module or event.function != function.function:
-            return Err("restored function differs from its current graph slot or selected module event")
+        output = encode_record_key(key).map_err(
+            (reason) => restored_plan_refusal(page.module, function.identity, reason),
+        )?
+        if output not in current:
+            return Err(restored_plan_refusal(
+                page.module, function.identity, "the graph slot names another function product",
+            ))
+        if event.key != function.key or event.module != page.module or event.function != function.function:
+            return Err(restored_plan_refusal(page.module, function.identity,
+                "the product key, module or function name differs from the selected module event"))
         if event.identity != function.symbol:
-            return Err("restored function changed an uncertified canonical identity")
+            return Err(restored_plan_refusal(
+                page.module, function.identity, "the canonical identity has no matching certificate",
+            ))
         if let Some(position) = placement:
             admitted = scalar[position]
             if function.symbol != admitted.identity and (function.identity == function.symbol or admitted.placement is None):
-                return Err("restored function changed an uncertified canonical identity")
-            event = placed_admission(event, page.module, admitted)?
+                return Err(restored_plan_refusal(
+                    page.module, function.identity, "the canonical identity has no matching certificate",
+                ))
+            event = placed_admission(event, page.module, admitted).map_err(
+                (reason) => restored_plan_refusal(page.module, function.identity, reason),
+            )?
         evaluation, receipt = match matching_plan_evaluation(
             graph, key, LOWERING_PROFILE, event.product, cutoff, plan_reads,
-        )?:
+        ).map_err((reason) => restored_plan_refusal(page.module, function.identity, reason))?:
             Some(authority) => authority
-            None => return Err("restored function lost its selected evaluation")
+            None =>
+                evaluation_key = evaluation_record_key(LOWERING_PROFILE, output)
+                mut reason = "the function has no selected evaluation"
+                indexed = plan_reads.location(graph, evaluation_key).map_err(
+                    (reason) => restored_plan_refusal(page.module, function.identity, reason),
+                )?
+                if let Some(location) = indexed:
+                    if not location.tombstone:
+                        reason = "the selected evaluation's recorded inputs no longer match the graph"
+                record = evaluation_key.replace("\t", " | ")
+                named_output = output.replace("\t", " | ")
+                return Err(restored_plan_refusal(page.module, function.identity,
+                    f"{reason}; output key {named_output}; record {record}; snapshot {graph.digest}"))
         order = orders.selected_order(graph, module.key.identity, receipt.preparation.output.origin,
-            evaluation.namespace, receipt.preparation.rank_certificate)?
+            evaluation.namespace, receipt.preparation.rank_certificate).map_err(
+                (reason) => restored_plan_refusal(page.module, function.identity, reason),
+            )?
         event.reused = true
         symbol = event.identity.clone()
         plan = describe_staged_plan(
             module.key.identity, event, function.identity, symbol, function.function, function.key, key, order,
-        )?
+        ).map_err((reason) => restored_plan_refusal(page.module, function.identity, reason))?
         product = take(event.product)
         source.add(output, product)
         result.append(plan)
     return Ok(result)
+
+
+def module_restore_refusal(module: Borrowed[AdmittedPlanModule], reason: str) -> str:
+    """Name the selected functions only when a page-wide refusal cannot single out one member."""
+    mut functions = ", ".join([member.identity.split("|")[0] for member in module.plan.functions])
+    if functions == "":
+        functions = "<no selected functions>"
+    return restored_plan_refusal(module.plan.module, functions, reason)
+
+
+def restored_plan_refusal(module: str, function: str, reason: str) -> str:
+    """Name the logical source owner rather than its encoded native symbol on every restore refusal."""
+    name = function.split("|")[0]
+    return f"cannot restore plan for {name} in module {module}: {reason}"
 
 
 def bind_source_position(source: PreparedBodyRecordSource, origin: str, file: str, mut requests: list[RecordRequest]) -> Result[None, str]:
@@ -418,8 +472,9 @@ def rebind_complete_module(
     output = staged_module_key(module.key.origin, module.key.identity, staged_value)
     bind_source_position(source, module.key.origin, module.key.identity, requests)?
     receipt = source.receipt(scope, output, requests, order.evidence, proofs)?
-    _ = prepare_staged_evaluation(prepared, "plan-module-" + module.key.identity,
-        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), staged_value, receipt)?
+    evaluation = prepare_staged_evaluation(prepared, "plan-module-" + module.key.identity,
+        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), staged_value, receipt.clone())?
+    stage_produced_summary(prepared, module.key.origin, evaluation, output, page, order.rank, receipt)?
     source.add(encode_record_key(output)?, value)
     return Ok(Some(output))
 
@@ -447,7 +502,7 @@ pub def stage_plan_modules(
     selected: Option[Snapshot],
     origin: str,
     rechecked: list[str],
-    staged: list[StagedPlan],
+    mut staged: BorrowedMut[list[StagedPlan]],
     admissions: Borrowed[PlanModuleAdmissions],
     admitted: list[AdmittedPlanModule],
     cutoff: EditCutoff = EditCutoff(),
@@ -462,6 +517,7 @@ pub def stage_plan_modules(
     3. Make each restored module's record readable, so the native interface witnesses the functions it carries.
     """
     reconciling = begin_work()
+    reconciling_from = len(prepared.writes)
     mut modules = folded_modules(staged)
     mut folded: list[str] = []
     mut carried: list[RecordKey] = []
@@ -518,7 +574,10 @@ pub def stage_plan_modules(
     if len(seen) != len(admissions.scalar) + len(admissions.compact):
         return Err("module admission note has no selected page")
     for file in sorted([name for name in modules.keys()]):
-        plans = ordered_plans(modules[file])?
+        members = match HashMap.remove(modules, file):
+            Some(found) => found
+            None => []
+        plans = ordered_plans(members)?
         if len(plans) == 0:
             continue
         attempt = enter_producer("oven", "plan-module", file, "fold")
@@ -536,19 +595,21 @@ pub def stage_plan_modules(
         mut requests = [prepared_product_request(plan.plan) for plan in plans]
         bind_source_position(source, origin, file, requests)?
         receipt = source.receipt(scope, key, requests, certificate)?
-        _ = prepare_staged_evaluation(
+        evaluation = prepare_staged_evaluation(
             prepared,
             "plan-module-" + file,
             ProducerRank(namespace=namespace, stage=ProducerStage.PlanFunction, dependency=1),
             staged_value,
-            receipt,
+            receipt.clone(),
         )?
+        folded_value = decode_plan_module(value).map_err((error) => f"folded plan module refused: {error:?}")?
+        stage_produced_summary(prepared, origin, evaluation, key, folded_value, namespace, receipt)?
         folded.append(file)
         if file in rebuilt:
-            source.add(encode_record_key(key)?, value)
+            source.add_staged(encode_record_key(key)?, staged_value)
             carried.append(key)
             carried_namespace = max([carried_namespace, namespace])
     # 2. Every other rechecked module's earlier record describes bodies that no longer have those products.
     retire_unfolded(prepared, selected, origin, rechecked, folded, plan_reads)?
-    record_work(Operation.EngineGraphStaging, "plan-module-reconciliation", reconciling)
+    record_staged(Operation.EngineGraphStaging, "plan-module-reconciliation", reconciling, prepared, reconciling_from)
     return Ok((carried, carried_namespace, carried_digests))

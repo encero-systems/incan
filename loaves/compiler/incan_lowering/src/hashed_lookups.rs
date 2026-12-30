@@ -114,6 +114,15 @@ impl HashedLookup {
             type_arguments.swap(1, 2);
         }
         Ok(ExternalFunction {
+            loan_contract: incan_mir_plan_native::ExternalLoanContract {
+                container_payloads: match rest {
+                    [] => vec![0],
+                    [_] if self == Self::FindLoan => vec![0, 1],
+                    [_] => vec![0, 2],
+                    _ => return Err("unsupported Body IR lookup payload arity".into()),
+                },
+                result_source: matches!(self, Self::FindLoan | Self::EntryMut).then_some(0),
+            },
             path: path.into(),
             type_arguments,
             parameters,

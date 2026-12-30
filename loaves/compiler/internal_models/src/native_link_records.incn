@@ -1,0 +1,614 @@
+"""Private native link records, shared by one matched driver, linker and Oven pair.
+
+Member names select the current stored form before these codecs run. The descriptions are the sole
+wire authority; current malformed records are refused and no JSON or earlier-form decoder exists.
+"""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import IntegerValue, Value, ValueField
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import integer, number, items, text, tuple_items
+from native_handoff_codec import encode_record, decode_record
+from native_handoff_records import optional_text_cell, optional_text, boolean, record_fields
+
+pub const OBJECT_WITNESS_SUFFIX: str = ".native-objects.crumb"
+pub const LOADER_WITNESS_SUFFIX: str = ".native-shared.crumb"
+pub const LINK_PREDECESSOR: str = "native-link-predecessor.crumb"
+
+
+pub def earlier_link_member(name: str) -> bool:
+    """Recognize a retired stored member by name alone, never by reading its payload."""
+    return name.endswith(".native-objects.json") or name.endswith(".native-shared.json")
+
+
+pub model LinkPredecessor:
+    """The exact content-named predecessor payload selected under its Bakery lease."""
+
+    pub path: str
+    pub sha256: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"lp0001\x00", link_predecessor_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.path)),
+            required_value(b"000001", Value.Text(self.sha256)),
+        ])
+
+
+def link_predecessor_description() -> Description:
+    """Declare the sole current shape of link predecessor."""
+    return model_description(b"lp0001\x00", "incan.native-link/1/LinkPredecessor", [
+        ModelField(identity=b"000000", name="path", storage="string"),
+        ModelField(identity=b"000001", name="sha256", storage="string"),
+    ])
+
+
+def link_predecessor_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [link_predecessor_description()]
+
+
+pub def encode_link_predecessor(value: Borrowed[LinkPredecessor]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_link_predecessor(encoded: bytes) -> Result[LinkPredecessor, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_link_predecessor(decode_record(encoded, b"lp0001\x00", link_predecessor_descriptions())?)
+
+
+def read_link_predecessor(value: Value) -> Result[LinkPredecessor, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 2)?
+    return Ok(LinkPredecessor(
+        path=text(fields[0].value)?,
+        sha256=text(fields[1].value)?,
+    ))
+
+
+pub model NativeObjectProduct:
+    """One logical codegen group, saved object slot and authenticated object digest."""
+
+    pub group: str
+    pub saved_name: str
+    pub sha256: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"no0001\x00", native_object_product_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.group)),
+            required_value(b"000001", Value.Text(self.saved_name)),
+            required_value(b"000002", Value.Text(self.sha256)),
+        ])
+
+
+def native_object_product_description() -> Description:
+    """Declare the sole current shape of native object product."""
+    return model_description(b"no0001\x00", "incan.native-link/1/NativeObjectProduct", [
+        ModelField(identity=b"000000", name="group", storage="string"),
+        ModelField(identity=b"000001", name="saved_name", storage="string"),
+        ModelField(identity=b"000002", name="sha256", storage="string"),
+    ])
+
+
+def native_object_product_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [native_object_product_description()]
+
+
+pub def encode_native_object_product(value: Borrowed[NativeObjectProduct]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_native_object_product(encoded: bytes) -> Result[NativeObjectProduct, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_native_object_product(decode_record(encoded, b"no0001\x00", native_object_product_descriptions())?)
+
+
+def read_native_object_product(value: Value) -> Result[NativeObjectProduct, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 3)?
+    return Ok(NativeObjectProduct(
+        group=text(fields[0].value)?,
+        saved_name=text(fields[1].value)?,
+        sha256=text(fields[2].value)?,
+    ))
+
+
+pub model NativeObjectWitness:
+    """The same current object evidence for a stored product and its admitted worker selection."""
+
+    pub products: list[NativeObjectProduct]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"nw0001\x00", native_object_witness_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.List([item.value() for item in self.products])),
+        ])
+
+
+def native_object_witness_description() -> Description:
+    """Declare the sole current shape of native object witness."""
+    return model_description(b"nw0001\x00", "incan.native-link/1/NativeObjectWitness", [
+        ModelField(identity=b"000000", name="products", storage="list<record@6e6f30303031>"),
+    ])
+
+
+def native_object_witness_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [native_object_witness_description(), native_object_product_description()]
+
+
+pub def encode_native_object_witness(value: Borrowed[NativeObjectWitness]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_native_object_witness(encoded: bytes) -> Result[NativeObjectWitness, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_native_object_witness(decode_record(encoded, b"nw0001\x00", native_object_witness_descriptions())?)
+
+
+def read_native_object_witness(value: Value) -> Result[NativeObjectWitness, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 1)?
+    return Ok(NativeObjectWitness(
+        products=[read_native_object_product(item)? for item in items(fields[0].value)?],
+    ))
+
+
+pub model NativeLoaderLibrary:
+    """One loader name, exact launch location and selected content digest."""
+
+    pub name: str
+    pub path: str
+    pub sha256: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"nl0001\x00", native_loader_library_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.name)),
+            required_value(b"000001", Value.Text(self.path)),
+            required_value(b"000002", Value.Text(self.sha256)),
+        ])
+
+
+def native_loader_library_description() -> Description:
+    """Declare the sole current shape of native loader library."""
+    return model_description(b"nl0001\x00", "incan.native-link/1/NativeLoaderLibrary", [
+        ModelField(identity=b"000000", name="name", storage="string"),
+        ModelField(identity=b"000001", name="path", storage="string"),
+        ModelField(identity=b"000002", name="sha256", storage="string"),
+    ])
+
+
+def native_loader_library_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [native_loader_library_description()]
+
+
+pub def encode_native_loader_library(value: Borrowed[NativeLoaderLibrary]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_native_loader_library(encoded: bytes) -> Result[NativeLoaderLibrary, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_native_loader_library(decode_record(encoded, b"nl0001\x00", native_loader_library_descriptions())?)
+
+
+def read_native_loader_library(value: Value) -> Result[NativeLoaderLibrary, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 3)?
+    return Ok(NativeLoaderLibrary(
+        name=text(fields[0].value)?,
+        path=text(fields[1].value)?,
+        sha256=text(fields[2].value)?,
+    ))
+
+
+pub model NativeLoaderWitness:
+    """The complete file-backed dynamic libraries selected by the native compiler."""
+
+    pub libraries: list[NativeLoaderLibrary]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"ld0001\x00", native_loader_witness_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.List([item.value() for item in self.libraries])),
+        ])
+
+
+def native_loader_witness_description() -> Description:
+    """Declare the sole current shape of native loader witness."""
+    return model_description(b"ld0001\x00", "incan.native-link/1/NativeLoaderWitness", [
+        ModelField(identity=b"000000", name="libraries", storage="list<record@6e6c30303031>"),
+    ])
+
+
+def native_loader_witness_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [native_loader_witness_description(), native_loader_library_description()]
+
+
+pub def encode_native_loader_witness(value: Borrowed[NativeLoaderWitness]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_native_loader_witness(encoded: bytes) -> Result[NativeLoaderWitness, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_native_loader_witness(decode_record(encoded, b"ld0001\x00", native_loader_witness_descriptions())?)
+
+
+def read_native_loader_witness(value: Value) -> Result[NativeLoaderWitness, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 1)?
+    return Ok(NativeLoaderWitness(
+        libraries=[read_native_loader_library(item)? for item in items(fields[0].value)?],
+    ))
+
+
+pub model LinkPreviousObject:
+    """One admitted predecessor object with its exact filesystem generation."""
+
+    pub saved_name: str
+    pub selected: str
+    pub device: u64
+    pub inode: u64
+    pub inode_high: u64
+    pub created: int
+    pub length: u64
+    pub modified: tuple[int, int]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"po0001\x00", link_previous_object_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.saved_name)),
+            required_value(b"000001", Value.Text(self.selected)),
+            required_value(b"000002", Value.Integer(IntegerValue.Unsigned(self.device.saturating_resize[u128]()))),
+            required_value(b"000003", Value.Integer(IntegerValue.Unsigned(self.inode.saturating_resize[u128]()))),
+            required_value(b"000004", Value.Integer(IntegerValue.Unsigned(self.inode_high.saturating_resize[u128]()))),
+            required_value(b"000005", integer(self.created)),
+            required_value(b"000006", Value.Integer(IntegerValue.Unsigned(self.length.saturating_resize[u128]()))),
+            required_value(b"000007", Value.Tuple([integer(self.modified[0]), integer(self.modified[1])])),
+        ])
+
+
+def link_previous_object_description() -> Description:
+    """Declare the sole current shape of link previous object."""
+    return model_description(b"po0001\x00", "incan.native-link/1/LinkPreviousObject", [
+        ModelField(identity=b"000000", name="saved_name", storage="string"),
+        ModelField(identity=b"000001", name="selected", storage="string"),
+        ModelField(identity=b"000002", name="device", storage="u64"),
+        ModelField(identity=b"000003", name="inode", storage="u64"),
+        ModelField(identity=b"000004", name="inode_high", storage="u64"),
+        ModelField(identity=b"000005", name="created", storage="i64"),
+        ModelField(identity=b"000006", name="length", storage="u64"),
+        ModelField(identity=b"000007", name="modified", storage="tuple<i64,i64>"),
+    ])
+
+
+def link_previous_object_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [link_previous_object_description()]
+
+
+pub def encode_link_previous_object(value: Borrowed[LinkPreviousObject]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_link_previous_object(encoded: bytes) -> Result[LinkPreviousObject, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_link_previous_object(decode_record(encoded, b"po0001\x00", link_previous_object_descriptions())?)
+
+
+def read_link_previous_object(value: Value) -> Result[LinkPreviousObject, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 8)?
+    return Ok(LinkPreviousObject(
+        saved_name=text(fields[0].value)?,
+        selected=text(fields[1].value)?,
+        device=unsigned(fields[2].value)?,
+        inode=unsigned(fields[3].value)?,
+        inode_high=unsigned(fields[4].value)?,
+        created=number(fields[5].value)?,
+        length=unsigned(fields[6].value)?,
+        modified=timestamp(fields[7].value)?,
+    ))
+
+
+pub model LinkCompletedObject:
+    """One object completed by the backend, including its independent cache-source observation."""
+
+    pub group: str
+    pub source: str
+    pub source_identity: str
+    pub cached_source: Option[str]
+    pub same_cache_file: bool
+    pub saved_name: str
+    pub device: u64
+    pub inode: u64
+    pub inode_high: u64
+    pub created: int
+    pub length: u64
+    pub modified: tuple[int, int]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"co0001\x00", link_completed_object_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.group)),
+            required_value(b"000001", Value.Text(self.source)),
+            required_value(b"000002", Value.Text(self.source_identity)),
+            required_value(b"000003", optional_text_cell(self.cached_source)),
+            required_value(b"000004", Value.Boolean(self.same_cache_file)),
+            required_value(b"000005", Value.Text(self.saved_name)),
+            required_value(b"000006", Value.Integer(IntegerValue.Unsigned(self.device.saturating_resize[u128]()))),
+            required_value(b"000007", Value.Integer(IntegerValue.Unsigned(self.inode.saturating_resize[u128]()))),
+            required_value(b"000008", Value.Integer(IntegerValue.Unsigned(self.inode_high.saturating_resize[u128]()))),
+            required_value(b"000009", integer(self.created)),
+            required_value(b"000010", Value.Integer(IntegerValue.Unsigned(self.length.saturating_resize[u128]()))),
+            required_value(b"000011", Value.Tuple([integer(self.modified[0]), integer(self.modified[1])])),
+        ])
+
+
+def link_completed_object_description() -> Description:
+    """Declare the sole current shape of link completed object."""
+    return model_description(b"co0001\x00", "incan.native-link/1/LinkCompletedObject", [
+        ModelField(identity=b"000000", name="group", storage="string"),
+        ModelField(identity=b"000001", name="source", storage="string"),
+        ModelField(identity=b"000002", name="source_identity", storage="string"),
+        ModelField(identity=b"000003", name="cached_source", storage="option<string>"),
+        ModelField(identity=b"000004", name="same_cache_file", storage="boolean"),
+        ModelField(identity=b"000005", name="saved_name", storage="string"),
+        ModelField(identity=b"000006", name="device", storage="u64"),
+        ModelField(identity=b"000007", name="inode", storage="u64"),
+        ModelField(identity=b"000008", name="inode_high", storage="u64"),
+        ModelField(identity=b"000009", name="created", storage="i64"),
+        ModelField(identity=b"000010", name="length", storage="u64"),
+        ModelField(identity=b"000011", name="modified", storage="tuple<i64,i64>"),
+    ])
+
+
+def link_completed_object_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [link_completed_object_description()]
+
+
+pub def encode_link_completed_object(value: Borrowed[LinkCompletedObject]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_link_completed_object(encoded: bytes) -> Result[LinkCompletedObject, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_link_completed_object(decode_record(encoded, b"co0001\x00", link_completed_object_descriptions())?)
+
+
+def read_link_completed_object(value: Value) -> Result[LinkCompletedObject, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 12)?
+    return Ok(LinkCompletedObject(
+        group=text(fields[0].value)?,
+        source=text(fields[1].value)?,
+        source_identity=text(fields[2].value)?,
+        cached_source=optional_text(fields[3].value)?,
+        same_cache_file=boolean(fields[4].value)?,
+        saved_name=text(fields[5].value)?,
+        device=unsigned(fields[6].value)?,
+        inode=unsigned(fields[7].value)?,
+        inode_high=unsigned(fields[8].value)?,
+        created=number(fields[9].value)?,
+        length=unsigned(fields[10].value)?,
+        modified=timestamp(fields[11].value)?,
+    ))
+
+
+pub model CompletedObjects:
+    """The backend note for the matched linker; an earlier note is never decoded."""
+
+    pub finalized: str
+    pub entries: list[LinkCompletedObject]
+    pub previous: list[tuple[str, LinkPreviousObject]]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"cn0001\x00", completed_objects_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.finalized)),
+            required_value(b"000001", Value.List([item.value() for item in self.entries])),
+            required_value(b"000002", Value.List([
+                Value.Tuple([Value.Text(item[0]), item[1].value()]) for item in self.previous
+            ])),
+        ])
+
+
+def completed_objects_description() -> Description:
+    """Declare the sole current shape of completed objects."""
+    return model_description(b"cn0001\x00", "incan.native-link/1/CompletedObjects", [
+        ModelField(identity=b"000000", name="finalized", storage="string"),
+        ModelField(identity=b"000001", name="entries", storage="list<record@636f30303031>"),
+        ModelField(identity=b"000002", name="previous", storage="list<tuple<string,record@706f30303031>>"),
+    ])
+
+
+def completed_objects_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [completed_objects_description(), link_completed_object_description(), link_previous_object_description()]
+
+
+pub def encode_completed_objects(value: Borrowed[CompletedObjects]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_completed_objects(encoded: bytes) -> Result[CompletedObjects, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_completed_objects(decode_record(encoded, b"cn0001\x00", completed_objects_descriptions())?)
+
+
+def read_completed_objects(value: Value) -> Result[CompletedObjects, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 3)?
+    return Ok(CompletedObjects(
+        finalized=text(fields[0].value)?,
+        entries=[read_link_completed_object(item)? for item in items(fields[1].value)?],
+        previous=previous_objects(fields[2].value)?,
+    ))
+
+
+pub model LinkLinkedObject:
+    """One completed object and the content path the successful linker actually selected."""
+
+    pub completed: LinkCompletedObject
+    pub selected: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"lo0001\x00", link_linked_object_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", self.completed.value()),
+            required_value(b"000001", Value.Text(self.selected)),
+        ])
+
+
+def link_linked_object_description() -> Description:
+    """Declare the sole current shape of link linked object."""
+    return model_description(b"lo0001\x00", "incan.native-link/1/LinkLinkedObject", [
+        ModelField(identity=b"000000", name="completed", storage="record@636f30303031"),
+        ModelField(identity=b"000001", name="selected", storage="string"),
+    ])
+
+
+def link_linked_object_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [link_linked_object_description(), link_completed_object_description()]
+
+
+pub def encode_link_linked_object(value: Borrowed[LinkLinkedObject]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_link_linked_object(encoded: bytes) -> Result[LinkLinkedObject, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_link_linked_object(decode_record(encoded, b"lo0001\x00", link_linked_object_descriptions())?)
+
+
+def read_link_linked_object(value: Value) -> Result[LinkLinkedObject, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 2)?
+    return Ok(LinkLinkedObject(
+        completed=read_link_completed_object(fields[0].value)?,
+        selected=text(fields[1].value)?,
+    ))
+
+
+pub model LinkedObjects:
+    """The successful link note returned through the exact issued private file."""
+
+    pub finalized: str
+    pub entries: list[LinkLinkedObject]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode the current referenced schema and its complete nested facts."""
+        return encode_record(b"ln0001\x00", linked_objects_descriptions(), self.value())
+
+    pub def value(self) -> Value:
+        """Nest declared fields directly under their stable identities."""
+        return Value.Record([
+            required_value(b"000000", Value.Text(self.finalized)),
+            required_value(b"000001", Value.List([item.value() for item in self.entries])),
+        ])
+
+
+def linked_objects_description() -> Description:
+    """Declare the sole current shape of linked objects."""
+    return model_description(b"ln0001\x00", "incan.native-link/1/LinkedObjects", [
+        ModelField(identity=b"000000", name="finalized", storage="string"),
+        ModelField(identity=b"000001", name="entries", storage="list<record@6c6f30303031>"),
+    ])
+
+
+def linked_objects_descriptions() -> list[Description]:
+    """Include precisely the reachable descriptions for this record."""
+    return [linked_objects_description(), link_linked_object_description(), link_completed_object_description()]
+
+
+pub def encode_linked_objects(value: Borrowed[LinkedObjects]) -> Result[bytes, str]:
+    """Expose the model codec to native boundary callers."""
+    return value.encode()
+
+
+pub def decode_linked_objects(encoded: bytes) -> Result[LinkedObjects, str]:
+    """Refuse malformed current envelopes before exposing typed facts."""
+    return read_linked_objects(decode_record(encoded, b"ln0001\x00", linked_objects_descriptions())?)
+
+
+def read_linked_objects(value: Value) -> Result[LinkedObjects, str]:
+    """Require the declared field roster after Crumb matches field identities."""
+    fields = record_fields(value, 2)?
+    return Ok(LinkedObjects(
+        finalized=text(fields[0].value)?,
+        entries=[read_link_linked_object(item)? for item in items(fields[1].value)?],
+    ))
+
+
+def unsigned(value: Value) -> Result[u64, str]:
+    """Preserve all 64 identity bits without signed coercion or truncation."""
+    if let Value.Integer(IntegerValue.Unsigned(number)) = value:
+        if number <= 18446744073709551615u128:
+            return Ok(number.saturating_resize[u64]())
+    return Err("expected unsigned native file identity")
+
+
+def timestamp(value: Value) -> Result[tuple[int, int], str]:
+    """Keep the seconds and nanoseconds of one completed file observation."""
+    pair = tuple_items(value, 2)?
+    return Ok((number(pair[0])?, number(pair[1])?))
+
+
+def previous_objects(value: Value) -> Result[list[tuple[str, LinkPreviousObject]], str]:
+    """Keep explicit group bindings so duplicate authority is refused by the native consumer."""
+    mut result: list[tuple[str, LinkPreviousObject]] = []
+    for item in items(value)?:
+        pair = tuple_items(item, 2)?
+        result.append((text(pair[0])?, read_link_previous_object(pair[1])?))
+    return Ok(result)

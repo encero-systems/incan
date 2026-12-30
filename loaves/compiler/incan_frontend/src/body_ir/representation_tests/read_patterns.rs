@@ -137,6 +137,12 @@ def retained(field: Field) -> int:
     callback = () => len(field.shape.metadata)
     return callback()
 
+def alias_result(field: Field, outcome: Result[int, str]) -> Result[int, tuple[str, str]]:
+    label = field.shape.identity
+    result = outcome.map_err((error) => (label.clone(), error))
+    assert len(label) >= 0
+    return result
+
 def take_field(field: Field) -> Field:
     return field
 
@@ -183,7 +189,7 @@ def overlap(mut cursor: Cursor) -> int:
 
 /// An immediate error callback, and a closure its body only calls, borrow the input they only observe, one that stores
 /// only a copied field included. A callback that consumes its capture, or whose capture overlaps a changed argument,
-/// keeps it owned.
+/// keeps it owned. A cloned alias result reads its deferred capture slot and restores the enclosing alias afterward.
 #[test]
 fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn std::error::Error>> {
     let source = ERROR_CALLBACK_SOURCE;
@@ -202,30 +208,43 @@ fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn s
         "dependent",
         "returned",
         "field_dependent",
+        "alias_result",
     ] {
         let body = module
             .bodies
             .iter()
             .find(|body| body.name == name)
             .ok_or("missing callback body")?;
-        let captures = body
+        let (captures, closure) = body
             .block
             .stmts
             .iter()
             .find_map(|statement| match &statement.kind {
                 bir::StatementKind::Assign {
-                    rvalue: bir::Rvalue::Closure { captured_operands, .. },
+                    rvalue:
+                        bir::Rvalue::Closure {
+                            captured_operands,
+                            body,
+                            ..
+                        },
                     ..
-                } => Some(captured_operands),
+                } => Some((captured_operands, body)),
                 _ => None,
             })
             .ok_or("missing closure capture")?;
         let Some(bir::Operand::Place(capture)) = captures.first() else {
             return Err("missing captured source place".into());
         };
+        if name == "alias_result" {
+            let local = closure.capture_locals.first().ok_or("missing captured alias slot")?;
+            let deferred = format!("{closure:?}");
+            assert!(deferred.contains(&format!("root: Local({local:?})")), "{deferred}");
+            let outer = body.params[0].local;
+            assert!(!deferred.contains(&format!("root: Local({outer:?})")), "{deferred}");
+        }
         if matches!(
             name,
-            "parser" | "read_field" | "direct" | "method" | "retained" | "field_dependent"
+            "parser" | "read_field" | "direct" | "method" | "retained" | "field_dependent" | "alias_result"
         ) {
             assert_eq!(capture.fact, bir::OwnershipFact::Borrow, "{name}: {body:#?}");
             assert!(!capture.last_use);
@@ -238,7 +257,7 @@ fn immediate_error_callbacks_borrow_read_only_captures() -> Result<(), Box<dyn s
         }
         if matches!(
             name,
-            "read_field" | "direct" | "method" | "retained" | "field_dependent"
+            "read_field" | "direct" | "method" | "retained" | "field_dependent" | "alias_result"
         ) {
             assert_eq!(
                 body.params[0].input_access,

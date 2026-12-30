@@ -32,9 +32,6 @@ use incan_frontend::decorator_resolution::collect_import_aliases;
 use incan_frontend::testing_markers::{TestingMarkerKind, resolve_testing_marker_kind};
 use incan_lang::lang::conventions::NONE_TYPE_NAME;
 
-/// The crate path 0.5.1's documentation imports `TestEnv` from, and the standard testing crate that provides it now.
-const LEGACY_TESTING_CRATE: (&str, &str) = ("rust::incan_stdlib::testing", "rust::incan_std_testing");
-
 /// A layout-independent report row and the test and parameter markers that apply to it.
 pub(crate) struct CaseRow<'a> {
     pub(crate) test: &'a TestInfo,
@@ -114,13 +111,10 @@ pub(crate) fn draft(
     };
     let own_imports = collect_import_aliases(&own_program).into_keys().collect();
     let (shared_text, shared_locations) = appended(conftests, &discovery.fixtures, own_imports);
-    let program = if shared_text.is_empty() && !own.contains(LEGACY_TESTING_CRATE.0) {
+    let program = if shared_text.is_empty() {
         own_program
     } else {
         own.push_str(&shared_text);
-        if own.contains(LEGACY_TESTING_CRATE.0) {
-            own = own.replace(LEGACY_TESTING_CRATE.0, LEGACY_TESTING_CRATE.1);
-        }
         parse(session, source_path, &own)?
     };
 

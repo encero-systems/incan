@@ -1,0 +1,20 @@
+# behavior: an enum compiled in another Loaf displays as its source declares, wherever the formatting code is compiled: a standard Loaf's value enum, a dependency's text and integer value enums and its derived-Display enum, and a project library's value enums read from a test module, in f-strings, `str(value)`, a model field and a match binding; a value enum that also derives Display displays its value; and such an enum that derives Hash is a dict key
+# cli-commands:
+#   test tests --nocapture
+# expect-stdout-contains:
+#   std: [INFO] INFO [INFO]
+#   dependency: [large] large [443] 80 [Square]
+#   library: [oven] oven [Oven] [second]
+#   field: [1]
+#   picked: [oven]
+#   keys: 2 s 2
+#   test_value_enum_display.incn::test_a_standard_value_enum_displays_its_value PASSED
+#   test_value_enum_display.incn::test_a_dependency_enum_displays_as_declared PASSED
+#   test_value_enum_display.incn::test_a_project_library_enum_displays_as_declared PASSED
+#   test_value_enum_display.incn::test_hashable_enums_from_other_loaves_are_dict_keys PASSED
+
+from forms import Form
+
+
+def main() -> None:
+    println(f"{Form.Home}")

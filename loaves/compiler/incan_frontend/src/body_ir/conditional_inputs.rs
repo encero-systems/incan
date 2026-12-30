@@ -58,6 +58,19 @@ impl BodyBuilder<'_, '_> {
         self.input_transfer_subjects = subjects.unwrap_or_default();
     }
 
+    /// Getter cleanup uses the same path-local transfer inventory as immutable methods.
+    pub(super) fn retain_property_transfer_subjects(&mut self, property: &ast::PropertyDecl) {
+        let subjects = self
+            .input_body
+            .as_ref()
+            .ok()
+            .and_then(|proof| proof.as_ref())
+            .and_then(|proof| proof.property_transfer_subjects(property))
+            .and_then(Result::ok);
+        self.input_paths_checked = subjects.is_some();
+        self.input_transfer_subjects = subjects.unwrap_or_default();
+    }
+
     /// Include all existing canonical subject storage, including an owner already moved before this branch.
     /// A later replacement reestablishes that storage's lexical obligation on only the paths that initialize it.
     pub(super) fn input_subject_locals(&self) -> HashSet<bir::LocalId> {
@@ -189,6 +202,19 @@ impl BodyBuilder<'_, '_> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::CheckedInputProfile> {
         let admitted = self.type_info.executable_method_input(owner, method);
+        self.checked_input_profile(owner, admitted, params, span, out)
+    }
+
+    /// Receiver-only getters consume the same completed source and storage proof as methods.
+    pub(super) fn checked_property_input_profile(
+        &mut self,
+        owner: &incan_semantics_core::CanonicalSymbolId,
+        property: &ast::PropertyDecl,
+        params: &[bir::CallableParam],
+        span: incan_semantics_core::HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<bir::CheckedInputProfile> {
+        let admitted = self.type_info.executable_property_input(owner, property);
         self.checked_input_profile(owner, admitted, params, span, out)
     }
 

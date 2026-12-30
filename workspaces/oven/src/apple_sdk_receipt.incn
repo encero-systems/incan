@@ -15,6 +15,7 @@ from json_fields import required_text
 from observation import FileMetadata, FilesystemTime, ObservationClock, observed_metadata, observe
 from retained_readings import installed_digest
 from source_archive_codec import path_problem
+from pub::incan_platform.path_components import path_below
 
 
 pub const SDK_SETTINGS: str = "SDKSettings.json"
@@ -47,11 +48,21 @@ pub model SdkReceipt:
             required_value(b"versio", Value.Text(self.version)),
         ])
 
+    pub def uses_sdk_files(self) -> bool:
+        """Whether the decoded receipt names content beyond its two mandatory SDK identity documents."""
+        for member in self.members:
+            if member.path != SDK_SETTINGS and member.path != SYSTEM_VERSION:
+                return true
+        return false
+
     pub def validate(self, sdk: Path) -> Result[None, str]:
         """Revalidate the receipt against the consumer's independently resolved SDK."""
         selected = sdk_identity_receipt(sdk)?
         if self.name != selected.name or self.version != selected.version or self.build != selected.build:
-            return Err(f"Apple SDK identity differs: expected {self.name} {self.version} ({self.build})")
+            return Err(
+                f"Apple SDK identity differs: expected {self.name} {self.version} ({self.build}); "
+                + f"selected {selected.name} {selected.version} ({selected.build})",
+            )
         for member in self.members:
             actual = member_digest(sdk, member.path, selected)?
             if actual != member.digest:
@@ -221,7 +232,7 @@ def sdk_member(sdk: Path, name: str) -> Result[Path, str]:
     if not path.is_file():
         return Err(f"Apple SDK member is missing: {name}")
     physical = io_result(path.resolve())?
-    if not physical.0.startswith(root.0 + "/"):
+    if not path_below(physical.0, root.0):
         return Err(f"Apple SDK member resolves outside the selected SDK: {name}")
     return Ok(physical)
 

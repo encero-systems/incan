@@ -3,7 +3,7 @@
 use super::{
     CallArg, CanonicalSymbolId, CompileError, ConstDecl, Expr, ListEntry, RegistryDefinitionInfo,
     RegistryDescriptionRegistry, RegistryExplicitEntryInfo, ResolvedType, SemanticRegistrySubjectKind,
-    SemanticRegistryValue, Span, Spanned, StaticDecl, SymbolKind, TypeChecker, Visibility, errors,
+    SemanticRegistryValue, Span, Spanned, StaticDecl, SymbolKind, TypeChecker, Visibility,
 };
 
 impl TypeChecker {
@@ -14,7 +14,11 @@ impl TypeChecker {
             return;
         }
         // RFC 008: const-eval (with cycle detection + category classification).
+        let errors_before = self.errors.len();
         self.check_and_resolve_const(konst, span);
+        if self.errors.len() == errors_before {
+            self.retain_structural_const(konst);
+        }
     }
 
     /// Validate RFC 024 module-level `__derives__` metadata against the module's local trait declarations.
@@ -76,11 +80,8 @@ impl TypeChecker {
         if !self.types_compatible(&value_ty, &expected_ty)
             && !self.record_validated_newtype_coercion_if_possible(&value_ty, &expected_ty, &static_decl.value)
         {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected_ty),
-                &self.diagnostic_type(&value_ty),
-                static_decl.value.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&expected_ty, &value_ty, static_decl.value.span));
         } else if matches!(expected_ty, ResolvedType::Function(..)) && value_ty != expected_ty {
             // A closure or named function can supply parameter names that the static's written function type
             // does not expose. The initializer and later reads must agree on the static's storage signature.
@@ -329,19 +330,12 @@ impl TypeChecker {
         let key_actual = self.check_expr_with_expected(key, Some(key_type));
         let descriptor_actual = self.check_expr_with_expected(descriptor, Some(descriptor_type));
         if !self.types_compatible(&key_actual, key_type) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&key_type),
-                &self.diagnostic_type(&key_actual),
-                key.span,
-            ));
+            self.errors.push(self.type_mismatch(&key_type, &key_actual, key.span));
             return None;
         }
         if !self.types_compatible(&descriptor_actual, descriptor_type) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&descriptor_type),
-                &self.diagnostic_type(&descriptor_actual),
-                descriptor.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&descriptor_type, &descriptor_actual, descriptor.span));
             return None;
         }
         let key_value = self.checked_registry_structural_value(key)?;

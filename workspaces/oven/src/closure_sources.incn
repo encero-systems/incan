@@ -5,14 +5,21 @@ from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue
+from std.primitives.reflection import ShapeInfo
+from std.toml import TomlValue
 from pub::incan_platform.path_components import names_no_entry
-from files import parse_json, read
+from pub::incan_registry_contract import IndexVersion, PackageIndex, RecordTypeReader
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from authored_index_lines import AUTHORED_REVISION, AuthoredVersion, require_authored
+from files import read
+from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
+from registry_feed import FeedReader, STATEMENT_BYTES, VerifiedAudit, bounded_read
+from registry_index_reader import IndexPackage, IndexRow
+from registry_revocation import RevocationKind, require_not_revoked
 from lock_format import LockLoaf, OvenLock, read_lock_text
 from observation import file_digest
+pub from revocation_targets import archive_digest
 from source_archive_stage import extract_source_archive
-from error_text import json_result
-from json_fields import required_flag, required_int
 
 
 @derive(Clone, Eq)
@@ -38,16 +45,75 @@ pub model ClosureLock:
     pub lock: OvenLock
 
 
+# A package page lists every version and revision; a manifest is one small file.
+pub const INDEX_PAGE_BYTES: int = 16777216
+pub const MANIFEST_BYTES: int = 1048576
+
+
+pub model IndexTrust:
+    """The projection's feed, verified under the pinned root, under which every index and manifest file is read."""
+
+    pub reader: FeedReader
+    pub audit: VerifiedAudit
+    # How old the checkpoint may be for a new selection of an authored version.
+    pub max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS
+
+
 pub model SourceIndex:
-    """The immutable issuer index already selected by this publisher's operator."""
+    """The immutable issuer index already selected by this publisher's operator, with its verified feed."""
 
     pub issuer: str
     pub root: Path
+    pub trust: IndexTrust
     pub allow_legacy: bool = false
+    # Why this command does not select a version the index offers, by `LockedSource.key`; empty for a release.
+    pub declined: Dict[str, str] = {}
 
     pub def permits(self, authority: str) -> bool:
         """Allow the historical alias only for the admitted canonical registry."""
         return authority == self.issuer or (self.allow_legacy and authority == "loaves.pub")
+
+    pub def refusal(self, source: LockedSource, row: IndexRow) -> str:
+        """
+        Why `source` cannot be selected: the verified feed revokes its archive or its publisher, or the command
+        declined it; else empty.
+        """
+        archive = self.archive_refusal(source)
+        if archive != "":
+            return archive
+        publisher = self.target_refusal(source, RevocationKind.Publisher, row.publisher())
+        if publisher != "":
+            return publisher
+        return self.declined.get(source.key()).unwrap_or("")
+
+    pub def archive_refusal(self, source: LockedSource) -> str:
+        """Why `source` cannot be selected by its recorded archive alone, for one the index may no longer list."""
+        return self.target_refusal(source, RevocationKind.Artifact, source.checksum)
+
+    def target_refusal(self, source: LockedSource, kind: RevocationKind, target: str) -> str:
+        """The refusal of `source` when the verified feed revokes `target`; else empty."""
+        match require_not_revoked(kind, target, self.trust.audit.revocations):
+            Ok(_) => return ""
+            Err(reason) =>
+                return (f"{source.loaf} {source.version}: {reason} (registry {self.issuer}); "
+                    + f"lock another version of {source.loaf}")
+
+    pub def verified(self, parts: list[str], kind: FileKind, limit: int) -> Result[bytes, str]:
+        """
+        Read one projection file and the statement beside it; return the bytes only when that statement verifies them.
+
+        The statement must be signed for this file's path, by a key in force at its position in the verified feed.
+        """
+        path = input_file(self.root, parts)?
+        relative = "/".join(parts)
+        statement = Path(path.0 + ".statement")
+        if statement.is_symlink() or not statement.is_file():
+            return Err(f"{relative}: the registry index has no signed statement beside this file, so it is not "
+                + "trusted; use a projection of the registry that serves its file statements")
+        signed = bounded_read(statement, STATEMENT_BYTES, "file statement")?
+        payload = bounded_read(path, limit, "file")?
+        _ = self.trust.reader.file_statement(self.trust.audit, signed, payload, kind, relative)?
+        return Ok(payload)
 
 
 pub model IssuedManifest:
@@ -56,6 +122,10 @@ pub model IssuedManifest:
     pub source: LockedSource
     pub root: Path
     pub manifest_digest: str
+    # The signed revocation that keeps this version from being selected; empty when there is none.
+    pub refusal: str = ""
+    # Whether the project's existing lock records this source.
+    pub recorded: bool = false
 
 
 pub model StagedSource:
@@ -79,6 +149,14 @@ pub def source_entry(entry: LockLoaf) -> bool:
     return entry.origin in ["registry", "toolchain"]
 
 
+pub def authored_entry(entry: LockLoaf) -> bool:
+    """
+    A registry entry for an authored version: not adopted, and revision 0, which the registry contract makes the
+    lookup key of a version with no adopted revision. An adopted entry always names its revision.
+    """
+    return entry.origin == "registry" and not entry.adopted and entry.revision == AUTHORED_REVISION
+
+
 pub def lock_inputs(paths: list[str]) -> Result[list[ClosureLock], str]:
     """Read once through the normal format-1 decoder, including the lock's independent graph check."""
     mut inputs: list[ClosureLock] = []
@@ -98,8 +176,13 @@ pub def locked_source(entry: LockLoaf) -> Result[LockedSource, str]:
         return Err(f"{label}: unsafe index Loaf path")
     if not safe_component(entry.version):
         return Err(f"{label}: unsafe index version path")
-    if entry.registry == "" or entry.revision < 1 or not archive_digest(entry.checksum):
-        return Err(f"{label}: source replay requires a recorded registry, adopted revision and issued archive checksum")
+    if entry.origin == "registry" and entry.revision >= 1 and not entry.adopted:
+        return Err(f"{label}: the lock records adopted revision {entry.revision} without `adopted = true`")
+    if entry.registry == "" or (entry.revision < 1 and not authored_entry(entry)) or not archive_digest(entry.checksum):
+        return Err(
+            f"{label}: source replay requires a recorded registry, an adopted revision or an authored entry's "
+            + "revision 0, and an issued archive checksum",
+        )
     return Ok(
         LockedSource(
             loaf=entry.name, version=entry.version, issuer=entry.registry, revision=entry.revision, checksum=entry.checksum,
@@ -107,21 +190,12 @@ pub def locked_source(entry: LockLoaf) -> Result[LockedSource, str]:
     )
 
 
-pub def installed_lock_entry(entry: LockLoaf, installed: Option[LockLoaf]) -> bool:
-    """Compare the complete pre-admitted bootstrap lock row without reclassifying other toolchain inputs."""
-    if let Some(selected) = installed:
-        return selected == entry
-    return false
-
-
-pub def locked_sources(
-    locks: list[ClosureLock], index: SourceIndex, installed: Option[LockLoaf] = None,
-) -> Result[Dict[str, LockedSource], str]:
+pub def locked_sources(locks: list[ClosureLock], index: SourceIndex) -> Result[Dict[str, LockedSource], str]:
     """Refuse conflicting source authority across all locks before creating scratch or writing a result."""
     mut selected: Dict[str, LockedSource] = {}
     for input in locks:
         for entry in input.lock.loaves:
-            if entry.origin in ["root", "path"] or installed_lock_entry(entry, installed):
+            if entry.origin in ["root", "path"]:
                 continue
             if not source_entry(entry):
                 return Err(f"{input.path}: compile-closure cannot reproduce {entry.origin} Loaf {entry.name}")
@@ -144,39 +218,98 @@ pub def stage_sources(
     """Stage each selected source once. The extractor receives already verified source bytes."""
     mut staged: Dict[str, StagedSource] = {}
     keys = sorted([key for key in selected.keys()])
+    if len(keys) == 0:
+        return Ok(staged)
+    admitted = admitted_index(index, [source for source in selected.values()], fresh=false)?
     for position in range(len(keys)):
         key = keys[position]
-        staged[key] = stage_source(selected[key], sources, index, scratch.joinpath(str(position)), set_mode)?
+        staged[key] = stage_source(
+            selected[key], sources, index, admitted, scratch.joinpath(str(position)), set_mode,
+        )?
     return Ok(staged)
 
 
 pub def stage_issued_manifests(
-    selected: list[LockedSource], index: SourceIndex, scratch: Path,
+    selected: list[LockedSource], index: SourceIndex, scratch: Path, previous: Option[OvenLock] = None,
 ) -> Result[Dict[str, IssuedManifest], str]:
-    """Prepare ordinary manifest activation from the verified index without opening any source archive."""
+    """
+    Prepare one revision per admitted version for ordinary manifest activation without opening source archives.
+
+    1. Keep exact existing source pins; otherwise choose the highest admitted revision of each version.
+    2. Verify and stage only those manifests, permitting a yanked revision only through its existing pin. A version
+       whose archive or publisher the feed revokes carries that refusal, so selection names it instead of binding it.
+    """
+    # 1. Revision selection precedes semantic-version policy and cannot replace an existing pin's checksum.
+    pins = issued_source_pins(previous)?
+    sources = issued_source_revisions(selected, pins)?
+    # 2. The index remains authoritative for every selected manifest and archive digest.
     mut staged: Dict[str, IssuedManifest] = {}
-    mut versions: set[str] = set()
-    for position in range(len(selected)):
-        source = selected[position]
-        if source.key() in versions:
-            return Err(f"{source.loaf} {source.version}: the bootstrap binds more than one source revision")
-        versions.add(source.key())
-        manifest = selected_manifest(index, source, fresh=true)?
-        raw = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
+    if len(sources) == 0:
+        return Ok(staged)
+    unpinned = len([source for source in sources if source.key() not in pins]) > 0
+    admitted = admitted_index(index, sources, fresh=unpinned)?
+    for position in range(len(sources)):
+        source = sources[position]
+        row = selected_row(index, admitted, source, fresh=source.key() not in pins)?
+        _, raw = selected_manifest(index, row, source)?
         root = scratch.joinpath(str(position))
         root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
         write_manifest(root, raw)?
-        staged[root.0] = IssuedManifest(source=source, root=root, manifest_digest=hexlify(sha256.digest(raw)))
+        staged[root.0] = IssuedManifest(
+            source=source, root=root, manifest_digest=hexlify(sha256.digest(raw)), refusal=index.refusal(source, row),
+            recorded=source.key() in pins,
+        )
     return Ok(staged)
 
 
+pub def issued_source_pins(previous: Option[OvenLock]) -> Result[Dict[str, LockedSource], str]:
+    """
+    Index exact issued tuples from the existing lock, refusing conflicting pins across native domains. A registry entry
+    that names no admissible source is refused, never dropped for a fresh selection; a shipped entry may name none.
+    """
+    mut pins: Dict[str, LockedSource] = {}
+    if let Some(lock) = previous:
+        for entry in lock.loaves:
+            if not source_entry(entry) or (entry.origin == "toolchain" and entry.revision < 1):
+                continue
+            source = locked_source(entry)?
+            key = source.key()
+            if key in pins and pins[key] != source:
+                return Err(f"{source.loaf} {source.version}: the lock binds more than one source revision")
+            pins[key] = source
+    return Ok(pins)
+
+
+def issued_source_revisions(
+    candidates: list[LockedSource], pins: Dict[str, LockedSource],
+) -> Result[list[LockedSource], str]:
+    """Choose revisions in one pass over admitted candidates; pinned tuples are verified by the index afterward."""
+    mut newest: Dict[str, LockedSource] = {}
+    mut revisions: set[str] = set()
+    for source in candidates:
+        key = source.key()
+        revision = coordinates([key, str(source.revision)])
+        if revision in revisions:
+            return Err(f"{source.loaf} {source.version}: more than one source at revision {source.revision}")
+        revisions.add(revision)
+        if key not in newest or source.revision > newest[key].revision:
+            newest[key] = source
+    return Ok([pins.get(key).unwrap_or(newest[key]) for key in sorted([key for key in newest.keys()])])
+
+
 def stage_source(
-    source: LockedSource, sources: Path, index: SourceIndex, scratch: Path,
+    source: LockedSource, sources: Path, index: SourceIndex, admitted: Dict[str, IndexPackage], scratch: Path,
     set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[StagedSource, str]:
-    """Use one admitted archive reading and replace authority from the exact selected index revision."""
-    manifest = selected_manifest(index, source)?
-    manifest_bytes = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
+    """
+    Use one admitted archive reading and replace authority from the exact selected index revision. A source whose
+    archive or publisher the verified feed revokes is refused before its archive is opened.
+    """
+    row = selected_row(index, admitted, source)?
+    refusal = index.refusal(source, row)
+    if refusal != "":
+        return Err(refusal)
+    manifest, manifest_bytes = selected_manifest(index, row, source)?
     manifest_digest = hexlify(sha256.digest(manifest_bytes))
     original = archive_input(sources, source)?
     archive = original.read_bytes().map_err((error) => f"{original.0}: {error.message()}")?
@@ -186,7 +319,9 @@ def stage_source(
     scratch.mkdir(false, false).map_err((error) => f"{scratch.0}: {error.message()}")?
     root = scratch.joinpath("loaf")
     root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
-    extract_source_archive(archive, root, set_mode)?
+    extract_source_archive(archive, root, set_mode).map_err(
+        (reason) => f"{source.loaf} {source.version}: source archive {source.checksum}: {reason}",
+    )?
     generated_root = root.joinpath(".oven-issued-out")
     if generated_root.exists() or generated_root.is_symlink():
         return Err(f"{source.loaf} {source.version}: source archive occupies its reserved issued OUT_DIR")
@@ -231,50 +366,93 @@ def archive_input(sources: Path, source: LockedSource) -> Result[Path, str]:
     return Ok(archive)
 
 
-def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = false) -> Result[Path, str]:
-    """Select the exact sparse version and adopted revision before reading its confined manifest."""
+def admitted_packages(index: SourceIndex, names: list[str]) -> Result[Dict[str, IndexPackage], str]:
+    """Read each package page once under its signed statement and decode it once for the staging batch."""
+    mut admitted: Dict[str, IndexPackage] = {}
+    reader = RecordTypeReader.create([ShapeInfo.of[IndexVersion]()])?
+    for loaf in names:
+        page = index.verified(["index"] + loaf.split("/"), FileKind.Index, INDEX_PAGE_BYTES)?
+        package = PackageIndex.from_records(reader.read[IndexVersion](page)?, Some(loaf))?
+        rows = [IndexRow.from_typed(package.records[key]) for key in sorted(package.records.keys())]
+        admitted[loaf] = IndexPackage(records=rows)
+    return Ok(admitted)
+
+
+pub def admitted_index(
+    index: SourceIndex, sources: list[LockedSource], fresh: bool,
+) -> Result[Dict[str, IndexPackage], str]:
+    """
+    Read and decode each selected package's index file once under its signed statement. Each authored version among
+    `sources` must also have its authored line there, and a new selection of one needs a recent checkpoint.
+    """
+    admitted = admitted_packages(index, sorted(list(set([source.loaf for source in sources]))))?
+    for source in sources:
+        if source.revision == AUTHORED_REVISION:
+            version = AuthoredVersion(loaf=source.loaf, version=source.version, checksum=source.checksum)
+            require_authored(admitted[source.loaf], version, index.trust.audit, fresh, index.trust.max_age_seconds)?
+    return Ok(admitted)
+
+
+pub def selected_row(
+    index: SourceIndex, admitted: Dict[str, IndexPackage], source: LockedSource, fresh: bool = false,
+) -> Result[IndexRow, str]:
+    """
+    Select from the batch's rows the one of the exact version and revision, with the archive digest the lock records.
+    The index file is not opened again.
+    """
     if not index.permits(source.issuer):
         return Err(f"{source.loaf} {source.version}: source registry differs from selected index issuer")
-    names = source.loaf.split("/")
-    lines = input_file(index.root, ["index"] + names)?
-    mut found: list[JsonValue] = []
-    mut version_rows = 0
-    for row in read(lines)?.split("\n"):
-        if row.strip() == "":
+    mut found: list[IndexRow] = []
+    for value in admitted[source.loaf].records:
+        if value.version()? != source.version:
             continue
-        value = parse_json(row)?
-        if text(value, "vers")? != source.version:
-            continue
-        version_rows += 1
-        adopted = json_result(value.require("adopted"))?
-        revision = required_int(adopted, "revision")?
-        if revision == source.revision:
+        if value.revision()? == source.revision:
             found.append(value)
     if len(found) != 1:
         return Err(f"{source.loaf} {source.version}: expected one sparse index row at revision {source.revision}, found {len(found)}")
     line = found[0]
     if fresh:
-        yanked = required_flag(line, "yanked")?
+        yanked = line.yanked()?
         if yanked:
-            return Err(f"{source.loaf} {source.version}: a new bootstrap lock cannot select a yanked source")
-    checksum = text(line, "cksum")?
+            return Err(f"{source.loaf} {source.version}: a new lock cannot select a yanked source")
+    checksum = line.checksum()?
     if checksum != source.checksum:
         return Err(f"{source.loaf} {source.version}: selected index archive differs from the lock")
-    directory = names + [source.version]
-    if line.get("manifest") is None:
-        # The original bake fixture names one immutable current revision with a conventional manifest.
-        if version_rows != 1 or line.get("name") is not None:
-            return Err(f"{source.loaf} {source.version}: selected revision has no manifest locator")
-        return input_file(index.root, directory + ["loaf.toml"])
-    if text(line, "name")? != source.loaf:
+    if line.name()? != Some(source.loaf):
         return Err(f"{source.loaf} {source.version}: selected index row names a different Loaf")
-    parts = text(line, "manifest")?.split("/")
+    return Ok(line)
+
+
+def selected_manifest(index: SourceIndex, line: IndexRow, source: LockedSource) -> Result[tuple[Path, bytes], str]:
+    """
+    The verified manifest bytes of the selected index row, read once.
+
+    The manifest must name the Loaf and version it was selected for, so a signed manifest of another version cannot
+    stand in for it.
+    """
+    directory = source.loaf.split("/") + [source.version]
+    parts = line.manifest()?.unwrap_or("").split("/")
     if len(parts) <= len(directory) or parts[:len(directory)] != directory or parts[-1] != "loaf.toml":
         return Err(f"{source.loaf} {source.version}: manifest locator leaves the selected Loaf version")
     for part in parts:
         if not safe_component(part):
             return Err(f"{source.loaf} {source.version}: invalid manifest locator component")
-    return input_file(index.root, parts)
+    raw = index.verified(parts, FileKind.Manifest, MANIFEST_BYTES)?
+    manifest_identity(source, raw)?
+    return Ok((input_file(index.root, parts)?, raw))
+
+
+def manifest_identity(source: LockedSource, raw: bytes) -> Result[None, str]:
+    """Require a verified manifest's `[project]` name and version to be the selected Loaf version's."""
+    subject = f"{source.loaf} {source.version}"
+    text = from_utf8(raw).map_err((_) => f"{subject}: the signed manifest is not UTF-8")?
+    table = TomlValue.parse(str(text)).map_err((error) => f"{subject}: {error.message()}")?
+    name = table.get[str]("project.name").map_err((error) => f"{subject}: {error.message()}")?
+    version = table.get[str]("project.version").map_err((error) => f"{subject}: {error.message()}")?
+    if name != source.loaf or version != source.version:
+        return Err(f"{subject}: the signed manifest is for {name} {version}; the index row points at another "
+            + "package's manifest, so the projection is refused; report it to the registry")
+    return Ok(None)
 
 
 def stage_generated(source: Path, destination: Path) -> Result[Dict[str, str], str]:
@@ -342,7 +520,7 @@ def copy_bytes(source: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def safe_component(value: str) -> bool:
+pub def safe_component(value: str) -> bool:
     """Whether a value is one portable path component of letters, digits, `-`, `_`, `.` and `+`."""
     if names_no_entry(value):
         return false
@@ -350,18 +528,3 @@ def safe_component(value: str) -> bool:
         if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+":
             return false
     return true
-
-
-pub def archive_digest(value: str) -> bool:
-    """Recognize the canonical external spelling of a SHA-256 address."""
-    if not value.startswith("sha256:") or len(value) != 71:
-        return false
-    for character in value[7:]:
-        if character not in "0123456789abcdef":
-            return false
-    return true
-
-
-def text(value: JsonValue, key: str) -> Result[str, str]:
-    """Read a required string field, naming the field in its diagnostic."""
-    return value.require(key).and_then((field) => field.expect_str()).map_err((error) => f"{key}: {error.message()}")

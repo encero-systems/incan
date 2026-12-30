@@ -247,11 +247,11 @@ impl TypeChecker {
                     return;
                 };
                 if !self.types_compatible(expected_input, found_input) {
-                    self.errors.push(errors::interop_adapter_input_mismatch(
+                    self.errors.push(self.interop_adapter_input_mismatch(
                         &nt.name,
                         adapter.name.as_str(),
-                        &self.diagnostic_type(&expected_input),
-                        &self.diagnostic_type(&found_input),
+                        &expected_input,
+                        &found_input,
                         edge.node.adapter.span,
                     ));
                 }
@@ -296,11 +296,11 @@ impl TypeChecker {
         };
 
         if !self.types_compatible(&adapted_return, expected_output) {
-            self.errors.push(errors::interop_adapter_output_mismatch(
+            self.errors.push(self.interop_adapter_output_mismatch(
                 &nt.name,
                 adapter.name.as_str(),
-                &self.diagnostic_type(&expected_output),
-                &self.diagnostic_type(&adapted_return),
+                &expected_output,
+                &adapted_return,
                 edge.node.adapter.span,
             ));
         }

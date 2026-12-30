@@ -9,10 +9,11 @@ both names. Each surface runs only its own commands: an Oven command is unknown 
 language command by naming the `incan` command that runs it.
 """
 
+from pub::incan_platform.host_conventions import same_program_name
+from pub::incan_platform.program_name import prepare_program_alias, publish_program_alias
 from rust::std::env import args
-from rust::std::fs import read_link
+from rust::std::env::consts import OS
 from std.fs import Path
-from pub::incan_platform.error_text import io_result
 
 pub const OVEN: str = "oven"
 pub const INCAN: str = "incan"
@@ -27,6 +28,10 @@ const OVEN_COMMANDS: FrozenList[str] = [
     "update",
     "trust",
     "interop",
+    "publish",
+    "yank",
+    "audit",
+    "fetch",
 ]
 const OVEN_INSPECTIONS: FrozenList[str] = ["dependencies", "interop-plan", "run", "features", "oven"]
 # Oven commands 0.5.1 ran as `incan` commands; on `incan` they name their Oven spelling instead of being unknown.
@@ -48,9 +53,18 @@ const BAKE_MOVED: str = "`incan oven bake` is `oven build` now: a build material
 pub def invoked() -> str:
     """The surface this process was invoked as: `oven` when its program name is `oven`, and `incan` otherwise."""
     for argument in args():
-        if Path(str(argument)).name() == OVEN:
-            return OVEN
-        return INCAN
+        return surface_named(Path(str(argument)).name(), OS)
+    return INCAN
+
+
+pub def surface_named(program: str, host: str) -> str:
+    """
+    The surface of the program file `program` on `host` (the Platform's `OS` value): `oven` when it is `oven`, and
+    `incan` otherwise. Windows starts `oven.exe` and reads file names without case, so there each spelling of the
+    program `oven` counts, in any case.
+    """
+    if same_program_name(program, OVEN, host):
+        return OVEN
     return INCAN
 
 
@@ -161,35 +175,9 @@ pub def prepare_oven_alias(directory: Path) -> Result[None, str]:
     Make both command names follow the same executable selector. An earlier alias or equal Oven copy can become
     the canonical link while it still names the earlier executable. Refuse an entry point owned by another program.
     """
-    io_result(directory.mkdir(true, true))?
-    installed = directory.joinpath(INCAN)
-    entry = directory.joinpath(OVEN)
-    if let Ok(link) = read_link(entry.0):
-        if str(link.to_string_lossy()) == INCAN:
-            return Ok(None)
-    if (entry.exists() or entry.is_symlink()) and not same_program(entry, installed, OVEN)?:
-        return Err(f"{entry.0} exists and is not this Oven; remove it to expose the `{OVEN}` entry point")
-    pending = directory.joinpath(".oven.next")
-    if pending.exists() or pending.is_symlink():
-        io_result(pending.unlink())?
-    io_result(pending.symlink_to(Path(INCAN)))?
-    _ = io_result(pending.replace(entry))?
-    return Ok(None)
+    return prepare_program_alias(directory.0, INCAN, OVEN).map_err((error) => f"{error}")
 
 
-def same_program(entry: Path, executable: Path, name: str) -> Result[bool, str]:
-    """
-    Whether the entry point `name` names the executable itself or an equal installed copy of it. An entry that cannot
-    be read is refused with its cause, since whether it is this Oven cannot be told.
-    """
-    match entry.samefile(executable.0):
-        Ok(true) => return Ok(true)
-        Ok(false) => pass
-        # A dangling link or an unreadable entry cannot be compared by identity; reading it below names the cause.
-        Err(_) => pass
-    advice = f"remove it to expose the `{name}` entry point"
-    installed = entry
-        .read_bytes()
-        .map_err((error) => f"{entry.0} exists and cannot be read: {error.message()}; {advice}")?
-    running = executable.read_bytes().map_err((error) => f"cannot read the running Oven: {error.message()}")?
-    return Ok(installed == running)
+pub def expose_oven_program(directory: Path) -> Result[None, str]:
+    """Publish the second command name after its primary executable is placed, through Platform's host operation."""
+    return publish_program_alias(directory.0, INCAN, OVEN).map_err((error) => f"{error}")

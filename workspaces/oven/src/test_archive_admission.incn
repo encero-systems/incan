@@ -1,0 +1,94 @@
+"""What every unpacking route writes is exactly what it admitted: no entry replaces or merges into another."""
+
+from std.fs import Path
+from files import make_directory, read, write
+from scratch import scratch_directory
+from source_archive_codec import TarEntry, checked_paths
+from pub::incan_platform.archive_entries import verify_written
+from source_archive_stage import write_entries
+from toolchain_members import admit_archive_listing
+
+
+def no_mode(path: Path, executable: bool) -> Result[None, str]:
+    """A mode setter for tests whose entries keep the mode they were created with."""
+    return Ok(None)
+
+
+def entry(path: str, text: str) -> TarEntry:
+    """One regular file entry."""
+    return TarEntry(path=path, executable=false, data=text.encode())
+
+
+pub def test_folders_that_differ_only_in_case_are_refused_before_a_git_or_source_tree_is_written() -> Result[None, str]:
+    """`Lib/a` and `lib/b` merge into one folder where case folds, so the reader of source trees refuses them."""
+    match checked_paths([entry("Lib/a", "a"), entry("lib/b", "b")]):
+        Ok(_) => return Err("two folders one host folds together were accepted")
+        Err(reason) => assert "`lib/b` and `Lib`" in reason, reason
+    match checked_paths([entry("LONGFI~1.TXT", "a")]):
+        Ok(_) => return Err("a Windows short name was accepted")
+        Err(reason) => assert "short name" in reason, reason
+    return Ok(None)
+
+
+pub def test_an_entry_is_created_new_and_never_replaces_a_file() -> Result[None, str]:
+    """
+    1. Admitted entries are written and the written tree is exactly them.
+    2. A name the folder already holds is refused, and the file there keeps its bytes.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("tree")
+    make_directory(root)?
+    write_entries(root, [entry("src/a.incn", "a"), entry("loaf.toml", "t")], no_mode)?
+    assert read(root.joinpath("src/a.incn"))? == "a"
+    taken = scratch.path().joinpath("taken")
+    make_directory(taken.joinpath("src"))?
+    write(taken.joinpath("src/a.incn"), "first")?
+    match write_entries(taken, [entry("src/a.incn", "second")], no_mode):
+        Ok(_) => return Err("an entry replaced an existing file")
+        Err(reason) => assert "`src/a.incn`" in reason, reason
+    assert read(taken.joinpath("src/a.incn"))? == "first"
+    return Ok(None)
+
+
+pub def test_a_written_tree_that_lacks_or_adds_an_entry_is_refused() -> Result[None, str]:
+    """A host that took two names for one leaves an entry missing; a file no entry names is refused too."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    write(root.joinpath("a"), "a")?
+    verify_written(root, ["a"])?
+    match verify_written(root, ["a", "A2"]):
+        Ok(_) => return Err("a missing entry was not found")
+        Err(reason) => assert "`A2` is missing" in reason, reason
+    write(root.joinpath("b"), "b")?
+    assert verify_written(root, ["a"]).is_err()
+    return Ok(None)
+
+
+pub def test_a_toolchain_listing_is_admitted_whole_and_by_kind() -> Result[None, str]:
+    """
+    1. Folders, files and hard links are admitted, and the files and links are what the stage must hold.
+    2. Two members that are one name where case folds, and a symbolic link, are refused before anything is unpacked.
+    """
+    names = "./\n./bin/\n./bin/a\n./bin/b\n"
+    verbose = (
+        "drwxr-xr-x  0 0 0 0 Jan  1  1970 ./\n"
+        + "drwxr-xr-x  0 0 0 0 Jan  1  1970 ./bin/\n"
+        + "-rw-r--r--  0 0 0 1 Jan  1  1970 ./bin/a\n"
+        + "hrw-r--r--  0 0 0 0 Jan  1  1970 ./bin/b link to ./bin/a\n"
+    )
+    assert admit_archive_listing("t.tar", names, verbose)? == ["bin/a", "bin/b"]
+    case_names = "./\n./Read.txt\n./read.TXT\n"
+    case_verbose = (
+        "drwxr-xr-x  0 0 0 0 Jan  1  1970 ./\n"
+        + "-rw-r--r--  0 0 0 1 Jan  1  1970 ./Read.txt\n"
+        + "-rw-r--r--  0 0 0 1 Jan  1  1970 ./read.TXT\n"
+    )
+    match admit_archive_listing("t.tar", case_names, case_verbose):
+        Ok(_) => return Err("two members one host folds together were admitted")
+        Err(reason) => assert "t.tar" in reason and "`read.TXT` and `Read.txt`" in reason, reason
+    link_names = "./\n./c\n"
+    link_verbose = "drwxr-xr-x  0 0 0 0 Jan  1  1970 ./\nlrwxr-xr-x  0 0 0 0 Jan  1  1970 ./c -> a\n"
+    match admit_archive_listing("t.tar", link_names, link_verbose):
+        Ok(_) => return Err("a symbolic link was admitted")
+        Err(reason) => assert "./c is a symbolic link" in reason, reason
+    return Ok(None)

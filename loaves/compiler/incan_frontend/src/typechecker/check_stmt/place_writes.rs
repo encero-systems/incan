@@ -22,6 +22,19 @@ impl TypeChecker {
         }
     }
 
+    /// Spell a place expression the way the source reads it (`bag`, `self.items[...]`), or return `None` when it is not
+    /// a place rooted at a name or at `self`. An index is rendered as `[...]`, as in [`Self::self_rooted_place`].
+    pub(in crate::typechecker) fn written_place(expr: &Spanned<Expr>) -> Option<String> {
+        match &expr.node {
+            Expr::Ident(name) => Some(name.clone()),
+            Expr::SelfExpr => Some("self".to_string()),
+            Expr::Paren(inner) => Self::written_place(inner),
+            Expr::Field(base, field) => Self::written_place(base).map(|place| format!("{place}.{field}")),
+            Expr::Index(base, _) => Self::written_place(base).map(|place| format!("{place}[...]")),
+            _ => None,
+        }
+    }
+
     /// Remember the declaration span of a binding declared without `mut`, whose place a field or element write may not
     /// go through (see [`Self::refuse_write_through_read_only_binding`]).
     pub(in crate::typechecker) fn record_read_only_binding(&mut self, is_mutable: bool, declaration_span: Span) {
@@ -100,6 +113,18 @@ impl TypeChecker {
         object: &Spanned<Expr>,
         span: Span,
     ) {
+        self.refuse_change_through_read_only_binding(object, None, span);
+    }
+
+    /// Refuse a change through a binding declared without `mut`, as
+    /// [`Self::refuse_write_through_read_only_binding`] does, made by `hook` when an operator the author wrote calls a
+    /// hook declared `mut self`. A parameter is named as one, with the spelling that declares it mutable.
+    pub(in crate::typechecker) fn refuse_change_through_read_only_binding(
+        &mut self,
+        object: &Spanned<Expr>,
+        hook: Option<errors::HookUse<'_>>,
+        span: Span,
+    ) {
         if self
             .type_info
             .expr_type(object.span)
@@ -129,7 +154,17 @@ impl TypeChecker {
         if !matches!(symbol.kind, SymbolKind::Variable(_)) || !self.read_only_binding_spans.contains(&symbol.span) {
             return;
         }
-        self.errors.push(errors::mutation_without_mut(root, span));
+        let binding = if self
+            .symbols
+            .identity_of(symbol_id)
+            .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter)
+        {
+            errors::ImmutableBinding::Parameter
+        } else {
+            errors::ImmutableBinding::Local
+        };
+        self.errors
+            .push(errors::change_through_immutable_binding(root, binding, hook, span));
     }
 
     /// Refuse a write to `place`, a place rooted at `self`, when the enclosing method takes a plain `self` (#1723).
@@ -242,6 +277,7 @@ impl TypeChecker {
             }
         }
         self.note_iteration_field_replacement(&field_assign.object, field_assign.target_span);
+        self.note_hashed_field_write(&field_assign.object, field, field_assign.target_span);
     }
 
     /// Check an assigned field value against the field's checked type, recording the field's type at its target and
@@ -263,21 +299,56 @@ impl TypeChecker {
             self.check_stored_callable_field(&field_assign.value, &value_ty, &expected_ty, identity, owner)
         });
         if !stored_callable && !self.types_compatible(&value_ty, &expected_ty) {
-            self.errors.push(errors::field_type_mismatch(
+            self.errors.push(self.field_type_mismatch(
                 &field_assign.field,
-                &self.diagnostic_type(&expected_ty),
-                &self.diagnostic_type(&value_ty),
+                &expected_ty,
+                &value_ty,
                 field_assign.value.span,
             ));
         }
         self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
     }
 
+    /// Inspect indexed storage without copying its type, retaining whether any access layer is shared.
+    /// A shared layer prevents builtin collection writes even inside an exclusive outer borrow. Binding permissions
+    /// and live-loan conflicts remain obligations of the original place.
+    pub(in crate::typechecker) fn index_assignment_value_type<'ty>(
+        &self,
+        mut ty: &'ty ResolvedType,
+    ) -> (&'ty ResolvedType, bool) {
+        let mut shared = false;
+        loop {
+            match ty {
+                ResolvedType::Ref(inner) => {
+                    shared = true;
+                    ty = inner;
+                }
+                ResolvedType::RefMut(inner) => ty = inner,
+                ResolvedType::Generic(name, arguments) => {
+                    let [inner] = arguments.as_slice() else {
+                        return (ty, shared);
+                    };
+                    let Some(mode) = self.explicit_ownership_mode(name) else {
+                        return (ty, shared);
+                    };
+                    shared |= mode == incan_lang::lang::types::ownership::OwnershipMode::Borrowed;
+                    ty = inner;
+                }
+                _ => return (ty, shared),
+            }
+        }
+    }
+
     /// Return the key and value types a list or dict index assignment writes through: `int` and the element type of a
-    /// `list[T]`, the key and value types of a `dict[K, V]`.
+    /// `list[T]`, the key and value types of a `dict[K, V]`. Shared access has no writable slot; binding permissions
+    /// and the ownership graph separately decide whether exclusive or owned storage may be written.
     pub(in crate::typechecker) fn index_assignment_slot_types(
-        obj_ty: &ResolvedType,
+        receiver: (&ResolvedType, bool),
     ) -> Option<(ResolvedType, ResolvedType)> {
+        let (obj_ty, shared) = receiver;
+        if shared {
+            return None;
+        }
         let ResolvedType::Generic(name, args) = obj_ty else {
             return None;
         };
@@ -305,7 +376,8 @@ impl TypeChecker {
         if let Some(place) = Self::self_rooted_place(&index_assign.object) {
             self.reject_write_through_immutable_self(&format!("{place}[...]"), SelfMutation::Assignment, span);
         }
-        let slot_types = Self::index_assignment_slot_types(&obj_ty);
+        let receiver = self.index_assignment_value_type(&obj_ty);
+        let slot_types = Self::index_assignment_slot_types(receiver);
         if slot_types.is_some() {
             self.refuse_write_through_read_only_binding(&index_assign.object, span);
         }
@@ -313,15 +385,16 @@ impl TypeChecker {
         let index_ty = self.check_expr_with_expected(&index_assign.index, slot_types.as_ref().map(|(key, _)| key));
         // Check the value expression
         let value_ty = self.check_expr_with_expected(&index_assign.value, slot_types.as_ref().map(|(_, value)| value));
+        self.note_hashed_index_write(&index_assign.object, &index_assign.index, span);
         if let Some((_, value_slot_ty)) = &slot_types {
             self.record_value_destination_if_compatible(index_assign.value.span, &value_ty, value_slot_ty);
         }
 
         // Verify object is indexable and types match
-        if self.refuse_unassignable_element_receiver(&obj_ty, span) {
+        if self.refuse_unassignable_element_receiver(receiver, span) {
             return;
         }
-        match &obj_ty {
+        match receiver.0 {
             ResolvedType::Generic(name, args) if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) => {
                 // List[T] - index must be int, value must be T
                 if !matches!(index_ty, ResolvedType::Int) {
@@ -341,11 +414,8 @@ impl TypeChecker {
                     )
                     && !self.types_compatible(&value_ty, elem_ty)
                 {
-                    self.errors.push(errors::index_value_type_mismatch(
-                        &self.diagnostic_type(elem_ty),
-                        &self.diagnostic_type(&value_ty),
-                        index_assign.value.span,
-                    ));
+                    self.errors
+                        .push(self.index_value_type_mismatch(elem_ty, &value_ty, index_assign.value.span));
                 }
             }
             ResolvedType::Generic(name, args) if collection_type_id(name.as_str()) == Some(CollectionTypeId::Dict) => {
@@ -353,11 +423,8 @@ impl TypeChecker {
                 if let Some(key_ty) = args.first()
                     && !self.types_compatible(&index_ty, key_ty)
                 {
-                    self.errors.push(errors::index_type_mismatch(
-                        &self.diagnostic_type(key_ty),
-                        &self.diagnostic_type(&index_ty),
-                        index_assign.index.span,
-                    ));
+                    self.errors
+                        .push(self.index_type_mismatch(key_ty, &index_ty, index_assign.index.span));
                 }
                 if let Some(val_ty) = args.get(1)
                     && !self.check_stored_collection_write(
@@ -369,11 +436,8 @@ impl TypeChecker {
                     )
                     && !self.types_compatible(&value_ty, val_ty)
                 {
-                    self.errors.push(errors::index_value_type_mismatch(
-                        &self.diagnostic_type(val_ty),
-                        &self.diagnostic_type(&value_ty),
-                        index_assign.value.span,
-                    ));
+                    self.errors
+                        .push(self.index_value_type_mismatch(val_ty, &value_ty, index_assign.value.span));
                 }
                 if self.errors.len() == errors_before {
                     self.retain_body_ir_empty_dict_entry(
@@ -390,7 +454,15 @@ impl TypeChecker {
             // Every other receiver left by the refusal above is a type that defines its own element write.
             ty => {
                 if self
-                    .resolve_index_set_dunder(ty, &index_assign.index, &index_ty, &index_assign.value, &value_ty, span)
+                    .resolve_index_set_dunder(
+                        &index_assign.object,
+                        ty,
+                        &index_assign.index,
+                        &index_ty,
+                        &index_assign.value,
+                        &value_ty,
+                        span,
+                    )
                     .is_none()
                 {
                     self.errors
@@ -400,16 +472,22 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse a write to an element of a value of type `obj_ty` when no element of such a value is assignable, and
-    /// return whether the write was refused.
+    /// Refuse a write through normalized `receiver` when no element of its storage is assignable, and
+    /// return whether the write was refused. Canonical ownership annotations retain the referent's element shape;
+    /// they do not grant write permission. A shared layer refuses builtin collection writes; other permissions
+    /// remain obligations of the original binding and its live loans.
     ///
     /// A list, a dict, a type that defines its own element write and an unknown type are left to the caller. A tuple in
     /// either spelling and a string are immutable, and any other type, such as a frozen collection, is not indexable
     /// for a write. `x[i] = value` and an element target of `a, x[i] = value` share this rule, so a tuple
     /// assignment never writes an element that a single assignment refuses (#1561).
-    pub(super) fn refuse_unassignable_element_receiver(&mut self, obj_ty: &ResolvedType, span: Span) -> bool {
+    pub(super) fn refuse_unassignable_element_receiver(&mut self, receiver: (&ResolvedType, bool), span: Span) -> bool {
+        let (obj_ty, shared) = receiver;
         let refusal = match obj_ty {
             ResolvedType::Generic(name, _) => match collection_type_id(name.as_str()) {
+                Some(CollectionTypeId::List | CollectionTypeId::Dict) if shared => {
+                    Some(errors::shared_collection_index_assignment(span))
+                }
                 Some(CollectionTypeId::List | CollectionTypeId::Dict) => None,
                 // A written `tuple[A, B]` is immutable like a tuple literal's type below.
                 Some(CollectionTypeId::Tuple) => Some(errors::tuple_field_assignment(span)),

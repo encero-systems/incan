@@ -1,0 +1,131 @@
+"""
+Two commands that share a Bakery and need the same unit at the same time compile it once: the one that waits for the
+other's claim uses what the other published.
+
+Each command here is started with its own trace folder. Those are different launch settings, so each selects an engine
+of its own over the one Bakery, as a traced terminal build beside an untraced one does, or a build beside an editor's
+check. Both capture the project's sources against a graph the other has not yet published to.
+"""
+
+from rust::std::process import Child, Command, Stdio
+from std.environ import get_or
+from std.fs import Path
+from engine_client_fixtures import traced
+from engine_endpoint import stop_engines
+from files import make_directory, write
+from pub::incan_platform.error_text import io_result
+from rust_target import decoded
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+
+# Functions in the module both commands compile: enough work that both reach its claim before either publishes it.
+const FUNCTIONS: int = 48
+
+
+pub def test_two_commands_that_need_one_library_compile_it_once() -> Result[None, str]:
+    """
+    Two programs of one project link its shared library. Built at the same time by two engines over one Bakery, the
+    library is compiled once and each program once.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    project = shared_library_project(root.joinpath("duo"))?
+    traces = built_together(project, ["first", "second"], store, root)?
+    mut library: list[str] = []
+    mut programs: list[str] = []
+    for trace in traces:
+        library.extend(traced(trace, "unit duo_project_library library: compiled (", unique=false)?)
+        programs.extend(traced(trace, "unit duo program: compiled (", unique=false)?)
+    assert len(library) == 1, f"the shared library was compiled {len(library)} times: {library}"
+    assert len(programs) == 2, f"the two programs were compiled {len(programs)} times: {programs}"
+    return Ok(None)
+
+
+pub def test_two_commands_that_build_one_program_compile_it_once() -> Result[None, str]:
+    """
+    A program without a shared library, built at the same time by two engines over one Bakery, is compiled once: the
+    command that waited for the other's claim runs again on the graph the other published and uses its executable.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    project = root.joinpath("solo")
+    make_directory(project.joinpath("src"))?
+    manifest = "[project]\nname = \"solo\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(project.joinpath("loaf.toml"), manifest)?
+    main = "def main() -> None:\n    println(greeting_0(\"solo\"))\n"
+    write(project.joinpath("src/main.incn"), greetings("") + main)?
+    mut programs: list[str] = []
+    for trace in built_together(io_result(project.resolve())?, ["main", "main"], store, root)?:
+        programs.extend(traced(trace, "unit solo program: compiled (", unique=false)?)
+    assert len(programs) == 1, f"the program was compiled {len(programs)} times: {programs}"
+    return Ok(None)
+
+
+def built_together(project: Path, programs: list[str], store: Path, root: Path) -> Result[list[Path], str]:
+    """
+    Build the two `programs` of `project` at the same time against `store`, each traced into its own folder under
+    `root`, then stop the engines they started. Returns the two trace folders.
+    """
+    traces = [root.joinpath("trace-first"), root.joinpath("trace-second")]
+    first = build(project, programs[0], store, traces[0])?
+    second = build(project, programs[1], store, traces[1])?
+    failures = [refusal(first)?, refusal(second)?]
+    _ = stop_engines(store).map_err((error) => error.detail)?
+    assert failures == ["", ""], f"a build failed: {failures}"
+    return Ok(traces)
+
+
+def greetings(visibility: str) -> str:
+    """`FUNCTIONS` greeting functions, each declared with `visibility`."""
+    mut functions = ""
+    for index in range(FUNCTIONS):
+        functions += f"{visibility}def greeting_{index}(name: str) -> str:\n"
+        functions += f"    \"\"\"Greet `name` in the form numbered {index}.\"\"\"\n"
+        functions += f"    return f\"hello {{name}} {index}\"\n\n\n"
+    return functions
+
+
+def shared_library_project(root: Path) -> Result[Path, str]:
+    """A project whose programs `first` and `second` both import its `shared` module."""
+    make_directory(root.joinpath("src"))?
+    scripts = "[project.scripts]\nfirst = \"src/first.incn\"\nsecond = \"src/second.incn\"\n"
+    write(root.joinpath("loaf.toml"), f"[project]\nname = \"duo\"\nversion = \"0.1.0\"\n\n{scripts}")?
+    write(root.joinpath("src/shared.incn"), greetings("pub "))?
+    for program in ["first", "second"]:
+        main = f"from shared import greeting_0\n\ndef main() -> None:\n    println(greeting_0(\"{program}\"))\n"
+        write(root.joinpath(f"src/{program}.incn"), main)?
+    return Ok(io_result(root.resolve())?)
+
+
+def build(project: Path, program: str, store: Path, trace: Path) -> Result[Child, str]:
+    """Start `build src/<program>.incn` in `project` against `store`, tracing into `trace`."""
+    make_directory(trace)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    return Command
+        .new(binary)
+        .args(["build", f"src/{program}.incn"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .stdout(Stdio.piped())
+        .stderr(Stdio.piped())
+        .spawn()
+        .map_err((error) => str(error))
+
+
+def refusal(build: Child) -> Result[str, str]:
+    """Wait for `build`: what it printed on standard error when it failed, or nothing when it succeeded."""
+    finished = build.wait_with_output().map_err((error) => str(error))?
+    if finished.status.success():
+        return Ok("")
+    return Ok(decoded(finished.stderr))
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

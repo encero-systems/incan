@@ -1,5 +1,6 @@
 """Compilation identity keeps publication versions and documentation outside a checked library's meaning."""
 
+from rust::incan_semantics_core::generated_names import component
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from publication import publish_binary
 from rust::std::process import Command
@@ -13,7 +14,7 @@ from pub::incan_platform.error_text import io_result
 from observation import file_digest
 from unit import UnitDescription
 from unit_publication import facts_path, record_payload
-from unit_freshness import fingerprint
+from unit_freshness import fingerprint, loaf_identities
 from freshness_fixtures import fixture, unit_key, write
 
 
@@ -59,7 +60,7 @@ def published_version(binary: str, root: Path, store: Path, version: str) -> Res
     outcome = command.output().map_err((error) => str(error))?
     if not outcome.status.success():
         return Err(from_utf8(outcome.stderr).map_err((error) => str(error))?)
-    facts = root.joinpath("target/incan/loaves/priced/release/priced.incnfacts")
+    facts = root.joinpath(f"target/incan/loaves/{component("priced")}/release/priced.incnfacts")
     return FactSetReceipt.decode(read_bytes(facts)?)
 
 
@@ -78,12 +79,21 @@ pub def test_a_documentation_edit_in_a_dependency_keeps_its_consumers_identities
     library = library_consumer(setup.unit)
     # 1. The first publication.
     publish(manifest, "{\"fixture\":\"dependency\"}", "dependency", "facts one")?
-    first_library = unit_key(library, setup.toolchain)?.digest
+    first_library_key = unit_key(library, setup.toolchain)?
+    first_library = first_library_key.digest
     first_program = unit_key(setup.unit, setup.toolchain)?.digest
     # 2. and 3. A docstring edit: new manifest bytes and producer identity, the same semantic facts.
     publish(manifest, "{\"fixture\":\"dependency, redocumented\"}", "redocumented dependency", "facts one")?
     assert unit_key(library, setup.toolchain)?.digest == first_library, "a library consumer is not rekeyed"
     assert unit_key(setup.unit, setup.toolchain)?.digest == first_program, "the program is not rekeyed"
+    # Body aggregates change native keys; a slot certificate authorizes narrower library or executable reuse.
+    checked = loaf_identities(setup.unit)?
+    publish(manifest, "generic body changed", "changed body", "facts one", bodies="edited bodies")?
+    assert loaf_identities(setup.unit)? == checked, "a body edit changed checking facts"
+    body_edited = unit_key(library, setup.toolchain)?
+    assert body_edited.body_base == first_library_key.body_base, "unused bodies changed library checking inputs"
+    assert body_edited.digest != first_library, "body envelope did not change the native library identity"
+    assert unit_key(setup.unit, setup.toolchain)?.digest != first_program, "body envelope did not change native identity"
     # 4. A change to what consumers compile against.
     publish(manifest, "{\"fixture\":\"dependency, new signature\"}", "changed dependency", "facts two")?
     assert unit_key(library, setup.toolchain)?.digest != first_library, "a facts change rekeys a library consumer"
@@ -97,13 +107,16 @@ def library_consumer(program: UnitDescription) -> UnitDescription:
     return library
 
 
-def publish(manifest: Path, text: str, producer: str, facts: str) -> Result[None, str]:
+def publish(
+    manifest: Path, text: str, producer: str, facts: str, bodies: str = "unchanged bodies",
+) -> Result[None, str]:
     """Write a manifest and the compiler's semantic facts for its exact bytes, then record its publication."""
     write(manifest, text)?
     digest = file_digest(manifest)?
     receipt = FactSetReceipt(
         manifest_digest=digest, semantic_facts=fingerprint([facts])?,
-        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
+        codegen_facts=fingerprint([bodies])?, record_content=digest, record_directory=digest,
+        record_set_payload=digest, signature_atlas="",
     )
     publish_binary(facts_path(manifest), receipt.encode()?)?
     return record_payload(manifest, fingerprint([producer])?)

@@ -1,0 +1,114 @@
+"""Independent compiler record pass allowances derived from the selected encoded or logical extent."""
+
+from rust::std::primitive import str as NativeText
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.reflection import (
+    ByteView, SequenceKind, ShapeInfo, TextView, VariantInfo, Walk, Walker,
+)
+
+pub const NATIVE_RECORD_EXTENT_LIMIT: int = 1073741824
+
+
+pub def pass_allowance(extent: int) -> Result[Budget, CrumbError]:
+    """Bound one pass by its selected extent, with separate fixed metadata and recursive-depth allowances.
+
+    An encoded cell cannot contain more logical elements than its indexed bytes times sixteen. The sixty-four-fold
+    byte allowance covers nested index copies and compatibility work, not additional input. A checked 1 GiB extent
+    ceiling makes the arithmetic representable; no earlier pass spends the following pass's allowance.
+    """
+    if extent < 0 or extent > NATIVE_RECORD_EXTENT_LIMIT:
+        return Err(CrumbError.limit("compiler record extent; rebuild the selected native request"))
+    return Budget.create(extent * 64 + 1048576, extent * 16 + 65536, 512)
+
+
+pub def encoding_allowance[T with Walk](value: Borrowed[T]) -> Result[Budget, CrumbError]:
+    """Count borrowed payload lengths and structural slots without allocating a value tree before a bounded write."""
+    mut extent = EncodingExtent(size=0)
+    value.__walk__[CrumbError, EncodingExtent](extent)?
+    return pass_allowance(extent.size)
+
+
+class EncodingExtent with Walker[CrumbError]:
+    """One traversal's size estimate; every scalar gets room from its field, variant or sequence slot."""
+
+    pub size: int
+    depth: int = 0
+
+    def enter(mut self) -> Result[None, CrumbError]:
+        """Refuse excess recursion before the sizing visitor descends into a child."""
+        if self.depth >= 512:
+            return Err(CrumbError.limit("compiler record sizing depth; reduce the selected record nesting"))
+        self.depth += 1
+        return Ok(None)
+
+    def leave(mut self) -> Result[None, CrumbError]:
+        """Balance a structural entry after its children were sized."""
+        if self.depth == 0:
+            return Err(CrumbError.invalid_input("compiler record sizing depth is unbalanced"))
+        self.depth -= 1
+        return Ok(None)
+
+    def add(mut self, count: int) -> Result[None, CrumbError]:
+        """Reject overflow and an oversized logical extent before adding it."""
+        if count < 0 or count > NATIVE_RECORD_EXTENT_LIMIT - self.size:
+            return Err(CrumbError.limit("compiler record logical extent; split the selected native request"))
+        self.size += count
+        return Ok(None)
+
+    def slots(mut self, count: int) -> Result[None, CrumbError]:
+        """Reserve scalar widths and index metadata without overflowing a hostile container count."""
+        if count < 0 or count > NATIVE_RECORD_EXTENT_LIMIT // 32:
+            return Err(CrumbError.limit("compiler record element extent; split the selected native request"))
+        return self.add(count * 32 + 32)
+
+    def str(mut self, value: TextView) -> Result[None, CrumbError]:
+        """Count the borrowed UTF-8 bytes without copying them."""
+        return self.add(int(NativeText.as_bytes(value.as_str()).len()))
+
+    def bytes(mut self, value: ByteView) -> Result[None, CrumbError]:
+        """Count the complete borrowed byte view without consuming or copying it."""
+        return self.add(int(value.as_slice().len()))
+
+    def begin_sequence(mut self, kind: SequenceKind, length: int) -> Result[None, CrumbError]:
+        """Reserve each element's scalar and indexing work once before visiting its descendants."""
+        self.enter()?
+        return self.slots(length)
+
+    def begin_dict(mut self, length: int) -> Result[None, CrumbError]:
+        """Reserve both members of every entry; nested payloads are counted by the normal visitor."""
+        self.enter()?
+        self.slots(length)?
+        return self.slots(length)
+
+    def begin_model(mut self, shape: ShapeInfo) -> Result[None, CrumbError]:
+        """Include each stored field's scalar and index metadata."""
+        self.enter()?
+        return self.slots(len(shape.fields))
+
+    def begin_variant(mut self, info: VariantInfo) -> Result[None, CrumbError]:
+        """Include the discriminant and every selected payload slot."""
+        self.enter()?
+        return self.slots(len(info.fields))
+
+    def end_sequence(mut self) -> Result[None, CrumbError]:
+        """Finish the selected sequence's sizing depth."""
+        return self.leave()
+
+    def end_dict(mut self) -> Result[None, CrumbError]:
+        """Finish the selected dictionary's sizing depth."""
+        return self.leave()
+
+    def end_model(mut self) -> Result[None, CrumbError]:
+        """Finish the selected model's sizing depth."""
+        return self.leave()
+
+    def end_variant(mut self) -> Result[None, CrumbError]:
+        """Finish the selected enum alternative's sizing depth."""
+        return self.leave()
+
+    def some[V with Walk](mut self, value: V) -> Result[None, CrumbError]:
+        """Bound optional nesting before invoking the recursive default walk."""
+        self.enter()?
+        result = value.__walk__[CrumbError, EncodingExtent](self)
+        self.leave()?
+        return result

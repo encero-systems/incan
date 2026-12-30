@@ -6,15 +6,18 @@
 
 """A std.fs read-only mapping under `incan test`."""
 
+from rust::std::path import PathBuf
+
 from std.fs import MappedView, Path
 from std.hash import sha256
 from std.testing import assert_true
 
 
-def test_mapped_file_reads_ranges() -> Result[None, str]:
+def test_mapped_file_reads_ranges(tmp_workdir: PathBuf) -> Result[None, str]:
     """
     Map a written file, read and hash a range inside it through a view, and see a range past its end come back absent.
     """
+    assert_true(tmp_workdir.is_dir())
     path = Path("contracts-file-mapping")
     path.write_bytes(b"incan bakery").map_err((error) => error.message())?
     mapped = path.map_read().map_err((error) => error.message())?
@@ -58,8 +61,9 @@ def absent[T](value: Option[T]) -> bool:
         Some(_) => return false
 
 
-def test_views_retain_their_mapping() -> Result[None, str]:
+def test_views_retain_their_mapping(tmp_workdir: PathBuf) -> Result[None, str]:
     """A returned subview keeps its old inode alive even when the pathname is atomically replaced."""
+    assert_true(tmp_workdir.is_dir())
     path = Path("contracts-mapped-view-lifetime")
     path.write_bytes(b"0123456789").map_err((error) => error.message())?
     view = returned_view(path)?
@@ -72,8 +76,9 @@ def test_views_retain_their_mapping() -> Result[None, str]:
     return Ok(None)
 
 
-def test_view_bounds_and_scalars() -> Result[None, str]:
+def test_view_bounds_and_scalars(tmp_workdir: PathBuf) -> Result[None, str]:
     """Offsets are view-relative, scalars can be unaligned, and overflow never widens a view."""
+    assert_true(tmp_workdir.is_dir())
     path = Path("contracts-mapped-view-scalars")
     path.write_bytes(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\xff").map_err((error) => error.message())?
     mapped = path.map_read().map_err((error) => error.message())?

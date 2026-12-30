@@ -1,0 +1,174 @@
+"""A graph-only refresh of a baked Rust library leaves the project's view outside the Bakery a complete view."""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from bakery_views import read_view
+from bakery import find
+from files import make_directory, read, read_bytes
+from publication import publish_binary
+from pub::internal_models.crumb_rows import ModelField, encode_rows, model_description, required_value
+from pub::internal_models_bindings import RowRecord, Value
+from pub::internal_models.rust_fact_sets import RustCrateTable, write_crate_table_fixture
+from rust_bakery import seal_rust
+from rust_library_item_paths import declaration_set, graph_fact_set_suffix
+from rust_library_items import graph_members
+from rust_portable import record_portable
+from rust_read_evidence import READ_SOURCE_MEMBER
+from unit_freshness import Key
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from freshness_fixtures import counted_rust_compilers, write
+from home_paths import BAKERY_OVERRIDE, bakery
+from intake import ManifestReader
+from loaf_local_graph import LocalFacet
+from registry_units import RegistryUnits
+from rust_activation import DependencyDomain
+from rust_build import RustBuild, rust_library_view
+from rust_manifest import RustFacet
+from rust_units import compile_rust_library
+from scratch import scratch_directory
+from toolchain import Toolchain
+from unit_freshness import fingerprint
+
+
+pub def test_a_graph_refresh_keeps_the_project_view_of_its_library(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project view lives in the project's build folder, outside the Bakery, and holds copies of the unit's members.
+
+    1. Bake a synthetic Rust library with counted native and graph compilers, in a Bakery of the test's own.
+    2. Change only the graph observer: a new build folder receives the prior view and refreshes its graph without a
+       native compilation. Its graph stays a member of a complete view of the refreshed unit, not a binding into the
+       Bakery.
+    3. The same request again reuses the refreshed unit and runs neither compiler.
+    """
+    # 1. The Bakery and the build folders are siblings, as a home's Bakery and a checkout's target folder are.
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set(BAKERY_OVERRIDE, root.joinpath("bakery").0)
+    store = bakery()?
+    make_directory(store)?
+    source = root.joinpath("shared/src/lib.rs")
+    write(source, "pub fn value() -> u32 { 1 }\n")?
+    mut compilers = counted_rust_compilers(root)?
+    marker = root.joinpath("fixture/records.incnlib")
+    make_directory(marker.parent())?
+    write_crate_table_fixture(marker.0, RustCrateTable(held=[], linked=[]))?
+    for extension in ["incnrecords", "incnfacts", "incnlib"]:
+        member_source = marker.parent().joinpath("records." + str(extension))
+        suffix = graph_fact_set_suffix().replace(".incnlib", "." + str(extension))
+        compilers.graph_script += f"cp '{member_source.0}' \"$2{suffix}\"\n"
+    write(compilers.driver, compilers.graph_script)?
+
+    crate_name = "viewed_" + fingerprint([root.0])?[:12]
+    facet = LocalFacet(
+        project=root.joinpath("shared").0,
+        domain=DependencyDomain.Target,
+        features=[],
+        local=[],
+        registry=[],
+        registry_aliases=[],
+    )
+    declared = RustFacet(
+        crate_name=crate_name,
+        kind="lib",
+        edition="2024",
+        library=source.0,
+        binaries=[],
+        package=crate_name,
+        version="0.1.0",
+    )
+    toolchain = Toolchain(
+        driver=compilers.driver.0,
+        sysroot=root.joinpath("sysroot").0,
+        rust_abi=[],
+        externs=[],
+        search=[],
+        registry_units="",
+        target="aarch64-apple-darwin",
+    )
+    mut request = RustBuild(
+        project=root.joinpath("first-consumer").0,
+        profile="release",
+        rustc=compilers.rustc.0,
+        registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+        manifests=ManifestReader(),
+        native_compiler="pinned native compiler",
+    )
+    slot = rust_library_view(root.joinpath("first-output"), facet, declared, "release").name()
+    first = compile_rust_library(facet, declared, root.joinpath("first-output"), request, {}, [])?
+    assert not first.reused
+    first_view = match read_view(root.joinpath("first-output").joinpath(slot))?:
+        Some(selection) => selection.identity
+        None => return Err("the compiled library left no view")
+
+    first_fact = match find(store, first_view)?:
+        Some(fact) => fact
+        None => return Err("the first native unit was not stored")
+
+    # Store a completed older publication, not just a replaced output in the project's view. Its native proof
+    # still covers the same native inputs and every output byte, so this is a graph-only migration.
+    old_directory = root.joinpath("first-output").joinpath(slot)
+    old_graph = old_directory.joinpath(f"{crate_name}.incngraph")
+    old_marker = declaration_set(old_graph)
+    old_receipt = old_marker.parent().joinpath(old_marker.stem() + ".incnfacts")
+    publish_binary(old_receipt, predecessor_receipt()?)?
+    match FactSetReceipt.decode(read_bytes(old_receipt)?):
+        Ok(_) => return Err("an older receipt authorized native reuse")
+        Err(_) => pass
+    lines = read(old_directory.joinpath("library.portable-inputs"))?.split("\n")
+    # The producer's parts precede the output roster; find its first named output instead of assuming a key length.
+    mut parts: list[str] = []
+    for line in lines[1:]:
+        if line.startswith(Path(first.artifact).name() + " "):
+            break
+        parts.append(line)
+    native = Key(digest=lines[0], parts=parts)
+    outputs = [Path(first.artifact)] + graph_members(old_graph) + [old_directory.joinpath("library.d")]
+    record_portable(old_directory, native, outputs)?
+    _ = seal_rust(
+        store, fingerprint(["previous receipt publication", root.0])?, first_fact.name, native.digest, [],
+        old_directory, outputs, [
+            old_directory.joinpath("library.portable-inputs"), old_directory.joinpath(READ_SOURCE_MEMBER),
+        ], facet.project, [],
+    )?
+
+    # 2. Only the graph observer changes; the new build folder starts from the prior unit's view.
+    write(compilers.driver, compilers.graph_script + "# changed graph observer\n")?
+    request.project = root.joinpath("second-consumer").0
+    output = root.joinpath("second-output")
+    second = compile_rust_library(facet, declared, output, request, {}, [])?
+    assert second.reused
+    assert read(compilers.native_attempts)? == "x"
+    assert read(compilers.graph_attempts)? == "xx"
+    directory = output.joinpath(slot)
+    assert not directory.0.startswith(store.0 + "/"), directory.0
+    match read_view(directory)?:
+        Some(selection) => assert selection.identity != first_view, "the view still names the unit before the refresh"
+        None => return Err(f"{directory.0}: the refreshed library left no view")
+    graph = directory.joinpath(f"{crate_name}.incngraph")
+    assert graph.is_file() and not graph.is_symlink(), f"{graph.0}: the refreshed graph is not a member of the view"
+    assert read(graph)? == "graph"
+
+    # 3. The refreshed unit is baked under the current observer: nothing is compiled or analyzed again.
+    again = compile_rust_library(facet, declared, output, request, {}, [])?
+    assert again.reused and again.artifact == second.artifact
+    assert read(compilers.native_attempts)? == "x"
+    assert read(compilers.graph_attempts)? == "xx"
+    return Ok(None)
+
+
+def predecessor_receipt() -> Result[bytes, str]:
+    """Encode only the old receipt in the fixture; production retains no reader for that form."""
+    names = [
+        (b"conten", "record_content"),
+        (b"direct", "record_directory"),
+        (b"manife", "manifest_digest"),
+        (b"payloa", "record_set_payload"),
+        (b"semant", "semantic_facts"),
+        (b"sigloc", "signature_atlas"),
+    ]
+    fields = [ModelField.new(key, name, "string") for key, name in names]
+    description = model_description(b"libarc\x00", "compiler.library.archive-receipt/2", fields)
+    values = [required_value(key, Value.Text("previous publication")) for key, _ in names]
+    return encode_rows(description, [RowRecord(key=b"libarc\x00", value=Value.Record(values))], 16384)

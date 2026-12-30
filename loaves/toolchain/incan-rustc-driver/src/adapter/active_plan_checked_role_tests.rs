@@ -1,13 +1,18 @@
 //! Demand checked initializer and decorator roles independently.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use super::{admit_fixture, check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
 use crate::adapter::active_plan::NativeBodySource;
 use incan_frontend::checker_records::NamespaceDeclarationUse;
 use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
 use incan_lowering::{
-    BodyCustody, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames,
+    BodyCustody, BodyExecution, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
+    namespace_nominal_frames,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 
 pub(super) const STATIC_OPERATIONS: &str = concat!(
     "def first() -> set[int]:\n    return {1}\n\n",
@@ -50,20 +55,32 @@ pub(super) const STATIC_OPERATIONS: &str = concat!(
     "    return 0\n",
 );
 
-/// Publish a fixture's checked namespace with separately addressable executable fields.
+/// A fixture namespace's items by the digest its directory names them by.
+type FixtureItems = std::collections::BTreeMap<String, incan_frontend::typechecker::executable_frames::ItemBytes>;
+
+/// Publish a fixture's checked namespace directory, with its items and scopes.
 fn graph_fixture_body_view(
     file: &str,
     module: &mut BodyIrModule,
-) -> Result<(internal_models::MappedView, ExecutableScopeRecords), Box<dyn std::error::Error>> {
+) -> Result<(internal_models::MappedView, ExecutableScopeRecords, FixtureItems), Box<dyn std::error::Error>> {
     use incan_frontend::typechecker::executable_frames::encode_graph_executable_namespace;
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+    use sha2::{Digest, Sha256};
 
-    let scopes = ExecutableScopeRecords::pack(file, module)?;
-    let bytes = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots)?;
+    let scopes = ExecutableScopeRecords::pack(file, module, None)?;
+    let encoded = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots, None)?;
+    let items = encoded
+        .items
+        .into_iter()
+        .map(|item| (hex::encode(Sha256::digest(&item)), item.into()))
+        .collect();
     let graph = internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
+        package_paths: Vec::new(),
         module: file.into(),
         interface: vec![1],
-        body_ir: bytes,
+        body_ir: encoded.directory,
         lowering_inputs: Vec::new(),
         package_roots: Vec::new(),
         call_reads: Vec::new(),
@@ -73,7 +90,54 @@ fn graph_fixture_body_view(
     };
     let encoded = encode_graph_namespace_value(&graph).map_err(|why| format!("{why:?}"))?;
     let backing = decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
-    Ok((backing.body_ir, scopes))
+    Ok((backing.body_ir, scopes, items))
+}
+
+/// The roster's items by digest, as the request's snapshot supplies them.
+fn roster_items(
+    encoded: &incan_frontend::typechecker::executable_frames::EncodedPlanRoster,
+) -> incan_frontend::typechecker::executable_frames::RosterItems {
+    use sha2::{Digest, Sha256};
+    let items: std::collections::HashMap<String, std::sync::Arc<[u8]>> = encoded
+        .items
+        .iter()
+        .map(|bytes| {
+            (
+                hex::encode(Sha256::digest(bytes)),
+                std::sync::Arc::from(bytes.as_slice()),
+            )
+        })
+        .collect();
+    std::sync::Arc::new(
+        move |addresses: &[incan_frontend::typechecker::executable_frames::ExecutableItemAddress]| {
+            addresses
+                .iter()
+                .map(|address| {
+                    items
+                        .get(&address.digest)
+                        .cloned()
+                        .ok_or_else(|| format!("missing roster item {}", address.digest))
+                })
+                .collect()
+        },
+    )
+}
+
+/// Supply one selected read's items from the fixture and its scope from `scope`.
+fn supply(
+    items: &FixtureItems,
+    demand: incan_frontend::typechecker::executable_frames::ExecutableItemDemand<'_>,
+    scope: impl FnOnce(&str) -> Result<incan_semantics_core::body_ir::SharedIdentities, String>,
+) -> Result<incan_frontend::typechecker::executable_frames::ExecutableItemSupply, String> {
+    let selected = demand
+        .items
+        .iter()
+        .map(|address| items.get(&address.digest).cloned().ok_or("missing fixture item"))
+        .collect::<Result<_, _>>()?;
+    Ok(incan_frontend::typechecker::executable_frames::ExecutableItemSupply {
+        items: selected,
+        scope: demand.scope.map(scope).transpose()?,
+    })
 }
 
 /// The selected planning roster leaves computed statics in the indexed executable value.
@@ -85,7 +149,6 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     };
     use incan_semantics_core::body_ir::{IdentityScope, StaticInitializer};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
     let file = "lease.incn";
@@ -99,15 +162,18 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         .ok_or("missing checked Counter binding")?;
     let distinct = BTreeMap::from([("SecondInitializerCounter".to_owned(), counter.clone())]);
     second.named_type_identities = IdentityScope::with_native(&second.named_type_identities, Arc::new(distinct));
-    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let (body_view, scopes, items) = graph_fixture_body_view(file, &mut module)?;
     let facts = namespace_nominal_frames(&module);
-    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts, None)?;
+    let roster_supply = roster_items(&encoded);
+    let planning = encoded.directory;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
     let bodies = admit_fixture(&mut layouts, &mut module.clone(), source, BodyCustody::Lowering)?;
     let declarations = open_namespace_plan_roster(
         &planning,
         file,
+        roster_supply.clone(),
         NamespaceDeclarationUse::NativePreparation(&Default::default()),
         |_, _, _| Err(incan_frontend::checker_records::NamespacePlanningError::MissingScope),
     )?;
@@ -123,6 +189,9 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     assert_eq!(declarations.static_declarations.len(), 2);
     let static_scopes = static_initializer_scope_range(&declarations, scopes.slots.len())?;
     let transport = internal_models::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
+        package_paths: Vec::new(),
         module: file.into(),
         interface: vec![1],
         body_ir: planning,
@@ -135,7 +204,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     })
     .map_err(|why| format!("{why:?}"))?;
     let companion = internal_models::decode_owned_namespace_view(&transport).map_err(|why| format!("{why:?}"))?;
-    let roster = NamespacePlanRoster::open(companion.body_ir, file)?;
+    let roster = NamespacePlanRoster::open(companion.body_ir, file, roster_supply)?;
     let transported: std::collections::BTreeSet<_> = roster.scope_digests()?.collect();
     let [first_scope, second_scope] = &scopes.slots[static_scopes.clone()] else {
         return Err("missing the two graph static positions".into());
@@ -151,14 +220,16 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         assert!(declaration.block.stmts.is_empty() && declaration.scopes.is_empty());
         assert!(!executable.block.stmts.is_empty());
         let mut demands = 0;
-        let restored = rows.static_initializer(position, declaration, static_scopes.start + position, |digest| {
-            demands += 1;
-            assert!(transported.iter().any(|selected| selected.as_str() == digest));
-            let bytes = scopes
-                .values
-                .get(digest)
-                .ok_or("static scope digest is outside the graph")?;
-            open_graph_executable_scope(bytes, file, digest).map_err(String::from)
+        let restored = rows.static_initializer(position, declaration, static_scopes.start + position, |demand| {
+            supply(&items, demand, |digest| {
+                demands += 1;
+                assert!(transported.iter().any(|selected| selected.as_str() == digest));
+                let bytes = scopes
+                    .values
+                    .get(digest)
+                    .ok_or("static scope digest is outside the graph")?;
+                open_graph_executable_scope(bytes, file, digest).map_err(String::from)
+            })
         })?;
         assert_eq!(demands, 1);
         assert_eq!(restored, **executable);
@@ -170,12 +241,16 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
             )?,
             **executable
         );
-        assert!(matches!(
-            rows.static_initializer(1 - position, declaration, static_scopes.start + position, |_| {
-                Err("wrong initializer requested a scope".into())
-            }),
-            Err(reason) if reason.contains("omits its selected frame")
-        ));
+        let wrong = rows.static_initializer(1 - position, declaration, static_scopes.start + position, |demand| {
+            supply(&items, demand, |digest| {
+                let bytes = scopes
+                    .values
+                    .get(digest)
+                    .ok_or("static scope digest is outside the graph")?;
+                open_graph_executable_scope(bytes, file, digest).map_err(String::from)
+            })
+        });
+        assert!(matches!(wrong, Err(reason) if reason.contains("omits its selected frame")));
     }
     Ok(())
 }
@@ -191,15 +266,18 @@ fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Re
         "def decorate[F](func: F) -> F:\n    return func\n\n@decorate\ndef echo[T](value: T) -> T:\n    return value\n";
     let file = "lease.incn";
     let mut module = check_fixture(source)?;
-    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let (body_view, scopes, items) = graph_fixture_body_view(file, &mut module)?;
     let facts = namespace_nominal_frames(&module);
-    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts, None)?;
+    let roster_supply = roster_items(&encoded);
+    let planning = encoded.directory;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
     let bodies = admit_fixture(&mut layouts, &mut module.clone(), source, BodyCustody::Lowering)?;
     let declarations = open_namespace_plan_roster(
         &planning,
         file,
+        roster_supply.clone(),
         NamespaceDeclarationUse::NativePreparation(&Default::default()),
         |_, _, _| Err(incan_frontend::checker_records::NamespacePlanningError::MissingScope),
     )?;
@@ -228,8 +306,14 @@ fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Re
         .as_deref()
         .ok_or("missing executable decorator initializer")?;
     assert!(initializer.block.stmts.is_empty() && original.block.stmts.is_empty());
-    assert_eq!(rows.decorator_initializer(0, initializer)?, *expected_initializer);
-    assert_eq!(rows.decorator_original(0, original)?, retained.original_body);
+    let unscoped = |demand: incan_frontend::typechecker::executable_frames::ExecutableItemDemand<'_>| {
+        supply(&items, demand, |_| Err("an embedded frame read a scope".into()))
+    };
+    assert_eq!(
+        rows.decorator_initializer(0, initializer, unscoped)?,
+        *expected_initializer
+    );
+    assert_eq!(rows.decorator_original(0, original, unscoped)?, retained.original_body);
     assert_eq!(
         bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
         *expected_initializer
@@ -242,6 +326,97 @@ fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Re
         bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
         *expected_initializer
     );
+    Ok(())
+}
+
+/// A fixture namespace's executable rows, joined to its planning roster as the driver joins a selected namespace.
+struct FixtureExecutables {
+    rows: incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows,
+    items: FixtureItems,
+    scopes: ExecutableScopeRecords,
+    file: &'static str,
+}
+
+impl std::fmt::Debug for FixtureExecutables {
+    /// Name the fixture; its rows and scopes have no text form.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FixtureExecutables")
+    }
+}
+
+impl NamespaceExecutableSource for FixtureExecutables {
+    /// The fixture's one callable is the only role it publishes.
+    fn includes(&self, _: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        Ok(role == CheckedBodyRole::Callable)
+    }
+
+    /// Open the callable's row and rejoin it to `frame`, with the defaults the roster left out.
+    fn demand(&self, frame: &Body, _: NamespaceBodyDemand) -> Result<Body, String> {
+        use incan_frontend::typechecker::executable_frames::{has_deferred_declaration, open_graph_executable_scope};
+
+        let row = self.rows.body(0, frame, |demand| {
+            supply(&self.items, demand, |digest| {
+                let bytes = self.scopes.values.get(digest).ok_or("missing fixture scope")?;
+                open_graph_executable_scope(bytes, self.file, digest).map_err(String::from)
+            })
+        })?;
+        Ok(BodyExecution::from(row).rejoin(frame, has_deferred_declaration(frame)))
+    }
+
+    /// Publication reads a default with its callable, never by itself.
+    fn source_default<'a>(&'a self, _: &'a Body, _: usize) -> Result<Cow<'a, DefaultComputation>, String> {
+        Err("publication read a default apart from its callable".into())
+    }
+}
+
+/// An edited library publishes its unchanged modules from their planning rosters, which hold no statements of a
+/// default. Publication takes them back with the body, and they stay when the body leaves for lowering: a caller in
+/// another package that omits the argument evaluates them, and without them reads a value nothing computed (E0381).
+#[test]
+fn a_republished_library_keeps_the_statements_of_its_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+
+    let file = "lease.incn";
+    let mut module = check_fixture("def steady(value: int, by: int = 1 + 1) -> int:\n    return value + by\n")?;
+    let (body_view, scopes, items) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts, None)?;
+    let mut roster = open_namespace_plan_roster(
+        &encoded.directory,
+        file,
+        roster_items(&encoded),
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err(incan_frontend::checker_records::NamespacePlanningError::MissingScope),
+    )?;
+    let statements = |module: &BodyIrModule| match &module.bodies[0].params[1].default {
+        CallableParamDefault::Source(default) => Ok(default.stmts.clone()),
+        _ => Err("the fixture has no source default"),
+    };
+    let authored = statements(&module)?;
+    assert!(!authored.is_empty());
+    assert!(statements(&roster)?.is_empty() && roster.bodies[0].block.stmts.is_empty());
+
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let owners = scopes.slots.len();
+    let rows = GraphExecutableBodyRows::open(&reader, &body_view, file, &module.module_id, 1, owners)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let source = FixtureExecutables {
+        rows,
+        items,
+        scopes,
+        file,
+    };
+    layouts.select_executable("lease".into(), Arc::new(source))?;
+
+    layouts.prepare_publication_bodies(std::slice::from_mut(&mut roster))?;
+    assert_eq!(statements(&roster)?, authored);
+    assert_eq!(roster.bodies[0].block, module.bodies[0].block);
+    layouts.detach_publication_bodies(std::slice::from_mut(&mut roster))?;
+    assert_eq!(statements(&roster)?, authored);
+    assert!(roster.bodies[0].block.stmts.is_empty());
     Ok(())
 }
 

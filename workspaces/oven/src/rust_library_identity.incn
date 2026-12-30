@@ -1,6 +1,9 @@
 """Reconcile Rust library inputs with the symbol policy recorded by their producer."""
 
 from std.fs import Path
+from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL
+from pub::internal_models.rust_fact_sets import RUST_FACT_SET_LAYOUT
+from observation import trace
 from files import read
 from loaf_local_graph import LocalFacet
 from rust_build import RustBuild, extern_artifacts, native_compiler_fingerprint, native_library_compiler_fingerprint
@@ -15,9 +18,10 @@ pub def rust_library_graph_key(native: Key, driver: str) -> Result[Key, str]:
     if native.refusal != "":
         return Ok(native)
     producer = fingerprint(cache_identities([driver])?)?
+    contract = f"{RUST_FACT_SET_LAYOUT} {ARCHIVE_RECEIPT_MODEL}"
     return Ok(Key(
-        digest=fingerprint(["incan.oven.rust-graph/2", native.digest, producer])?,
-        parts=[f"native {native.digest}", f"graph-producer {producer}"],
+        digest=fingerprint(["incan.oven.rust-graph/2", native.digest, producer, contract])?,
+        parts=[f"native {native.digest}", f"graph-producer {producer}", f"graph-publication {contract}"],
         provenance=native.provenance,
     ))
 
@@ -61,6 +65,7 @@ pub def rust_library_producer_key(
     source_root: str = "",
     dep_info: Option[Path] = None,
     state: Option[Path] = None,
+    prior: bool = false,
 ) -> Result[Key, str]:
     """
     Reconcile a Rust library against the actual compiler and exact inputs, independently of installed Incan Loaves.
@@ -68,6 +73,8 @@ pub def rust_library_producer_key(
     A qualified library's namespace derives from authored and linked content and its effective invocation.
     Iteration keeps the stable namespace from `codegen.rust_metadata` so rustc can reuse incremental work.
     An installed seed's proof is reconciled with its recorded policy so an exact match keeps its original artifact.
+    With `prior`, a retained inventory can refuse source selection only when its attribution matches these sources;
+    a scan belonging to other contents supplies no current evidence. Fresh compiler output is always enforced.
     """
     mut compiler = request.native_compiler.clone()
     if compiler == "":
@@ -79,6 +86,9 @@ pub def rust_library_producer_key(
         policy = RustLibrarySymbols.Content
     if let Some(selected) = recorded:
         policy = selected
+    published = match request.publisher:
+        Some(inputs) => inputs.out
+        None => None
     mut key = library_key(
         Path(facet.project),
         directory,
@@ -92,6 +102,9 @@ pub def rust_library_producer_key(
         source_root,
         state,
         request.source_pass,
+        request.manifests,
+        published,
+        prior=prior,
     )?
     if policy != RustLibrarySymbols.Seed and key.digest != "":
         identity = policy.value()
@@ -108,3 +121,27 @@ def library_kind(arguments: list[str]) -> Result[str, str]:
         if arguments[index] == "--crate-type":
             return Ok(arguments[index + 1])
     return Err("Rust library compiler arguments have no crate type")
+
+
+pub def baked_key(
+    facet: LocalFacet,
+    directory: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+    source_root: str,
+) -> Result[Option[Key], str]:
+    """The native key and observations, when the dependency evidence admits reusable publication."""
+    match rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, source_root=source_root, prior=true,
+    ):
+        Err(reason) =>
+            if directory.joinpath("library.d").is_file():
+                trace(f"unit {facet.project}: dependency evidence names no baked identity: {reason}")
+            return Ok(None)
+        Ok(key) =>
+            if key.refusal != "":
+                trace(f"unit {facet.project}: dependency evidence names no baked identity: {key.refusal}")
+                return Ok(None)
+            return Ok(Some(key))

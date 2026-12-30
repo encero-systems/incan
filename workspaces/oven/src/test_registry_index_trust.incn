@@ -1,0 +1,136 @@
+"""A registry index projection is read only under its pinned root's verified feed and the statements it serves."""
+
+from rust::incan_std_testing import TestEnv
+from rust::std::fs import remove_file
+from std.fs import Path
+from pub::incan_registry_contract import PackageIndex, ROOT_FILE, RegistryRoot
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from pub::incan_platform.error_text import io_result
+from closure_fixture import archived, index_record
+from closure_operator_index import selected_operator_index
+from closure_sources import LockedSource, SourceIndex, stage_issued_manifests
+from files import make_directory, read, read_bytes, write
+from test_registry_feed_fixtures import FeedFixture, sign_file, signed_index
+from registry_units import RegistryUnits
+from scratch import scratch_directory
+
+const MANIFEST: str = "crates-io/tiny-a/1.0.0/r1/loaf.toml"
+const PAGE: str = "index/crates-io/tiny-a"
+
+
+pub def test_an_operator_index_is_read_under_its_pinned_feed(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. An index whose registry no configuration pins is refused, naming what to register.
+    2. Once the operator pins its root, the projection's feed is verified offline, with no age bound.
+    3. A feed that does not verify, or one older than the home has seen, is refused rather than read unsigned.
+    4. An age bound the operator states applies to the projection too, and its refusal names the setting.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    index = root.joinpath("index")
+    make_directory(index.joinpath("keys"))?
+    fixture = FeedFixture.create(index)?
+    encoded = fixture.encoded_root()?
+    pinned = RegistryRoot(registry=fixture.root.registry, root=encoded)
+    io_result(index.joinpath(ROOT_FILE).write_bytes(pinned.comic()?))?
+    home = root.joinpath("home")
+    make_directory(home)?
+    env.set("INCAN_HOME", home.0)
+    empty = RegistryUnits(units=[], search=[])
+    # 1. The projection's own root names a registry; it is not a pin.
+    match selected_operator_index(index.0, empty, Some(fixture.now)):
+        Ok(_) => return Err("an index of a registry no configuration pins was admitted")
+        Err(reason) => assert "register that registry's root key" in reason, reason
+    # 2. The operator's configuration is the pin.
+    config = (
+        '[registries.fixture]\nkind = "loaf"\ntrust = "require-signature"\n'
+        + f'id = "sha256:{fixture.root.registry}"\nroot-keys = ["{encoded}"]\nendpoints = ["https://loaves.pub"]\n'
+    )
+    write(home.joinpath("config.toml"), config)?
+    selected = selected_operator_index(index.0, empty, Some(fixture.now))?
+    assert selected.issuer == "sha256:" + fixture.root.registry
+    assert selected.trust.audit.checkpoint.length == len(fixture.events)
+    # 3. A damaged head and a rolled-back feed are both refused.
+    io_result(index.joinpath("audit/v2/head.comic").write_bytes(b""))?
+    match selected_operator_index(index.0, empty, Some(fixture.now)):
+        Ok(_) => return Err("an index whose feed does not verify was admitted")
+        Err(reason) => assert "registry feed does not verify" in reason, reason
+    _ = fixture.publish(fixture.events[:len(fixture.events) - 1], fixture.now)?
+    match selected_operator_index(index.0, empty, Some(fixture.now)):
+        Ok(_) => return Err("a feed shorter than the one this home verified was admitted")
+        Err(reason) => assert "registry feed does not verify" in reason, reason
+    _ = fixture.publish(fixture.events, fixture.now)?
+    assert selected_operator_index(index.0, empty, Some(fixture.now)).is_ok()
+    # 4. Without the setting the same copy is accepted a month later.
+    day = 86400
+    assert selected_operator_index(index.0, empty, Some(fixture.now + 30 * day)).is_ok()
+    write(home.joinpath("config.toml"), config + "checkpoint-max-age = \"2d\"\n")?
+    assert selected_operator_index(index.0, empty, Some(fixture.now + day)).is_ok()
+    match selected_operator_index(index.0, empty, Some(fixture.now + 3 * day)):
+        Ok(_) => return Err("a projection older than the operator's bound was admitted")
+        Err(reason) => assert "`checkpoint-max-age` in " in reason and "72 hours old" in reason, reason
+    return Ok(None)
+
+
+pub def test_issued_manifests_are_read_only_signed_and_of_the_selected_version() -> Result[None, str]:
+    """
+    1. A package page without its statement is refused before it is decoded.
+    2. A manifest signed for its own path but naming another version is refused.
+    3. A manifest whose bytes changed after signing is refused by its statement.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    index, source, feed = signed_revision(root)?
+    statement = Path(index.root.joinpath(PAGE).0 + ".statement")
+    saved = read_bytes(statement)?
+    # 1. No statement, no read.
+    remove_file(statement.0).map_err((error) => str(error))?
+    match stage_issued_manifests([source], index, staging(root, "unsigned")?):
+        Ok(_) => return Err("an index page without a signed statement was read")
+        Err(reason) => assert "no signed statement" in reason, reason
+    io_result(statement.write_bytes(saved))?
+    staged = stage_issued_manifests([source], index, staging(root, "signed")?)?
+    assert len(staged) == 1
+    # 2. A signed manifest of another version cannot stand in for the selected one.
+    manifest = index.root.joinpath(MANIFEST)
+    original = read(manifest)?
+    write(manifest, original.replace("version = \"1.0.0\"", "version = \"1.0.1\""))?
+    sign_file(feed, index.root, MANIFEST, FileKind.Manifest, 2)?
+    match stage_issued_manifests([source], index, staging(root, "other")?):
+        Ok(_) => return Err("a signed manifest of another version was admitted")
+        Err(reason) => assert "the signed manifest is for crates-io/tiny-a 1.0.1" in reason, reason
+    # 3. An unsigned change to the bytes.
+    write(manifest, original)?
+    sign_file(feed, index.root, MANIFEST, FileKind.Manifest, 2)?
+    write(manifest, original + "\n")?
+    match stage_issued_manifests([source], index, staging(root, "changed")?):
+        Ok(_) => return Err("a changed manifest was admitted")
+        Err(reason) => assert "does not match its signed statement" in reason, reason
+    return Ok(None)
+
+
+def signed_revision(root: Path) -> Result[tuple[SourceIndex, LockedSource, FeedFixture], str]:
+    """One issued revision of a test registry, its page and manifest signed under the test feed."""
+    directory = root.joinpath("index")
+    feed, trust = signed_index(directory)?
+    issuer = "sha256:" + feed.root.registry
+    manifest = directory.joinpath(MANIFEST)
+    make_directory(manifest.parent())?
+    text = "[project]\nname = \"crates-io/tiny-a\"\nversion = \"1.0.0\"\n\n[rust]\nname = \"tiny_a\"\ntype = \"lib\"\n"
+    write(manifest, text + "edition = \"2021\"\n")?
+    checksum = archived(manifest.parent(), root.joinpath("sources"))?
+    sign_file(feed, directory, MANIFEST, FileKind.Manifest, 2)?
+    page = directory.joinpath(PAGE)
+    make_directory(page.parent())?
+    row = index_record("crates-io/tiny-a", "1.0.0", checksum, 1, MANIFEST)
+    io_result(page.write_bytes(PackageIndex.comic([row])?))?
+    sign_file(feed, directory, PAGE, FileKind.Index, 2)?
+    source = LockedSource(loaf="crates-io/tiny-a", version="1.0.0", issuer=issuer, revision=1, checksum=checksum)
+    return Ok((SourceIndex(root=directory, issuer=issuer, trust=trust), source, feed))
+
+
+def staging(root: Path, name: str) -> Result[Path, str]:
+    """A fresh staging directory for one read attempt."""
+    path = root.joinpath(name)
+    make_directory(path)?
+    return Ok(path)

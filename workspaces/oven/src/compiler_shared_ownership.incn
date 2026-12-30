@@ -1,0 +1,107 @@
+"""Typed lifetime records for shared requests: immutable receipt references and current store-wide ownership."""
+
+from compiler_stored_receipts import RECEIPT_PREFIX, REQUEST_PREFIX
+from pub::incan_platform.store import Transaction, stage_put
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::incan_platform.error_text import store_result
+from error_text import encoding_result
+from std.encoding.hex import hexlify, unhexlify
+from std.primitives.crumb.values import Value
+
+pub const INVENTORY_PREFIX: str = "incan.engine.receipt-requests/1\t"
+pub const CHANGED_PREFIX: str = "incan.engine.changed-receipt/1\t"
+pub const OWNERS_PREFIX: str = "incan.engine.receipt-owners/1\t"
+pub const VIEW_PREFIX: str = "incan.engine.view-receipts/1\t"
+pub const SEAL_PREFIX: str = "incan.engine.receipt-view-seal/1\t"
+pub const KNOWN_PREFIX: str = "incan.engine.known-receipt-view/1\t"
+pub const COUNT_PREFIX: str = "incan.engine.request-owners/1\t"
+
+
+pub def stage_receipt_references(
+    mut transaction: Transaction, receipt_key: str, references: Borrowed[set[str]],
+) -> Result[None, str]:
+    """Publish the receipt's distinct binary request references and dirty name atomically with the receipt."""
+    key = INVENTORY_PREFIX + receipt_key[len(RECEIPT_PREFIX):]
+    identities = [
+        encoding_result(unhexlify(item[len(REQUEST_PREFIX):]))? for item in sorted([item for item in references])
+    ]
+    cells = [Value.List([Value.Binary(identity) for identity in identities])]
+    stage_put(transaction, key, store_result(inventory_shape().encode(key, cells))?)
+    mark_receipt_changed(transaction, receipt_key)?
+    return Ok(None)
+
+
+pub def mark_receipt_changed(mut transaction: Transaction, receipt_key: str) -> Result[None, str]:
+    """Keep a changed receipt name until collection accounts for it, even when its payload has already left."""
+    key = CHANGED_PREFIX + receipt_key[len(RECEIPT_PREFIX):]
+    stage_put(transaction, key, store_result(marker_shape(false).encode(key, []))?)
+    return Ok(None)
+
+
+pub def receipt_reference_keys(receipt_key: str) -> list[str]:
+    """Ownership records travel with the receipt through reconciliation and identical renewal."""
+    root = receipt_key[len(RECEIPT_PREFIX):]
+    return [INVENTORY_PREFIX + root, CHANGED_PREFIX + root]
+
+
+pub def inventory_shape() -> StoreRow:
+    """Distinct immutable request identities, retained until the receipt's last current view releases it."""
+    return StoreRow.define(b"rcpref\x00", "incan.engine.receipt-requests/1", [("requests", "list<binary>")])
+
+
+pub def owners_shape() -> StoreRow:
+    """The current views with their own binding of one accounted receipt; inherited copies add no owner."""
+    return StoreRow.define(b"rcpown\x00", "incan.engine.receipt-owners/1", [("views", "list<string>")])
+
+
+pub def count_shape() -> StoreRow:
+    """The number of distinct current receipts, across all views, that own one complete request identity."""
+    return StoreRow.define(b"rqownr\x00", "incan.engine.request-owners/1", [("owners", "i64")])
+
+
+pub def marker_shape(view: bool) -> StoreRow:
+    """The indexed name carries the entire dirty or reverse-ownership fact; its typed row has no extra field."""
+    if view:
+        return StoreRow.define(b"vwrcpt\x00", "incan.engine.view-receipts/1", [])
+    return StoreRow.define(b"rcpchg\x00", "incan.engine.changed-receipt/1", [])
+
+
+pub def seal_shape() -> StoreRow:
+    """The key pairs a view's settled receipt-set incarnation with home's accounting, including restored copies."""
+    return StoreRow.define(b"rcpsea\x00", "incan.engine.receipt-view-seal/1", [])
+
+
+pub def inventory_keys(key: str, data: bytes) -> Result[set[str], str]:
+    """Read only the compact reference inventory, refusing malformed or repeated full identities."""
+    cells = store_result(inventory_shape().decode(key, data))?
+    mut keys: set[str] = set()
+    if let Value.List(items) = cells[0]:
+        for item in items:
+            match item:
+                Value.Binary(identity) =>
+                    if len(identity) != 32:
+                        return Err("invalid settled receipt request identity")
+                    request = REQUEST_PREFIX + hexlify(identity)
+                    if request in keys:
+                        return Err("duplicate settled receipt request identity")
+                    keys.add(request)
+                _ => return Err("invalid settled receipt request list")
+        return Ok(keys)
+    return Err("invalid settled receipt request inventory")
+
+
+pub def owner_views(key: str, data: bytes) -> Result[list[str], str]:
+    """Read the canonical small view inventory used to retire reverse ownership keys when a receipt moves."""
+    cells = store_result(owners_shape().decode(key, data))?
+    mut views: list[str] = []
+    if let Value.List(items) = cells[0]:
+        for item in items:
+            match item:
+                Value.Text(view) =>
+                    if view == "" or "\t" in view or "\n" in view or "\r" in view:
+                        return Err("invalid receipt owner view")
+                    views.append(view)
+                _ => return Err("invalid receipt owner view list")
+        if views == sorted([view for view in set(views)]) and len(views) > 0:
+            return Ok(views)
+    return Err("invalid receipt owner inventory")

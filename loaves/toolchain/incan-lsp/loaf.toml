@@ -1,12 +1,14 @@
 [project]
 name = "incan_lsp"
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 private = true
 license = "Apache-2.0"
 description = "The Incan language server: diagnostics, hover, definitions and semantic tokens over stdio"
 
 [dependencies]
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
+incan_loaf_names = { loaf = "incan_loaf_names", path = "../../kernel/incan_loaf_names" }
+incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_syntax = { loaf = "incan_syntax", path = "../../kernel/incan_syntax" }
 incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab" }
@@ -27,8 +29,11 @@ name = "incan-lsp"
 path = "src/main.rs"
 
 # Document tests create local fixture projects under a temporary root.
+# The runner grants reads and writes in each contained test's private temporary directory.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+allow = [
+    "host.env.read:key=SystemRoot",
+]
 
 [envs.test.dependencies]
 incan_test_rows = { path = "../../kernel/incan_test_rows" }

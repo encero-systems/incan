@@ -1,23 +1,44 @@
 """The production local facet graph preserves features, host domains and inactive targets."""
 
+from pub::incan_platform.names import folder_name
+from rust::incan_loaf_names import artifact_stem
+
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fail
-from files import json_text, make_directory, write
-from home import standard_library_dir
-from home_paths import qualify_generation
+from files import json_text, make_directory, remove, write
+from home import standard_artifact_dir, standard_library_dir
+from home_paths import TOOLCHAIN, qualify_generation, toolchain_directory
 from intake import ManifestReader, read_project
-from loaf_local_graph import LocalDemand, LocalFacet, catalog, local_facets, local_facet_session
+from registry_build_sources import RegistryBuildSources
+from git_pins import GitSource
+from git_store import GitPin
+from git_sources import GIT_ARCHIVE_PROFILE, GitRevisionKind
+from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock
+from loaf_local_graph import LocalDemand, LocalEdge, LocalFacet, catalog, local_facets, local_facet_session
 from native_closure_input import NativeClosureInput
 from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
-from rust_build import ordered
+from rust_build import BuiltUnit, RustBuild, linking, ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
-from rust_registry import bind_installed_standard_registry, bind_standard_registry_facets
+from rust_registry import (
+    bind_installed_standard_registry,
+    bind_standard_registry_facets,
+    bind_support_registry_facets,
+    installed_source_registry,
+)
 from scratch import scratch_directory
+from standalone_rust import bind_linked_support
+from toolchain import NativeCrate, Toolchain
 from toolchain_native import retain_support_facet
 from toolchain_support_plan import select_support_facets
 from error_text import intake_result, json_result
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_receipt, write_registry
+from request_environment import EnvironmentEntry, begin_environment, end_environment
+from target_link import shipped_host_units, with_shipped_externs
+from target_selection import TARGET_SELECTION
+from toolchain_target_pack import target_installation
+from unit_publication import record_path
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import index_offers
@@ -40,7 +61,8 @@ def configuration() -> TargetConfiguration:
 pub def test_an_installed_support_macro_is_the_facet_a_build_of_its_loaf_selects() -> Result[None, str]:
     """
     The toolchain installs a support procedural macro, like the compiler's derive macro, as the facet a build or lint
-    of that Loaf selects, a host build, so the installed copy's unit context is the one they look for.
+    of that Loaf selects, a host build, so the installed copy's unit context is the one they look for. Cross builds
+    admit its target build against the listing's digest even without a publication, refusing altered payloads.
     """
     project = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?.0
     installed = [facet for facet in select_support_facets([project], configuration())? if facet.project == project]
@@ -53,7 +75,105 @@ pub def test_an_installed_support_macro_is_the_facet_a_build_of_its_loaf_selects
     built_key = built[0].key()
     assert installed_key == built_key, f"the support generation installs {installed_key}, a build selects {built_key}"
     assert installed[0].features == built[0].features, "the installed macro facet's features differ from a build's"
+    scratch = scratch_directory()?
+    # This synthetic support prepares arguments only; no compiler is invoked for its fixture target.
+    begin_environment(Some([EnvironmentEntry.text(TARGET_SELECTION, "fixture-target")]))
+    checked = qualify_generation(scratch.path(), scratch.path(), check_shipped_macro_payloads)
+    end_environment()
+    return checked
+
+
+def check_shipped_macro_payloads(home: Path, root: Path) -> Result[None, str]:
+    """Verify recorded bytes at all three cross-target consumers without requiring an adjacent publication."""
+    directory = toolchain_directory()?
+    make_directory(directory)?
+    for local in [false, true]:
+        for damaged in [true, false]:
+            for consumer in ["pack", "extern", "rust"]:
+                check_shipped_macro_payload(directory, local, damaged, consumer)?
     return Ok(None)
+
+
+def check_shipped_macro_payload(directory: Path, local: bool, damaged: bool, consumer: str) -> Result[None, str]:
+    """Give each admission a fresh path, so a prior consumer's cache cannot mask first-admission behavior."""
+    selected = directory.joinpath(f"{local}-{damaged}-{consumer}")
+    make_directory(selected)?
+    artifact = selected.joinpath("libmacro.so")
+    write(artifact, "original macro bytes")?
+    digest = "sha256:" + file_digest(artifact)?
+    if damaged:
+        write(artifact, "different macro bytes")?
+    assert not record_path(artifact).exists()
+    entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    mut unit = fixture_unit(entry, artifact.0)
+    unit.name = "macro"
+    unit.payload_digest = digest
+    # Local host units have no registry row that could admit their bytes before replacement selection.
+    units = match local:
+        true => []
+        false => [unit]
+    closure = write_registry(selected, fixture_closure(units, []))?
+    listing = selected.joinpath("local-units")
+    row = {
+        "name": JsonValue.string("macro"), "loaf": JsonValue.string("local/macro"),
+        "version": JsonValue.string("1.0.0"), "features": JsonValue.array([]),
+        "artifact": JsonValue.string(artifact.0), "entry": JsonValue.string(entry),
+        "payload_digest": JsonValue.string(digest),
+    }
+    write(listing, json_text(JsonValue.object({"units": JsonValue.array([JsonValue.object(row)])}))?)?
+    mut document = {
+        "host_driver": JsonValue.string("driver"), "host_registry_units": JsonValue.string(closure.0),
+        "host_registry_lock": JsonValue.string(selected.joinpath("selection.comic").0),
+    }
+    if local:
+        document["local_host_units"] = JsonValue.string(listing.0)
+    else:
+        document["host_units"] = JsonValue.string(closure.0)
+    write(directory.joinpath("toolchain.json"), json_text(JsonValue.object(document))?)?
+    shipped = shipped_host_units()?
+    assert len(shipped) == 1 and shipped[0].payload_digest == digest
+    result = match consumer:
+        "pack" => target_installation(Toolchain(
+            driver="", sysroot="", rust_abi=[], externs=[NativeCrate(name="macro", path="host/libmacro.so")],
+            search=[], registry_units="",
+        )).map((installed) => (
+            len(installed.shipped.externs) == 1 and installed.shipped.externs[0].path == artifact.0
+        ))
+        "extern" => with_shipped_externs([NativeCrate(name="macro", path="host/libmacro.so")]).map((bindings) => (
+            len(bindings) == 2 and bindings[1].path == artifact.0
+        ))
+        _ => shipped_macro_link().map((arguments) => f"macro={artifact.0}" in arguments)
+    match result:
+        Ok(replaced) =>
+            assert not damaged, f"{consumer} admitted changed bytes under the recorded digest"
+            assert replaced, f"{consumer} did not select the target's macro build"
+            assert not record_path(artifact).exists(), "admission wrote a publication beside an imported macro"
+        Err(reason) =>
+            assert damaged, reason
+            assert artifact.0 in reason and "payload digest disagrees" in reason, reason
+    # A local row cannot silently drop or invent its digest, even when its file has never been published.
+    if local and not damaged:
+        for spelling in ["", "sha256:bad", digest[7:]]:
+            mut invalid = row.clone()
+            invalid["payload_digest"] = JsonValue.string(spelling)
+            write(listing, json_text(JsonValue.object({"units": JsonValue.array([JsonValue.object(invalid)])}))?)?
+            match shipped_host_units():
+                Ok(_) => return Err("a local host unit with no canonical digest was read")
+                Err(reason) =>
+                    assert "INCAN-REGISTRY-PAYLOAD" in reason and entry in reason and "payload_digest" in reason, reason
+                    assert "rebuild the target support" in reason, reason
+    return Ok(None)
+
+
+def shipped_macro_link() -> Result[list[str], str]:
+    """Exercise Rust facet linking through its normal local macro edge, without invoking a compiler."""
+    edge = LocalEdge(alias="macro", project="macro", domain=DependencyDomain.Host)
+    facet = LocalFacet(
+        project="consumer", domain=DependencyDomain.Target, features=[], local=[edge], registry=[], registry_aliases=[],
+    )
+    built = {edge.key(): BuiltUnit(crate_name="macro", artifact="host/libmacro.so", directory="host")}
+    request = RustBuild(project="consumer", rustc="unused", registry=RegistryUnits(units=[], search=[]))
+    return linking(facet, request, built, [])
 
 
 pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Result[None, str]:
@@ -88,8 +208,118 @@ pub def test_local_graph_selects_features_and_host_transitives() -> Result[None,
             assert len(facet.registry) == 1
             defaults = json_result(facet.registry[0].require("default-features"))?
             assert not json_result(defaults.expect_bool())?
+    registry_source_domains()?
     registry_closure_controls()?
+    json_feature_union()?
     declarations_control_registry_supply()?
+    return Ok(None)
+
+
+def registry_source_domains() -> Result[None, str]:
+    """Host edges and local/Git owner provenance remain exact even for a single package/version candidate."""
+    root = "/consumer"
+    version = "1.0.0"
+    target = LockFeatures(target="target-triple", domain="target")
+    host = LockFeatures(target="host-triple", domain="host")
+    macro = LockDependency(key="macro", loaf="incan/macro", version=version, domain="host")
+    first = LockDependency(key="child", loaf="incan/leaf", version="1.0.0", domain="target")
+    second = LockDependency(key="child", loaf="incan/leaf", version="2.0.0", domain="host")
+    lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+        LockLoaf(name="consumer", version=version, origin="root", features=[target], dependencies=[macro]),
+        LockLoaf(name="incan/shared", version=version, origin="path", path="shared",
+            features=[target], dependencies=[first]),
+        LockLoaf(name="incan/shared", version=version, origin="path", path="shared",
+            features=[host], dependencies=[second]),
+    ])
+    mut sources = RegistryBuildSources()
+    sources.adopt(lock, Path(root))
+    assert sources.locked_edge(root, "macro", "incan/macro", "target")? == Some(macro)
+    sources.bind("/shared", "incan/shared", version, Path(root).joinpath("shared").0)
+    assert sources.locked_edge("/shared", "child", "incan/leaf", "target")? == Some(first)
+    assert sources.locked_edge("/shared", "child", "incan/leaf", "host")? == Some(second)
+    assert sources.locked_edge("/shared", "inactive", "incan/unused", "target", required=false)? is None
+    assert sources.locked_edge("/shared", "child", "incan/another", "target").is_err()
+    # Raising a workspace member's version never silently drops its published dependencies.
+    mut changed = RegistryBuildSources()
+    mut published = lock.clone()
+    published.loaves.append(LockLoaf(
+        name="incan/leaf", version=version, origin="registry", features=[target],
+    ))
+    changed.adopt(published, Path(root))
+    changed.bind("/shared", "incan/shared", "1.1.0", Path(root).joinpath("shared").0)
+    match changed.locked_edge("/shared", "child", "incan/leaf", "target"):
+        Ok(_) => fail("a stale workspace lock lost its registry edge")
+        Err(reason) =>
+            assert "INCAN-C0005" in reason and "/shared" in reason and "child" in reason, reason
+            assert "oven lock" in reason and "owning source entry" in reason, reason
+    mut locals = RegistryBuildSources()
+    locals.adopt(OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+            LockLoaf(name="local", version=version, origin="path", path="first", features=[target],
+                dependencies=[first]),
+            LockLoaf(name="local", version=version, origin="path", path="second", features=[target],
+                dependencies=[macro]),
+        ],
+    ), Path(root))
+    locals.bind("/held-first", "local", version, Path(root).joinpath("first").0)
+    assert locals.locked_edge("/held-first", "child", "incan/leaf", "target")? == Some(first)
+    locals.bind("/ambiguous", "local", version)
+    assert locals.locked_edge("/ambiguous", "child", "incan/leaf", "target").is_err()
+    mut singleton = RegistryBuildSources()
+    singleton.adopt(OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+            LockLoaf(name="foreign", version=version, origin="path", path="foreign", features=[target],
+                dependencies=[first]),
+            LockLoaf(name="published", version=version, origin="registry", features=[target],
+                dependencies=[first]),
+            LockLoaf(name="git", version=version, origin="git", path="member", source="https://git.example/repo",
+                commit="commit", checksum="sha256:archive", git_archive=GIT_ARCHIVE_PROFILE,
+                git_loaf="git", rev="commit", features=[target], dependencies=[first]),
+        ],
+    ), Path(root))
+    singleton.bind("/different", "foreign", version)
+    assert singleton.locked_edge("/different", "child", "incan/leaf", "target").is_err()
+    singleton.bind("/published", "published", version)
+    assert singleton.locked_edge("/published", "child", "incan/leaf", "target").is_err()
+    git = GitSource(pin=GitPin(
+        repository="https://git.example/repo", kind=GitRevisionKind.Rev, revision="commit", commit="commit",
+        digest="sha256:archive", loaf=Some("git"),
+    ), location="member")
+    singleton.bind("/held-git", "git", version, git=Some(git))
+    assert singleton.locked_edge("/held-git", "child", "incan/leaf", "target")? == Some(first)
+    mut foreign_git = git.clone()
+    foreign_git.location = "different-member"
+    singleton.bind("/foreign-git", "git", version, git=Some(foreign_git))
+    assert singleton.locked_edge("/foreign-git", "child", "incan/leaf", "target").is_err()
+    return Ok(None)
+
+
+def json_feature_union() -> Result[None, str]:
+    """Neither partial JSON producer satisfies both authored extras; only the unified closure is selected."""
+    request = RegistryDemand(
+        selection=RegistrySelection(
+            loaf="crates-io/serde_json", requirement="=1.0.151", features=["raw_value", "unbounded_depth"],
+        ), domain="target",
+    )
+    mut units: list[RegistryUnit] = []
+    for feature in ["raw_value", "unbounded_depth"]:
+        units.append(RegistryUnit(
+            loaf="crates-io/serde_json", version="1.0.151", domain="target", directory=feature,
+            entry=feature, profile="release", features=["default", "std", feature],
+        ))
+    supply = Some(index_offers([RegistryOffer(
+        request=request.selection, version="1.0.151", defines_default=true,
+    )])?)
+    for offers in [None, supply]:
+        assert RegistryUnits(units=units, search=[], offers=offers).select([request], "release").is_err()
+    unified = RegistryUnit(
+        loaf="crates-io/serde_json", version="1.0.151", domain="target", directory="unified",
+        entry="unified", profile="release", features=["default", "raw_value", "std", "unbounded_depth"],
+    )
+    for offers in [None, supply]:
+        selected = RegistryUnits(units=units + [unified], search=[], offers=offers).select([request], "release")?
+        assert selected.bindings[request.key()] == "unified"
+        assert selected.units[0].features == ["default", "raw_value", "std", "unbounded_depth"]
     return Ok(None)
 
 
@@ -169,10 +399,10 @@ def registry_closure_controls() -> Result[None, str]:
         recorded_bindings=[("target", "serde-a"), ("target", "serde-debug")],
     )
     assert profiled.select([serde], "release")?.bindings[serde.key()] == "serde-a"
-    assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-debug"
+    assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     unrecorded_profiles = RegistryUnits(units=[serde_a, debug_serde, core_a], search=[])
     assert unrecorded_profiles.select([serde], "release")?.bindings[serde.key()] == "serde-a"
-    assert unrecorded_profiles.select([serde], "debug")?.bindings[serde.key()] == "serde-debug"
+    assert unrecorded_profiles.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     profiled.anchors = [("target", "serde-a")]
     assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     host_serde = RegistryDemand(selection=serde.selection, domain="host")
@@ -250,7 +480,8 @@ def registry_fixture(name: str, entry: str, dependencies: list[str], features: l
 pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Result[None, str]:
     """
     A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137). A
-    toolchain reached through a directory link binds the same resolved standard sources.
+    toolchain reached through a directory link binds the same resolved standard sources. Standard-source failures
+    share matching-toolchain guidance for every installed binding refusal (#4620).
     """
     scratch = scratch_directory()?
     direct = scratch.path().joinpath("direct")
@@ -259,7 +490,7 @@ pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Resul
     installed = scratch.path().joinpath("installed")
     make_directory(installed)?
     linked = scratch.path().joinpath("linked")
-    io_result(linked.symlink_to(installed))?
+    folder_name(installed.0, linked.0)?
     return qualify_generation(linked, linked, check_installed_registry_binding)
 
 
@@ -287,23 +518,220 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     )
     readings = NativeClosureInput()
     mut relocated = RegistryUnits(units=[carried], search=[])
-    relocation = bind_installed_standard_registry(relocated, [facet], readings)
+    relocation = bind_installed_standard_registry(relocated, [facet], readings, ManifestReader())
     mut replacement = original.clone()
     replacement.entry = other
     mut substituted = RegistryUnits(units=[replacement], search=[])
-    substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings)
+    substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings, ManifestReader())
     assert relocation.is_ok() and substitution.is_err(), "relocation must bind and a same-path substitute must refuse"
     selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
     demand = RegistryDemand(selection=selection, domain="target")
     assert demand.key() in relocated.bindings, "the consumer dropped its standard dependency's installed binding"
     assert relocated.artifact_for(selection, "target")? == carried.artifact
     mut different = RegistryUnits(units=[changed], search=[])
-    match bind_standard_registry_facets(different, stdlib, [facet], readings):
+    match bind_standard_registry_facets(different, stdlib, [facet], readings, ManifestReader()):
         Ok(_) => return Err("accepted a different payload under the recorded entry")
         Err(reason) =>
             recorded_digest = file_digest(Path(original.artifact))?
             selected_digest = file_digest(Path(changed.artifact))?
             assert entry in reason and recorded_digest in reason and selected_digest in reason, reason
+    check_standard_registry_refusals(stdlib, original, carried, changed)?
+    return Ok(None)
+
+
+def check_standard_registry_refusals(
+    stdlib: Path, original: RegistryUnit, carried: RegistryUnit, changed: RegistryUnit,
+) -> Result[None, str]:
+    """The standard-source boundary gives recovery guidance for every installed binding integrity refusal."""
+    declaration = JsonValue.object(
+        {"loaf": JsonValue.string("crates-io/serde"), "req": JsonValue.string("1"), "features": JsonValue.array([])},
+    )
+    facet = LocalFacet(
+        project=stdlib.joinpath("compression").0, package="std/compression", domain=DependencyDomain.Target,
+        features=[], local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    directory = standard_artifact_dir(facet.package, "release")?
+    make_directory(directory)?
+    closure = directory.joinpath(f"{artifact_stem(facet.package)}.native.json")
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + original.artifact)])
+    malformed = JsonValue.array([JsonValue.string("serde")])
+    local = JsonValue.array(
+        [JsonValue.string("serde"), JsonValue.string("absolute:" + directory.joinpath("local.rlib").0)],
+    )
+    invalid = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:relative")])
+    # Missing, duplicate, malformed and unresolvable aliases all stay on the standard-source diagnostic route.
+    for pairs in [[], [pair, pair], [malformed], [local], [invalid]]:
+        write(closure, json_text(JsonValue.object({"externs": JsonValue.array(pairs)}))?)?
+        mut available = RegistryUnits(units=[carried.clone()], search=[])
+        result = bind_standard_registry_facets(available, stdlib, [facet], NativeClosureInput(), ManifestReader())
+        require_standard_registry_refusal(result)?
+    write(closure, json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    # A missing entry, a replaced payload and an already-bound conflicting producer still refuse.
+    mut replacement = carried.clone()
+    replacement.entry = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    for units in [[replacement], [changed]]:
+        mut available = RegistryUnits(units=units, search=[])
+        result = bind_standard_registry_facets(available, stdlib, [facet], NativeClosureInput(), ManifestReader())
+        require_standard_registry_refusal(result)?
+    selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
+    key = RegistryDemand(selection=selection, domain="target").key()
+    mut matching = RegistryUnits(units=[carried.clone()], search=[])
+    bind_standard_registry_facets(matching, stdlib, [facet], NativeClosureInput(), ManifestReader())?
+    assert matching.bindings[key] == carried.entry, "matching standard sources left their installed entry"
+    mut conflicting = RegistryUnits(units=[carried.clone()], search=[], bindings={key: "another producer"})
+    require_standard_registry_refusal(
+        bind_standard_registry_facets(conflicting, stdlib, [facet], NativeClosureInput(), ManifestReader()),
+    )?
+    # Declared supply can refuse before the compiled entry itself is tested.
+    offered = RegistrySelection(loaf="crates-io/serde", requirement="2", features=[])
+    offer = RegistryOffer(request=offered, version="2.0.0", defines_default=true)
+    mut restricted = RegistryUnits(units=[carried.clone()], search=[], offers=Some(index_offers([offer])?))
+    require_standard_registry_refusal(
+        bind_standard_registry_facets(restricted, stdlib, [facet], NativeClosureInput(), ManifestReader()),
+    )?
+    # A first bake has no standard provider yet; a declared installed support provider must exist.
+    remove(closure)?
+    mut absent = RegistryUnits(units=[carried], search=[])
+    bind_standard_registry_facets(absent, stdlib, [facet], NativeClosureInput(), ManifestReader())?
+    require_standard_registry_refusal(
+        bind_support_registry_facets(
+            absent, [facet], {facet.key(): directory}, NativeClosureInput(), ManifestReader(),
+        ),
+    )?
+    return Ok(None)
+
+
+def require_standard_registry_refusal(result: Result[None, str]) -> Result[None, str]:
+    """Every standard binding failure names the declared requirement and the matching-toolchain action."""
+    match result:
+        Ok(_) => return Err("a mismatched installed standard dependency was accepted")
+        Err(reason) =>
+            assert "std.compression" in reason and "crates-io/serde 1" in reason, reason
+            assert f"installed toolchain {TOOLCHAIN}" in reason, reason
+            assert "install a toolchain built from these standard-library sources" in reason, reason
+            assert "unset INCAN_STDLIB" in reason, reason
+            assert ".native.json" not in reason and "registry binding" not in reason, reason
+            assert "sha256:" not in reason and "receipt" not in reason, reason
+    return Ok(None)
+
+
+pub def test_a_support_built_facet_keeps_the_registry_entries_of_its_support_build() -> Result[None, str]:
+    """
+    A standard Loaf whose Rust facet the native support generation built selects that build's registry entries, not
+    the entries its own requests would select alone: one build of the crate serves every closure.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    return qualify_generation(home, home, check_support_registry_binding)
+
+
+def check_support_registry_binding(home: Path, root: Path) -> Result[None, str]:
+    """Support selected the wider serde for all its facets; the facet's own request alone prefers the exact one."""
+    wide_entry = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    mut wide = registry_product(home.joinpath("wide"), wide_entry, "wide payload")?
+    wide.features = ["alloc", "derive"]
+    wide.profile = "debug"
+    exact_entry = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    mut exact = registry_product(home.joinpath("exact"), exact_entry, "exact payload")?
+    exact.features = ["derive"]
+    producer = root.joinpath("support/clock")
+    make_directory(producer)?
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + wide.artifact)])
+    write(producer.joinpath("native.json"), json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    declaration = JsonValue.object(
+        {
+            "loaf": JsonValue.string("crates-io/serde"),
+            "req": JsonValue.string("1"),
+            "features": JsonValue.array([JsonValue.string("derive")]),
+            "default-features": JsonValue.bool(false),
+        },
+    )
+    facet = LocalFacet(
+        project=root.joinpath("clock").0, package="test_clock", domain=DependencyDomain.Target, features=[],
+        local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    selection = RegistrySelection(
+        loaf="crates-io/serde", requirement="1", features=["derive"], default_features=false,
+    )
+    demand = RegistryDemand(selection=selection, domain="target")
+    alone = RegistryUnits(units=[wide.clone(), exact.clone()], search=[]).select([demand], "release")?
+    assert alone.artifact_for(selection, "target")? == exact.artifact, "the facet alone must prefer the exact entry"
+    mut bound = RegistryUnits(units=[wide.clone(), exact.clone()], search=[])
+    bind_support_registry_facets(bound, [facet], {facet.key(): producer}, NativeClosureInput(), ManifestReader())?
+    assert bound.select([demand], "debug").is_err(), "debug consumer linked an unoptimized native anchor"
+    match bound.select([demand], "release"):
+        Ok(_) => return Err("a release replaced the support build's pinned debug producer")
+        Err(reason) => assert "profile release" in reason and "available profiles" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_consumer_of_a_support_built_crate_takes_its_installed_entries() -> Result[None, str]:
+    """
+    A project that reaches a support-built facet as source, or imports a registry crate beside a support-built crate it
+    links, takes the entries that installed build recorded: another coherent entry in the registry does not make its
+    closure ambiguous.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    return qualify_generation(home, home, check_consumer_support_binding)
+
+
+def check_consumer_support_binding(home: Path, root: Path) -> Result[None, str]:
+    """Two release serde entries both satisfy the facet's request; only the installed build's record decides."""
+    installed_entry = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    mut installed = registry_product(home.joinpath("installed"), installed_entry, "installed payload")?
+    installed.features = ["alloc", "derive"]
+    installed.profile = "release"
+    other_entry = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    mut other = registry_product(home.joinpath("other"), other_entry, "other payload")?
+    other.features = ["derive"]
+    other.profile = "release"
+    producer = root.joinpath("support/clock")
+    make_directory(producer)?
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + installed.artifact)])
+    write(producer.joinpath("native.json"), json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    declaration = JsonValue.object(
+        {
+            "loaf": JsonValue.string("crates-io/serde"),
+            "req": JsonValue.string("1"),
+            "features": JsonValue.array([JsonValue.string("derive")]),
+            "default-features": JsonValue.bool(false),
+        },
+    )
+    facet = LocalFacet(
+        project=root.joinpath("clock").0, package="test_clock", domain=DependencyDomain.Target, features=[],
+        local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    selection = RegistrySelection(
+        loaf="crates-io/serde", requirement="1", features=["derive"], default_features=false,
+    )
+    demand = RegistryDemand(selection=selection, domain="target")
+    # The standard binding runs too and resolves the selected standard-library directory.
+    make_directory(root.joinpath("stdlib"))?
+    available = RegistryUnits(units=[installed.clone(), other.clone()], search=[])
+    unbound = installed_source_registry(available, [facet], NativeClosureInput(), {}, ManifestReader())?
+    match unbound.select([demand], "debug"):
+        Ok(_) => return Err("a facet with two coherent entries and no installed record must stay ambiguous")
+        Err(reason) => assert "ambiguous compiled registry closure" in reason, reason
+    bound = installed_source_registry(
+        available, [facet], NativeClosureInput(), {facet.key(): producer}, ManifestReader(),
+    )?
+    selected = bound.select([demand], "debug")?
+    assert selected.artifact_for(selection, "target")? == installed.artifact, "the consumer selected the crate again"
+    # A standalone `rust::serde` import of a unit that also imports the support-built crate.
+    clock = producer.joinpath("libincan_platform_clock.rlib")
+    write(clock, "clock")?
+    toolchain = Toolchain(
+        driver="", sysroot="", rust_abi=[], externs=[NativeCrate(name="incan_platform_clock", path=clock.0)],
+        search=[], registry_units="",
+    )
+    unlinked = bind_linked_support(available, toolchain, ["serde"], ["serde"])?
+    assert unlinked.select([demand], "debug").is_err(), "a unit that links no support build has no recorded entry"
+    linked = bind_linked_support(available, toolchain, ["serde", "incan_platform_clock"], ["serde"])?
+    standalone = linked.select([demand], "debug")?
+    assert standalone.artifact_for(selection, "target")? == installed.artifact, "the import selected the crate again"
     return Ok(None)
 
 
@@ -313,11 +741,7 @@ def registry_product(catalog: Path, entry: str, payload: str) -> Result[Registry
     artifact = catalog.joinpath(relative)
     make_directory(artifact.parent())?
     write(artifact, payload)?
-    external = JsonValue.object(
-        {"path": JsonValue.string(relative), "payload_digest": JsonValue.string(file_digest(artifact)?)},
-    )
-    receipt = JsonValue.object({"externs": JsonValue.object({entry: external})})
-    write(catalog.joinpath("closure.json"), json_text(receipt)?)?
+    write_receipt(catalog, entry, relative, file_digest(artifact)?)?
     mut unit = registry_fixture("serde", entry, [], [])
     unit.artifact = artifact.0
     unit.directory = artifact.parent().0

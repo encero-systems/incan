@@ -1,10 +1,13 @@
 """Compiler output publication: successful compiles publish reusable body pairs, executable reads require the current
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
+from pub::incan_platform.names import folder_name
+
 from compiler_projection_cache import editable_dependency_projection_key, projection_cache
 from compiler_source_projection import compiled_owner_source
 from checker_record_fixtures import compiled_owner_rows, empty_checker_record, executable_namespace, executable_owner
 from compiler_body_rows import PROJECT_SOURCE_MODULES_FILE, PROJECT_SOURCE_MODULES_MARKER
+from pub::internal_models.compiler_lookup_records import ProjectSourceModules, encode_project_source_modules
 from compiler_graph_record_fixtures import required
 from store_selection_records import read_binding
 from std.encoding.hex import hexlify
@@ -41,7 +44,7 @@ from pub::internal_models import (
     decode_namespace_header,
     encode_compiled_body_rows,
 )
-from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
+from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, record_root
 from pub::internal_models.namespace_references import (
     namespace_interface_key,
     namespace_layout_key,
@@ -98,10 +101,9 @@ from pub::incan_platform.error_text import io_result, store_result
 from pub::internal_models import GraphNamespaceValue, encode_graph_namespace_value
 from compiler_body_authentication import authenticate_compiled_bodies
 from compiler_body_keys import body_key
-from compiler_body_projection import root
 from compiler_body_publication import BodyPublicationSelection
 from compiler_body_values import CoveredBodyOwners, select_body_inventory_except, select_namespace_inventory_except
-from compiler_graph_records import EditCutoff, ReceiptProjectionCache, edit_cutoff, evaluation_authority, evaluation_record_key
+from compiler_graph_records import EditCutoff, edit_cutoff, evaluation_authority, evaluation_record_key
 from files import read, write
 from graph_read_demands import begin_graph_demands, finish_graph_demands
 from unit_compiler import CompletedPlanEvents
@@ -196,6 +198,7 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
             UnitLoaf(
                 key="provider",
                 name="provider",
+                native_crate="provider",
                 dir=scratch.path().joinpath("provider-artifact").0,
                 standard=false,
                 source_root=Some(provider_root.0),
@@ -214,8 +217,8 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     helper_signature = helper_symbol + "|incan.source-signature/2:sha256:2d80b426dc13f3912758ac2c52ad2a1235531fa8b4afe5446164ac2275fee1ea"
     output = scratch.path().joinpath("compiled-body-output" + PROJECT_SOURCE_MODULES_MARKER)
     publish_test_body_pair(output, identity, fallback_identity, declaration, local, final, helper_symbol, helper_signature)?
-    bindings = "{\"helper\":\"src/helper.incn\",\"lib\":\"src/main.incn\"}"
-    io_result(output.joinpath(PROJECT_SOURCE_MODULES_FILE).write_text(bindings, "utf-8", "strict", None))?
+    bindings = ProjectSourceModules(modules=[("helper", "src/helper.incn"), ("lib", "src/main.incn")])
+    publish_binary(output.joinpath(PROJECT_SOURCE_MODULES_FILE), encode_project_source_modules(bindings)?)?
     empty = store_result(store_snapshot(memory_root()))?
     provider = publish_source_projection(empty, project_source("provider", "lib", provider_source)?)?
     before = provider.snapshot
@@ -256,7 +259,7 @@ def verify_editable_dependency_layouts(unit: UnitDescription, provider: Path) ->
         )
         assert projection_refusals(unit, "app", [consumer], {}) == []
         outputs = CompiledBodyOutputs(namespaces=[], values=[consumer], fallbacks=[])
-        projections = projection_cache(unit, "app", outputs, set(), {}, {})?
+        projections = projection_cache(unit, "app", outputs, set(), {}, {}, None, set(), set())?
         key = editable_dependency_projection_key("provider", module)
         projected = compiled_owner_source(projections[key], module, "value", identity)?
         expected = compiled_owner_source(project_source("provider", module, text)?, module, "value", identity)?
@@ -535,7 +538,7 @@ def check_absent_owner_refusal(owner: str) -> None:
             identity=name,
             symbol=name,
             module="src/main.incn",
-            final=b"",
+            final_root="",
             order=LoweringOrder(),
         )
     mut fallbacks: list[CompiledBodyFallback] = []
@@ -760,8 +763,8 @@ pub def test_overloads_of_one_spelling_share_one_declaration_slot() -> Result[No
     )
     output = scratch.path().joinpath("compiled-body-output" + PROJECT_SOURCE_MODULES_MARKER)
     publish_compiled_output(output, CompiledBodyOutputs(values=[value], fallbacks=[]))?
-    bindings = "{\"helper\":\"helper.incn\"}"
-    io_result(output.joinpath(PROJECT_SOURCE_MODULES_FILE).write_text(bindings, "utf-8", "strict", None))?
+    bindings = ProjectSourceModules(modules=[("helper", "helper.incn")])
+    publish_binary(output.joinpath(PROJECT_SOURCE_MODULES_FILE), encode_project_source_modules(bindings)?)?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     assert published.bodies == 1
@@ -778,15 +781,18 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     module captured with the bytes its selected projection was made from is carried, never projected again.
     """
     project = root.joinpath("linked-project")
-    io_result(project.symlink_to(Path(unit.project_root)))?
+    folder_name(unit.project_root, project.0)?
     provider = root.joinpath("linked-provider")
-    io_result(provider.symlink_to(root.joinpath("provider/src")))?
+    folder_name(root.joinpath("provider/src").0, provider.0)?
     unit.project_root = project.0
     unit.loaves[0].source_root = Some(provider.0)
     shadow = root.joinpath("linked-provider-shadow")
-    io_result(shadow.symlink_to(root.joinpath("provider/src")))?
+    folder_name(root.joinpath("provider/src").0, shadow.0)?
     unit.loaves.append(
-        UnitLoaf(key="shadow", name="shadow", dir=unit.loaves[0].dir, standard=false, source_root=Some(shadow.0)),
+        UnitLoaf(
+            key="shadow", name="shadow", native_crate="shadow", dir=unit.loaves[0].dir, standard=false,
+            source_root=Some(shadow.0),
+        ),
     )
     shadowed = provider.joinpath("lib.incan")
     io_result(shadowed.write_text("pub def shadowed() -> int:\n    return 99\n", "utf-8", "strict", None))?
@@ -855,7 +861,7 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
 
 
 def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> Result[None, str]:
-    """Only an eligible ProjectMember binds to the linked project library."""
+    """Only an eligible ProjectMember binds to the linked project library, a program's entry module included."""
     library = library_key(unit.package)
     source = project.joinpath("src")
     unit.project_library = Some(library)
@@ -863,6 +869,7 @@ def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> R
         UnitLoaf(
             key=library,
             name=library,
+            native_crate=library,
             dir=project.joinpath("library-artifact").0,
             standard=false,
             source_root=Some(source.0),
@@ -878,7 +885,8 @@ def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> R
     declarations = [key for key in selected.keys if key.family == "declaration-index"]
     assert len(declarations) == 2
     assert declarations[0].origin == library and declarations[0].identity == "helper"
-    assert declarations[1].origin == "app" and declarations[1].identity == "src/main.incn"
+    # The entry module is a module of the shared library like any other, so the library owns its declarations.
+    assert declarations[1].origin == library and declarations[1].identity == "main"
 
     resolved = captured([helper])?
     fallback = prepare_captured_source_inputs(empty, begin(empty), unit, resolved)?
@@ -1005,7 +1013,7 @@ def verify_crlf_source_record(
     reading = rows[physical.0]
     assert input.role == InputRole.Root
     assert reading.raw_digest == input.digest and input.digest == file_digest(physical)?
-    assert reading.text.encode("utf-8") == expected, "the capture must retain original CRLF"
+    assert reading.text()?.encode("utf-8") == expected, "the capture must retain original CRLF"
     unit.source_readings = Some(readings)
     assert unit.source_text(physical)? == source, "the unit must use its selected capture reading"
     captured_store = verify_crlf_values(unit, root.joinpath("captured-crlf"), input, witnesses, expected, comments)?
@@ -1129,7 +1137,7 @@ def verify_selected_publication_work() -> Result[None, str]:
     write(provider, provider_text)?
     unit = UnitDescription(source=main.0, project_root=project.0, source_root=main.parent().0,
         package="publication", version="0.1.0", profile="debug", declared_features=[], active_features=[],
-        loaves=[UnitLoaf(key="provider", name="provider", dir=provider.parent().parent().0,
+        loaves=[UnitLoaf(key="provider", name="provider", native_crate="provider", dir=provider.parent().parent().0,
             standard=false, source_root=Some(provider.parent().0))],
         rust_crates=[], contract_models=[], c_headers=[])
     empty = store_result(store_snapshot(memory_root()))?
@@ -1211,7 +1219,8 @@ def verify_selected_publication_work() -> Result[None, str]:
     cold = store_result(commit(rebuilt.transaction))?
     for value in rows:
         for family, fields in [("local", value.local), ("final", value.final), ("body-ir", value.final)]:
-            key = body_key(family, "publication", value.identity, "checked", root(fields)?)
+            root = record_root(fields).map_err((error) => f"{error:?}")?
+            key = body_key(family, "publication", value.identity, "checked", root)
             assert store_result(get(final, encode_record_key(key)?))? == store_result(get(cold, encode_record_key(key)?))?
     return verify_namespace_publication(unit, scratch.path())
 
@@ -1230,8 +1239,7 @@ def verify_namespace_publication(unit: UnitDescription, directory: Path) -> Resu
         compiled_owner_rows(directory, "namespace-prime", [], [namespace])?)?
     graph = store_result(commit(seeded.transaction))?
     cutoff = EditCutoff(active=true)
-    mut receipts = ReceiptProjectionCache.empty()
-    inventory = select_namespace_inventory_except(graph, CHECKER_PROFILE, "publication", [], receipts,
+    inventory = select_namespace_inventory_except(graph, CHECKER_PROFILE, "publication", [],
         use_references=true, cutoff=cutoff)?
     assert module in inventory.ranks
     before = match evaluation_authority(graph, namespace_key("publication", module), CHECKER_PROFILE)?:
@@ -1262,7 +1270,8 @@ def verify_receipts(before: Snapshot, after: Snapshot, rows: list[CompiledBodyVa
     for index in range(len(rows)):
         value = rows[index]
         for family, fields in [("local", value.local), ("final", value.final), ("body-ir", value.final)]:
-            key = body_key(family, "publication", value.identity, "checked", root(fields)?)
+            root = record_root(fields).map_err((error) => f"{error:?}")?
+            key = body_key(family, "publication", value.identity, "checked", root)
             old = match evaluation_authority(before, key, CHECKER_PROFILE)?:
                 Some(found) => found
                 None => return Err("the prior fixture evaluation is absent")

@@ -430,8 +430,8 @@ fn line_pieces_indexed(source: &str, index: &LineIndex, start: usize, end: usize
                 pieces.push((protocol_count(line), column, width));
             }
         }
-        // Step past this line's newline; a range ending exactly at the newline stops here.
-        cursor = index.line_end(source, line) + 1;
+        // Step past this line's break; a range ending exactly at the break stops here.
+        cursor = index.next_line(source, line).max(cursor + 1);
     }
     pieces
 }

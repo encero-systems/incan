@@ -1,5 +1,7 @@
 """Real record-scoped lowering reuse through the installed native driver."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -14,7 +16,8 @@ from compiler_plan_values import LOWERING_PROFILE
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, encode_record_key
 from pub::internal_models.source_value_records import source_value
-from files import json_text, parse_json, read_bytes, write
+from files import json_text, make_directory, parse_json, read_bytes, write
+from roster_read_controls import verify_roster_reads
 from json_fields import required_items, required_text
 from generic_member_record_fixture import verify_generic_receiver_dependencies
 from generic_position_controls import generic_source, verify_generic_length_fanout
@@ -89,8 +92,9 @@ def selected_choice_supplier(store: Path) -> Result[str, str]:
     graph = store_result(store_snapshot(store))?
     scope = OutputSlots(origin="ranked_feature", identity_profile=IDENTITY_PROFILE)
     mut targets: list[str] = []
+    identity = f"function:pub::{scope.origin}::selector::read_choice|"
     for local in reusable_family_records(graph, "local", CHECKER_PROFILE, Some(scope))?:
-        if not local.key.identity.startswith("function:selector::read_choice|"):
+        if not local.key.identity.startswith(identity):
             continue
         for witness in local.receipt.witnesses:
             if let ReadWitness.Found(prior, _) = witness:
@@ -217,7 +221,7 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
     signature = root.joinpath("signature-source")
     io_result(signature.mkdir(true, true))?
     linked = root.joinpath("signature")
-    io_result(linked.symlink_to(signature))?
+    folder_name(signature.0, linked.0)?
     verify_signature_edit(binary, linked)?
     verify_unit_reads_only_its_graph(binary, root.joinpath("graph"))?
     return verify_rust_closure_debug_reproducibility(binary, root.joinpath("rust-closure"))
@@ -774,16 +778,29 @@ pub def test_generic_body_edit_matches_cold_build() -> Result[None, str]:
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     source = root.joinpath("generic.incn")
     warm_store = root.joinpath("warm-store")
+    initial_trace = root.joinpath("initial-trace")
+    edited_trace = root.joinpath("edited-trace")
+    fresh_trace = root.joinpath("fresh-trace")
+    for trace in [initial_trace, edited_trace, fresh_trace]:
+        make_directory(trace)?
     write(source, generic_source("0"))?
-    _ = lowering_example_run(binary, source, warm_store, "1\na\n42")?
+    _ = lowering_example_run(binary, source, warm_store, "1\na\n42", trace=Some(initial_trace))?
+    initial_reads = verify_roster_reads(initial_trace)?
     write(source, generic_source("1"))?
-    _ = lowering_example_run(binary, source, warm_store, "2\nb\n42")?
+    _ = lowering_example_run(binary, source, warm_store, "2\nb\n42", trace=Some(edited_trace))?
+    edited_reads = verify_roster_reads(edited_trace)?
     plan = read_bytes(root.joinpath("native.plan"))?
     executable = read_bytes(root.joinpath("target/incan/release/bin/generic"))?
     stop_example_engine(binary, warm_store)?
     io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
-    _ = lowering_example_run(binary, source, cold_store, "2\nb\n42")?
+    _ = lowering_example_run(binary, source, cold_store, "2\nb\n42", trace=Some(fresh_trace))?
+    fresh_reads = verify_roster_reads(fresh_trace)?
+    println(
+        f"roster admissions initial={initial_reads.admissions} edited={edited_reads.admissions} "
+        + f"fresh={fresh_reads.admissions}",
+    )
+    println(f"roster bytes initial={initial_reads.bytes} edited={edited_reads.bytes} fresh={fresh_reads.bytes}")
     cold_plan = read_bytes(root.joinpath("native.plan"))?
     cold_executable = read_bytes(root.joinpath("target/incan/release/bin/generic"))?
     stop_example_engine(binary, cold_store)?
@@ -911,8 +928,9 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     executable = app.joinpath("target/incan/debug/bin/debug_repro_app")
     warm = read_bytes(executable)?
     warm_archive = debug_probe_archive(app)?
+    # The provider's build state lies in the app's target folder, never in the provider's own folder.
+    assert not provider.joinpath("target").exists(), "a path dependency's build state was written into its folder"
     io_result(app.joinpath("target").remove_tree())?
-    io_result(provider.joinpath("target").remove_tree())?
     # The cold build starts from an empty bakery at the same path. A development executable names its carriers'
     # bakery (debug map and run-time search paths), so a bakery at another path is a relocation, not a cold build.
     remove_resident_scratch(Path(binary), warm_store)?

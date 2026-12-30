@@ -1,4 +1,4 @@
-# behavior: tests receive fixtures by parameter name and fixtures the fixtures they name; an autouse fixture runs for every test; a `yield` fixture injects the value it yields and tears down after its test, also after a failed assertion; a module-scoped fixture serves each test that names it, as 0.5.1 runs them (#3149)
+# behavior: tests receive fixtures by parameter name and fixtures the fixtures they name; an autouse fixture runs for every test; a `yield` fixture injects the value it yields and tears down after its test, also after a failed assertion; a module-scoped fixture serves each test that names it, as 0.5.1 runs them (#3149); a unit fixture's yield takes its declared result type
 # expect-stdout-contains:
 #   test_fixtures.incn::test_uses_fixture PASSED
 #   test_fixtures.incn::test_depends_on_fixtures PASSED
@@ -31,6 +31,7 @@ def answer(base: int) -> int:
 def announce() -> None:
     """An autouse fixture runs before every test without being named."""
     println("auto setup")
+    yield None
 
 
 @fixture

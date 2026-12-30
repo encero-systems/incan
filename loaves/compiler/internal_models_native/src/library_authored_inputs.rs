@@ -34,9 +34,7 @@ pub fn decode(bytes: &[u8]) -> Result<BTreeMap<String, [u8; 32]>, String> {
         let Ok([Value::Text(path), Value::Binary(digest)]) = <[Value; 2]>::try_from(fields) else {
             return Err("invalid authored source receipt path or digest".into());
         };
-        if path.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || sources.last_key_value().is_some_and(|(previous, _)| previous >= &path)
-        {
+        if !is_canonical_relative(&path) || sources.last_key_value().is_some_and(|(previous, _)| previous >= &path) {
             return Err("authored source receipt paths must be relative, ordered and distinct".into());
         }
         let digest = digest
@@ -48,4 +46,38 @@ pub fn decode(bytes: &[u8]) -> Result<BTreeMap<String, [u8; 32]>, String> {
         return Err("checked Loaf publication has no authored source input evidence".into());
     }
     Ok(sources)
+}
+
+/// Whether `path` is a canonical producer-relative path on every host: names joined by `/`, none of them empty, `.`
+/// or `..`, and none holding `\` or `:`, which Windows reads as a separator, a drive or a stream.
+pub(crate) fn is_canonical_relative(path: &str) -> bool {
+    path.split('/')
+        .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\\', ':']))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_canonical_relative;
+
+    /// A relative path is canonical only in the one spelling every host reads alike.
+    #[test]
+    fn a_canonical_relative_path_has_one_spelling_on_every_host() {
+        for path in ["src/main.incn", "lib.incn", "a/b/c.incn"] {
+            assert!(is_canonical_relative(path), "{path}");
+        }
+        for path in [
+            "",
+            "/src/a.incn",
+            "src//a.incn",
+            "./a.incn",
+            "../a.incn",
+            r"..\x",
+            r"C:\x",
+            "C:/x",
+            r"a\..\b",
+            "a.incn:stream",
+        ] {
+            assert!(!is_canonical_relative(path), "{path}");
+        }
+    }
 }

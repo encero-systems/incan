@@ -2,7 +2,7 @@
 
 use super::super::retained_results::RetainedResult;
 use super::super::{
-    Builder, Event, LoanId, LoanKind, OwnershipMode, Path, Place, Projection, Root, SourceSlot, Unavailable,
+    Access, Builder, Event, LoanId, LoanKind, OwnershipMode, Path, Place, Projection, Root, SourceSlot, Unavailable,
     ViewRelation, ViewSource, error_view_try,
 };
 use crate::ast::{Expr, Receiver, Spanned};
@@ -63,6 +63,15 @@ impl Builder<'_> {
                 .ok_or_else(unavailable)?,
         };
         if stored.is_empty() {
+            if self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+                (super::super::retained_results::holds_lazy_reader(ty) && !self.checker.type_holds_borrow(ty))
+                    || matches!(ty, crate::symbols::ResolvedType::Function(..))
+            }) {
+                return Ok(RetainedResult {
+                    incoming,
+                    loans: Vec::new(),
+                });
+            }
             return Err(unavailable());
         }
         let mut loans = Vec::with_capacity(stored.len());
@@ -155,6 +164,32 @@ impl Builder<'_> {
         }
     }
 
+    /// Access a returned view passed as an argument as its substituted source place, through the view's result loan.
+    /// The view call takes that loan and it ends with this one access, as the access of a place argument ends its
+    /// use of the place. A read observes the place; a move is what an `Owned[T]` slot asks, which the loan does not
+    /// grant, so the conflict analysis refuses it as it refuses a bound view. Returns the access event's outgoing
+    /// edge and the place, which the invocation records as the argument's source; refuses when the view cannot be
+    /// evaluated as a place.
+    pub(in crate::typechecker::ownership_contracts::source) fn access_view_argument(
+        &mut self,
+        expression: &Spanned<Expr>,
+        view: ViewSource,
+        access: Access,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, Place), Unavailable> {
+        let (incoming, path) = self.evaluate_view_source(expression, view, incoming)?;
+        let outgoing = self.event(
+            incoming,
+            Event::Access {
+                place: path.place.clone(),
+                access,
+                through: path.through,
+            },
+            expression.span,
+        );
+        Ok((outgoing, path.place))
+    }
+
     /// The returned view relation of a selected call itself, direct or carried, read from its callee's contract
     /// without its body. Await and grouping preserve the selected call's relationship.
     pub(in crate::typechecker::ownership_contracts::source) fn call_relation(
@@ -164,6 +199,12 @@ impl Builder<'_> {
         let expression = builtins::view_call(expression);
         match &expression.node {
             Expr::Call(..) | Expr::MethodCall(..) => {}
+            Expr::Field(..)
+                if self
+                    .checker
+                    .type_info
+                    .computed_property_access(expression.span)
+                    .is_some() => {}
             _ => return Ok(None),
         }
         let span = expression.span;
@@ -454,6 +495,15 @@ impl Builder<'_> {
             span: expression.span,
             reason: missing_callee.into(),
         };
+        if let Expr::Field(receiver, _) = &expression.node
+            && self
+                .checker
+                .type_info
+                .computed_property_access(expression.span)
+                .is_some()
+        {
+            return self.apply_call(Some(receiver), &[], expression.span, incoming);
+        }
         let arguments = match &expression.node {
             Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) => arguments,
             _ => return Err(unavailable()),
@@ -502,7 +552,7 @@ impl Builder<'_> {
         let dependencies = match &source.source.root {
             Root::Binding(root) => self.graph.dependent_locals.get(root).cloned().unwrap_or_default(),
             Root::Temporary { .. } if source_slot == SourceSlot::Receiver => invocation.receiver_dependencies.clone(),
-            Root::Temporary { .. } => Vec::new(),
+            Root::Temporary { .. } | Root::DeferredEnvironment { .. } => Vec::new(),
         };
         let mut loans = vec![direct];
         for dependency in dependencies {

@@ -41,7 +41,7 @@ use crate::model_values::compare_models;
 use crate::numerics::{integer_carrier, numeric_carrier, numeric_zero, sized_numeric};
 use crate::operators::scalar_rvalue;
 use crate::options::replace_owned_destination;
-use crate::owned_lists::initialize_owned_list_iterator;
+use crate::owned_iteration::{initialize_owned_iterator, is_owned_iterator};
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::{
     frozen_operand, lower_none_assignment, lower_option_construction, lower_result_construction,
@@ -105,6 +105,12 @@ fn lower_selected_assignment(
         PlaceRoot::Global(global) => return write_static(module, builder, destination, global, value, span),
     };
     if crate::static_loop_loans::initialize(builder, destination, span)? {
+        return Ok(());
+    }
+    if crate::static_generator_loans::initialize_clause(builder, destination, value, span)? {
+        return Ok(());
+    }
+    if crate::range_values::copy(builder, destination, value, span)? {
         return Ok(());
     }
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
@@ -208,6 +214,7 @@ pub fn lower_local_assignment(
 }
 
 /// Keep callable moves and nominal or tuple materialization under the same checked store site.
+/// A call-once callable, such as a partial with an `Owned[T]` preset, keeps its presence inputs as a reusable one does.
 fn lower_local_assignment_at(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -247,6 +254,7 @@ fn lower_local_assignment_at(
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
         binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
+        crate::static_generator_loans::lend_callback(builder, &target, params, false)?;
         let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
@@ -295,10 +303,16 @@ fn lower_local_assignment_at(
                         builder.locals[table_position(local)].ty = PlanType::NativeClosure(signature, send, sync);
                         Ok(())
                     }
-                    PlanType::Closure(signature) => {
-                        move_closure(builder, target, callable, signature, false, span, false)
+                    PlanType::Closure(_) => {
+                        let pointer_storage = builder.function_pointer_locals.contains(&target.local);
+                        assign_callable(builder, target, callable, pointer_storage, span)
                     }
-                    PlanType::ClosureOnce(signature) => {
+                    PlanType::ClosureOnce(signature)
+                    | PlanType::NativeClosureOnce(signature, ..)
+                    | PlanType::BorrowingClosureOnce(signature) => {
+                        // A call-once partial keeps its presence inputs in the binding, as a reusable one does.
+                        let source = PlanType::ClosureOnce(signature.clone());
+                        crate::partial_callables::retain_local_presence(builder, &target, &source)?;
                         move_closure(builder, target, callable, signature, true, span, false)
                     }
                     _ => {
@@ -364,8 +378,9 @@ fn assign_stored_value(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    crate::static_generator_loans::propagate(builder, &target, value, span)?;
     match &builder.locals[table_position(target.local)].ty {
-        PlanType::ListIntoIter(..) => {
+        ty if target.projection == Projection::Whole && is_owned_iterator(ty) => {
             let Rvalue::Use(SourceOperand::Place(read)) = value else {
                 return Err("unsupported Body IR consuming iterator initialization".into());
             };
@@ -373,7 +388,7 @@ fn assign_stored_value(
                 return Err("unsupported Body IR consuming iterator without retained taking".into());
             }
             let source = scalar_place(builder, &read.place, span)?;
-            return initialize_owned_list_iterator(builder, &target, &source, span);
+            return initialize_owned_iterator(builder, &target, &source, span);
         }
         PlanType::ZipIteratorMutRef(..) => {
             let Rvalue::Use(SourceOperand::Place(read)) = value else {
@@ -667,6 +682,11 @@ fn element_assignment(
     lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &ty, span)?;
+    // A loop that changes the value of its own key replaces the value its walk lends, with no lookup.
+    if let Some(target) = crate::hashed_walks::walked_target(builder, destination, span)? {
+        write_replacement(builder, target, &ty, argument, span);
+        return Ok(());
+    }
     let last = destination.projection.len() - 1;
     let container_type = element_prefix_type(builder, destination, last)?;
     if let PlaceElem::Index(index) = &destination.projection[last] {

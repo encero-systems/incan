@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
 use crate::array_views::borrow_array_slice;
 use crate::builtin_calls::assign_text_result;
 use crate::bytes_plan::bytes_literal;
+use crate::callable_values::owned_callable_value;
 use crate::checked_values::{reference_value_read, scalar_operand, scalar_place};
 use crate::element_borrows::{mutable_element_place, shared_element_place};
 use crate::element_places::is_element_place;
@@ -66,6 +67,10 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
                 PlanType::StrRef => return Ok(read_place(place, false, span)),
                 PlanType::StaticText => return static_text_slice(builder, read_place(place, false, span), span),
                 PlanType::FrozenStr => return frozen_text_slice(builder, place, span),
+                PlanType::ScalarRef(ref referents) if referents.as_slice() == [PlanType::FrozenStr] => {
+                    let referent = dereferenced_place(&place, PlanType::FrozenStr, span)?;
+                    return frozen_text_slice(builder, referent, span);
+                }
                 _ => {}
             }
         }
@@ -90,6 +95,7 @@ pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &
 /// Declare the native loan that exposes a checked String's contents as a string slice.
 pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "alloc::string::String::as_str".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StringRef],
@@ -101,6 +107,7 @@ pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
 /// View baked static text as an ordinary string slice without copying it; only the loan's lifetime narrows.
 pub(crate) fn static_text_slice(builder: &mut Builder, text: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::convert::AsRef::as_ref".into(),
         type_arguments: vec![PlanType::NativeStr, PlanType::NativeStr],
         parameters: vec![PlanType::StaticText],
@@ -127,6 +134,7 @@ pub(crate) fn frozen_text_slice(builder: &mut Builder, place: Place, span: &Sour
 /// Declare the native slice that borrows a frozen text wrapper in place.
 pub(crate) fn frozen_string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_std_primitives::frozen::FrozenStr::as_str".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
@@ -516,6 +524,7 @@ pub(crate) fn list_slice_declaration(
         (PlanType::SliceRef(elements.to_vec()), "core::convert::AsRef::as_ref")
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: vec![PlanType::List(element, depth), PlanType::NativeSlice(elements.to_vec())],
         parameters: vec![parameter],
@@ -555,7 +564,18 @@ pub fn borrow_scalar_operand(
                 builder.emit(plan_assign(loan.clone(), RvalueKind::Borrow(owner), span));
                 owner = loan;
             }
-            let actual = place_type(&builder.locals, &owner);
+            let mut actual = place_type(&builder.locals, &owner);
+            // A function, or a closure held as a function pointer, is lent to a borrowed Callable as the owned
+            // Callable it becomes; the borrow then lends that temporary.
+            if let PlanType::Closure(signature) = referent
+                && matches!(actual, PlanType::FunctionItem(..) | PlanType::FunctionPointer(_))
+            {
+                let value = owned_callable_value(builder, read_place(owner, false, span), signature, span)?;
+                let held = temporary(builder, referent.clone(), span);
+                builder.emit(plan_assign(held.clone(), RvalueKind::Use(value), span));
+                owner = held;
+                actual = referent.clone();
+            }
             if let PlanType::NativeTraitObject(..) = referent
                 && actual != *referent
             {
@@ -579,6 +599,15 @@ pub fn borrow_scalar_operand(
                             projection: Projection::Deref(referent.clone()),
                             span: span.clone(),
                         };
+                    }
+                    // A function item read for the call reaches pointer storage through its reified value.
+                    PlanType::FunctionItem(_, signature)
+                        if *referent == PlanType::FunctionPointer(signature.clone()) =>
+                    {
+                        let pointer = temporary(builder, referent.clone(), span);
+                        let item = read_place(owner, false, span);
+                        builder.emit(plan_assign(pointer.clone(), RvalueKind::ReifyFunction(item), span));
+                        owner = pointer;
                     }
                     _ => {
                         return Err(format!(

@@ -1,18 +1,17 @@
 """Client waits end with the named process even when an inherited descriptor stays open."""
 
-from rust::std::os::unix::net import UnixStream
 from rust::std::process import Command, id
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration, Instant
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.ipc import Connection
+from pub::incan_platform.ipc import Connection, LocalStream
 from core_process import capture_command, capture_compiler
 from scratch import scratch_directory
 
 
 pub def test_a_client_stops_waiting_for_a_dead_compiler_with_an_open_socket() -> Result[None, str]:
     """A surviving socket end cannot stand in for the selected compiler process after its exit."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     mut command = Command.new("/bin/sleep")
     command.arg("1")
@@ -32,7 +31,7 @@ pub def test_a_client_stops_waiting_for_an_engine_that_loses_its_lock() -> Resul
     scratch = scratch_directory()?
     lifetime = scratch.path().joinpath("engine.lock")
     mut held = Some(io_result(lifetime.lock_exclusive())?)
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     client.watch_process(int(id()), "engine", lifetime.0)?
     assert held is not None
@@ -46,7 +45,7 @@ pub def test_a_client_stops_waiting_for_an_engine_that_loses_its_lock() -> Resul
 
 pub def test_socket_close_can_end_a_read_from_another_thread() -> Result[None, str]:
     """A read waiting for bytes releases the mutex, so close can wake it without help from the peer."""
-    receiver, keeper = UnixStream.pair().map_err((error) => str(error))?
+    receiver, keeper = LocalStream.pair().map_err((error) => str(error))?
     mut client = Connection.from_stream(receiver)?
     client.watch_process(int(id()), "reader fixture")?
     read_end = client.clone()

@@ -2,14 +2,14 @@
 
 use super::{
     AdmittedLayoutFrame, BTreeMap, Body, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
-    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, PublishedSource, SurfaceIndex,
-    SurfaceReader, TraitFieldBindings,
+    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, SurfaceIndex, SurfaceReader,
     crumb_projection::{self, Kind},
     linked_layout_codec, malformed, publication, require_supported_version, restore_trait_fields,
 };
 
 impl SurfaceIndex {
-    /// Validate duplicate-free canonical ownership, contiguous disjoint ranges, and payload bounds before selection.
+    /// Validate canonical ownership, contiguous disjoint ranges, and payload bounds before selection. Abstract trait
+    /// methods and properties select their covered declaring trait rather than a nonexistent callable body.
     pub fn validate(&self, payload_length: u64) -> Result<(), ExecutableRepresentationError> {
         if self
             .implementation
@@ -37,7 +37,7 @@ impl SurfaceIndex {
                             crate::SemanticSourceTargetKind::Variant,
                             crate::SemanticSourceTargetKind::Enum
                         ) | (
-                            crate::SemanticSourceTargetKind::Method,
+                            crate::SemanticSourceTargetKind::Method | crate::SemanticSourceTargetKind::Property,
                             crate::SemanticSourceTargetKind::Trait
                         )
                     ) || publication::is_generated_value_enum_member(identity, owner)
@@ -75,7 +75,7 @@ impl SurfaceIndex {
     pub fn decode(bytes: &[u8], payload_length: u64) -> Result<Self, ExecutableRepresentationError> {
         let index: Self = crumb_projection::read(Kind::Index, bytes)?;
         // Re-encoding checks map ordering and duplicates, which serde's BTreeMap decoder otherwise normalizes.
-        if crumb_projection::write(Kind::Index, &index)? != bytes {
+        if super::typed_pools::write(super::typed_pools::Record::Index(&index))? != bytes {
             return Err(malformed("noncanonical or duplicate index entries"));
         }
         index.validate(payload_length)?;
@@ -175,17 +175,14 @@ pub(super) fn decode_selected_declaration(
     bytes: &[u8],
     admitted: Option<&crate::body_ir::LinkedLayoutWitness>,
 ) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
-    let (mut declaration, source, layout, fields): (
-        ExecutableDeclaration,
-        Option<PublishedSource>,
-        Option<(String, String)>,
-        Vec<TraitFieldBindings>,
-    ) = crumb_projection::read(Kind::Declaration, bytes)?;
-    if let Some(source) = &source {
-        source.validate()?;
-        if declaration.portable_body().is_none() {
-            return Err(malformed("source coordinates have no executable body"));
-        }
+    let super::typed_pools::Declaration {
+        mut declaration,
+        source,
+        layout,
+        fields,
+    } = super::typed_pools::declaration_parts(bytes)?;
+    if source.is_some() && declaration.portable_body().is_none() {
+        return Err(malformed("source coordinates have no executable body"));
     }
     linked_layout_codec::restore(&mut declaration, layout, admitted)?;
     match declaration.nominal_mut() {

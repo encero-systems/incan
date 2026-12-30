@@ -229,6 +229,8 @@ pub(super) fn validate_models(
             if matches!(
                 field.ty,
                 PlanType::ClosureOnce(_)
+                    | PlanType::NativeClosureOnce(..)
+                    | PlanType::BorrowingClosureOnce(_)
                     | PlanType::ClosureRef(_)
                     | PlanType::BorrowingClosure(_)
                     | PlanType::BorrowingClosureRef(_)
@@ -648,7 +650,9 @@ fn library_argument_models(
         | PlanType::SliceMutRef(signature)
         | PlanType::Closure(signature)
         | PlanType::NativeClosure(signature, _, _)
+        | PlanType::NativeClosureOnce(signature, ..)
         | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosureOnce(signature)
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)
         | PlanType::ExclusiveClosure(signature)
@@ -832,7 +836,9 @@ fn borrowed_alias_dependencies(
         | PlanType::FunctionItem(_, elements)
         | PlanType::Closure(elements)
         | PlanType::NativeClosure(elements, _, _)
+        | PlanType::NativeClosureOnce(elements, ..)
         | PlanType::ClosureOnce(elements)
+        | PlanType::BorrowingClosureOnce(elements)
         | PlanType::ClosureRef(elements)
         | PlanType::BorrowingClosure(elements)
         | PlanType::BorrowingClosureRef(elements)

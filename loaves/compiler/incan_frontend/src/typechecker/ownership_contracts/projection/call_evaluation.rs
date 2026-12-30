@@ -12,6 +12,7 @@ use crate::typechecker::TypeChecker;
 pub(super) fn validate_invocation_events(
     facts: &TypeCheckInfo,
     graph: &flow::Graph,
+    closures: &super::locals::ClosureLocals<'_>,
     span: HirSourceSpan,
     invocation: &flow::Invocation,
     parameters: &[CallableParam],
@@ -71,7 +72,9 @@ pub(super) fn validate_invocation_events(
         let value_type = facts
             .checked_function_input(&parameter.ty)
             .map_or(&parameter.ty, |(_, value)| value);
+        let reusable = facts.reusable_callable_argument(closures, span, argument);
         let expected = if argument.access == IncanInputAccess::Owned
+            && !reusable
             && !facts.checked_input_copy_value(&graph.owner, value_type)?
         {
             flow::Access::Move
@@ -96,7 +99,7 @@ pub(super) fn validate_invocation_events(
             let ty = facts
                 .expr_type(argument.span)
                 .ok_or("stored argument has no checked value type")?;
-            let source_copy = facts.checked_input_copy_value(&graph.owner, ty)?;
+            let source_copy = reusable || facts.checked_input_copy_value(&graph.owner, ty)?;
             if (expected == flow::Access::Move) != (argument.access == IncanInputAccess::Owned && !source_copy) {
                 return Err("stored argument Copy semantics differ from its selected parameter");
             }
@@ -222,7 +225,11 @@ impl CheckedInputBody<'_> {
             if actual.span != expression.span || Some(actual.slot) != slot || actual.written_position != written {
                 return Err("retained input differs from its selected source argument");
             }
-            let source = self.call_place(expression)?;
+            let source = if self.facts.text_path_argument_owns(expression.span) {
+                None
+            } else {
+                self.call_place(expression)?
+            };
             match (source, actual.source.as_ref()) {
                 (Some((source, through)), Some(actual_source)) if &source == actual_source => {
                     let index = actual
@@ -288,7 +295,9 @@ impl CheckedInputBody<'_> {
         if self.facts.immutable_ownership_value(expression) {
             return Ok(None);
         }
-        if super::super::source::call_results::call_result_projection(self.facts, expression).is_some() {
+        if super::super::source::call_results::call_result_projection(self.facts, expression).is_some()
+            || super::super::source::call_results::retained_computed_index(self.facts, expression)
+        {
             return Ok(None);
         }
         match &expression.node {
@@ -317,6 +326,9 @@ impl CheckedInputBody<'_> {
                 )))
             }
             Expr::Paren(inner) => self.call_place(inner),
+            Expr::Field(..) if self.facts.computed_property_access(expression.span).is_some() => {
+                self.returned_view_place(expression)
+            }
             Expr::Field(_, _)
                 if self.graph.value_uses.get(&expression.span).is_some_and(|value_use| {
                     value_use.kind == flow::ValueUseKind::CallResult

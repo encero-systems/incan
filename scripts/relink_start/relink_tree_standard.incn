@@ -1,0 +1,78 @@
+"""
+The relink launcher's copy of the list of standard Loaves a bootstrap compiles from this tree.
+
+A copy of `scripts/relink_tree_standard.incn`. `scripts/check_launcher_copies.incn` refuses it when the text after its
+imports differs from the original's.
+"""
+
+from host_programs import program_name
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.toml import TomlValue
+from bootstrap_io import io_result, read
+
+# The seed compiles the driver and Oven over its own standard sources, except for these Loaves: their sources and
+# manifest are this tree's. Each entry names a Loaf whose new declarations the driver or Oven already reads, and says
+# what ends it. An entry stays Incan-only and declares no dependency, and its sources stay in what the seed compiles.
+pub const TREE_STANDARD: FrozenList[str] = [
+    # The driver and Oven read the stored registration record this Loaf declares. Remove the entry once the line's
+    # seed is built from a tree that has the record.
+    "loaves/stdlib/vocab",
+]
+
+
+pub def tree_standard_sources(loaves: Path) -> Result[Dict[str, str], str]:
+    """Every listed Loaf's module text by path, under a checkout's `loaves` directory or an installed toolchain."""
+    mut sources: Dict[str, str] = {}
+    for loaf in TREE_STANDARD:
+        name = loaf[len("loaves/"):]
+        root = loaves.joinpath(name).joinpath("src")
+        if root.is_dir():
+            for path in io_result(root.rglob("*.incn"))?:
+                sources[path.0[len(loaves.0) + 1:]] = read(path)?
+    return Ok(sources)
+
+
+pub def tree_standard_changed(repo: Path, toolchain: Path) -> Result[bool, str]:
+    """Whether a listed Loaf's modules differ from the installed ones, so the installed library cannot stand in."""
+    return Ok(tree_standard_sources(repo.joinpath("loaves"))? != tree_standard_sources(toolchain)?)
+
+
+pub def require_tree_standard(repo: Path, home: Path, toolchain: Path) -> Result[None, str]:
+    """
+    Refuse, before any build, a listed Loaf that the seed cannot compile alone.
+
+    1. A listed Loaf holds no Rust and declares no dependency, so the seed's own build waves can place it.
+    2. The seed in `home` checks each Loaf whose modules differ from the ones it was installed with.
+    """
+    # 1. The seed's other standard Loaves keep the seed's dependency graph, which a new edge would not be part of.
+    for loaf in TREE_STANDARD:
+        manifest = repo.joinpath(loaf).joinpath("loaf.toml")
+        if manifest.is_file():
+            document = TomlValue.parse(read(manifest)?).and_then((value) => value.as_table())
+            tables = document.map_err((error) => f"{manifest.0}: {error.message()}")?
+            for table in ["dependencies", "rust"]:
+                if table in tables:
+                    return Err(refusal(loaf, f"its manifest has a `[{table}]` table, and a listed Loaf has none"))
+    # 2. An unchanged Loaf was compiled by this seed already.
+    if not tree_standard_changed(repo, toolchain)?:
+        return Ok(None)
+    for loaf in TREE_STANDARD:
+        mut check = Command.new(home.joinpath(program_name("bin/incan")).0)
+        check.current_dir(repo.0).env("INCAN_HOME", home.0).env("INCAN_NO_BANNER", "1")
+        check.env("INCAN_STDLIB", repo.joinpath("loaves/stdlib").0).args(["check", repo.joinpath(loaf).0])
+        output = check.output().map_err((error) => f"cannot check {loaf} with the seed: {error}")?
+        if not output.status.success():
+            stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
+            stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
+            return Err(refusal(loaf, f"the seed in {home.0} refuses it") + f"\n{stdout}{stderr}")
+    return Ok(None)
+
+
+def refusal(loaf: str, reason: str) -> str:
+    """Name the listed Loaf, why the bootstrap cannot take it from this tree, and both ways out."""
+    return (
+        f"{loaf} is compiled by the seed from this tree, and {reason}: write it in what the seed accepts, or take it "
+        + "off TREE_STANDARD in scripts/relink_tree_standard.incn"
+    )

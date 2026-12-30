@@ -1,0 +1,22 @@
+"""Stream segment owners through placement sinks without making paths depend on segment payloads."""
+
+from loaf.store.disk import write_segment as write_disk_segment
+from loaf.store.memory import write_segment as write_memory_segment
+from loaf.store.path import SegmentPlacement, StoreIoError, StorePath as Path
+from loaf.store.segment_data import SegmentData
+
+
+pub def write_segment(path: Path, data: SegmentData, create_new: bool = false) -> Result[str, StoreIoError]:
+    """Write through the placement and notify completion; exclusive creation refuses every occupied private name."""
+    sink = path.segment_sink()
+    written = match sink.placement:
+        SegmentPlacement.Disk => write_disk_segment(sink.context.clone(), sink.path, data, create_new)
+        SegmentPlacement.Memory => write_memory_segment(sink.context.clone(), sink.path, data, create_new)
+    digest = match written:
+        Ok(name) => name
+        Err(detail) => return Err(StoreIoError(path=sink.path, detail=detail))
+    if let Some(observe) = sink.written:
+        match observe(sink.context.clone(), sink.path, digest):
+            Ok(_) => pass
+            Err(detail) => return Err(StoreIoError(path=sink.path, detail=detail))
+    return Ok(digest)

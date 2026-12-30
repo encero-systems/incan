@@ -23,6 +23,7 @@ pub(crate) const TEXT_PATTERN_EQUAL: &str = "incan_std_primitives::strings::str_
 /// Bind pattern equality to the primitive's exact borrowed string specialization.
 pub(crate) fn text_pattern_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: TEXT_PATTERN_EQUAL.to_owned(),
         type_arguments: vec![PlanType::StrRef, PlanType::StrRef],
         parameters: vec![PlanType::StrRef, PlanType::StrRef],

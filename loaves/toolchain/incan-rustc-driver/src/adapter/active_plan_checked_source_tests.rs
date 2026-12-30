@@ -8,9 +8,7 @@ use crate::native_declarations::{
 };
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
-use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
-use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
     AuthoredModule, BodyCustody, BodyReaders, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
     NamespaceBodyDemand, NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions,
@@ -60,6 +58,13 @@ mod roster_programs;
 
 #[path = "active_plan_checked_lent_reads_tests.rs"]
 mod lent_reads;
+
+#[path = "active_plan_checked_test_helpers.rs"]
+mod test_helpers;
+
+#[path = "active_plan_checked_source_check.rs"]
+mod source_check;
+use source_check::{check_fixture, check_fixture_for, check_fixture_in};
 
 #[path = "active_plan_checked_library_layouts.rs"]
 mod library_layouts;
@@ -154,6 +159,7 @@ struct CheckedFrames {
     executables: Arc<ObservedBodies>,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
+    reported: Mutex<Vec<usize>>,
 }
 
 impl CheckedFrames {
@@ -161,6 +167,14 @@ impl CheckedFrames {
     fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, String> {
         let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
         self.claim(position, &DeclarationInputs::from_plan(plan, &indexes))
+    }
+
+    /// Keep declared-storage checks identical for consuming native claims and replayable report reads.
+    fn check_storage(&self, position: usize, function: &PositionedFunction) {
+        if let Some(types) = &self.local_types[position] {
+            assert!(function.locals.len() >= types.len());
+            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
+        }
     }
 }
 
@@ -173,11 +187,16 @@ impl NativeBodySource for CheckedFrames {
     /// Observe the requested order and declared locals after the native provider releases the selected checked body.
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let function = self.native.claim(position, declarations)?;
-        if let Some(types) = &self.local_types[position] {
-            assert!(function.locals.len() >= types.len());
-            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
-        }
+        self.check_storage(position, &function);
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
+        Ok(function)
+    }
+
+    /// Observe successful optional report reads separately, without consuming a native owner or recording a claim.
+    fn read(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        let function = self.native.read(position, declarations)?;
+        self.check_storage(position, &function);
+        self.reported.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)
     }
 }
@@ -227,53 +246,6 @@ fn cursor_element(leaf: &ListLeaf, depth: i64) -> PlanType {
     }
 }
 
-/// Produce the fixture's single checked namespace before either executable reader starts.
-fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-    check_fixture_for(source, None)
-}
-
-/// Check a fixture under the selected authored package when it publishes a library.
-fn check_fixture_for(source: &str, library: Option<&str>) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-    check_fixture_in(source, library, vec!["lease".into()])
-}
-
-/// Check a synthetic authored source in the canonical module that owns its declared runtime carrier.
-fn check_fixture_in(
-    source: &str,
-    library: Option<&str>,
-    owner: Vec<String>,
-) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let mut checker = TypeChecker::new();
-    let loaves = super::super::fixture_prelude::selected()?;
-    checker.set_loaves(loaves.clone());
-    checker.set_current_module_path(Some(owner.clone()));
-    checker.set_current_package_identity(library.map(str::to_owned));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
-    let providers = ProviderOperationCatalog::new();
-    let mut module = build_body_ir_module(
-        &parsed,
-        &owner,
-        checker.type_info(),
-        &BodyIrContext {
-            modules: ContextModules::default(),
-            provider_operations: &providers,
-            registry_package: None,
-            library_package: library,
-            include_inline_tests: false,
-            stored_callable_contracts: None,
-        },
-    );
-    module.string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
-        [&parsed],
-        &loaves,
-        &std::collections::BTreeSet::new(),
-    )
-    .ok_or("unsupported fixture string conversion contract identity")?;
-    Ok(module)
-}
-
 /// Admit the bodies of a fixture's module as its unit does, before `layouts` leave the fixture. The fixture publishes
 /// no Loaf, so its custody is lowering's unless it prepares the same layouts twice.
 fn admit_fixture(
@@ -287,7 +259,6 @@ fn admit_fixture(
         source,
         keep_resident: false,
         retained_meanings: None,
-        native_meanings: None,
     };
     layouts
         .admit_authored_modules([authored], custody)?
@@ -305,9 +276,14 @@ fn issue_fixture_module(
     source: &str,
     module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module))?;
-    let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
     std::fs::write(directory.join("lease.incn"), source)?;
+    issue_fixture_archive(directory, module)
+}
+
+/// Stage a fixture's checked module and nominal frames after its source has been written once.
+fn issue_fixture_archive(directory: &Path, module: BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
+    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module), None)?;
+    let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
     std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;
     Ok(())
 }
@@ -429,6 +405,7 @@ fn prepare_frames(
             executables,
             local_types,
             requested: Mutex::new(Vec::new()),
+            reported: Mutex::new(Vec::new()),
         }),
     ))
 }
@@ -831,14 +808,30 @@ fn declared_closure_constructors_supply_the_native_callback_abi() -> Result<(), 
         false,
         true,
     );
+    let consuming = ClosureConstructor::new(
+        "scoped_once",
+        "scoped_once_body",
+        &[PlanType::Generator(ListLeaf::Int, 0), PlanType::StringRef],
+        &[PlanType::Unit],
+        true,
+        &span,
+        false,
+        false,
+        false,
+    );
+    assert!(matches!(
+        consuming.signature().return_type,
+        PlanType::BorrowingClosureOnce(_)
+    ));
     let declarations = [
         CallableHeader::try_from((shared.signature(), 0))?,
         CallableHeader::try_from((exclusive.signature(), 0))?,
+        CallableHeader::try_from((consuming.signature(), 0))?,
     ];
     let plan = Plan::new(
         Vec::new(),
         Vec::new(),
-        vec![shared.lower(), exclusive.lower()],
+        vec![shared.lower(), exclusive.lower(), consuming.lower()],
         Vec::new(),
         span,
     );
@@ -1277,3 +1270,6 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
     assert_eq!(shifted_bodies.executables.opened()?, 1);
     Ok(())
 }
+
+#[path = "active_plan_bounded_static_tests.rs"]
+mod bounded_static_tests;

@@ -1,0 +1,11 @@
+"""A declared mainless program whose filename also names a test module."""
+
+
+pub def value() -> int:
+    """Return a value without declaring main."""
+    return 1
+
+
+def test_value(absent: int) -> None:
+    """A test function must not lend its generated harness main to the declared program."""
+    pass

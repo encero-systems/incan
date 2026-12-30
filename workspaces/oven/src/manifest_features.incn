@@ -18,7 +18,6 @@ pub def parse_features(
     1. Read each declared feature, in either spelling.
     2. Collect the dependencies a feature may name: every Incan and Rust dependency, and the optional ones.
     3. Every include, `dep:` activation and `alias/feature` request must name something the package declares.
-    4. Features must not include each other in a cycle.
     """
     mut features: Dict[str, FeatureDeclaration] = {}
     if "features" not in project:
@@ -43,11 +42,6 @@ pub def parse_features(
     for name in sorted([key for key in features.keys()]):
         field = ["project", "features", name]
         check_feature_names(features[name], features, optional, aliases, manifest, field)?
-    # 4. Features that include each other could never be told apart, so the cycle is refused.
-    cycle = feature_cycle(features)
-    if cycle != "":
-        detail = f"features include each other: {cycle}"
-        return Err(refusal(manifest, ["project", "features"], IntakeErrorKind.Cycle, detail))
     return Ok(features)
 
 
@@ -79,24 +73,6 @@ def check_feature_names(
             detail = f"requests features of `{dependency}`, which is not a dependency"
             return Err(refusal(manifest, field, IntakeErrorKind.Invalid, detail))
     return Ok(None)
-
-
-def feature_cycle(features: Dict[str, FeatureDeclaration]) -> str:
-    """The first chain of `includes` that returns to where it started, as `a -> b -> a`; empty when there is none."""
-    for start in sorted([name for name in features.keys()]):
-        mut chain: list[str] = [start]
-        mut frontier: list[list[str]] = [chain]
-        while len(frontier) > 0:
-            path = frontier.pop()
-            last = path[len(path) - 1]
-            if last not in features:
-                continue
-            for included in features[last].includes:
-                if included == start:
-                    return " -> ".join(path + [included])
-                if included not in path:
-                    frontier.append(path + [included])
-    return ""
 
 
 pub def feature_declaration(

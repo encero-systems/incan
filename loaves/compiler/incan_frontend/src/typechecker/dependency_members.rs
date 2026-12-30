@@ -66,21 +66,13 @@ impl TypeChecker {
                     .map(|(name, target)| (name.clone(), target.clone())),
             );
         }
-        let mut reexports = HashMap::new();
+        let reexports = self.shared_dependency_reexport_links(module_name, module_ast);
         // A facade's own relative imports resolve against the facade's module, not the consumer's. Resolving them
         // from the consumer would bind `pkg.facade`'s `from helpers import render` to the root `helpers`.
         let facade_module_path = self
             .canonical_owner_segments(module_name)
             .unwrap_or_else(|| vec![module_name.to_string()]);
-        let facade_origin = self
-            .symbols
-            .package_identity()
-            .map(|library| SymbolOrigin::Package {
-                library: library.to_string(),
-                module_path: facade_module_path.clone(),
-            })
-            .unwrap_or_else(|| SymbolOrigin::Module(facade_module_path.clone()));
-        for (exported_name, link) in Self::dependency_source_reexport_targets(module_ast, &facade_origin) {
+        for (exported_name, link) in reexports.iter() {
             if let Some(kind) =
                 self.dependency_reexported_member_symbol(&facade_module_path, &link.target_module, &link.target_name)
             {
@@ -98,10 +90,9 @@ impl TypeChecker {
                 &link.target_module,
                 &link.target_name,
             ) {
-                projection.name.clone_from(&exported_name);
+                projection.name.clone_from(exported_name);
                 member_projections.insert(exported_name.clone(), projection);
             }
-            reexports.insert(exported_name, link);
         }
         for declaration in &module_ast.declarations {
             let Declaration::Import(import) = &declaration.node else {
@@ -135,14 +126,43 @@ impl TypeChecker {
                 );
             }
         }
-        self.dependency_member_reexports
-            .insert(module_name.to_string(), Arc::new(reexports));
         self.dependency_member_symbols
             .insert(module_name.to_string(), Arc::new(member_symbols));
         self.dependency_member_type_aliases
             .insert(module_name.to_string(), Arc::new(member_type_aliases));
         self.dependency_member_partial_projections
             .insert(module_name.to_string(), Arc::new(member_projections));
+    }
+
+    /// Build one source module's name links once for this dependency graph, sharing the immutable directory between
+    /// predeclaration and member-cache refresh. Each link keeps its declaring origin, so relative targets resolve in
+    /// the facade's scope even before that facade's declaration collection has run.
+    pub(super) fn shared_dependency_reexport_links(
+        &mut self,
+        module_name: &str,
+        module_ast: &Program,
+    ) -> Arc<HashMap<String, DependencyMemberReexport>> {
+        if let Some(links) = self.dependency_member_reexports.get(module_name) {
+            return Arc::clone(links);
+        }
+        let module_path = self
+            .canonical_owner_segments(module_name)
+            .unwrap_or_else(|| vec![module_name.to_string()]);
+        let origin = match self.symbols.package_identity() {
+            Some(library) => SymbolOrigin::Package {
+                library: library.to_string(),
+                module_path,
+            },
+            None => SymbolOrigin::Module(module_path),
+        };
+        let links = Arc::new(
+            Self::dependency_source_reexport_targets(module_ast, &origin)
+                .into_iter()
+                .collect(),
+        );
+        self.dependency_member_reexports
+            .insert(module_name.to_string(), Arc::clone(&links));
+        links
     }
 
     /// Resolve a re-exported member from another source module or from the Loaf that owns the re-exported module.
@@ -260,21 +280,26 @@ impl TypeChecker {
         if retained_scope {
             self.retain_module_nominal_carriers();
         }
-        for declaration in &module_ast.declarations {
-            let Declaration::TypeAlias(alias) = &declaration.node else {
-                continue;
-            };
-            if public_only && alias.visibility != Visibility::Public {
+        // Capture imported alias targets while this producer's lexical bindings are still active. Later facade
+        // refreshes run outside this scope and must read these checked targets rather than the consumer's names.
+        let reexports = self.shared_dependency_reexport_links(module_name, module_ast);
+        for name in direct_symbols.keys().chain(reexports.keys()) {
+            if direct_type_aliases.contains_key(name)
+                || !matches!(
+                    self.lookup_symbol(name).map(|symbol| &symbol.kind),
+                    Some(SymbolKind::Type(TypeInfo::TypeAlias))
+                )
+            {
                 continue;
             }
-            if let Some(target) = self.type_aliases.get(&alias.name) {
+            if let Some(target) = self.type_aliases.get(name) {
                 let mut target = target.clone();
                 let names = OutsideTypeParams {
                     scope: scope.as_ref(),
                     type_params: &target.type_params,
                 };
                 Self::remap_resolved_type_with_import_aliases(&mut target.target, &names);
-                direct_type_aliases.insert(alias.name.clone(), target);
+                direct_type_aliases.insert(name.clone(), target);
             }
         }
         for (name, kind) in &direct_symbols {
@@ -622,23 +647,59 @@ impl TypeChecker {
         matches.next().is_none().then_some(entry)
     }
 
-    /// Return the exact symbol kind for one dependency module member path.
+    /// Return the declaring symbol selected by a dependency member path, including an uncollected source facade.
     pub fn dependency_member_symbol_for_path(&self, module: &ImportPath, item_name: &str) -> Option<SymbolKind> {
-        self.dependency_module_entry_for_path(module, &self.dependency_member_symbols)?
-            .get(item_name)
-            .cloned()
+        let base = self.current_module_path.as_deref().unwrap_or_default();
+        self.dependency_member_symbol_for_path_from(base, module, item_name)
     }
 
-    /// Return one dependency member's symbol kind, resolving the import path against an explicit base module.
+    /// Follow source name links from an explicit base module to the declaring symbol, even while only its nominal
+    /// shell is available. External endpoints use their facade's admitted provider metadata.
     pub fn dependency_member_symbol_for_path_from(
         &self,
         base_module_path: &[String],
         module: &ImportPath,
         item_name: &str,
     ) -> Option<SymbolKind> {
-        self.dependency_module_entry_for_path_from(base_module_path, module, &self.dependency_member_symbols)?
-            .get(item_name)
-            .cloned()
+        let destination = self
+            .walk_dependency_member_links(base_module_path, module, item_name, false)
+            .ok()?;
+        self.dependency_symbol_at_destination(base_module_path, module, item_name, &destination)
+    }
+
+    /// Admit a source import's symbol and declaring identity from one name-link walk. Keeping both facts at the same
+    /// endpoint avoids traversing the chain again when the lexical binding is defined.
+    pub(super) fn dependency_member_import_binding(
+        &self,
+        module: &ImportPath,
+        item_name: &str,
+    ) -> Option<(SymbolKind, Option<ResolvedDependencyMember>)> {
+        let base = self.current_module_path.as_deref().unwrap_or_default();
+        let destination = self.walk_dependency_member_links(base, module, item_name, false).ok()?;
+        let kind = self.dependency_symbol_at_destination(base, module, item_name, &destination)?;
+        let target = self.dependency_identity_at_destination(destination);
+        Some((kind, target))
+    }
+
+    /// Read the symbol selected by an already-resolved endpoint. Source declarations may still be nominal shells;
+    /// external endpoints retain the facade's already-admitted provider metadata.
+    fn dependency_symbol_at_destination(
+        &self,
+        base_module_path: &[String],
+        module: &ImportPath,
+        item_name: &str,
+        destination: &DependencyMemberDestination<'_>,
+    ) -> Option<SymbolKind> {
+        match destination {
+            DependencyMemberDestination::Direct { module, member }
+            | DependencyMemberDestination::Materialized { module, member } => {
+                self.dependency_member_symbols.get(module)?.get(*member).cloned()
+            }
+            DependencyMemberDestination::External { .. } => self
+                .dependency_module_entry_for_path_from(base_module_path, module, &self.dependency_member_symbols)?
+                .get(item_name)
+                .cloned(),
+        }
     }
 
     /// Return one dependency type alias target using ordinary consumer import resolution.
@@ -747,7 +808,16 @@ impl TypeChecker {
     ) -> Result<Option<ResolvedDependencyMember>, DependencyMemberResolutionFailure> {
         let base = self.current_module_path.as_deref().unwrap_or_default();
         let destination = self.walk_dependency_member_links(base, module, item_name, false)?;
-        Ok(match destination {
+        Ok(self.dependency_identity_at_destination(destination))
+    }
+
+    /// Read the declaration proof of an already-resolved endpoint without another name-link walk. Missing canonical
+    /// source data stays absent; no identity is reconstructed from a spelling or symbol shape.
+    fn dependency_identity_at_destination(
+        &self,
+        destination: DependencyMemberDestination<'_>,
+    ) -> Option<ResolvedDependencyMember> {
+        match destination {
             DependencyMemberDestination::Direct { module, member } => self
                 .dependency_direct_member_identities
                 .get(&module)
@@ -760,7 +830,7 @@ impl TypeChecker {
             DependencyMemberDestination::External { module, member, .. } => self
                 .loaf_import_identity(module, member)
                 .map(|identity| ResolvedDependencyMember::declared_as(identity, member)),
-        })
+        }
     }
 
     /// Follow the source-visible member path, preserving relative import resolution at each facade and recording

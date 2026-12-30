@@ -1,0 +1,130 @@
+"""Complete checked semantic type facts retained with native declaration metadata."""
+
+from vocabulary_response_identities import StoredVocabularyNamespace, StoredVocabularyTarget
+
+
+pub enum NativeCheckedNumericType:
+    """The checked numeric registry identities, including explicit widths, pointer-sized integers and bool."""
+
+    I8
+    I16
+    I32
+    I64
+    I128
+    U8
+    U16
+    U32
+    U64
+    U128
+    F32
+    F64
+    ISize
+    USize
+    Bool
+
+
+pub enum NativeCheckedPrimitiveType:
+    """Primitive semantic types whose identity remains distinct from their selected native layout."""
+
+    Int
+    Float
+    Numeric(NativeCheckedNumericType)
+    Bool
+    Str
+    Bytes
+    FrozenStr
+    FrozenBytes
+    Unit
+
+
+pub enum NativeCheckedInputAccess:
+    """Checked parameter access, retained separately from binding mutability and native ownership."""
+
+    Inferred
+    Shared
+    Exclusive
+    Owned
+    InferredShared
+
+
+pub enum NativeCheckedCallableParamKind:
+    """An ordinary, rest-positional or rest-keyword parameter in a semantic callable signature."""
+
+    Normal
+    RestPositional
+    RestKeyword
+
+
+pub enum NativeCheckedRuntimeBuiltin:
+    """Dependency-owned builtin runtime types admitted through checked declaration identities."""
+
+    ValidationError
+
+
+pub model NativeCheckedCallableParam:
+    """A semantic parameter with its type, call position, defaults, preset status and independent access facts."""
+
+    pub name: Option[str]
+    pub ty: NativeCheckedType
+    pub kind: NativeCheckedCallableParamKind
+    pub has_default: bool
+    pub is_partial_preset: bool
+    pub is_mut: bool
+    pub native_owned: bool
+    pub input_access: NativeCheckedInputAccess
+
+
+pub enum NativeCheckedType:
+    """The closed semantic type alternatives, retaining recursive arguments and canonical source-trait identity."""
+
+    Never
+    Primitive(NativeCheckedPrimitiveType)
+    Named(str)
+    Generic(str, list[NativeCheckedType])
+    Decimal(u8, u8)
+    Function(list[NativeCheckedCallableParam], list[NativeCheckedType])
+    TypeToken(list[NativeCheckedType])
+    Tuple(list[NativeCheckedType])
+    TypeVar(str)
+    SelfType
+    Ref(list[NativeCheckedType])
+    RefMut(list[NativeCheckedType])
+    RustInteropPath(str)
+    NativeBuiltin(NativeCheckedRuntimeBuiltin)
+    Unsupported(str)
+    Infer
+    Unknown
+    NativeArray(list[NativeCheckedType], u64)
+    NativeTraitObject(str, bool, bool)
+    NativePointer(bool, list[NativeCheckedType])
+    NativeCChar
+    Trait(NativeRecordIdentity)
+
+
+pub enum NativeRecordOrigin:
+    """The native record identity owner, including the exact selected package version."""
+
+    Module(list[str])
+    Package(str, str, list[str])
+    RustCrate(list[str])
+    Builtin
+
+
+pub model NativeRecordSpan:
+    """The checked record's authored file, byte extent and optional expansion octets."""
+
+    pub file: str
+    pub start: int
+    pub end: int
+    pub expansion: Option[list[int]]
+
+
+pub model NativeRecordIdentity:
+    """The record-owned canonical identity, distinct from the frontend's current-compilation locator."""
+
+    pub namespace: StoredVocabularyNamespace
+    pub origin: NativeRecordOrigin
+    pub declaration_name: str
+    pub kind: StoredVocabularyTarget
+    pub scope_discriminant: Option[int]
+    pub declaration_span: NativeRecordSpan

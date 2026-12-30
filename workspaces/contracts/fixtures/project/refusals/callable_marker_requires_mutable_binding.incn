@@ -3,7 +3,7 @@
 #   check src/main.incn
 # expect-exit: 1
 # expect-stderr-contains:
-#   Cannot mutate 'callback' - variable is immutable
+#   Cannot mutate 'callback' - parameter is immutable
 
 from std.rust import FnMut
 

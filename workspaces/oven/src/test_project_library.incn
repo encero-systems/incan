@@ -1,15 +1,16 @@
 """A project's test and program units link its shared library, which each of them describes the same way."""
 
 from rust::std::process import Command
-from rust::std::os::unix::process import CommandExt
 from std.environ import get_or
 from std.fs import Path
+from engine_library_records import library_archive
 from engine_protocol_fixtures import json_text_is
 from error_text import intake_result
 from files import make_directory, parse_json, read, write
 from incan_units import program_binary
-from intake import intake
+from intake import ManifestReader, intake, read_project
 from json_fields import required_int
+from library_crate import DISTINCT_LIBRARY_PREFIX, project_library_crate
 from lowering_record_fixtures import command_proof, stop_example_engine
 from observation import children
 from project_library import (
@@ -25,6 +26,8 @@ from scratch import scratch_directory
 from unit import UnitDescription
 from unit_freshness import description_digest
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 const MODULES: FrozenList[str] = [
     "main.incn",
@@ -66,7 +69,13 @@ def demo_project(root: Path) -> Result[None, str]:
 
 
 pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str]:
-    """A project's test module names the shared library and leaves out every test module of the source root."""
+    """
+    A project's tests share its ordinary modules and leave out the other test modules.
+
+    1. Share ordinary modules and program entries, excluding test modules.
+    2. Select an authored library root through ordinary layout precedence, even when it is the only module.
+    3. Leave a source root of tests alone without a shared library.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     demo_project(root)?
@@ -79,13 +88,69 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
         src.joinpath("test_reader.incn").0,
         src.joinpath("test_writer.incn").0,
     ]
-    description = linked.to_json()
-    assert description.get("project_library") is not None
+    # The record the compiler reads states the shared library too.
+    assert linked.record().project_library == Some("demo_app" + LIBRARY_SUFFIX)
     assert with_project_library(project_unit(root, "reader.incn"))?.project_library == None
-    # A source root of tests and entry files alone has nothing to share.
+    # A program's entry module is a module like any other, so a source root of tests and an entry still shares it.
     for name in ["reader.incn", "nested/shape.incn"]:
         io_result(root.joinpath("src").joinpath(name).unlink())?
+    entry_only = with_project_library(project_unit(root, "test_reader.incn"))?
+    assert entry_only.project_library == Some("demo_app" + LIBRARY_SUFFIX)
+    # The library root is also an ordinary module, and becomes the shared library's authored entry.
+    library_root = root.joinpath("src/lib.incn")
+    write(library_root, "pub def answer() -> int:\n    return 42\n")?
+    _, provided = source_modules(src)?
+    assert library_root.0 in provided
+    authored = shared_library(entry_only, "demo_app" + LIBRARY_SUFFIX)?
+    assert authored.source == library_root.0
+    # A source root with only a library and tests still shares the library root.
+    io_result(root.joinpath("src/main.incn").unlink())?
+    assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == entry_only.project_library
+    # The same import search order chooses the root's alternate layouts without a generated competing module.
+    io_result(library_root.unlink())?
+    make_directory(root.joinpath("src/lib"))?
+    layouts = ["lib.incan", "lib/mod.incn", "lib/mod.incan", "lib/__init__.incn", "lib/__init__.incan"]
+    for layout in layouts:
+        candidate = src.joinpath(layout)
+        write(candidate, "pub def answer() -> int:\n    return 42\n")?
+    for layout in layouts:
+        candidate = src.joinpath(layout)
+        assert shared_library(entry_only, "demo_app" + LIBRARY_SUFFIX)?.source == candidate.0
+        io_result(candidate.unlink())?
+    # A source root of tests alone has nothing to share.
     assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == None
+    return Ok(None)
+
+
+pub def test_a_project_whose_rust_crate_has_its_package_name_shares_its_library() -> Result[None, str]:
+    """
+    A project whose own Rust crate has the package's native crate name links its shared library like any project: the
+    library is compiled as a crate of its own, which its unit record and the Loaf record of each unit that links it
+    name, so no unit links two crates by one name. A Rust crate named otherwise leaves the library the package's name.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    demo_project(root)?
+    write(root.joinpath("src/lib.rs"), "pub fn seven() -> i64 {\n    7\n}\n")?
+    project = "[project]\nname = \"demo-app\"\nversion = \"1\"\n\n"
+    scripts = "[project.scripts]\nmain = \"src/main.incn\"\nreader = \"src/reader.incn\"\n\n"
+    manifest = root.joinpath("loaf.toml")
+    key = "demo_app" + LIBRARY_SUFFIX
+    for declared, expected in [("", DISTINCT_LIBRARY_PREFIX + "demo_app"), ("name = \"demo_native\"\n", "demo_app")]:
+        write(manifest, project + scripts + "[rust]\ntype = \"lib\"\n" + declared)?
+        selected = project_library_crate("demo-app", root.0, ManifestReader())?
+        mut test = project_unit(root, "test_reader.incn")
+        test.library_crate = selected.clone()
+        mut program = project_unit(root, "main.incn", "program")
+        program.library_crate = selected
+        linked = with_project_library(test)?
+        assert linked.project_library == Some(key)
+        assert planned_program(program, false)?.project_library == Some(key)
+        library = shared_library(linked, key)?
+        assert library.native_crate() == expected
+        assert library.record().native_crate == expected
+        assert library_loaf(linked, key, library_output(linked, key, expected)).record().native_crate == expected
+        assert linked.native_crate() == "demo_app"
     return Ok(None)
 
 
@@ -100,7 +165,9 @@ pub def test_two_test_sources_share_one_shared_library() -> Result[None, str]:
     reading = shared_library(first, key)?
     shaping = shared_library(second, key)?
     assert reading.kind == "library"
-    assert reading.package == key
+    assert reading.package == first.package
+    assert reading.record().package == first.package
+    assert reading.registry_id == first.registry_id
     assert reading.program_checks
     assert reading.project_library == None
     assert reading.source == shaping.source
@@ -108,7 +175,17 @@ pub def test_two_test_sources_share_one_shared_library() -> Result[None, str]:
     assert reading.excluded_sources == shaping.excluded_sources
     assert description_digest(reading)? == description_digest(shaping)?
     assert library_output(first, key, key).0 == library_output(second, key, key).0
+    assert library_archive(reading).parent() == library_output(first, key, key).parent()
     assert library_loaf(first, key, library_output(first, key, key)).key == key
+    # Explicit model namespaces survive the linkage-only key too.
+    mut scoped = first.clone()
+    scoped.package = "example/catalog"
+    scoped.registry_id = Some("sha256:1111111111111111111111111111111111111111111111111111111111111111")
+    provider = shared_library(scoped, "catalog_project_library")?
+    assert provider.package == scoped.package and provider.registry_id == scoped.registry_id
+    assert provider.record().package == scoped.package
+    loaf = library_loaf(scoped, "catalog_project_library", Path("artifacts/libcatalog.rlib"))
+    assert loaf.name == scoped.package and loaf.registry_id == scoped.registry_id
     return Ok(None)
 
 
@@ -165,8 +242,7 @@ pub def test_a_program_unit_links_the_shared_library_its_projects_tests_link() -
 
 def described_executable(root: Path, entry: str) -> Result[str, str]:
     """The executable path `oven describe-unit --executable` prints for the program `src/<entry>` of `root`."""
-    result = Command.new(engine_binary())
-        .arg0("oven")
+    result = named_program(engine_binary(), host_program("oven"))
         .args(["describe-unit", f"src/{entry}", "--executable"])
         .current_dir(root.0)
         .env("INCAN_BAKERY", root.joinpath("bakery").0)
@@ -237,10 +313,35 @@ pub def test_a_nested_project_keeps_its_modules_out_of_the_enclosing_shared_libr
     tests, provided = source_modules(root.joinpath("src"))?
     for path in tests + provided:
         assert not path.startswith(tool.0 + "/"), path
+    target = root.joinpath("src/target")
+    make_directory(target)?
+    write(target.joinpath("module.incn"), "pub def value() -> int:\n    return 3\n")?
+    _, modules = source_modules(root.joinpath("src"))?
+    assert target.joinpath("module.incn").0 in modules
     # The source root itself is a project root and is still read.
     own_tests, own = source_modules(tool)?
     assert own_tests == [tool.joinpath("src/test_tool.incn").0]
     assert own == [tool.joinpath("src/main.incn").0]
+    return Ok(None)
+
+
+pub def test_no_shared_module_of_oven_imports_a_test_dependency() -> Result[None, str]:
+    """
+    Oven's two programs link one shared library of every module but the tests, compiled without the test environment.
+    A helper that imports a Loaf only that environment provides belongs to the tests, by its file name: in any other
+    module it refuses the library, and each program is then compiled whole after every edit.
+    """
+    intent = intake_result(read_project(Path(".")))?.intent
+    production = [dependency.alias for dependency in intent.dependencies]
+    tested = [dependency.alias for dependency in intent.environment_local_dependencies["test"]]
+    only_tests = [alias for alias in tested if alias not in production]
+    assert len(only_tests) > 0, "Oven's test environment adds no Loaf"
+    _, provided = source_modules(Path("src"))?
+    for module in provided:
+        for line in read(Path(module))?.split("\n"):
+            for alias in only_tests:
+                imported = line.startswith(f"from pub::{alias}") or line.startswith(f"import pub::{alias}")
+                assert not imported, f"{module} imports the test dependency {alias}"
     return Ok(None)
 
 

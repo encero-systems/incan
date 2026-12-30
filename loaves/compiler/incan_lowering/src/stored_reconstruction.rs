@@ -118,7 +118,7 @@ impl Restore<'_> {
         match StoredOperation::select(&builder.program, declared, owner) {
             StoredOperation::Newtype(index) => {
                 let program = builder.program.clone();
-                let nomination = &program.nominals[table_position(index)];
+                let nomination = program.take_nominal(table_position(index))?;
                 let inner = nomination
                     .field_types
                     .first()
@@ -138,13 +138,8 @@ impl Restore<'_> {
             }
             StoredOperation::Model(index) => {
                 let program = builder.program.clone();
-                self.model(
-                    builder,
-                    declared,
-                    index,
-                    owner.clone(),
-                    &program.nominals[table_position(index)],
-                )
+                let nomination = program.take_nominal(table_position(index))?;
+                self.model(builder, declared, index, owner.clone(), &nomination)
             }
             StoredOperation::Union(index) => self.union(builder, declared, index, owner.clone()),
             StoredOperation::Enumeration(index) => self.enumeration(builder, declared, index, owner.clone()),

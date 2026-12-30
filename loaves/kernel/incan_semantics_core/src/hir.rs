@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CanonicalSymbolId, CompilerNodeId, SemanticFactStore};
 
-pub use incan_authority::HirSourceSpan;
+pub use incan_authority::{HirSourceSpan, PACKAGE_PATH_ROW};
 
 /// Declaration-level HIR module snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]

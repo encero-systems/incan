@@ -1,0 +1,9 @@
+# behavior: an unsupported entry success type is refused during checking even when its error type is a valid union
+# expect-diagnostic: INCAN-T0001
+
+"""Refuse the invalid entry at its source boundary."""
+
+
+def main() -> Result[str, Union[int, str]]:
+    """Keep the invalid result visible to checking."""
+    return Ok("text")

@@ -1,23 +1,25 @@
 """Rust unit reuse contracts: a Rust unit key follows its crate manifest, how it is built and what it links."""
 
+from pub::incan_platform.names import name_leads_to
 from rust::std::process import Command, Output, Stdio
 from rust::std::env::consts import OS
 from rust::std::fs import File, FileTimes
 from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
-from codegen import native_arguments, rust_arguments, unit_metadata
+from codegen import native_arguments, remap_arguments, rust_arguments, unit_metadata
 from std.environ import get_or
 from std.fs import Path
 from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
-from home_paths import installed_native_state
+from home_paths import TOOLCHAIN, installed_native_state
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
 from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
+from rust_test_source_fixtures import repeated_name, verify_old_named_binary_fact
 from rust_freshness import dependency_inputs, reconciled_rust_key
 from rust_portable import portable_reusable, record_portable
 from rust_units import (
@@ -40,10 +42,13 @@ from rust_build import (
     native_artifacts,
     rust_library_compiler_identity,
     rust_output,
+    rust_library_view,
+    incremental_directory,
 )
 from rust_binaries import refuse_absolute_runtime_path
 from rust_manifest import RustFacet, package_environment
 from registry_units import RegistryUnits
+from rust_registry import read_registry_units
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_target import decoded
@@ -51,7 +56,7 @@ from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from trace_adapter import count_work, finish_counting
 from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
-from freshness_fixtures import Pass, fixture, make_executable, write
+from freshness_fixtures import Pass, counted_rust_compilers, fixture, make_executable, write
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -129,6 +134,7 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
         registry_aliases=[],
     )
     request = RustBuild(project="root", rustc="rustc", registry=RegistryUnits(units=[], search=[]))
+    verify_bounded_rust_names(facet, request)?
     archive_compiler = rust_library_compiler_identity("rlib", "compiler", "sdk one")?
     assert archive_compiler != "compiler"
     assert archive_compiler == rust_library_compiler_identity(
@@ -166,6 +172,21 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
         Path("/output"),
     )
     assert first_toolchain == second_toolchain
+    # A registry unit compiled before the publisher mapped its working folder and sysroot remapped only its staged
+    # source, to `/registry/crates-io/<name>`. Today's invocation maps all three, so the command fact differs, and
+    # with it the entry key: a unit compiled again comes out under a new entry, never under its retired one.
+    staged = Path("/stage/axum")
+    before_mappings = invocation_facts(
+        ["--crate-name", "axum", "--remap-path-prefix", f"{staged.0}=/registry/crates-io/axum"],
+        staged,
+        Path("/output"),
+    )
+    mapped = invocation_facts(
+        ["--crate-name", "axum"] + remap_arguments(staged.0, [], "/sysroot")?,
+        staged,
+        Path("/output"),
+    )
+    assert before_mappings != mapped, f"{before_mappings} and {mapped} name one command"
     scratch = scratch_directory()?
     verify_equal_linked_content(scratch.path().joinpath("equal-content"))?
     setup = rust_crate(scratch.path())?
@@ -309,8 +330,7 @@ def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, st
     match runtime:
         Some(admitted) =>
             alias = initial_driver.parent().parent().joinpath("sysroot")
-            assert alias.is_symlink()
-            assert io_result(alias.resolve())?.0 == admitted.root
+            assert name_leads_to(alias.0, admitted.root)?
             driver_identity = binary_fact(store, initial_driver.parent(), driver, "src/driver.rs")?
             launched = Command.new(initial_driver.0).env_remove("RUSTC_BOOTSTRAP").output().map_err(
                 (error) => error.to_string(),
@@ -327,6 +347,7 @@ def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, st
         assert binary_fact(store, selected_driver.parent(), driver, "src/driver.rs")? == driver_identity
     identity = binary_fact(store, directory, companion)?
     assert seeded == Some(identity), "the warm view did not retain the seed binary fact"
+    verify_old_named_binary_fact(project, directory.joinpath(companion), identity)?
     verify_fresh_binary_pair(project, store, driver, companion, warm, driver_identity, identity)?
 
     scan = directory.joinpath(f"{companion}.d")
@@ -504,28 +525,13 @@ def verify_local_bakery_graph_refresh(scratch: Path) -> Result[None, str]:
     """
     # 1. Count native and graph invocations separately.
     source = scratch.joinpath("shared/src/lib.rs")
-    rustc = scratch.joinpath("rustc")
-    driver = scratch.joinpath("driver")
-    native_attempts = scratch.joinpath("native-attempts")
-    graph_attempts = scratch.joinpath("graph-attempts")
+    compilers = counted_rust_compilers(scratch)?
+    rustc = compilers.rustc
+    driver = compilers.driver
+    native_attempts = compilers.native_attempts
+    graph_attempts = compilers.graph_attempts
+    graph_script = compilers.graph_script
     write(source, "pub fn value() -> u32 { 1 }\n")?
-
-    mut rustc_script = "#!/bin/sh\nset -eu\n" + f"printf x >> '{native_attempts.0}'\n"
-    rustc_script += "output=''\ncrate=''\nsource=''\ndependencies=''\nsuffix=''\nprevious=''\n"
-    rustc_script += "for argument in \"$@\"; do\n"
-    rustc_script += "  case \"$previous\" in --out-dir) output=\"$argument\";; --crate-name) crate=\"$argument\";; esac\n"
-    rustc_script += "  case \"$argument\" in dep-info=*) dependencies=${argument#dep-info=};; extra-filename=*) suffix=${argument#extra-filename=};; *.rs) source=\"$argument\";; esac\n"
-    rustc_script += "  previous=\"$argument\"\ndone\nmkdir -p \"$output\"\n"
-    rustc_script += "printf native > \"$output/lib${crate}${suffix}.rlib\"\n"
-    rustc_script += "printf '%s: %s\\n\\n%s:\\n' \"$dependencies\" \"$source\" \"$source\" > \"$dependencies\"\n"
-    write(rustc, rustc_script)?
-    make_executable(rustc)?
-
-    mut graph_script = "#!/bin/sh\nset -eu\n"
-    graph_script += "[ \"$1\" = --rust-compile-codegraph ] || [ \"$1\" = --rust-codegraph ] || exit 2\n"
-    graph_script += f"printf x >> '{graph_attempts.0}'\nprintf graph > \"$2\"\n"
-    write(driver, graph_script)?
-    make_executable(driver)?
 
     crate_name = "shared_" + fingerprint([scratch.0])?[:12]
     facet = LocalFacet(
@@ -595,7 +601,7 @@ def verify_local_bakery_graph_refresh(scratch: Path) -> Result[None, str]:
     assert read(graph_attempts)? == graphs + "x"
 
     # 4. Prepare the installed producer inputs for the replacement native compiler.
-    installed_directory = scratch.joinpath("changed-output").joinpath(f"{crate_name}-{facet_slot(facet, "release")}")
+    installed_directory = rust_library_view(scratch.joinpath("changed-output"), facet, declared, "release")
     installed_artifact = installed_directory.joinpath(
         f"lib{crate_name}-{artifact_context(facet, declared, "release")?}.rlib",
     )
@@ -621,7 +627,7 @@ def verify_local_installed_producer_rebuild(
     graph_attempts: Path,
     graphs: str,
 ) -> Result[None, str]:
-    """Rebuild the installed fixture with a different compiler, then require shipped source for another rebuild."""
+    """Rebuild from portable evidence in a fresh home, retain warm reuse, then require shipped source again."""
     # An installed producer from another compiler generation is rebuilt from source into this home's store.
     installed_arguments = library_compile_arguments(facet, declared, installed_directory, request, {}, [])?
     installed_environment = package_environment(facet.project, declared, declared.crate_name)
@@ -635,11 +641,13 @@ def verify_local_installed_producer_rebuild(
     )?
     installed_graph = installed_directory.joinpath(f"{declared.crate_name}.incngraph")
     installed_dependencies = installed_directory.joinpath("library.d")
-    record(
-        installed_directory.joinpath("library.oven-inputs"),
-        installed_key,
-        [installed_artifact, installed_graph, installed_dependencies],
-    )?
+    # A release bundle ships a content proof, not this home's location-bound stamp (#4692).
+    record_portable(installed_directory, installed_key, [installed_artifact, installed_graph, installed_dependencies])?
+    for state in [installed_directory, installed_native_state(installed_directory)?]:
+        stamp = state.joinpath("library.oven-inputs")
+        if stamp.is_file():
+            remove(stamp)?
+        assert not stamp.is_file(), f"the fresh installed producer retained a local build stamp at {stamp.0}"
     record(
         installed_directory.joinpath("library.graph-inputs"),
         rust_library_graph_key(installed_key, toolchain.driver)?,
@@ -652,6 +660,12 @@ def verify_local_installed_producer_rebuild(
     assert rebuilt.artifact != installed_artifact.0
     assert read(native_attempts)? == "xxx"
     assert read(graph_attempts)? == graphs + "xx"
+
+    # The first command must settle the same reusable producer as a previously used home would.
+    retained = compile_rust_library(facet, declared, scratch.joinpath("installed-rebuild"), request, {}, [])?
+    assert retained.reused and retained.artifact == rebuilt.artifact
+    assert read(native_attempts)? == "xxx", "warm reuse compiled the installed producer again"
+    assert read(graph_attempts)? == graphs + "xx", "warm reuse observed the installed producer again"
 
     # Without shipped source, the stale installed producer cannot be replaced and says exactly what is missing.
     remove(source)?
@@ -724,7 +738,8 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     )?
     stamp = installed.joinpath("library.oven-inputs")
     record(stamp, key, [artifact, graph, dependencies])?
-    record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
+    observer = rust_library_graph_key(key, toolchain.driver)?
+    record(installed.joinpath("library.graph-inputs"), observer, [graph])?
     record_portable(installed, key, [artifact, graph, dependencies])?
     verify_installed_producer_preflight(facet, declared, request, built, artifact)?
     # 2. The selected producer is returned, rather than creating a consumer-local library with the same identity.
@@ -863,8 +878,9 @@ def verify_relocated_rust_producer(
         None => return Err("relocation fixture has no selected toolchain")
 
     driver = Path(toolchain.driver)
+    attempts = artifact.parent().parent().joinpath("relocated-graph-attempts")
     script = "#!/bin/sh\nset -eu\n[ \"$1\" = --rust-codegraph ] || exit 2\n"
-    write(driver, script + "printf 'relocated checked graph' > \"$2\"\n")?
+    write(driver, script + f"printf x >> '{attempts.0}'\n" + "printf 'relocated checked graph' > \"$2\"\n")?
     make_executable(driver)?
     _ = compile_rust_library(facet, declared, output, selected, built, [])?
     # 2. A fresh installation changes paths, inodes and status-change times, while preserving complete bytes.
@@ -892,10 +908,23 @@ def verify_relocated_rust_producer(
     remove(proof)?
     require_installed_refusal(facet, declared, output, moved_request, relocated, "replaced")?
     write(proof, saved)?
+    # A shipped producer carries only its content proof, so a fresh home has no stamp to name a changed input by.
+    remove(directory.joinpath("library.oven-inputs"))?
+    moved_request.native_compiler = "another compiler installed elsewhere"
+    cold = output.parent().joinpath("cold-home-rebuild")
+    require_installed_refusal(facet, declared, cold, moved_request, relocated, "compiler")?
+    moved_request.native_compiler = request.native_compiler
     retained = compile_rust_library(facet, declared, output, moved_request, relocated, [])?
     assert retained.reused and retained.artifact == moved.0
     assert read(moved)? == "one installed library"
     assert not output.is_dir()
+    # The copied native proof covers the old graph's bytes but cannot name its observer anew. A changed observer
+    # refreshes those declarations once, and the next request retains that refresh without another native compile.
+    refreshed_graph = installed_native_state(directory)?.joinpath("data.incngraph")
+    assert read(refreshed_graph)? == "relocated checked graph", "relocation relabeled the shipped observer"
+    assert read(attempts)? == "xx", "relocation did not refresh the changed observer exactly once"
+    _ = compile_rust_library(facet, declared, output, moved_request, relocated, [])?
+    assert read(attempts)? == "xx", "equal-observer relocation lost graph reuse"
     # A compiler with other content refuses, though the relocated proof covers every other input.
     moved_request.native_compiler = "another compiler installed elsewhere"
     require_installed_refusal(facet, declared, output, moved_request, relocated, "compiler")?
@@ -1042,9 +1071,11 @@ pub def test_other_sources_than_the_installed_generation_are_refused_up_front() 
     """
     A build reaching an installed native crate whose selected sources differ from the ones it was built from is
     refused once, before any unit compiles, naming the crate and both ways forward (#2451). The same sources,
-    elsewhere, are the installed crate.
+    elsewhere, are the installed crate. Standard registry mismatches name the standard import, required and installed
+    versions, and matching-toolchain guidance on check, build, run and test (#4620).
     """
     scratch = scratch_directory()?
+    verify_standard_registry_refusals(scratch.path())?
     runtime = scratch.path().joinpath("kernel/incan_lang")
     copy_runtime_source(Path("../../loaves/kernel/incan_lang"), runtime)?
     write(runtime.joinpath("src/lib.rs"), read(runtime.joinpath("src/lib.rs"))? + "\n// a local edit\n")?
@@ -1091,6 +1122,59 @@ def verify_standard_package_refusal(root: Path) -> Result[None, str]:
     assert "set INCAN_STDLIB to the installed standard library" in text, text
     assert ": compiled" not in text, text
     return Ok(None)
+
+
+def verify_standard_registry_refusals(root: Path) -> Result[None, str]:
+    """Missing and incompatible registry crates refuse on all four source commands before any compiler reads source."""
+    stdlib = root.joinpath("registry-checkout/loaves/stdlib")
+    compression = stdlib.joinpath("compression")
+    copy_runtime_source(Path("../../loaves/stdlib/compression"), compression)?
+    manifest = compression.joinpath("loaf.toml")
+    original = read(manifest)?
+    registry = read_registry_units(Path(load_toolchain()?.registry_units))?
+    versions = sorted(set([unit.version for unit in registry.units if unit.loaf == "crates-io/flate2"]))
+    assert len(versions) > 0, "the fixture needs the installed compression provider's flate2"
+    # A program and test entry keep all four command forms valid; their unknown call must never reach checking.
+    write(
+        compression.joinpath("src/test_registry_probe.incn"),
+        "pub def test_registry_probe() -> None:\n    missing_registry_guard()\n\n"
+        + "def main() -> None:\n    missing_registry_guard()\n",
+    )?
+    missing = "std4_absent = { loaf = \"crates-io/std4_absent\", version = \"9\" }\n"
+    incompatible = original.replace(
+        "flate2 = { loaf = \"crates-io/flate2\", version = \"1\"",
+        "flate2 = { loaf = \"crates-io/flate2\", version = \"999\"",
+    )
+    assert incompatible != original, "the fixture did not change flate2's requirement"
+    for contents, package, requirement in [
+        (original.replace("[dependencies]\n", "[dependencies]\n" + missing), "crates-io/std4_absent", "9"),
+        (incompatible, "crates-io/flate2", "999"),
+    ]:
+        write(manifest, contents)?
+        for action in ["check", "build", "run", "test"]:
+            output = standard_registry_command(action, compression, stdlib)?
+            text = decoded(output.stdout) + decoded(output.stderr)
+            assert output.status.code() == Some(1i32), text
+            assert f"{action}: the selected std.compression sources require" in text, text
+            assert "std.compression" in text and f"{package} {requirement}" in text, text
+            assert f"installed toolchain {TOOLCHAIN}" in text, text
+            assert "install a toolchain built from these standard-library sources" in text, text
+            assert "unset INCAN_STDLIB" in text, text
+            assert ".native.json" not in text and "registry binding" not in text, text
+            assert ": compiled" not in text and "missing_registry_guard" not in text, text
+            if package == "crates-io/flate2":
+                for version in versions:
+                    assert version in text, text
+    return Ok(None)
+
+
+def standard_registry_command(action: str, project: Path, stdlib: Path) -> Result[Output, str]:
+    """Use a standard Loaf's source-file command form, sharing the installed binary with the other CLI tests."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.arg(action).arg(project.joinpath("src/test_registry_probe.incn").0).current_dir(project.0)
+    command.env("INCAN_STDLIB", stdlib.0).env("OVEN_TRACE", "-").stdin(Stdio.null())
+    return command.output().map_err((error) => f"cannot run {binary}: {error}")
 
 
 def probe_manifest() -> str:
@@ -1141,3 +1225,22 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+def verify_bounded_rust_names(facet: LocalFacet, request: RustBuild) -> Result[None, str]:
+    """Generated library views and scratch components remain bounded for long crate and role identities."""
+    for name in [repeated_name("a", 200), repeated_name("scope/", 100)]:
+        declared = RustFacet(
+            crate_name=name, kind="lib", edition="2024", library="lib.rs", binaries=[], package="app", version="1",
+        )
+        view = rust_library_view(Path("root"), facet, declared, "debug")
+        other = RustFacet(
+            crate_name=name + "b", kind="lib", edition="2024", library="lib.rs", binaries=[],
+            package="app", version="1",
+        )
+        assert len(view.name().encode()) <= 143
+        assert view != rust_library_view(Path("root"), facet, other, "debug")
+        scratch = incremental_directory(request, facet, name)
+        assert len(scratch.name().encode()) <= 143
+        assert scratch != incremental_directory(request, facet, name + "b")
+    return Ok(None)

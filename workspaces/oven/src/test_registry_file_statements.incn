@@ -1,0 +1,244 @@
+"""Registry file statements, stale index copies, the fresh-home floor, file size limits and the stored cost."""
+
+from rust::std::fs import File
+from std.fs import Path
+from std.hash import sha256
+from std.encoding.hex import hexlify
+from pub::incan_registry_contract import ClosureCompiler, ClosureResult, FileStatement, RecordCodec
+from pub::incan_registry_contract.audit_feed import FeedHead
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from registry_feed import (
+    FeedObservation, FeedReader, HEAD_BYTES, PackagePosition, SEGMENT_BYTES, VerifiedAudit, segment_file,
+)
+from test_registry_feed_fixtures import FeedFixture, TestKey
+from registry_feed_lines import FeedTransition, transition_seed
+from registry_observation_record import ObservationRecord
+from registry_trust import VerifiedStatement
+from files import read_bytes
+from scratch import scratch_directory
+
+
+pub def test_a_file_statement_signs_the_path_it_was_fetched_at() -> Result[None, str]:
+    """A statement authenticates manifest bytes and a typed closure at their signed paths, refusing other paths."""
+    scratch = scratch_directory()?
+    mut fixture = FeedFixture.create(scratch.path())?
+    fixture.before_revocation()?
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(fixture.directory, None, fixture.now)?
+    # No unit is claimed here; the extra payload exercises the typed transport bytes.
+    empty = ClosureResult(profile="release", toolchain=ClosureCompiler(
+        rustc="fixture", target="fixture", compiler="fixture",
+    ), locks=[], units=[], externs=[], refused=[], release_roots=None)
+    payloads = [
+        ("example/loaf/1.2.3/loaf.toml", b'[project]\nname = "example/loaf"\nversion = "1.2.3"\n'),
+        ("example/loaf/1.2.3/closure.comic", RecordCodec.comic([empty])?),
+    ]
+    for path, payload in payloads:
+        data = signed(fixture, fixture.online, "manifest", path, 2, payload)?
+        assert reader.file_statement(audit, data, payload, FileKind.Manifest, path).is_ok()
+        for other in ["example/loaf/1.2.4/loaf.toml", "example/loaf/1.2.3/assets.comic"]:
+            match reader.file_statement(audit, data, payload, FileKind.Manifest, other):
+                Ok(_) => return Err("a statement signed for another file was admitted")
+                Err(reason) => assert "signature does not verify" in reason and other in reason, reason
+    return Ok(None)
+
+
+pub def test_a_key_the_root_revoked_vouches_for_no_file() -> Result[None, str]:
+    """
+    A statement carries no proof of when it was signed, so a revoked key's statement counts at no position.
+
+    1. The online key's statement at sequence 2 is admitted until the root revokes that key at sequence 6, for a home
+       that reads the feed anew and for one that advances its observation.
+    2. The replacement key's statement of the same file is admitted, and the revoked key's logged events stay valid.
+    """
+    scratch = scratch_directory()?
+    mut fixture = FeedFixture.create(scratch.path())?
+    all = fixture.events.clone()
+    fixture.before_revocation()?
+    reader = FeedReader(root=fixture.root)
+    page = b"index page bytes"
+    # 1. The fixture's events do not name this package, so no staleness rule decides.
+    files = [
+        ("index", FileKind.Index, "index/other/loaf"), ("manifest", FileKind.Manifest, "other/loaf/1.0.0/loaf.toml"),
+    ]
+    before = reader.read(fixture.directory, None, fixture.now)?
+    _ = fixture.publish(all, fixture.now)?
+    for audit in [
+        reader.read(fixture.directory, None, fixture.now)?,
+        reader.read(fixture.directory, Some(before.observation), fixture.now)?,
+    ]:
+        for kind, selected, path in files:
+            data = signed(fixture, fixture.online, kind, path, 2, page)?
+            assert reader.file_statement(before, data, page, selected, path).is_ok()
+            match reader.file_statement(audit, data, page, selected, path):
+                Ok(_) => return Err(f"a revoked key vouched for {path}")
+                Err(reason) => assert "revoked its signing key" in reason and "fixture rotation" in reason, reason
+            # 2. The replacement key is delegated at sequence 5.
+            again = signed(fixture, fixture.replacement, kind, path, 5, page)?
+            assert reader.file_statement(audit, again, page, selected, path).is_ok()
+        assert len(audit.advisories) == 1 and len(audit.revocations) == 1
+    return Ok(None)
+
+
+pub def test_an_index_signed_before_its_package_changed_is_refused() -> Result[None, str]:
+    """An index from before a yank, served against a later checkpoint, is stale; a manifest keeps its statement."""
+    scratch = scratch_directory()?
+    mut fixture = FeedFixture.create(scratch.path())?
+    fixture.before_revocation()?
+    reader = FeedReader(root=fixture.root)
+    # The fixture yanks example/loaf 1.2.3 at sequence 2 and publishes an advisory about it at sequence 3.
+    audit = reader.read(fixture.directory, None, fixture.now)?
+    page = b"index page bytes"
+    path = "index/example/loaf"
+    before = signed(fixture, fixture.online, "index", path, 1, page)?
+    stale(reader.file_statement(audit, before, page, FileKind.Index, path))?
+    after = signed(fixture, fixture.online, "index", path, 3, page)?
+    assert reader.file_statement(audit, after, page, FileKind.Index, path).is_ok()
+    # Another package's index is not held to this package's events.
+    other = signed(fixture, fixture.online, "index", "index/example/other", 1, page)?
+    assert reader.file_statement(audit, other, page, FileKind.Index, "index/example/other").is_ok()
+    manifest = signed(fixture, fixture.online, "manifest", "example/loaf/1.2.3/loaf.toml", 1, page)?
+    assert reader.file_statement(audit, manifest, page, FileKind.Manifest, "example/loaf/1.2.3/loaf.toml").is_ok()
+    # The positions survive the stored observation, so an incremental or offline read refuses the same copy.
+    stored = ObservationRecord.read(ObservationRecord.write(audit.observation)?)?
+    assert len(stored.positions) == 1, "one package position"
+    assert stored.positions[0].package == "example/loaf" and stored.positions[0].sequence == 3
+    stale(reader.file_statement(reader.retained(stored, fixture.now)?, before, page, FileKind.Index, path))?
+    incremental = reader.read(fixture.directory, Some(stored), fixture.now)?
+    stale(reader.file_statement(incremental, before, page, FileKind.Index, path))?
+    return Ok(None)
+
+
+pub def test_a_fresh_home_refuses_a_feed_shorter_than_its_floor() -> Result[None, str]:
+    """With no observation, the toolchain's pinned checkpoint length is the floor; an observation supersedes it."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    match reader.read(fixture.directory, None, fixture.now, floor=7):
+        Ok(_) => return Err("a feed shorter than the floor was admitted")
+        Err(reason) => assert "short of the 7 envelopes" in reason, reason
+    first = reader.read(fixture.directory, None, fixture.now, floor=6)?
+    assert reader.read(fixture.directory, Some(first.observation), fixture.now, floor=7).is_ok()
+    return Ok(None)
+
+
+pub def test_registry_files_over_their_limit_are_refused_before_reading() -> Result[None, str]:
+    """A head or segment larger than its limit is refused by its size; the sparse files are never read."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    _ = reader.read(fixture.directory, None, fixture.now)?
+    segment = fixture.directory.joinpath(segment_file(1))
+    sparse(segment, SEGMENT_BYTES + 1)?
+    oversized(reader.read(fixture.directory, None, fixture.now), "feed segment")?
+    sparse(fixture.directory.joinpath("audit/v2/head.comic"), HEAD_BYTES + 1)?
+    oversized(reader.read(fixture.directory, None, fixture.now), "feed head")?
+    return Ok(None)
+
+
+pub def test_a_transition_signed_by_a_key_revoked_by_its_length_is_refused() -> Result[None, str]:
+    """The transition's key must be in force at v1's final length, as the walk shows it."""
+    scratch = scratch_directory()?
+    mut fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    # The online key is delegated at 1 and revoked at 6.
+    for length in [5, 6]:
+        mut transition = match fixture.transition:
+            Some(value) => value
+            None => return Err("missing fixture transition")
+        transition.previous_length = length
+        transition.signature = None
+        preimage = FeedTransition(registry=fixture.root.registry, value=transition).preimage()?
+        transition.signature = Some(fixture.online.sign(preimage)?)
+        fixture.transition = Some(transition)
+        _ = fixture.publish(fixture.events, fixture.now)?
+        result = reader.read(fixture.directory, None, fixture.now)
+        if length == 5:
+            _ = result?
+        else:
+            match result:
+                Ok(_) => return Err("a transition signed by a key revoked by v1's final length was admitted")
+                Err(reason) => assert "revoked" in reason, reason
+    return Ok(None)
+
+
+pub def test_the_stored_observation_cost_per_retained_fact() -> Result[None, str]:
+    """
+    Measure the encoded observation per retained envelope, per head summary and per package position.
+
+    The numbers are printed for the record; the bounds keep the 64 MiB allowance far above a registry's live state.
+    """
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    mut events = fixture.events[:5]
+    _ = fixture.publish(events, fixture.now)?
+    base = reader.read(fixture.directory, None, fixture.now)?.observation
+    for sequence in range(6, 106):
+        events.append(fixture.revocation(sequence)?)
+    _ = fixture.publish(events, fixture.now)?
+    grown = reader.read(fixture.directory, None, fixture.now)?.observation
+    envelope = (encoded(grown)? - encoded(base)?) // 100
+    # The registry's converted log: one head summary per 100 envelopes.
+    sample = RecordCodec.one[FeedHead](read_bytes(Path("tests/fixtures/registry-feed/head.comic"))?)?
+    mut short = sample.clone()
+    short.segments = short.segments[:1]
+    floor = transition_seed(sample.registry, sample.transition)?
+    full = FeedObservation(head=sample.clone(), security=[], transition_floor=floor.clone())
+    shorter = FeedObservation(head=short, security=[], transition_floor=floor.clone())
+    summary = (encoded(full)? - encoded(shorter)?) // 143
+    mut many = full.clone()
+    many.positions = [PackagePosition(package="crates-io/package-" + str(number), sequence=number + 1)
+        for number in range(1000)]
+    position = (encoded(many)? - encoded(full)?) // 1000
+    println(f"observation bytes: {envelope} per retained envelope, {summary} per head summary, {position} per package")
+    assert envelope > 0 and envelope < 2048, f"{envelope} bytes per retained envelope"
+    assert summary > 0 and summary < 1024, f"{summary} bytes per head summary"
+    assert position > 0 and position < 256, f"{position} bytes per package position"
+    return Ok(None)
+
+
+def signed(
+    fixture: FeedFixture, key: TestKey, kind: str, path: str, sequence: int, payload: bytes,
+) -> Result[bytes, str]:
+    """Write a file statement in the registry's documented spelling, independently of the reader's preimage."""
+    digest = hexlify(sha256.digest(payload))
+    preimage = ("incan-registry-statement-v1\nregistry=" + fixture.root.registry + "\nkey=" + key.identity()
+        + "\nkind=" + kind + "\npath=" + path + "\nsequence=" + str(sequence) + "\npayload-sha256=" + digest + "\n")
+    mut selected = FileKind.Policy
+    if kind == "index":
+        selected = FileKind.Index
+    elif kind == "manifest":
+        selected = FileKind.Manifest
+    statement = FileStatement(registry=fixture.root.registry, key=key.identity(), kind=selected, sequence=sequence,
+        payload_sha256=digest, signature=key.sign(preimage.encode("utf-8"))?)
+    return RecordCodec.comic[FileStatement]([statement])
+
+
+def stale(result: Result[VerifiedStatement, str]) -> Result[None, str]:
+    """Require the stale-index refusal."""
+    match result:
+        Ok(_) => return Err("a stale index statement was admitted")
+        Err(reason) => assert "this copy is stale" in reason, reason
+    return Ok(None)
+
+
+def oversized(result: Result[VerifiedAudit, str], what: str) -> Result[None, str]:
+    """Require the size refusal of one feed file."""
+    match result:
+        Ok(_) => return Err(f"an oversized {what} was admitted")
+        Err(reason) => assert what in reason and "limit" in reason, reason
+    return Ok(None)
+
+
+def sparse(path: Path, size: int) -> Result[None, str]:
+    """Replace a file by a sparse one of `size` bytes, so no test holds those bytes."""
+    file = File.create(path.0).map_err((error) => str(error))?
+    length: u64 = size.wrapping_resize()
+    file.set_len(length).map_err((error) => str(error))?
+    return Ok(None)
+
+
+def encoded(value: FeedObservation) -> Result[int, str]:
+    """The stored observation's size in bytes."""
+    return Ok(len(ObservationRecord.write(value)?))

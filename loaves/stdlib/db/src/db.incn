@@ -4,7 +4,7 @@ from rust::std::cell import RefCell
 from rust::std::collections import HashMap
 from rust::std::mem import take
 from rust::std::rc import Rc
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from pub::incan_platform.store import (
     EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, Snapshot as StoreSnapshot,
     begin_compared, commit_strict_receipt,
@@ -1262,7 +1262,7 @@ def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[F
 def fresh_record_id(placement: Placement) -> Result[str, DbError]:
     """Mint a durable random or process-local memory record identifier."""
     if placement == Placement.Disk:
-        nonce = session_id().map_err((_) => failure(DbFailure.Io, "record identity", ""))?
+        nonce = fresh_identity().map_err((_) => failure(DbFailure.Io, "record identity", ""))?
         return Ok(hexlify(nonce))
     memory_serial += 1
     return Ok(str(memory_serial))

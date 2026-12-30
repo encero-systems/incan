@@ -1,11 +1,15 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.names import folder_name
+
 from rust::std::process import Command
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from rust::std::str import from_utf8
 from files import json_text, make_directory, read
 from freshness_fixtures import write
 from json_fields import required_text
+from pub::incan_registry_contract import INSTALLED_REGISTRY
 from native_closure_input import NativeClosureInput, native_bindings
 from native_references import (
     NATIVE_CLOSURE_SCHEMA,
@@ -64,7 +68,7 @@ rebuild_dep = { path = "../library" }
 """ + dependency)?
     source = app.joinpath("src/main.incn")
     write(source, "from pub::rebuild_dep import answer\n\ndef main() -> None:\n    println(answer())\n")?
-    closure = app.joinpath("target/incan/loaves/rebuild_dep/release/rebuild_dep.native.json")
+    closure = app.joinpath(f"target/incan/loaves/{component("rebuild_dep")}/release/rebuild_dep.native.json")
     removed = root.joinpath("toolchains/.generation-removed/registry")
     entry = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     artifact = removed.joinpath(f"entries/{entry}/artifacts/libserde.rlib")
@@ -85,7 +89,7 @@ rebuild_dep = { path = "../library" }
     assert result.status.success(), diagnostics
     notices = [line for line in diagnostics.split("\n") if "Setting aside stale native closure" in line]
     assert len(notices) == 1, diagnostics
-    assert closure.0 in notices[0] and removed.joinpath("closure.json").0 in notices[0], notices[0]
+    assert closure.0 in notices[0] and removed.joinpath(INSTALLED_REGISTRY).0 in notices[0], notices[0]
     assert str(from_utf8(result.stdout).map_err((error) => str(error))?) == "17\n"
     rebuilt = native_bindings(closure, NativeClosureInput())?
     serde = [path for name, path in rebuilt if name == "serde"]
@@ -184,8 +188,8 @@ pub def test_a_compiler_home_anchors_the_installed_trees_it_links() -> Result[No
     make_directory(runtime.joinpath("lib"))?
     toolchain = root.joinpath("home/compiler-build/toolchains/t")
     make_directory(toolchain)?
-    _ = io_result(toolchain.joinpath("native").symlink_to(installed.joinpath("native")))?
-    _ = io_result(toolchain.joinpath("sysroot").symlink_to(runtime))?
+    folder_name(installed.joinpath("native").0, toolchain.joinpath("native").0)?
+    folder_name(runtime.0, toolchain.joinpath("sysroot").0)?
     linked = linked_trees(toolchain)?
     assert len(linked) == 1 and linked[0][0] == "native", f"{linked}"
     anchors = NativeAnchors(toolchain=toolchain.0, bakery=root.joinpath("bakery").0, linked=linked)
@@ -206,7 +210,7 @@ pub def test_a_completed_command_releases_its_installation_catalog_lease(mut env
     installed = toolchain_directory()?
     scratch = scratch_directory()?
     # Share the installed generation but keep this command's catalog selections in the test home.
-    io_result(scratch.path().joinpath("toolchains").symlink_to(installed.parent()))?
+    folder_name(installed.parent().0, scratch.path().joinpath("toolchains").0)?
     env.set("INCAN_HOME", scratch.path().0)
     store = store_path(installation_catalog()?)
     _ = load_toolchain_at(installed)?

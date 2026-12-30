@@ -357,6 +357,7 @@ fn verify_callback_carriers(request: Instance, module: &BodyIrModule, program: &
     let requests = FrameRequests {
         instances: vec![request],
         carriers: vec![field(IncanPrimitiveType::Str), field(IncanPrimitiveType::Int)],
+        taken: Default::default(),
     };
     let encoded = requests.encode(module, program)?;
     assert_eq!(encoded.len(), 3);

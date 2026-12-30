@@ -1,0 +1,60 @@
+"""Bounded referenced Crumb envelopes for the native request models and their typed references."""
+
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.values import Value
+from std.primitives.views import MappedFile
+from crumb_rows import operation_budget
+from error_text import binary_result, crumb_result
+
+
+pub def encode_request(key: bytes, descriptions: list[Description], fields: Value) -> Result[bytes, str]:
+    """Write one request with the complete referenced description closure of its nested models."""
+    mut budget = operation_budget(67108864)?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    return crumb_result(write_rows(descriptions, [RowRecord(key=key, value=fields)], registry, false, budget))
+
+
+pub def decode_request(data: bytes, key: bytes, descriptions: list[Description]) -> Result[Dict[bytes, Value], str]:
+    """Admit one complete current request, then index its fields for direct model restoration."""
+    return request_fields(decode_request_value(data, key, descriptions)?)
+
+
+pub def decode_request_value(data: bytes, key: bytes, descriptions: list[Description]) -> Result[Value, str]:
+    """
+    Read one current request and expose facts only after its whole description closure is admitted.
+
+    1. Admit bounded bytes against the exact referenced descriptions.
+    2. Require the one request's selector and materialize its fields once.
+    """
+    # 1. The native file reader enforces the same boundary before allocating its input.
+    if len(data) > 67108864:
+        return Err("native compile request exceeds its byte boundary")
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("native compile request has no complete view")
+    mut budget = operation_budget(268435456)?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    rows = binary_result(read_rows(view, descriptions, registry, false, budget))?
+    dictionary = binary_result(rows.descriptions(budget))?
+    if rows.len() != 1 or len(dictionary) != len(descriptions):
+        return Err("unexpected native compile request dictionary")
+    for description in dictionary:
+        if description.mode != DescriptionMode.Reference:
+            return Err("native compile request requires its current referenced schemas")
+    # 2. No old form is decoded, and malformed current content is an error rather than absence.
+    if rows.key(0) != key:
+        return Err("unexpected native compile request kind")
+    row = binary_result(rows.read_record(0, budget))?
+    return Ok(row.value)
+
+
+pub def request_fields(value: Value) -> Result[Dict[bytes, Value], str]:
+    """Index fully admitted facts by field identity, never by display name or declaration order."""
+    if let Value.Record(fields) = value:
+        return Ok({field.identity: field.value for field in fields})
+    return Err("expected native compile request record")

@@ -29,6 +29,16 @@ pub fn run_result_future_entry<E, F: RuntimeFuture<Result<(), E>>>(future: F) ->
     }
 }
 
+/// Complete the integer entry's future before selecting its status, preserving the unit entry's executor lifetime.
+pub fn run_integer_future_entry<T: crate::IntegerEntryValue, F: RuntimeFuture<T>>(future: F) {
+    initialize_panic_hook();
+    let value = match block_on(future) {
+        Ok(value) => value,
+        Err(error) => std::process::exit(report_runtime_error(&error)),
+    };
+    crate::finish_integer_entry(value);
+}
+
 /// Write the initialization error once and supply its failure exit status.
 fn report_runtime_error(error: &RuntimeInitError) -> i32 {
     let _ = std::io::stderr().write_all(format!("{}\n", error.message()).as_bytes());

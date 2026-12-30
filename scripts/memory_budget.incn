@@ -8,6 +8,12 @@ observation made while the release built its candidate Oven. That observation al
 the serving Bakery engines and compiler workers, which may be shared. `OUT/memory.tsv` is the machine record.
 `OUT/memory-report.txt`, per-run summaries, timelines and command logs retain the human evidence.
 
+For an exact invocation, run `incan run scripts/memory_budget.incn -- --observe-command COMMAND DIRECTORY LOG PREFIX
+[ARGUMENT ...]`, with COMMAND as an executable path. Stop this home's serving processes first. This form inherits
+the caller's environment, records a bounded peak timeline below one MiB, and preserves process maxima and exit status
+without cloning or building a substitute command. It samples only the command's descendants, including proven
+descendants that are reparented, and refuses an unobserved compiler worker serving this home.
+
 An observed compiler worker outside a cold build's tree refuses the measurement.
 Budget outcomes are informational release signals. The selected budget applies to the standard-package stand-in and
 contract runner, and the 6 GiB lowering budget (`LOWERING_RESERVATION_BYTES`) to Oven. The floor build has no gate.
@@ -39,6 +45,7 @@ from candidate_residents import CandidateResidents
 from oven_test_program import LOWERING_RESERVATION_BYTES
 from release_programs import bundle_programs
 from release_residents import ReleaseResidents, compiler_worker_of
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, traced_result
 
 pub const MIB: int = 1048576
 pub const DEFAULT_BUDGET_MIB: int = 2048
@@ -48,6 +55,7 @@ const LOWERING_COMMANDS: FrozenList[str] = ["oven"]
 const USAGE: str = "usage: memory_budget.incn OVEN OUT [--runs N] [--budget MIB] [--reuse-oven PREFIX]"
 const MAX_NATIVE_OBSERVATION_BYTES: int = 16 * MIB
 const MAX_NATIVE_RECORD_BYTES: int = 65536
+const MAX_PEAK_TIMELINE_BYTES: int = 524288
 const NATIVE_MISS: str = "oven: unit internal_models_native rust: compiled identity="
 const PROVIDER_KEY: str = "oven: release-library-internal_models_bindings: key "
 # Where each operand of the internal Oven observation sits: OVEN PROJECT DIRECTORY LOG PREFIX.
@@ -132,6 +140,14 @@ def main() -> None:
     arguments = [str(argument) for argument in args()][1:]
     if len(arguments) > 0 and arguments[0] == "--observe-oven":
         match observe_oven(arguments[1:]):
+            Ok(summary) =>
+                println(summary)
+                exit(0)
+            Err(message) =>
+                write_stderr(f"memory-budget: {message}\n")
+                exit(1)
+    if len(arguments) > 0 and arguments[0] == "--observe-command":
+        match observe_command(arguments[1:]):
             Ok(summary) =>
                 println(summary)
                 exit(0)
@@ -228,15 +244,37 @@ pub def measure(options: Options) -> Result[str, str]:
         if options.runs != 1:
             return Err("--reuse-oven requires --runs 1")
         results.append(read_observation(Path(options.reused_oven))?)
+    trace = measurement_trace()?
     for planned in commands(options.reused_oven != ""):
         for run in range(1, options.runs + 1):
-            results.append(measure_once(options, home, root, source, planned, run)?)
+            if let Some(selected) = trace:
+                selected.phase(f"memory-{planned.name}-{run}")?
+            mut measured = measure_once(options, home, root, source, planned, run)
+            if let Some(selected) = trace:
+                outcome = match measured:
+                    Ok(_) => "passed"
+                    Err(_) => "refused"
+                measured = traced_result(measured, selected.complete(outcome))
+            results.append(measured?)
     tsv = measurements_tsv(results, options.budget_bytes)
     report = measurements_report(results, options.budget_bytes)
     write(options.output.joinpath("memory.tsv"), tsv)?
     write(options.output.joinpath("memory-report.txt"), report)?
     return Ok(report)
 
+
+def measurement_trace() -> Result[Option[ReleaseTrace], str]:
+    """Link cold-build phase progress to the release while leaving standalone measurements independent."""
+    parent = get_or(str(RELEASE_TRACE_PARENT), "")
+    directory = get_or(str(RELEASE_TRACE_DIR), "")
+    if parent == "" and directory == "":
+        return Ok(None)
+    if parent == "" or directory == "":
+        return Err(
+            "INCAN-C0006: scripts/memory_budget.incn cannot link phase progress; "
+            + "set both INCAN_RELEASE_TRACE_DIR and INCAN_RELEASE_TRACE_PARENT",
+        )
+    return ReleaseTrace.linked(Path(directory), parent, "scripts/memory_budget.incn").map((trace) => Some(trace))
 
 pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     """
@@ -273,6 +311,45 @@ pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     if result.status != 0:
         return Err(f"candidate Oven build exited {result.status}; log: {log_path.0}")
     return Ok(summary(result) + shipped_native_inputs(log_path, project.joinpath("target/incan")))
+
+
+pub def observe_command(arguments: list[str]) -> Result[str, str]:
+    """
+    Observe an exact command in an existing source tree without changing its inputs or retiring its workers.
+
+    1. Select the executable, working directory, log and output prefix; remaining operands are literal arguments.
+    2. Start the command once with the caller's environment and sample only its descendant tree.
+    3. Preserve a bounded peak timeline, process maxima and exit status, including a failed command.
+    """
+    # 1. Select the exact invocation and evidence files.
+    if len(arguments) < 4:
+        return Err("command observation needs COMMAND DIRECTORY LOG PREFIX [ARGUMENT ...]")
+    executable = io_result(Path(arguments[0]).absolute())?
+    directory = io_result(Path(arguments[1]).absolute())?
+    log_path = io_result(Path(arguments[2]).absolute())?
+    prefix = io_result(Path(arguments[3]).absolute())?
+    make_directory(log_path.parent())?
+    make_directory(prefix.parent())?
+    log = File.create(log_path.0).map_err((error) => f"{log_path.0}: {error}")?
+    errors = log.try_clone().map_err((error) => str(error))?
+    home = measurement_home()?
+    bakery = Path(get_or("INCAN_BAKERY", home.joinpath("bakery").0))
+    residents = ReleaseResidents(
+        oven=executable, home=home, bakery=io_result(bakery.resolve())?.0, compilers_only=true,
+    )
+
+    # 2. Sample the one child; the caller must first stop workers serving this home.
+    mut command = Command.new(executable.0)
+    command.args(arguments[4:]).current_dir(directory.0)
+    command.stdin(Stdio.null()).stdout(log).stderr(errors)
+    started = Instant.now()
+    child = command.spawn().map_err((error) => f"cannot start observed command: {error}")?
+    result = sample_child("command", 1, child, started, prefix, Some(residents), compact=true)?
+
+    # 3. Failed commands remain evidence, never successful budget proof.
+    if result.status != 0:
+        return Err(f"observed command exited {result.status}; log: {log_path.0}")
+    return Ok(summary(result))
 
 
 pub def shipped_native_inputs(log: Path, target: Path) -> str:
@@ -501,15 +578,27 @@ def sample_child(
     name: str, run: int, mut child: Child, started: Instant, prefix: Path,
     residents: Option[ReleaseResidents] = None,
     candidate: Option[CandidateResidents] = None,
+    compact: bool = false,
 ) -> Result[Measurement, str]:
-    """Observe one child at 50 ms intervals and write its timeline, per-process maxima and summary."""
+    """
+    Observe one child at 50 ms intervals and preserve its complete peak calculations.
+
+    1. Prepare this command's observation state and output columns.
+    2. Sample only its current descendants, retaining a bounded timeline when requested.
+    3. Publish process maxima, refusal evidence and the completed summary.
+    """
+    # 1. The command owns every retained sample and process maximum.
     root = int(child.id())
     mut timeline = "elapsed_ms\ttree_footprint\ttree_resident\tprocesses\tlargest_pid\tlargest_name\tlargest_footprint"
     if candidate is not None:
         timeline += "\tserving_footprint_upper_bound\tserving_resident_upper_bound\tserving_processes"
     timeline += "\n"
+    mut last_peak = ""
+    mut final_sample = ""
+    mut compiler_peak = 0
     mut serving = ServingSamples()
     mut seen: Dict[int, SeenProcess] = {}
+    mut previous: list[ProcessResource] = []
     mut order: list[int] = []
     mut tree_peak = 0
     mut peak_at = 0
@@ -517,6 +606,7 @@ def sample_child(
     mut peak_holder_bytes = 0
     mut status = 1
     mut refusal = ""
+    # 2. Sampling continues independently of how much timeline text is retained.
     while true:
         mut roots: list[int] = []
         if refusal == "":
@@ -527,21 +617,35 @@ def sample_child(
                     Err(reason) => refusal = f"cannot sample candidate serving processes: {reason}"
         rows = process_table()?
         elapsed = int(started.elapsed().as_millis())
-        members = process_tree(rows, root)
+        members = match compact:
+            true => command_processes(rows, root, previous)
+            false => process_tree(rows, root)
         finished = child.try_wait().map_err((error) => str(error))?
         if refusal == "":
             if let Some(scope) = residents:
                 # Once the command has ended, previously sampled workers can be reparented as its engine settles.
                 refusal = outside_compiler(scope, rows, members, seen, finished is not None)
         total, resident, largest = record_sample(members, elapsed, seen, order)
-        timeline += f"{elapsed}\t{total}\t{resident}\t{len(members)}"
-        timeline += f"\t{largest.pid}\t{largest.name}\t{largest.footprint}"
+        compilers = len([row for row in members if row.name.startswith("incan-rustc-dri") or row.name == "rustc"])
+        mut sample = f"{elapsed}\t{total}\t{resident}\t{len(members)}"
+        sample += f"\t{largest.pid}\t{largest.name}\t{largest.footprint}"
         if candidate is not None:
             if len(members) > 0:
-                timeline += serving.observe(rows, roots, elapsed)
+                sample += serving.observe(rows, roots, elapsed)
             else:
-                timeline += "\t\t\t"
-        timeline += "\n"
+                sample += "\t\t\t"
+        sample += "\n"
+        if not compact:
+            timeline += sample
+        elif total > tree_peak or compilers > compiler_peak or finished is not None:
+            # Keep every peak calculation, but bound retained sample text below one MiB even for long compiles.
+            if len(timeline) < MAX_PEAK_TIMELINE_BYTES:
+                timeline += sample
+            elif finished is not None:
+                final_sample = sample
+            else:
+                last_peak = sample
+        compiler_peak = max([compiler_peak, compilers])
         if total > tree_peak:
             tree_peak = total
             peak_at = elapsed
@@ -550,10 +654,15 @@ def sample_child(
         if let Some(outcome) = finished:
             status = outcome.code().unwrap_or(1)
             break
+        if compact:
+            previous = members
         sleep(Duration.from_millis(INTERVAL_MS))
+    # 3. Refused and failed commands retain evidence without becoming successful budget proof.
     wall_ms = int(started.elapsed().as_millis())
     largest_name, largest_peak = largest_lifetime(seen, order)
-    write(Path(prefix.0 + ".timeline.tsv"), timeline)?
+    write(Path(prefix.0 + ".timeline.tsv"), timeline + last_peak + final_sample)?
+    if compact:
+        write(Path(prefix.0 + ".compilers.txt"), f"peak_concurrent_compilers={compiler_peak}\n")?
     write_processes(Path(prefix.0 + ".processes.tsv"), seen, order)?
     if refusal != "":
         message = f"{name} run {run} refused: {refusal}"
@@ -606,6 +715,24 @@ def outside_compiler(
 pub def process_tree(rows: list[ProcessResource], root: int) -> list[ProcessResource]:
     """The root process and every row whose complete parent chain reaches it in this observation."""
     return process_forest(rows, [root])
+
+
+pub def command_processes(
+    rows: list[ProcessResource], root: int, previous: list[ProcessResource],
+) -> list[ProcessResource]:
+    """
+    Keep live proven descendants after reparenting, without admitting an unobserved serving worker.
+
+    Previous membership proves ancestry. Equal names and nondecreasing kernel lifetime peaks check continuity;
+    an absent row loses custody immediately. Only one preceding sample is retained, independently of run length.
+    """
+    known = {row.pid: row for row in previous}
+    mut roots = [root]
+    for row in rows:
+        if let Some(prior) = known.get(row.pid):
+            if row.name == prior.name and row.lifetime_peak >= prior.lifetime_peak:
+                roots.append(row.pid)
+    return process_forest(rows, roots)
 
 
 def process_forest(rows: Borrowed[list[ProcessResource]], roots: list[int]) -> list[ProcessResource]:

@@ -31,7 +31,7 @@ Use dunder methods when you need **custom semantics** for a built-in capability:
 - `__eq__`: custom equality
 - `__lt__`: custom ordering
 
-Hashing is the exception: it has no dunder hook. A set or dict hashes a type through `@derive(Hash)` or `Hash` in `@rust.derive(...)`, and a method named `__hash__` is an ordinary method that neither provides nor replaces it.
+Hashing is the exception: it has no dunder hook. A set or dict hashes a type through `@derive(Hash)` or `Hash` in `@rust.derive(...)`, and a method named `__hash__` is an ordinary method that neither provides nor replaces it; beside the derive it is refused. Because equal values must hash equally and the derived hash covers every field, an authored `__eq__` or `__ne__` that compares two values of the type (`(self, other: Self) -> bool`, declared, inherited or from a trait's default body) is refused beside `Hash` as well.
 
 Incan treats “derive + corresponding dunder” as a **conflict**. The idea is to avoid ambiguity and keep the mental model simple: “either it’s the default behavior, or it’s my behavior.”
 

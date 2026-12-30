@@ -1,19 +1,20 @@
 """Run every repository example in its declared execution mode through an installed Incan toolchain."""
 
-from rust::std::process import Command, Output, exit
+from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from check_support import filesystem_error, read, repository_root, write_stderr
+from bounded_child import BoundedOutput, capture
+from release_paths import place_in
 
 const CODEGRAPH_IMPORTER: str = "examples/pro/codegraph_importer/src/main.incn"
 
 
 pub model Settings:
-    """The installed command, deadline helper, selection and evidence directory for one examples run."""
+    """The installed command, deadline, selection and evidence directory for one examples run."""
 
     pub compiler: str
-    pub timeout: str
     pub seconds: str
     pub selected: list[str]
     pub output: Path
@@ -55,16 +56,15 @@ def main() -> None:
 
 
 pub def configure() -> Result[Tuple[Path, Settings], str]:
-    """Resolve the checkout, installed command, timeout helper, optional selection and evidence directory."""
+    """Resolve the checkout, installed command, deadline, optional selection and evidence directory."""
     root = repository_root()?
     compiler = get_or("INCAN_BIN", get_or("INCAN", "incan"))
-    timeout = timeout_executable(get_or("INCAN_EXAMPLES_TIMEOUT_BIN", ""))?
     seconds = get_or("INCAN_EXAMPLES_TIMEOUT", "120")
     if not positive_decimal(seconds):
         return Err(f"INCAN_EXAMPLES_TIMEOUT must be a positive integer, got: {seconds}")
     selected = [item for item in get_or("INCAN_EXAMPLES_ONLY", "").split(":") if item != ""]
     output = Path(get_or("INCAN_EXAMPLES_OUT", root.joinpath("target/examples").0))
-    return Ok((root, Settings(compiler=compiler, timeout=timeout, seconds=seconds, selected=selected, output=output)))
+    return Ok((root, Settings(compiler=compiler, seconds=seconds, selected=selected, output=output)))
 
 
 pub def plans(root: Path) -> Result[list[ExamplePlan], str]:
@@ -212,10 +212,12 @@ def working_directory(root: Path, source: Path) -> Path:
 
 def repository_path(root: Path, path: Path) -> Result[str, str]:
     """Return a normalized repository-relative spelling for a descendant path."""
-    prefix = root.0 + "/"
-    if not path.0.startswith(prefix):
-        return Err(f"example path is outside the repository: {path.0}")
-    return Ok(path.0[len(prefix):])
+    match place_in(path.0, root.0):
+        Some(place) =>
+            if place != "":
+                return Ok(place)
+        None => pass
+    return Err(f"example path is outside the repository: {path.0}")
 
 
 def capture_snapshot(root: Path, settings: Settings, plan: ExamplePlan, snapshot: Path, log: Path) -> Result[int, str]:
@@ -224,7 +226,7 @@ def capture_snapshot(root: Path, settings: Settings, plan: ExamplePlan, snapshot
     output = timed_output(settings, plan.directory, arguments)?
     snapshot.write_bytes(output.stdout).map_err(filesystem_error)?
     append_output(log, b"", output.stderr)?
-    return Ok(int(output.status.code().unwrap_or(-1)))
+    return Ok(output.code)
 
 
 def run_compiler(root: Path, settings: Settings, plan: ExamplePlan, extra: list[str], log: Path) -> Result[int, str]:
@@ -234,17 +236,16 @@ def run_compiler(root: Path, settings: Settings, plan: ExamplePlan, extra: list[
         arguments.append(argument)
     output = timed_output(settings, plan.directory, arguments)?
     append_output(log, output.stdout, output.stderr)?
-    return Ok(int(output.status.code().unwrap_or(-1)))
+    return Ok(output.code)
 
 
-def timed_output(settings: Settings, directory: str, compiler_arguments: list[str]) -> Result[Output, str]:
-    """Capture one installed compiler command bounded by GNU timeout, preserving its exact process status."""
-    mut command = Command.new(settings.timeout)
-    command.arg("--kill-after=5").arg(settings.seconds).arg(settings.compiler)
+def timed_output(settings: Settings, directory: str, compiler_arguments: list[str]) -> Result[BoundedOutput, str]:
+    """Capture the installed compiler under the script's deadline; expiry is status 124, launch failure is an error."""
+    mut command = Command.new(settings.compiler)
     for argument in compiler_arguments:
         command.arg(argument)
     command.current_dir(directory)
-    return command.output().map_err((error) => f"cannot run {settings.timeout}: {error}")
+    return capture(command, int(settings.seconds))
 
 
 def append_output(log: Path, stdout: bytes, stderr: bytes) -> Result[None, str]:
@@ -258,19 +259,6 @@ def write_receipt(output: Path, rows: list[str]) -> Result[None, str]:
     """Replace the receipt after each completed command so an interrupted run retains completed evidence."""
     text = "\n".join(rows) + "\n"
     return output.joinpath("examples.tsv").write_text(text, "utf-8", "strict", None).map_err(filesystem_error)
-
-
-def timeout_executable(configured: str) -> Result[str, str]:
-    """Select an explicit GNU timeout command, or discover the common `timeout` and `gtimeout` spellings."""
-    if configured != "":
-        return Ok(configured)
-    for candidate in ["timeout", "gtimeout"]:
-        output = Command.new("which").arg(candidate).output().map_err((error) => f"cannot look up {candidate}: {error}")?
-        if output.status.success():
-            found = str(RustString.from_utf8_lossy(output.stdout)).strip()
-            if found != "":
-                return Ok(found)
-    return Err("install GNU timeout (coreutils), or set INCAN_EXAMPLES_TIMEOUT_BIN")
 
 
 def positive_decimal(text: str) -> bool:

@@ -59,6 +59,7 @@ fn record_set(root: &Path, name: &str, values: &[(&str, Vec<u8>)]) -> Result<Rec
 fn probe_metadata() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(encode_library_metadata(Metadata {
         name: "probe_loaf".to_owned(),
+        native_crate: "probe_loaf".to_owned(),
         version: "0.1.0".to_owned(),
         incan_version: "0.6.0".to_owned(),
         manifest_format: 1,
@@ -101,8 +102,16 @@ fn documented_set(
     let original = documented_contract()?;
     let (facts, documentation) = original.split_documentation();
     let metadata = probe_metadata()?;
-    let contract = crate::library_manifest::fact_value::encode(&facts)?;
+    let contract = crate::typechecker::contract_projection::encode(&facts, None)?;
     let [documentation] = <[_; 1]>::try_from(documentation).map_err(|_| "probe requires one documented declaration")?;
+    if let Some(sections) = documentation.docstring_sections.as_ref() {
+        let native = internal_models_native::library_documentation::LibraryDocstring::from(sections.clone());
+        assert_eq!(
+            native.json()?,
+            serde_json::to_string(sections)?,
+            "the transient read revision remains byte-stable"
+        );
+    }
     let documentation = documentation_record(documentation)?.value;
     let position = source_position_record(0, "src/lib.incn", &NativePositionMap::default())?;
     let facts_read = RecordReads {
@@ -375,6 +384,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         check: |root| {
             let metadata = encode_library_metadata(Metadata {
                 name: "probe_loaf".to_owned(),
+                native_crate: "probe_loaf".to_owned(),
                 version: "0.1.0".to_owned(),
                 incan_version: "0.6.0".to_owned(),
                 manifest_format: 1,
@@ -386,7 +396,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
                 rust_abi_cache_declared: false,
                 rust_abi_cache_digest: None,
             })?;
-            let contract = crate::library_manifest::fact_value::encode(&LibraryContractMetadata::default())?;
+            let contract = crate::typechecker::contract_projection::encode(&LibraryContractMetadata::default(), None)?;
             let expected = RecordReads {
                 records: 2,
                 bytes: metadata.len() + contract.len(),
@@ -604,7 +614,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             let mut other = original.clone();
             other.canonical.declaration_name = "distinct_declaration".to_owned();
             bindings.push(other);
-            let bytes = crate::library_manifest::fact_value::encode(&bindings)?;
+            let bytes = internal_models_native::library_runtime_facts::encode_runtime_bindings(&bindings)?;
             let digest = content_name(&bytes);
             fs::write(root.path().join("payloads").join(&digest), bytes)?;
             let aggregate = set
@@ -684,6 +694,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         check: |root| {
             let metadata = encode_library_metadata(Metadata {
                 name: "released_loaf".to_owned(),
+                native_crate: "released_loaf".to_owned(),
                 version: "0.1.0".to_owned(),
                 incan_version: "0.6.0".to_owned(),
                 manifest_format: 1,
@@ -695,7 +706,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
                 rust_abi_cache_declared: false,
                 rust_abi_cache_digest: None,
             })?;
-            let contract = crate::library_manifest::fact_value::encode(&LibraryContractMetadata::default())?;
+            let contract = crate::typechecker::contract_projection::encode(&LibraryContractMetadata::default(), None)?;
             let expected = RecordReads {
                 records: 2,
                 bytes: metadata.len() + contract.len(),

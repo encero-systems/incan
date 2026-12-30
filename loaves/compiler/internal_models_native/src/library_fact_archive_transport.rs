@@ -13,23 +13,43 @@ use crate::library_declaration_cells::read_frame;
 use crate::library_declaration_rows::EmittedDeclaration;
 use crate::library_declaration_rows::archive::DeclarationIdentities;
 
+/// Admit the publisher's declared singleton forms during the existing one input-identity census.
+fn declared_roots(ordered: &[(String, RecordFamily, Vec<u8>)]) -> Result<(bool, bool), String> {
+    let mut typed_install = false;
+    let mut typed_contract = false;
+    for (key, family, value) in ordered {
+        if *family == RecordFamily::InstallRecord {
+            let (schema, _) = crate::library_install_record::schema()?;
+            if !value.starts_with(schema) {
+                return Err(format!(
+                    "install record selected form {} differs from supported form {}",
+                    crate::hex_text::hexlify(&value[..value.len().min(32)]),
+                    crate::hex_text::hexlify(schema)
+                ));
+            }
+            typed_install = true;
+        }
+        if *family == RecordFamily::ContractMetadata && split_address(key)?.1 == 0 {
+            let (schema, _) = crate::library_contract_record::schema()?;
+            if !value.starts_with(schema) {
+                return Err(format!(
+                    "contract metadata selected form {} differs from supported form {}",
+                    crate::hex_text::hexlify(&value[..value.len().min(32)]),
+                    crate::hex_text::hexlify(schema)
+                ));
+            }
+            typed_contract = true;
+        }
+    }
+    Ok((typed_contract, typed_install))
+}
+
 /// Choose only the physical placement. Logical records and their model and revision checks stay identical.
 pub(super) fn encode_transport(
     mut ordered: Vec<(String, RecordFamily, Vec<u8>)>,
     shared: Option<&mut SignatureExtentWriter>,
 ) -> Result<(Vec<u8>, String, bool), String> {
-    let mut typed_install = false;
-    let mut typed_contract = false;
-    for (key, family, value) in &ordered {
-        if *family == RecordFamily::InstallRecord {
-            let (schema, _) = crate::library_install_record::schema()?;
-            typed_install |= value.starts_with(schema);
-        }
-        if *family == RecordFamily::ContractMetadata && split_address(key)?.1 == 0 {
-            let (schema, _) = crate::library_contract_record::schema()?;
-            typed_contract |= value.starts_with(schema);
-        }
-    }
+    let (typed_contract, typed_install) = declared_roots(&ordered)?;
     ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let use_atlas = typed_contract && shared.is_some();
     let (signatures, declarations) = shared_signatures(&ordered, use_atlas)?;
@@ -78,15 +98,15 @@ pub(super) fn encode_transport(
             kinds.push(*family);
             schema = shared_schema(*family, profile)?;
         }
-        let schema = schema.at(index)?;
+        let schema = schema.at(index, &name)?;
         let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
         let payload = if let Some(entry) = &prepared {
             entry.declaration.payload()
         } else {
             schema
-                .payload(bytes)
+                .payload(bytes)?
                 .filter(|payload| !payload.is_empty())
-                .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`"))?
+                .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`; republish with its declared compiler model"))?
         };
         // Keep the logical revision shared with the Bakery. Only the transport uses archive-local identity slots.
         let start = output.len();
@@ -147,12 +167,12 @@ fn shared_signatures(
             continue;
         }
         let (_, ordinal, name) = split_address(key)?;
-        let schema = shared_schema(*family, DirectoryProfile::TypedSurface)?.at(ordinal)?;
+        let schema = shared_schema(*family, DirectoryProfile::TypedSurface)?.at(ordinal, &name)?;
         if !schema.declaration {
             continue;
         }
         let payload = schema
-            .payload(bytes)
+            .payload(bytes)?
             .ok_or_else(|| format!("invalid implementation row {key}"))?;
         let declaration = EmittedDeclaration::new(payload)?;
         let signature = declaration.signature_cell()?;

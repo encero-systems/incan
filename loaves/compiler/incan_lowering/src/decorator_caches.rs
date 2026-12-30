@@ -475,6 +475,7 @@ fn claim_binding(access: &mut Builder, cached: &CachedBinding, span: &SourceSpan
 /// The guarded cache claim's exact publisher, address, and naming inputs.
 fn initialize_binding_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::initialize_binding".into(),
         type_arguments: Vec::new(),
         parameters: vec![

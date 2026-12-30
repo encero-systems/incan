@@ -1,20 +1,29 @@
 """Reuse contracts: an unchanged unit is keyed from metadata alone, and any relevant change is a different key."""
 
-from rust::std::fs import Permissions, metadata, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from pub::internal_models.source_discovery import RustImportRequest, RustImportRequests, encode_rust_import_requests
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
+from rust::std::fs import metadata
+from rust::incan_semantics_core::generated_names import component
+from home import loaf_build_dir, unit_ledger
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
+from std.json import JsonValue
 from pub::internal_models_bindings import LibraryDesugarer
 from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
-from files import json_text, read, read_bytes, remove
+from files import make_directory, read, read_bytes, remove
+from test_manifest_fixtures import manifest_fixture, manifest_names
+from publication import publish_binary
+from vocabulary_record_fixtures import prepared_registration
+from std.vocab._registration import PREPARED_REGISTRATION_MEMBER, encode_prepared_registration
 from retained_readings import recall
 from store_path_conversion import readmit_payload
 from bakery import fact_file, find, forget_verified, seal, staging
 from bakery_views import observed_file_digest, remember_file_digest
 from compiler_refusals import check_or_replay, compile_or_replay, refusal_identity
 from clove_units import CloveConfigurationUnit, CloveUnit
-from incan_units import executable_outputs, test_report, view_executable
+from incan_units import executable_outputs, executable_view, test_report, view_executable
 from observation import file_digest, file_metadata
 from rust_target import decoded
 from testing import tests_binary
@@ -24,23 +33,27 @@ from std.testing import fixture as test_fixture
 from shared_link import linkage_key
 from rust_freshness import compilation_observations, inputs_unchanged, library_key, relocate_dependencies
 from rust_build import linking
+from rust_caller_demand import caller_open_mode, retain_caller_items
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
-from unit import STANDALONE_SCRIPT, UnitDescription, UnitLoaf
+from unit import UnitDescription, UnitLoaf
 from unit_reading import read_unit
 from unit_compiler import crate_name, described_by, graph_body_output_path, plan_record_report_path, write_unit
-from unit_transport import read_unit_document
-from unit_publication import admit_payload, published_identity, record_path, record_payload
+from rust_test_source_fixtures import repeated_name
+from unit_transport import descriptor_path, read_unit_document
+from unit_publication import admit_payload, facts_path, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, fingerprint, staleness
+from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL, FactSetReceipt
+from publication import publish_binary
 from freshness_fixtures import Fixture, fixture, make_executable, publish_manifest, reconcile, unit_key, write
-from error_text import json_result
 from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
 
-# The description digest of `ordinary_unit()` before units could declare rustc-internal access, for an Apple target,
-# whose descriptions carry the Darwin UUID salt, and for any other target.
-const ORDINARY_DIGEST: str = "11e94de6d5495e1294faa8119ce1552b76aca18fb52cc3d2c42b2726bc9be470"
-const ORDINARY_DIGEST_UNSALTED: str = "8a2ae9bf5e2ee616f003213004d6c948e1fdbe2322832c9a4eae33e814a427e5"
+# The description digest of `ordinary_unit()`, which declares no rustc-internal access, with the debug profile's native
+# flags as they are (line tables only, the default debug information), for an Apple target, whose descriptions carry
+# the Darwin UUID salt, and for any other target.
+const ORDINARY_DIGEST: str = "d1d4ca0f3ab636f1ed18ee89a586c65d24ae9fbd9f21ed98aacec8a72fa5a8f9"
+const ORDINARY_DIGEST_UNSALTED: str = "8650d0fe223cc498007f8a8791bb8455f3886d286621b0a4ef7bf19d20d8ce21"
 
 
 def ordinary_digest() -> str:
@@ -70,11 +83,63 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
     verify_project_entries(scratch.path().joinpath("project-entries"))?
     verify_invocation_identity(setup)?
     verify_declared_access(setup)?
+    verify_bounded_unit_names()?
     verify_record_identity()?
     verify_descriptor_selection(setup)?
     verify_clove_symbol_identity(setup)?
+    verify_library_publication_contract(setup)?
+    verify_library_body_inputs(scratch.path().joinpath("library-body-inputs"))?
     verify_vocabulary_symbol_identity(scratch.path().joinpath("vocabulary-symbols"))?
+    verify_generated_vocabulary_relocation(scratch.path().joinpath("generated-vocabulary"))?
     verify_published_identity(scratch.path().joinpath("publication"))?
+    return Ok(None)
+
+
+def verify_library_publication_contract(setup: Fixture) -> Result[None, str]:
+    """All library keys bind the receipt model; optional checked products do not alter native symbol identity."""
+    mut library = setup.unit.clone()
+    library.kind = "library"
+    ordinary = unit_key(library, setup.toolchain)?
+    assert f"library-publication  {ARCHIVE_RECEIPT_MODEL}" in ordinary.parts
+    library.library_publication = "fixture-checked-products/1"
+    profiled = unit_key(library, setup.toolchain)?
+    assert f"library-publication {library.library_publication} {ARCHIVE_RECEIPT_MODEL}" in profiled.parts
+    assert ordinary.digest != profiled.digest and ordinary.descriptor != profiled.descriptor
+    assert ordinary.codegen == profiled.codegen
+    return Ok(None)
+
+
+def verify_library_body_inputs(scratch: Path) -> Result[None, str]:
+    """Library body envelopes exclude final-link bytes and keep publication facts in the certified base."""
+    setup = fixture(scratch)?
+    mut library = setup.unit.clone()
+    library.kind = "library"
+    original = unit_key(library, setup.toolchain)?
+    assert original.body_base != "", "a native library has no consumer-body envelope"
+    dependency = artifact_files(Path(library.loaves[0].dir), "dep", "dep")?
+    receipt_path = facts_path(dependency[1])
+    mut receipt = FactSetReceipt.decode(read_bytes(receipt_path)?)?
+    receipt.codegen_facts = fingerprint(["edited generic body"])?
+    publish_binary(receipt_path, receipt.encode()?)?
+    edited = unit_key(library, setup.toolchain)?
+    assert edited.digest != original.digest, "a library consumer kept its key after a generic body edit"
+    assert edited.body_base == original.body_base
+    # Caller mode reads checking facts, so a body envelope must not turn a known variant into a cold activation.
+    retain_caller_items(library, original, JsonValue.array([JsonValue.string("open")]))
+    mode = caller_open_mode(scratch.joinpath("bakery"), library, setup.toolchain, edited, ["open"])?
+    assert mode == Some(true), "a changed body envelope discarded the checked Rust-caller classification"
+    retain_caller_items(library, original, JsonValue.array([]))
+    closed = caller_open_mode(scratch.joinpath("bakery"), library, setup.toolchain, edited, ["open"])?
+    assert closed == Some(false), "an empty checked inventory was confused with an unknown caller mode"
+    # The synthetic description has no native extern for dep: merely binding its checked Loaf does not link bytes.
+    write(dependency[0], "different linked native bytes")?
+    record_payload(dependency[0], fingerprint(["different linked native bytes"])?)?
+    linked = unit_key(library, setup.toolchain)?
+    assert linked.digest == edited.digest, "a library added an executable-only linked archive input"
+    library.library_publication = "fixture-checked-products/1"
+    profiled = unit_key(library, setup.toolchain)?
+    assert profiled.body_base != linked.body_base, "publication facts escaped the certified non-body base"
+    assert profiled.codegen == linked.codegen
     return Ok(None)
 
 
@@ -130,17 +195,37 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     record_payload(manifest, "next manifest producer")?
     replaced = unit_key(unit, setup.toolchain)?
     assert replaced.digest != rebuilt.digest and replaced.codegen != rebuilt.codegen
-    registration = scratch.joinpath("registration.json")
+    registration = scratch.joinpath(PREPARED_REGISTRATION_MEMBER)
     unit.vocab = Some(registration.0)
-    registration_metadata = (
-        "{\"crate_path\": \"syntax.incn\", \"package_name\": \"app\", \"metadata\": {}, \"worker\": null," +
-        f"\"unit_identity\": \"{first_worker}\"}}"
-    )
-    write(registration, registration_metadata)?
+    publication = prepared_registration(first_worker)
+    publish_binary(registration, encode_prepared_registration(publication)?)?
     published = unit_key(unit, setup.toolchain)?
-    write(registration, registration_metadata.replace(first_worker, next_worker))?
+    replacement = prepared_registration(next_worker)
+    publish_binary(registration, encode_prepared_registration(replacement)?)?
     republished = unit_key(unit, setup.toolchain)?
     assert published.digest != republished.digest and published.codegen == republished.codegen
+    return Ok(None)
+
+
+def verify_generated_vocabulary_relocation(root: Path) -> Result[None, str]:
+    """Generated adapters keep their native identity when consumer-owned output replaces provider-owned output."""
+    setup = fixture(root)?
+    mut unit = setup.unit.clone()
+    unit.vocabulary = true
+    original_source = setup.root.joinpath("target/incan/vocabulary/main.incn")
+    source = "def main() -> None:\n    pass\n"
+    write(original_source, source)?
+    unit.source = original_source.0
+    original = unit_key(unit, setup.toolchain)?
+    output = loaf_build_dir(root.joinpath("consumer").0, "app").joinpath(".state")
+    unit.build_output = Some(output.0)
+    unit.source = output.joinpath("vocabulary/main.incn").0
+    write(Path(unit.source), source)?
+    # Other generated adapters are outputs, not additional authored modules of this registration.
+    write(output.joinpath("vocabulary/worker.incn"), "def worker() -> int:\n    return 17\n")?
+    moved = unit_key(unit, setup.toolchain)?
+    assert moved.digest == original.digest, "moving generated output changed the native producer identity"
+    assert moved.codegen == original.codegen, "moving generated output changed the symbol identity"
     return Ok(None)
 
 
@@ -222,7 +307,7 @@ def verify_descriptor_selection(setup: Fixture) -> Result[None, str]:
     one = write_unit(setup.unit, "app", None, described_by(first))?
     two = write_unit(other, "app", None, described_by(second))?
     assert one.0 != two.0
-    assert setup.unit.source in read(one)? and other.source in read(two)?
+    assert read_unit_document(one)?.source == setup.unit.source and read_unit_document(two)?.source == other.source
     return Ok(None)
 
 
@@ -280,8 +365,8 @@ def ordinary_unit() -> UnitDescription:
         declared_features=["extra"],
         active_features=["extra"],
         loaves=[
-            UnitLoaf(key="dep", name="dep", dir="/checkout/project/target/dep", standard=false),
-            UnitLoaf(key="std", name="std", dir="/home/loaves/std/debug", standard=true),
+            UnitLoaf(key="dep", name="dep", native_crate="dep", dir="/checkout/project/target/dep", standard=false),
+            UnitLoaf(key="std", name="std", native_crate="std", dir="/home/loaves/std/debug", standard=true),
         ],
         rust_crates=["regex"],
         contract_models=[],
@@ -290,30 +375,24 @@ def ordinary_unit() -> UnitDescription:
 
 
 pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_reports() -> Result[None, str]:
-    """Keep separate witness and report paths for both formats and recover a damaged typed descriptor."""
+    """Keep the record's witness and report paths beside it and recover a damaged record."""
     scratch = scratch_directory()?
     mut unit = ordinary_unit()
     unit.project_root = scratch.path().0
     key = Key(digest="portable", parts=[], descriptor="descriptor")
-    legacy = write_unit(unit, "app", None, described_by(key), typed=false)?
-    typed = write_unit(unit, "app", None, described_by(key), typed=true)?
-    assert legacy.name() == "descriptor.unit.json" and typed.name() == "descriptor.unit.crumb"
-    assert json_result(
-        read_unit_document(legacy)?.dumps(),
-    )? == json_result(
-        read_unit_document(typed)?.dumps(),
-    )?
-    assert Path(typed.0 + ".oven-description").is_file() and Path(legacy.0 + ".oven-description").is_file()
+    typed = write_unit(unit, "app", None, described_by(key))?
+    assert typed.name() == component("descriptor") + ".unit.crumb"
+    assert read_unit_document(typed)? == unit.record()
+    assert Path(typed.0 + ".oven-description").is_file()
     mut suffix = ".project-source-modules-v1.executable-crumb.published"
     suffix += ".scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
     assert graph_body_output_path(unit, key).0 == typed.0 + suffix
-    assert plan_record_report_path(unit, key, true).0 == typed.0 + ".graph-plan-report"
-    assert plan_record_report_path(unit, key, false).0 == legacy.0 + ".graph-plan-report"
+    assert plan_record_report_path(unit, key).0 == typed.0 + ".graph-plan-report"
     original = read_bytes(typed)?
     assert original[:4] == b"CRMB"
     io_result(typed.write_bytes(b"CRMBtruncated"))?
     assert read_unit_document(typed).is_err()
-    refreshed = write_unit(unit, "app", None, described_by(key), typed=true)?
+    refreshed = write_unit(unit, "app", None, described_by(key))?
     assert read_bytes(refreshed)? == original
     verify_alternate_entry_body_outputs(scratch.path().joinpath("same_basename"))?
     return Ok(None)
@@ -344,10 +423,12 @@ def verify_declared_access(setup: Fixture) -> Result[None, str]:
     3. A declared sysroot library needs no producer record, because the compiler fingerprint identifies it; the same
        library undeclared refuses the unit's identity.
     """
-    # 1. The digest was recorded from the description of this unit before declarations existed.
+    # 1. The recorded digest names no declaration, so declarations leave an undeclared unit's identity unchanged.
     ordinary = description_digest(ordinary_unit())?
     assert ordinary == ordinary_digest(), f"an ordinary unit's description digest is now {ordinary}"
-    assert "toolchain_access" not in json_text(ordinary_unit().to_json())?, "an ordinary unit names toolchain access"
+    access = ordinary_unit().record().toolchain_access
+    declared = access.unstable_features + access.toolchain_components + access.sysroot_dependencies
+    assert len(declared) == 0, "an ordinary unit names toolchain access"
     # 2. A declaration is identity, and its written order is not.
     first = description_digest(setup.unit)?
     mut seen = [first]
@@ -498,10 +579,17 @@ def verify_import_records(scratch: Path) -> Result[None, str]:
     attempts = scratch.joinpath("attempts")
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\n"
     script += "[ \"$1\" = --rust-imports ] || exit 2\n" + f"printf x >> '{attempts.0}'\n"
-    script += "printf '[{\"crate\":\"std\",\"version\":null,\"features\":[],\"source\":\"main.incn\"}]'\n"
+    reply = scratch.joinpath("imports.crumb")
+    publish_binary(reply, encode_rust_import_requests(RustImportRequests(requests=[
+        RustImportRequest(crate_name="std", version=None, features=[], source="main.incn"),
+    ]))?)?
+    script += f"cat '{reply.0}'\n"
     write(driver, script)?
     make_executable(driver)?
-    # 1. An unchanged unit reuses the records the compiler gave for it.
+    # 1. Retired bytes supply no records; one current production is then reused by the unchanged unit.
+    retained = setup.unit.build_directory().joinpath("units").joinpath(component(setup.unit.package) + ".imports.crumb")
+    make_directory(retained.parent())?
+    publish_binary(retained, b'[{"crate":"std","version":null,"features":[],"source":"main.incn"}]')?
     assert len(standalone_crates(setup.unit, setup.toolchain)?) == 0
     assert len(standalone_crates(setup.unit, setup.toolchain)?) == 0
     assert read(attempts)? == "x"
@@ -552,7 +640,8 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
     mut script = "#!/bin/sh\n[ \"$1\" = --resident ] && exit 1\n"
     script += "[ \"$6\" = --certify ] && [ \"$8\" = --library ] || exit 2\n"
     script += f"printf x >> '{attempts.0}'\nmode=$(cat '{source.0}')\n"
-    script += "grep -q toolchain_access \"$2\" 2>/dev/null && exit 0\n"
+    # The unit record holds every field, so the declared feature, not the field, marks a unit that declares access.
+    script += "grep -q rustc_private \"$2\" 2>/dev/null && exit 0\n"
     script += "case \"$mode\" in\nio) printf 'I/O failure' >&2; exit 1;;\nmissing) exit 0;;\nesac\n"
     script += "printf 'incan.compiler-refusal/1\\n' > \"$7\"\n"
     script += "printf '\\377out'; printf 'named refusal\\000tail' >&2\n"
@@ -618,7 +707,7 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
         after = io_result(attempts.read_text("utf-8", "strict"))?
         assert after == before + "xx", mode
     write(source, "refuse with missing artifact")?
-    linked = artifact_files(Path(setup.unit.loaves[0].dir), "dep")?
+    linked = artifact_files(Path(setup.unit.loaves[0].dir), "dep", "dep")?
     io_result(linked[0].unlink())?
     incomplete = unit_key(setup.unit, setup.toolchain)?
     before_missing = io_result(attempts.read_text("utf-8", "strict"))?
@@ -688,7 +777,7 @@ def outcome_streams(
     """Compile or check `setup` with a request-local console; what that console received, as one text."""
     mut selected = toolchain.clone()
     selected.console = console.0
-    description = setup.root.joinpath("target").joinpath("incan").joinpath("units").joinpath("app.json")
+    description = descriptor_path(setup.root.joinpath("target/incan/units"), "app")
     if kind == "check":
         assert check_or_replay(setup.unit, selected, description, "text", store, key)? == 1
     else:
@@ -817,7 +906,7 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
             assert false, "an unsealed bake was found"
         None => pass
     write(staged.joinpath("app"), "first build")?
-    write(test_report(staged.joinpath("app")), "[]")?
+    publish_binary(test_report(staged.joinpath("app")), manifest_fixture([])?)?
     fact = seal(store, one, staged, "test", "app", [], "test")?
     # A test unit's report is viewed with its executable, and a lost view is recreated from the fact.
     tests = scratch.path().joinpath("tests")
@@ -826,7 +915,7 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
         assert path.is_file(), path.0
     remove(test_report(tests.joinpath("app")))?
     view_executable(store, fact, tests.joinpath("app"), "test")?
-    assert read(test_report(tests.joinpath("app")))? == "[]"
+    assert manifest_names(test_report(tests.joinpath("app")))? == []
     # A view replaced behind Oven's back is the user's; the next view restores the fact's executable.
     verify_stale_executable_receipt(tests.joinpath("app"))?
     match fact_file(store, fact, "app"):
@@ -995,7 +1084,7 @@ def verify_relative_dependency_evidence(
 
 def damage(path: Path, text: str) -> Result[None, str]:
     """Overwrite a sealed payload file, as a stray tool would, past its read-only permissions."""
-    set_permissions(path.0, Permissions.from_mode(420)).map_err((error) => str(error))?
+    set_file_mode(RustPath.new(path.0), 420u32).map_err((error) => str(error))?
     return io_result(path.write_text(text, "utf-8", "strict", None))
 
 
@@ -1009,15 +1098,15 @@ pub def test_each_test_source_keeps_its_own_executable() -> Result[None, str]:
     first_view = tests_binary(first)
     second_view = tests_binary(second)
     tests = setup.root.joinpath(f"target/incan/{first.profile}/tests")
-    assert first_view.parent().0 == tests.joinpath("test_first").0
-    assert second_view.parent().0 == tests.joinpath("test_second").0
+    assert first_view.parent().0 == tests.joinpath(component("test_first")).0
+    assert second_view.parent().0 == tests.joinpath(component("test_second")).0
     assert first_view.name() == second_view.name()
     view_baked(store, "1b00000000000000000000000000000000000000000000000000000000000000", first_view, "first")?
     view_baked(store, "1c00000000000000000000000000000000000000000000000000000000000000", second_view, "second")?
     assert read(first_view)? == "first tests"
-    assert read(test_report(first_view))? == "[\"first\"]"
+    assert manifest_names(test_report(first_view))? == ["first"]
     assert read(second_view)? == "second tests"
-    assert read(test_report(second_view))? == "[\"second\"]"
+    assert manifest_names(test_report(second_view))? == ["second"]
     return Ok(None)
 
 
@@ -1051,8 +1140,9 @@ pub def test_two_sources_of_one_project_test_at_once() -> Result[None, str]:
     assert "test_second.incn::test_second_case PASSED" in second_text, second_text
     # Each source keeps its own executable and report, so neither run could have replaced the other's.
     for name in ["first", "second"]:
-        report = read(project.joinpath(f"target/incan/debug/tests/test_{name}/pair.tests.json"))?
-        assert f"test_{name}_case" in report, report
+        directory = project.joinpath("target/incan/debug/tests").joinpath(component(f"test_{name}"))
+        report = manifest_names(test_report(directory.joinpath(component("pair"))))?
+        assert f"test_{name}_case" in report, ", ".join(report)
     return Ok(None)
 
 
@@ -1068,7 +1158,7 @@ def view_baked(store: Path, identity: str, output: Path, text: str) -> Result[No
     """Seal a test executable and its report for `identity`, then view both at `output`."""
     staged = staging(store, identity)?
     write(staged.joinpath(output.name()), f"{text} tests")?
-    write(test_report(staged.joinpath(output.name())), f"[\"{text}\"]")?
+    publish_binary(test_report(staged.joinpath(output.name())), manifest_fixture([text])?)?
     fact = seal(store, identity, staged, "test", output.name(), [], "test")?
     return view_executable(store, fact, output, "test")
 
@@ -1086,25 +1176,24 @@ def verify_record_identity() -> Result[None, str]:
     mut unit = ordinary_unit()
     original = description_digest(unit)?
     assert original == ordinary_digest()
-    assert unit.to_json().get("registry_id") is None
-    assert read_unit(unit.to_json())?.registry_id == None
+    assert unit.record().registry_id is None
+    assert read_unit(unit.record()).registry_id == None
     unit.standalone_script = true
     assert description_digest(unit)? != original
-    standalone = decode_unit_document(encode_unit_document(unit.to_json())?)?
-    assert read_unit(standalone)?.standalone_script
-    assert unit.to_json(typed=false).get(STANDALONE_SCRIPT) is None
+    standalone = decode_unit_document(encode_unit_document(unit.record())?)?
+    assert read_unit(standalone).standalone_script
     unit.standalone_script = false
     unit.registry_id = Some("sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0")
     declared = description_digest(unit)?
     assert declared != original
-    assert read_unit(unit.to_json())?.registry_id == unit.registry_id
+    assert read_unit(unit.record()).registry_id == unit.registry_id
     unit.registry_id = Some("sha256:0000000000000000000000000000000000000000000000000000000000000000")
     assert description_digest(unit)? != declared
     unit.package = "scope-a/catalog"
     left = crate_name(unit)
     unit.package = "scope/a-catalog"
     assert crate_name(unit) != left
-    files = artifact_files(Path("/not-present"), unit.package)?
+    files = artifact_files(Path("/not-present"), unit.package, unit.native_crate())?
     assert files[0].name() == f"lib{crate_name(unit)}.rlib"
     assert files[1].name() == f"{crate_name(unit)}.incnlib"
     return Ok(None)
@@ -1145,3 +1234,19 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+def verify_bounded_unit_names() -> Result[None, str]:
+    """Package placements and observation ledgers retain complete identity without unbounded components."""
+    for name in [repeated_name("a", 200), repeated_name("scope/", 100), repeated_name("é", 200)]:
+        directory = loaf_build_dir("root", name)
+        assert len(directory.name().encode()) <= 143
+        assert directory != loaf_build_dir("root", name + "b")
+        descriptor = descriptor_path(Path("root"), name)
+        assert len(descriptor.name().encode()) <= 143
+        assert descriptor != descriptor_path(Path("root"), name + "b")
+        ledger = unit_ledger(Path("root"), name)
+        assert len(ledger.name().encode()) <= 143
+        assert ledger != unit_ledger(Path("root"), name + "b")
+        assert component(name) != component(name + "b")
+    return Ok(None)

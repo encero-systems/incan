@@ -13,22 +13,26 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.history_state import HistoryPolicy
 from loaf.store.memory import root
 from loaf.store.public_views import ensure_view
+from loaf.store.view_layers import layered_view, register_layer
 from loaf.store.record_journal import (
     JOURNAL_BATCH_KEY_SCALARS, JOURNAL_BATCH_ROWS, RecordChangeKind, RecordJournal, RecordReplayFailure,
 )
 from loaf.store.record_rows import StoreRow
 from loaf.store.replay_control import JOURNAL_PREFIX
 from loaf.store.codec import (
-    EXPECT_ANY, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries, matches_value_frame,
+    EXPECT_ANY, EXPECT_REPAIR, KIND_TOMBSTONE, KIND_VALUE, Write, directory_work, encode_segment, encoded_frames,
+    frame_digest, leaf_entries, matches_value_frame,
 )
-from loaf.store.segment_data import StagedValue, payload_copy_work, payload_hash_work
+from loaf.store.segment_data import DeferredValue, StagedValue, payload_copy_work, payload_hash_work
+from loaf.store.payloads import pin_payload
 from loaf.store.staged_values import stage_value
 from loaf.store.compaction import compact
 from loaf.store.files import index_failure
 from loaf.store.index import Entry, view_hash_work, write_index
 from loaf.store.frame_proofs import FRAME_PROOF_BYTES, frame_proof_usage
-from rust::std::mem import drop
+from rust::std::mem import drop, take
 from loaf.store.path import StorePath
+from loaf.store.pending import pending_writes
 
 
 pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_observation() -> Result[None, str]:
@@ -81,11 +85,35 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     assert same.digest == third.digest and durable_commits() == commits
     assert read_counts().records == records
     println("unchanged observation: 0 frames read, 0 commits, 0 bytes written")
+    verify_inherited_bindings_keep_their_observed_revision()?
     verify_shared_revision()?
     verify_pre_index_batch_is_refused()?
+    verify_directory_rows()?
     verify_inline_value_digest()?
     verify_immutable_frame_proof()?
     return verify_recreated_store()
+
+
+def verify_inherited_bindings_keep_their_observed_revision() -> Result[None, str]:
+    """Pending inherited bindings retain both prior revisions; public journal observation still requires a plain view."""
+    store = root()
+    mut base = begin_compared(store_result(snapshot(store))?)
+    for key in ["unconditional", "conditional"]:
+        stage_put(base, key, b"same value")
+    _ = store_result(commit(base))?
+    name = store_result(layered_view("journal-layer", "home"))?
+    store_result(register_layer(store, name))?
+    selected = store_result(snapshot(store, name))?
+    mut local = begin_compared(selected)
+    stage_put(local, "unconditional", b"same value")
+    stage_put(local, "conditional", b"same value", EXPECT_REPAIR)
+    pending = store_result(pending_writes(selected, take(local.writes), {"unconditional", "conditional"}))?
+    assert len(pending.writes) == 2, "equal inherited writes did not acquire local bindings"
+    for key in ["unconditional", "conditional"]:
+        assert pending.before.get(key) == revision(selected, key)?, "an inherited binding lost its observed revision"
+    for write in pending.writes:
+        assert write.as_ref().binding is not None, "an equal inherited write would encode another frame"
+    return Ok(None)
 
 
 def verify_pre_index_batch_is_refused() -> Result[None, str]:
@@ -218,6 +246,42 @@ def revision(selected: Snapshot, key: str) -> Result[Option[str], str]:
         _ => return Ok(None)
 
 
+def verify_directory_rows() -> Result[None, str]:
+    """Preserve canonical bytes for reordered, repeated, changed, tombstone and legacy rows without a text map."""
+    first = Rc.new(Write.create(key="alpha", kind=KIND_VALUE, value=b"first", expect=EXPECT_ANY))
+    changed = Rc.new(Write.create(key="alpha", kind=KIND_VALUE, value=b"second", expect=EXPECT_ANY))
+    removed = Rc.new(Write.create(key="tab\tkey", kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
+    legacy = Rc.new(Write.create(key="", kind=KIND_VALUE, value=b"legacy", expect=EXPECT_ANY, legacy_digest=true))
+    before = directory_work()
+    canonical = store_result(encode_segment([first, removed, changed, first, legacy]))?
+    # Captured from the preceding encoder, including its repeated-frame suppression and both digest layouts.
+    assert len(canonical) == 434
+    assert hexlify(sha256.digest(canonical)) == "348f9a37c77cfdee2f3964b096da4301d0a378fdf289ae42f4ac871b7de8f5b9"
+    assert store_result(encode_segment([legacy, changed, first, removed, changed]))? == canonical
+    after = directory_work()
+    assert after - before == 10
+    println("directory: 10 input rows, identical canonical bytes")
+    return verify_duplicate_supplier()
+
+
+def verify_duplicate_supplier() -> Result[None, str]:
+    """The last equal frame supplies its bytes and any backing refusal, as in the preceding public encoder."""
+    store = root()
+    stale = StagedValue.create(b"same")
+    digest = stale.payload_digest()
+    name = hexlify(digest)
+    pin = store_result(pin_payload(store, name))?
+    stale.defer(DeferredValue(path=store.joinpath("missing-duplicate"), pin=pin, offset=0, length=4, digest=digest))?
+    missing = Rc.new(Write.from_value("duplicate", KIND_VALUE, stale, EXPECT_ANY))
+    healthy = Rc.new(Write.create(key="duplicate", kind=KIND_VALUE, value=b"same", expect=EXPECT_ANY))
+    expected = store_result(encode_segment([healthy]))?
+    assert store_result(encode_segment([missing, healthy]))? == expected
+    match encode_segment([healthy, missing]):
+        Ok(_) => return Err("a duplicate frame stopped using its final supplier")
+        Err(_) => pass
+    return Ok(None)
+
+
 def verify_inline_value_digest() -> Result[None, str]:
     """The selected frame and returned binding use the same value digest for a new inline write."""
     store = root().managed()
@@ -230,14 +294,14 @@ def verify_inline_value_digest() -> Result[None, str]:
             Ok(Some(view)) => assert view.to_bytes() == value
             _ => return Err("a staged value lent no view")
     assert payload_copy_work() == copies, "reading a staged value copied its payload"
-    assert captured.copy_payload() == value
+    assert captured.copy_payload()? == value
     assert payload_copy_work() == (copies[0] + 1, copies[1] + len(value)), "an explicit copy went uncounted"
     before = payload_hash_work()
     known = captured.payload_digest()
     assert payload_hash_work() == (before[0] + 1, before[1] + len(value))
     owner = Write.from_value("inline", KIND_VALUE, captured, EXPECT_ANY)
-    assert frame_digest(b"", owner) == known
-    assert frame_digest(b"", owner) == known
+    assert store_result(frame_digest(b"", owner))? == known
+    assert store_result(frame_digest(b"", owner))? == known
     _ = store_result(encoded_frames([Rc.new(owner)]))?
     assert payload_hash_work() == (before[0] + 1, before[1] + len(value)), "encoding rehashed its captured owner"
     stage_value(writes, "inline", captured)
@@ -281,8 +345,8 @@ def verify_legacy_inline(store: StorePath, latest: Snapshot) -> Result[None, str
     ))
     before = payload_hash_work()
     prefix = b"\x06\x00\x00\x00\x00\x00\x00\x00legacy"
-    first_digest = frame_digest(prefix, producer.as_ref())
-    assert frame_digest(prefix, producer.as_ref()) == first_digest
+    first_digest = store_result(frame_digest(prefix, producer.as_ref()))?
+    assert store_result(frame_digest(prefix, producer.as_ref()))? == first_digest
     data, frames = store_result(encoded_frames([producer]))?
     assert payload_hash_work() == (before[0] + 1, before[1] + len(prefix) + len(original))
     println(f"legacy comparison + encoding: 1 hash, {len(prefix) + len(original)} bytes")

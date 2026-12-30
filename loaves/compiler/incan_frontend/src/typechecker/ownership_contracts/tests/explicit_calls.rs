@@ -608,7 +608,7 @@ fn explicit_method_calls_retain_receiver_access() -> Result<(), Box<dyn std::err
         immutable
             .errors
             .iter()
-            .any(|error| { error.message == "Cannot mutate 'reader' - variable is immutable" }),
+            .any(|error| { error.message == "Cannot mutate 'reader' - parameter is immutable" }),
         "{:?}",
         immutable.errors
     );

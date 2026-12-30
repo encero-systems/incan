@@ -1,0 +1,52 @@
+"""
+The canonical spellings of what a registry can revoke (RFC 125).
+
+A revocation compares by exact text, so an entry in another spelling would match nothing and pass for no revocation.
+The feed reader therefore refuses a publisher or artifact entry that has none of these forms.
+"""
+
+pub const WORKFLOW_HOST: str = "https://github.com/"
+# Where OWNER/REPOSITORY/.github/workflows/FILE has its fixed components.
+const WORKFLOW_PARTS: int = 5
+const REF_PREFIX: str = "refs/"
+# An adopted version's index line names the maintainers of the repository that adopted it.
+const MAINTAINERS: str = " maintainers"
+
+
+pub def publisher_identity(value: str) -> bool:
+    """Whether `value` is an identity an index line can record: a workflow run, or a repository's maintainers."""
+    return workflow_identity(value) or maintainers_identity(value)
+
+
+def maintainers_identity(value: str) -> bool:
+    """Whether `value` is an adopted version's publisher, `OWNER/REPOSITORY maintainers`."""
+    if not value.endswith(MAINTAINERS):
+        return false
+    repository = value[:len(value) - len(MAINTAINERS)]
+    parts = repository.split("/")
+    return len(parts) == 2 and "" not in parts and " " not in repository and "\t" not in repository
+
+
+pub def workflow_identity(value: str) -> bool:
+    """
+    Whether `value` is a workflow run's identity as the registry contract records it, the text of its Sigstore
+    certificate: `https://github.com/OWNER/REPOSITORY/.github/workflows/FILE@REF`, with a full `refs/` name.
+    """
+    if not value.startswith(WORKFLOW_HOST) or " " in value or "\t" in value:
+        return false
+    sides = value[len(WORKFLOW_HOST):].split("@")
+    parts = sides[0].split("/")
+    if len(parts) != WORKFLOW_PARTS or "" in parts or parts[2:4] != [".github", "workflows"]:
+        return false
+    ref = "@".join(sides[1:])
+    return ref.startswith(REF_PREFIX) and len(ref) > len(REF_PREFIX)
+
+
+pub def archive_digest(value: str) -> bool:
+    """Recognize the canonical external spelling of a SHA-256 address."""
+    if not value.startswith("sha256:") or len(value) != 71:
+        return false
+    for character in value[7:]:
+        if character not in "0123456789abcdef":
+            return false
+    return true

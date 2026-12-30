@@ -80,6 +80,8 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_EXTERNAL: Shape = Shape {
         field(b"\xf5(!*Im", "parameters", "list<enum@234b6c9b62c7>"),
         field(b"\xf6\xa2\x14\xf7\xa5\xfc", "result", "enum@234b6c9b62c7"),
         field(b"7\xa0\x02Z\xa1\xf2", "span", "record@533bfbed0457"),
+        field(b"paylds", "container_payloads", "list<i64>"),
+        field(b"rsrc__", "result_source", "i64"),
     ]),
 };
 
@@ -413,4 +415,51 @@ pub(crate) const SHAPE_LENDING_TARGET_VARIANTS: &[ShapeVariant] = &[
     SHAPE_TARGET_VARIANTS[7],
     SHAPE_TARGET_VARIANTS[8],
     LENDING_TARGET_VARIANTS[8],
+];
+
+/// Canonical member identity of a call that consumes its environment without a static lifetime grant.
+pub(crate) const CALL_BORROWING_CLOSURE_ONCE: &[u8] = b"\x86\xa2\x8b\x84\xf6\x86";
+/// Keep the latest earlier target descriptions while adding the call-scoped consuming invocation.
+pub(crate) const BORROWING_ONCE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    SHAPE_TARGET_VARIANTS[0],
+    SHAPE_TARGET_VARIANTS[1],
+    SHAPE_TARGET_VARIANTS[2],
+    SHAPE_TARGET_VARIANTS[3],
+    SHAPE_TARGET_VARIANTS[4],
+    SHAPE_TARGET_VARIANTS[5],
+    SHAPE_TARGET_VARIANTS[6],
+    SHAPE_TARGET_VARIANTS[7],
+    SHAPE_TARGET_VARIANTS[8],
+    LENDING_TARGET_VARIANTS[8],
+    variant(
+        CALL_BORROWING_CLOSURE_ONCE,
+        "CallBorrowingClosureOnce",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
+    ),
+];
+
+/// Canonical member identity of the native consuming callback and its exact auto traits.
+pub(crate) const CALL_NATIVE_CLOSURE_ONCE: &[u8] = b"\xa4\xeb\xab\xa9\xb7\x44";
+/// Append the native consuming contract without changing descriptions used by earlier records.
+pub(crate) const NATIVE_ONCE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    BORROWING_ONCE_TARGET_VARIANTS[0],
+    BORROWING_ONCE_TARGET_VARIANTS[1],
+    BORROWING_ONCE_TARGET_VARIANTS[2],
+    BORROWING_ONCE_TARGET_VARIANTS[3],
+    BORROWING_ONCE_TARGET_VARIANTS[4],
+    BORROWING_ONCE_TARGET_VARIANTS[5],
+    BORROWING_ONCE_TARGET_VARIANTS[6],
+    BORROWING_ONCE_TARGET_VARIANTS[7],
+    BORROWING_ONCE_TARGET_VARIANTS[8],
+    BORROWING_ONCE_TARGET_VARIANTS[9],
+    BORROWING_ONCE_TARGET_VARIANTS[10],
+    variant(
+        CALL_NATIVE_CLOSURE_ONCE,
+        "CallNativeClosureOnce",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>"),
+            field(b"k\x86\xb2s\xff4", "1", "boolean"),
+            field(b"\xd4s^:&^", "2", "boolean"),
+        ],
+    ),
 ];

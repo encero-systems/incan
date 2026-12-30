@@ -44,9 +44,11 @@ impl TypeChecker {
         self.not_prepared_loaves = names;
     }
 
-    /// Mark the program being checked as the standard package `policy` names.
+    /// Mark the program being checked as the selected standard source package. Its capabilities retain the
+    /// package owner in executables as well as libraries; ordinary executable declarations stay module-owned.
     pub fn set_own_standard_package(&mut self, policy: &'static StandardPackageNamespacePolicy) {
         self.own_standard_package = Some(policy);
+        self.symbols.set_capability_package_identity(policy.package_name);
     }
 
     /// Record the module path owning this checker's declarations.
@@ -59,7 +61,7 @@ impl TypeChecker {
         self.borrow_layout_source_revision = Default::default();
     }
 
-    /// Set the defining package for declarations checked for a compiled-library artifact.
+    /// Set the declared package that owns checked source, independently of whether this request publishes a library.
     pub fn set_current_package_identity(&mut self, package_identity: Option<String>) {
         self.symbols.set_package_identity(package_identity);
     }
@@ -67,6 +69,18 @@ impl TypeChecker {
     /// Name the project library this unit links, which makes it a unit of that library's own package (DD-0007).
     pub fn set_project_library(&mut self, library: Option<String>) {
         self.project_library = library;
+    }
+
+    /// Name the module path of the program entry being checked, when this unit is a program and the checked module is
+    /// its entry. Only that module may bind its own `main` from the project library (DD-0007).
+    pub fn set_program_entry_module(&mut self, module: Option<Vec<String>>) {
+        self.program_entry_module = module;
+    }
+
+    /// Share the manifest name for diagnostic qualification of module-owned declarations. This grants no package
+    /// ownership or persistent-record namespace and does not change canonical identities or source name lookup.
+    pub fn set_diagnostic_package_name(&mut self, package: Option<Arc<str>>) {
+        self.diagnostic_package_name = package;
     }
 
     /// Install the already admitted owning package fact without changing symbol ownership or asking a registry.

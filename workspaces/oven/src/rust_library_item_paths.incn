@@ -3,16 +3,10 @@
 from std.fs import Path
 from home_paths import installed, installed_native_state
 from toolchain_types import NativeCrate
-
-
-pub def declaration_set(graph: Path) -> Path:
-    """The declaration set emitted alongside a graph by the same driver invocation."""
-    return Path(graph.0 + ".rustabi")
-
-
-pub def mixed_rust_graph(output: Path) -> Path:
-    """The Rust graph emitted beside a checked mixed artifact, separate from its Incan graph."""
-    return Path(output.0 + ".rust.incngraph")
+from rust_graph_paths import artifact_crate, artifact_graph
+pub from rust_graph_paths import (
+    declaration_set, declaration_set_files, graph_fact_set_file, graph_fact_set_suffix, mixed_rust_graph,
+)
 
 
 pub def linked_record_path(native: NativeCrate) -> Path:
@@ -22,15 +16,12 @@ pub def linked_record_path(native: NativeCrate) -> Path:
 
 pub def linked_graph_path(native: NativeCrate) -> Path:
     """Locate the graph by the archive's published crate name, regardless of the consumer's alias."""
-    artifact = Path(native.path)
-    mixed = mixed_rust_graph(artifact)
-    if mixed.is_file():
-        return mixed
-    name = artifact.name().split(".")[0].split("-")[0]
-    native_name = match name.startswith("lib"):
-        true => name[3:]
-        false => native.name
-    return artifact.parent().joinpath(native_name + ".incngraph")
+    return artifact_graph(Path(native.path), native.name)
+
+
+pub def published_crate(native: NativeCrate) -> str:
+    """The crate name the archive is published under, whatever alias the consumer binds it to."""
+    return artifact_crate(Path(native.path), native.name)
 
 
 pub def linked_record_paths(native: NativeCrate) -> Result[list[Path], str]:

@@ -1,4 +1,5 @@
 # behavior: success keeps program streams separate from metadata
+# expect-exit: 42
 # expect-stdout:
 #   program output
 

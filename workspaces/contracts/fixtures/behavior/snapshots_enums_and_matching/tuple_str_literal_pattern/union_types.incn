@@ -1,8 +1,14 @@
-# Former case union_types: union-typed values narrow through isinstance chains, type patterns and None checks, including a final nominal member (RFC 029, #2256)
+# Former case union_types: union-typed values narrow through isinstance chains, type patterns and None checks, including a final nominal member, and two union values are equal when they hold the same member with equal values, also as a field of a model that derives Eq (RFC 029, #2256)
 
 model Count:
     """Carry the nominal alternative of a closed union."""
     value: int
+
+
+@derive(Eq)
+model Choice:
+    """Compare through the derived equality of a union field."""
+    picked: int | str
 
 
 def describe_count(value: str | Count) -> str:
@@ -110,7 +116,59 @@ pub def describe_optional_narrow(value: int | str | None) -> str:
             return value.upper()
 
 
+def measure_tuple_member(value: tuple[int, str] | str) -> int:
+    """Retain a tuple payload through the normalized anonymous union layout."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+
+def measure_dict_member(value: dict[str, int] | str) -> int:
+    """Retain a dictionary payload with its concrete key and value carriers."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+
+def measure_set_member(value: set[int] | str) -> int:
+    """Retain a set payload rather than limiting unions to lists."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return len(value)
+
+
+def sized_member(value: i16 | str) -> int:
+    """Normalize a sized numeric member through its registry-owned type spelling."""
+    if isinstance(value, str):
+        return len(value)
+    else:
+        return int(value)
+
+
+def retain_generator_member(value: Generator[int] | int) -> Generator[int] | int:
+    """Move a deferred producer through a union without granting it Clone or Debug."""
+    return value
+
+
 pub def main() -> None:
+    assert measure_tuple_member((2, "x")) == 2
+    assert measure_dict_member({"x": 2}) == 1
+    assert measure_set_member({2}) == 1
+    assert sized_member(2) == 2
+    retain_generator_member((value for value in [1, 2]))
+    assert parse_value(true) == parse_value(true)
+    assert parse_value(true) != parse_value(false)
+    seven: int | str = 7
+    text: int | str = "7"
+    assert seven != text
+    measured: int | float = 2.5
+    again: int | float = 2.5
+    assert measured == again
+    assert Choice(picked=7) == Choice(picked=7)
+    assert Choice(picked=7) != Choice(picked="7")
     println(f"{normalize(parse_value(true))} {normalize(parse_value(false))}")
     println(f"{describe(parse_value(true))} {describe(parse_value(false))}")
     println(f"{label("hello")} {label(None)}")

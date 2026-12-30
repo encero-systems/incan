@@ -1,0 +1,10 @@
+from main import shown
+from helper import call_entry
+from second import twice
+
+
+def test_entry_module_names() -> None:
+    """Import `pub` names from both entry modules."""
+    assert shown() == 3
+    assert twice(5) == 10
+    call_entry()

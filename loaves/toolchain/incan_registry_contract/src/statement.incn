@@ -1,0 +1,31 @@
+"""A delegated key's signature over the exact bytes of an index, manifest or policy publication.
+
+The statement retains the registry, signing key, publication kind, feed position, payload digest and raw signature.
+Encoding a statement does not sign the publication."""
+
+
+pub enum StatementKind(str):
+    """The index, manifest or policy publication covered by a file statement."""
+
+    Index = "index"
+    Manifest = "manifest"
+    Policy = "policy"
+
+
+pub model FileStatement:
+    """
+    A delegated signature binding the exact publication digest to its registry, its path and its feed position.
+
+    It is served beside its file as `<path>.statement`. Its signed preimage is UTF-8 lines, each ending in a line
+    break: `incan-registry-statement-v1`, `registry=`, `key=` (the signing key's id), `kind=` (`index`, `manifest` or
+    `policy`), `path=` (the file's path below the served base), `sequence=` and `payload-sha256=`. The record holds no
+    path: a reader verifies it with the path it fetched. `sequence` is the feed's length in envelopes when the file
+    was signed; a file whose bytes do not change keeps its statement.
+    """
+
+    pub registry: str
+    pub key: str
+    pub kind: StatementKind
+    pub sequence: int
+    pub payload_sha256: str
+    pub signature: str

@@ -1,0 +1,144 @@
+"""The ordinary package's required Rust closure, compared from its public caller-plan receipt (#2728)."""
+
+from std.toml import TomlValue
+
+
+@derive(Eq)
+pub model RegistryInput:
+    """The path-independent facts of one selected producer; artifact paths are checked separately at each home."""
+
+    pub loaf: str
+    pub version: str
+    pub domain: str
+    pub checksum: str
+    pub features: list[str]
+    pub target: str
+    pub profile: str
+    pub entry: str
+    pub producer: str
+    pub payload: str
+    pub dependencies: list[str]
+
+
+pub def require_ordinary_inputs(units: Dict[str, RegistryInput], host: str) -> Result[None, str]:
+    """
+    Require the named ordinary-package closure without confusing host macros and target libraries.
+
+    1. Check every reported identity and bind host producers to the tested installation's verified host triple.
+    2. Require the exact requested versions and their necessary features.
+    3. Require the unified JSON feature set and matching serde/derive versions.
+    """
+    # 1. Each reported row must describe the domain/key it was selected under.
+    for key in units.keys():
+        unit = units[key]
+        if unit.domain not in ["host", "target"] or key != f"{unit.domain}:{unit.loaf}":
+            return Err(f"the ordinary package receipt misidentifies {key}; report its selected domain and Loaf")
+        for digest in [unit.checksum, unit.entry, unit.producer] + unit.dependencies:
+            require_digest(digest)?
+        # Payload admissions expose bare SHA-256 hex; producer identities retain their scheme tag.
+        require_digest("sha256:" + unit.payload)?
+    # 2. These versions/features are the issue's requested closure, not the current SDK's available subset.
+    required = [
+        ("markdown", "1.0.0", ["serde"]),
+        ("caseless", "0.2.2", []),
+        ("unicode-id", "0.3.7", ["no_std"]),
+        ("unicode-normalization", "0.1.25", ["default", "std"]),
+        ("tinyvec", "1.13.3", ["alloc"]),
+        ("serde_json", "1.0.151", ["default", "raw_value", "std", "unbounded_depth"]),
+    ]
+    target = required_unit(units, "markdown", "target")?.target
+    for loaf, version, features in required:
+        unit = required_unit(units, loaf, "target")?
+        if unit.version != version or unit.target != target or unit.target == "":
+            return Err(
+                f"the ordinary package needs target {loaf} {version} for {target}; inspect its selected producer",
+            )
+        for feature in features:
+            if feature not in unit.features:
+                return Err(f"the ordinary package selected {loaf} without {feature}; select the complete feature union")
+    _ = required_unit(units, "brotli", "target")?
+    # 3. JSON must use one exact union; a proc macro is a host executable, even for a native-target consumer.
+    json = required_unit(units, "serde_json", "target")?
+    if json.features != ["default", "raw_value", "std", "unbounded_depth"]:
+        return Err("the selected serde_json unit must have exactly default, std, raw_value, unbounded_depth")
+    serde = required_unit(units, "serde", "target")?
+    derive = required_unit(units, "serde_derive", "host")?
+    if "derive" not in serde.features or serde.version != derive.version:
+        return Err("the ordinary package needs serde's derive feature and a matching host serde_derive version")
+    if derive.target != host:
+        return Err(
+            "the ordinary package selected serde_derive for another host; compile its macro for the running host",
+        )
+    for unit in units.values():
+        triple = match unit.domain:
+            "target" => target
+            _ => derive.target
+        if unit.target == "" or unit.target != triple:
+            return Err(f"the ordinary package selected {unit.loaf} for another {unit.domain} target")
+        if unit.loaf == "crates-io/serde_derive" and unit.domain != "host":
+            return Err("the ordinary package must select serde_derive in the host domain")
+    return Ok(None)
+
+
+def required_unit(units: Dict[str, RegistryInput], loaf: str, domain: str) -> Result[RegistryInput, str]:
+    """The required producer under its declared domain; another domain cannot satisfy the requirement."""
+    key = f"{domain}:crates-io/{loaf}"
+    if key not in units:
+        return Err(f"the ordinary package receipt omits {key}; ship and select its complete producer closure")
+    return Ok(units[key])
+
+
+def require_digest(value: str) -> Result[None, str]:
+    """Require a complete SHA-256 identity, rather than accepting an arbitrary nonempty report field."""
+    if not value.startswith("sha256:") or len(value) != 71:
+        return Err("the ordinary package receipt has an incomplete digest; retain its full SHA-256 identity")
+    for character in value[7:]:
+        if character not in "0123456789abcdef":
+            return Err("the ordinary package receipt has a malformed digest; retain its lowercase SHA-256 identity")
+    return Ok(None)
+
+
+pub def require_locked_inputs(units: Dict[str, RegistryInput], lock: TomlValue) -> Result[None, str]:
+    """Match selected report identities to the independently resolved public lock, indexed once by compiled entry."""
+    format = lock.get[int]("format").map_err((error) => error.message())?
+    if format != 1:
+        return Err("oven.lock has another format; compare the ordinary package against its current generated lock")
+    rows = lock.get_value("loaf").map_err((error) => error.message())?
+    mut locked: Dict[str, TomlValue] = {}
+    for row in rows.as_array().map_err((error) => error.message())?:
+        if row.get[str]("origin").map_err((error) => error.message())? != "toolchain":
+            continue
+        entry = row.get[str]("entry").map_err((error) => error.message())?
+        if entry in locked:
+            return Err("oven.lock repeats a compiled entry; retain one unambiguous resolved producer")
+        locked[entry] = row
+    for unit in units.values():
+        if unit.entry not in locked:
+            return Err(f"the reported {unit.loaf} producer is absent from oven.lock; compare the selected closure")
+        row = locked[unit.entry]
+        for field, expected in [("name", unit.loaf), ("version", unit.version), ("checksum", unit.checksum)]:
+            actual = row.get[str](field).map_err((error) => error.message())?
+            if actual != expected:
+                return Err(f"{unit.loaf}'s reported {field} differs from oven.lock; retain the locked identity")
+        dependencies = row.get_value("dependencies").map_err((error) => error.message())?
+        entries = [
+            child.get[str]("entry").map_err((error) => error.message())?
+            for child in dependencies.as_array().map_err((error) => error.message())?
+        ]
+        if sorted(entries) != unit.dependencies:
+            return Err(f"{unit.loaf}'s reported dependencies differ from oven.lock; retain its exact compiled edges")
+        selections = row.get_value("features").map_err((error) => error.message())?
+        mut matched = 0
+        for selected in selections.as_array().map_err((error) => error.message())?:
+            domain = selected.get[str]("domain").map_err((error) => error.message())?
+            if domain == unit.domain:
+                target = selected.get[str]("target").map_err((error) => error.message())?
+                if domain == "target" and target != unit.target:
+                    return Err(f"{unit.loaf}'s reported target differs from oven.lock; compile for its selected target")
+                enabled = selected.get[list[str]]("enabled").map_err((error) => error.message())?
+                if sorted(enabled) != unit.features:
+                    return Err(f"{unit.loaf}'s reported features differ from oven.lock; retain the selected union")
+                matched += 1
+        if matched != 1:
+            return Err(f"{unit.loaf}'s report has no unique locked {unit.domain} selection; retain its exact domain")
+    return Ok(None)

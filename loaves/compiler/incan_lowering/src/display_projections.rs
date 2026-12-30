@@ -332,6 +332,7 @@ pub(crate) fn frozen_list_borrow_declaration(
         crate::frozen_equality::frozen_reference_type(storage)?
     };
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::borrow_frozen_list".into(),
         type_arguments: vec![element.clone()],
         parameters: vec![reference, PlanType::Int],
@@ -347,6 +348,9 @@ pub(crate) fn shared_dictionary_element(
     index: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    if let Some(value) = crate::hashed_walks::walked_value(builder, &container, index, false, span)? {
+        return Ok(value);
+    }
     let [key, _] = dictionary_types(&place_type(&builder.locals, &container))?;
     let (_, probe) = dictionary_probe(builder, index, &key, false, span)?;
     dictionary_element(builder, container, probe, span)
@@ -422,6 +426,10 @@ pub(crate) fn dictionary_element_declaration(
         parameters.push(crate::dictionary_key_text::formatter_pointer(probe));
     }
     Ok(ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0, 2],
+            result_source: Some(0),
+        },
         path: path.into(),
         type_arguments: vec![key, probe_type, value.clone()],
         parameters,

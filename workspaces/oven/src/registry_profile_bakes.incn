@@ -1,0 +1,311 @@
+"""Realize selected registry source work through ordinary source admission and the existing native producer."""
+
+from std.fs import Path
+from std.hash import sha256
+from std.encoding.hex import hexlify
+from rust::std::collections import HashSet
+from rust::std::rc import Rc
+from closure_sources import LockedSource, StagedSource
+from closure_compile import HOST_UNIT_PROFILE
+from compile_time_trust import decide_registry
+from git_store import GitStore
+from files import make_directory
+from intake import ManifestReader
+from loaf_local_graph import LocalDemand, LocalFacet, local_facets
+from observation import ObservationClock
+from provider_body_work import ProviderBodyWork
+from registry_profile_selection import has_source, producer_request, source_only
+from registry_units import RegistryDemand, RegistryUnit, RegistryUnits
+from rust_activation import DependencyDomain, TargetConfiguration
+from rust_build import RustBuild, prepared_build, rust_output, rust_library_view
+from rust_fact_inputs import prepare_rust_inputs
+from rust_fact_out import verify_restored_out
+from rust_fact_selection import FactBinding, SelectedFact, bound_facts, recorded_facts, selected_fact
+from rust_link_materialize import compiles_links
+from rust_manifest import RustFacet, package_environment, rust_facet
+from rust_publisher_inputs import PublisherRustInputs
+from rust_registry import registry_selection
+from rust_target import compiler_version, target_configuration
+from rust_units import compile_rust_library
+from source_archive_codec import archive_digest, encoded_archive_digest, read_archive
+from toolchain import load_toolchain, rust_compiler
+from toml_fields import optional_flag, read_manifest
+from unit_publication import publication
+from registry_metadata import published_crate_identity
+from pub::incan_platform.error_text import io_result
+
+
+pub def realize_profiles(
+    registry: RegistryUnits, profile: str, work: Option[ProviderBodyWork] = None,
+    unattended: bool = false, project: str = "",
+) -> Result[RegistryUnits, str]:
+    """
+    Realize source work only after the unique producer graph has been selected.
+
+    1. Keep a fully compiled graph unchanged, including host-domain producers in any profile.
+    2. Evaluate only the selected source graph, once per entry, after its dependencies.
+    3. Bind the resulting producer identities without another catalog selection.
+    """
+    # 1. Ordinary installed hits do no source, toolchain or filesystem work here.
+    if len([unit for unit in registry.units if source_only(unit)]) == 0:
+        return Ok(registry)
+    # 2. The invocation owns this memo, while the ordinary Bakery owns admitted sources and native payloads.
+    trust = decide_registry(registry, project, unattended)?
+    if len(trust.missing) > 0:
+        return Err(trust.stop())
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    base = prepared_build(RustBuild(
+        project=project, rustc=rustc, profile=profile, registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+        provider_body_work=work, unattended=unattended, covered_by=trust.covered_by,
+    ))?
+    mut producers = ProfileBakes(entries=Rc.new({profile_key(unit): unit for unit in registry.units}), request=base)
+    # 3. Only completed producer identities become artifact bindings.
+    return producers.complete(registry)
+
+
+class ProfileBakes:
+    """One selected graph's dependency-ordered production and completed-entry memo."""
+
+    pub entries: Rc[Dict[str, RegistryUnit]]
+    pub request: RustBuild
+    completed: Dict[str, RegistryUnit] = {}
+    search: Dict[str, list[str]] = {}
+    visiting: set[str] = set()
+
+    pub def complete(mut self, registry: RegistryUnits) -> Result[RegistryUnits, str]:
+        """Evaluate the selected entries and remap their bindings to completed identities without resolving again."""
+        for unit in registry.units:
+            self.evaluate(profile_key(unit))?
+        # A changed child forces its parent through the producer; no old artifact is relabeled.
+        units = [self.completed[profile_key(unit)] for unit in registry.units]
+        bindings = {
+            key: self.completed[self.bound_key(registry.bindings[key], key.split(":")[0])].identity()
+            for key in registry.bindings.keys()
+        }
+        return Ok(RegistryUnits(
+            units=units, search=sorted(list(set([unit.directory for unit in units]))),
+            offers=registry.offers, bindings=bindings,
+            anchors=registry.anchors, recorded_bindings=registry.recorded_bindings,
+            installation_bindings=registry.installation_bindings, resolution_mode=registry.resolution_mode,
+        ))
+
+    def evaluate(mut self, entry: str) -> Result[None, str]:
+        """Evaluate one selected producer once, rebuilding a parent only when its profile or linked entries change."""
+        if entry in self.completed:
+            return Ok(None)
+        if entry in self.visiting:
+            return Err(f"registry producer graph has a cycle at {entry}")
+        self.visiting.add(entry)
+        # A shared immutable handle keeps this entry alive while dependency evaluation mutates the work memo.
+        entries = self.entries.clone()
+        original = entries.as_ref()[entry]
+        keys = [self.bound_key(child, original.domain) for child in original.dependencies]
+        for child in keys:
+            self.evaluate(child)?
+        children = [self.completed[child] for child in keys]
+        dependencies = [child.identity() for child in children]
+        directories = merged_search([self.search[child] for child in keys])
+        mut unit = original.clone()
+        changed = source_only(original)
+        if changed or dependencies != original.dependencies:
+            if not has_source(original):
+                return Err(
+                    f"registry unit {original.loaf} {original.version} with features {original.features} requires "
+                    + f"profile {self.request.profile}; available profiles [{original.profile}]: "
+                    + "its linked dependency changed and no admitted source archive is available",
+                )
+            unit = self.bake(original, children, directories)?
+            unit.dependencies = dependencies
+        self.completed[entry] = unit
+        self.search[entry] = merged_search([[unit.directory], directories])
+        _ = HashSet.remove(self.visiting, entry)
+        return Ok(None)
+
+    def bound_key(self, entry: str, domain: str) -> str:
+        """A procedural macro always uses the host slot; another child inherits its parent's use domain."""
+        hosted = "host:" + entry
+        if hosted in self.entries.as_ref() and self.entries.as_ref()[hosted].kind == "proc-macro":
+            return hosted
+        return domain + ":" + entry
+
+    def bake(
+        self, original: RegistryUnit, children: list[RegistryUnit], search: list[str],
+    ) -> Result[RegistryUnit, str]:
+        """
+        Admit the exact source once, activate its manifest and compile it through the ordinary profile-keyed Bakery.
+        Generated views belong to the consumer's ordinary target directory; admitted source bytes stay immutable.
+        """
+        root, manifest_digest = admitted_source(original)?
+        reader = ManifestReader.for_issued({root.joinpath("loaf.toml").0: manifest_digest})
+        mut configuration = target_configuration(self.request.rustc)?
+        mut domain = DependencyDomain.Target
+        if original.domain == "host":
+            domain = DependencyDomain.Host
+            configuration = configuration.host_configuration()
+        facets = local_facets(LocalDemand(
+            project=root.0, domain=domain, features=original.features, defaults=false,
+        ), configuration, reader=reader)?
+        if len(facets) != 1:
+            return Err(f"{original.loaf} {original.version}: registry source retains an unbound local dependency")
+        facet = facets[0]
+        if (facet.package, facet.version, facet.features) != (
+            original.loaf, original.version, original.features,
+        ):
+            return Err(f"{original.loaf} {original.version}: admitted source disagrees with the selected registry unit")
+        registry = source_bindings(facet, children, search)?
+        mut request = self.request.clone()
+        request.profile = producer_request(original.domain, HOST_UNIT_PROFILE)
+        request.registry = registry
+        request.manifests = reader
+        declared = rust_facet(root.0, true, reader)?
+        if declared.kind != original.kind or facet.domain.value() != original.domain:
+            return Err(
+                f"{original.loaf} {original.version}: admitted source disagrees with the selected kind or domain",
+            )
+        consumer = match self.request.project:
+            "" => Path(".")
+            _ => Path(self.request.project)
+        output = rust_output(io_result(consumer.resolve())?, request.profile)
+        view = rust_library_view(output, facet, declared, request.profile)
+        work = output.joinpath("registry-inputs").joinpath(view.name())
+        make_directory(work.parent())?
+        held = io_result(work.lock_exclusive())?
+        request.publisher = Some(source_inputs(
+            original, root, facet, declared, request, configuration, work, manifest_digest,
+        )?)
+        if let Some(inputs) = request.publisher:
+            if let Some(out) = inputs.out:
+                verify_restored_out(out)?
+        built = compile_rust_library(facet, declared, output, request, {}, [])?
+        if not built.reused:
+            if let Some(work) = request.provider_body_work:
+                work.record_registry_bake()
+        identity, _digest = publication(Path(built.artifact))?
+        name, hash = published_crate_identity(built.artifact, request.rustc)?
+        mut unit = original.clone()
+        unit.entry = identity
+        unit.profile = request.profile
+        unit.target = configuration.triple
+        unit.artifact = built.artifact
+        unit.directory = built.directory
+        unit.name = name
+        unit.crate_hash = hash
+        unit.refusal = ""
+        _ = held
+        return Ok(unit)
+
+
+def admitted_source(unit: RegistryUnit) -> Result[tuple[Path, str], str]:
+    """Read and authenticate one canonical archive, then share its immutable ordinary source admission."""
+    archive = io_result(Path(unit.source_archive).read_bytes())?
+    if encoded_archive_digest(archive) != unit.source_digest:
+        return Err(f"{unit.loaf} {unit.version}: admitted registry source archive digest changed")
+    entries = read_archive(archive)?
+    if archive_digest(entries)? != unit.source_digest:
+        return Err(f"{unit.loaf} {unit.version}: registry source archive is not canonical")
+    manifests = [entry.data for entry in entries if entry.path == "loaf.toml"]
+    if len(manifests) != 1:
+        return Err(f"{unit.loaf} {unit.version}: admitted registry archive must have one root manifest")
+    manifest_digest = hexlify(sha256.digest(manifests[0]))
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    digest = store.admit(Path(unit.source_archive), unit.loaf, entries, clock)?
+    match store.admitted(unit.source_archive, digest)?:
+        Some(root) => return Ok((root, manifest_digest))
+        None => return Err(f"{unit.loaf} {unit.version}: registry source admission produced no source")
+
+
+def source_bindings(facet: LocalFacet, children: list[RegistryUnit], search: list[str]) -> Result[RegistryUnits, str]:
+    """Bind active manifest aliases only to the parent's already selected exact children, without selecting again."""
+    mut by_loaf: Dict[str, list[RegistryUnit]] = {}
+    for unit in children:
+        if unit.loaf not in by_loaf:
+            by_loaf[unit.loaf] = []
+        by_loaf[unit.loaf].append(unit)
+    mut bindings: Dict[str, str] = {}
+    for record in facet.registry:
+        selection = registry_selection(record)?
+        demand = RegistryDemand(selection=selection, domain=facet.domain.value())
+        candidates = [
+            unit for unit in by_loaf.get(selection.loaf, []) if unit.qualifies(selection)?
+            and (unit.domain == facet.domain.value() or unit.kind == "proc-macro")
+        ]
+        if len(candidates) != 1:
+            return Err(f"{facet.package}: selected source alias {selection.loaf} has {len(candidates)} exact children")
+        bindings[demand.key()] = candidates[0].identity()
+    return Ok(RegistryUnits(units=children, search=search, bindings=bindings))
+
+
+def source_inputs(
+    unit: RegistryUnit, root: Path, facet: LocalFacet, declared: RustFacet, request: RustBuild,
+    configuration: TargetConfiguration, work: Path, manifest_digest: str,
+) -> Result[PublisherRustInputs, str]:
+    """Select recorded build facts for the requested profile; unavailable tools remain an explicit refusal."""
+    document = read_manifest(root, request.manifests)?
+    binding = FactBinding(
+        toolchain=compiler_version(request.rustc)?.split("\n")[0].strip(), target=configuration.triple,
+        profile=request.profile, features=facet.features,
+    )
+    environment = package_environment(root.0, declared, declared.crate_name)
+    facts = recorded_facts(document)?
+    for recorded in bound_facts(binding, facts):
+        if compiles_links(recorded, configuration, root.joinpath("loaf.toml").0)?:
+            return Err(missing_native_unit(unit, binding))
+    fact = selected_fact(unit.loaf, optional_flag(document, "rust.build-script", false)?, binding, facts)?
+    match fact:
+        SelectedFact.Plain => return Ok(PublisherRustInputs(environment=environment))
+        SelectedFact.Unavailable(reason) => return Err(reason)
+        SelectedFact.Recorded(fact) =>
+            if len(fact.tools) > 0:
+                return Err(f"{unit.loaf} {unit.version}: no admitted native tool producer for the selected Rust fact")
+            # The archive is the admitted source authority; it must carry any outputs the selected fact names.
+            source = StagedSource(
+                source=LockedSource(
+                    loaf=unit.loaf, version=unit.version, issuer=unit.registry, revision=source_revision(unit)?,
+                    checksum=unit.source_digest,
+                ), root=root, manifest_digest=manifest_digest,
+                committed_out=root.joinpath("out"), out_manifest_prefix="out/", generated={
+                    record.path[4:]: record.digest[7:] for record in fact.out if record.path.startswith("out/")
+                },
+            )
+            prepared = prepare_rust_inputs(source, fact, environment, Some(work.joinpath("out")))?
+            return Ok(PublisherRustInputs(
+                cfg=prepared.cfg, environment=prepared.environment, out=prepared.out,
+            ))
+
+
+def missing_native_unit(unit: RegistryUnit, binding: FactBinding) -> str:
+    """Name the release unit a build needs and cannot make itself: C is compiled where a unit is published only."""
+    return (f"{unit.loaf} {unit.version}: the installed registry offers no {binding.profile} unit for {binding.target} "
+        + f"with features [{", ".join(binding.features)}] that this build can link; the unit contains compiled C, "
+        + "which only the publisher of a release compiles; install a toolchain release that ships it, or select "
+        + f"another version of {unit.loaf}")
+
+
+def profile_key(unit: RegistryUnit) -> str:
+    """Keep target and host uses distinct even when both initially reuse the same compiled entry."""
+    return unit.domain + ":" + unit.identity()
+
+
+def merged_search(groups: list[list[str]]) -> list[str]:
+    """Keep one search path per completed child directory; only the selected graph is traversed."""
+    mut paths: set[str] = set()
+    for group in groups:
+        for path in group:
+            paths.add(path)
+    return sorted(list(paths))
+
+
+def source_revision(unit: RegistryUnit) -> Result[int, str]:
+    """Preserve an admitted revision; legacy source rows without one carry zero and never invent provenance."""
+    if unit.source_revision == "":
+        return Ok(0)
+    mut value = 0
+    for byte in unit.source_revision.encode("utf-8"):
+        digit = int(byte) - 48
+        if digit < 0 or digit > 9 or value > (9223372036854775807 - digit) // 10:
+            return Err(f"{unit.loaf} {unit.version}: invalid admitted source revision")
+        value = value * 10 + digit
+    return Ok(value)

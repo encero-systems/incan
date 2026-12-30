@@ -5,13 +5,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use incan_driver::unit::{UnitDescription, UnitKind};
-use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+use incan_mir_plan_native::{CalleeKind, PlanType, TerminatorKind};
 
-use super::{issue_fixture, prepare_frames};
+use super::source_check::check_fixture_with_loaves;
+use super::{issue_fixture, issue_fixture_archive, prepare_frames};
 use crate::adapter::CompilationSession;
 use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
 use crate::adapter::compilation_session::NativePlacement;
 use crate::adapter::tests::{describe_native_fixture, native_fixture_home};
+
+#[path = "partial_presets_tests.rs"]
+mod partial_presets;
 
 const FIXTURE: &str = "INCAN_CHECKED_NATIVE_PROGRAM_FIXTURE";
 const CASE: &str = "adapter::active_plan::checked_source_tests::program_tests::checked_native_program_matches_independent_native_sessions";
@@ -280,7 +284,7 @@ fn installed_linker() -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// Run exactly the declaration-first native consumer in the process selected by the harness.
 fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let identity = crate::identity::verify_loaded_test_sysroot()?;
-    let unit = UnitDescription::read(&directory.join("unit.json")).map_err(|why| why.message)?;
+    let unit = UnitDescription::read(&directory.join("unit.comic")).map_err(|why| why.message)?;
     let dependencies = crate::frontend::dependencies(&unit, &[])?;
     let (plan, headers, checked) = prepare_frames(directory, "program", &[])?;
     let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
@@ -323,7 +327,12 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Start a fresh native process with the same authored inputs and an empty native cache at the same path.
-fn compare_fresh_program(directory: &Path, revision: &str, warm: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+fn compare_fresh_program(
+    directory: &Path,
+    revision: &str,
+    warm: &[u8],
+    expected_status: i32,
+) -> Result<(), Box<dyn std::error::Error>> {
     let state = directory.join("native");
     let warm_state = directory.join("warm");
     let store = directory.join("link-store");
@@ -345,7 +354,7 @@ fn compare_fresh_program(directory: &Path, revision: &str, warm: &[u8]) -> Resul
         String::from_utf8_lossy(&fresh.stdout),
         String::from_utf8_lossy(&fresh.stderr),
     );
-    assert!(Command::new(&output).status()?.success());
+    assert_eq!(Command::new(&output).status()?.code(), Some(expected_status));
     assert!(
         warm == fs::read(&output)?,
         "warm and independent native program outputs differ after {revision}"
@@ -369,11 +378,11 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     let path = directory.path();
     issue_fixture(path, INITIAL)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
-    assert!(Command::new(&output).status()?.success());
+    assert_eq!(Command::new(&output).status()?.code(), Some(8));
     let mut previous = fs::read(&output)?;
 
     for (revision, source) in [("body-edit", BODY_EDIT), ("signature-edit", SIGNATURE_EDIT)] {
@@ -381,9 +390,11 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
         compile_program(path)?;
         let current = fs::read(&output)?;
         assert!(current != previous, "the native output did not change after {revision}");
-        compare_fresh_program(path, revision, &current)?;
+        assert_eq!(Command::new(&output).status()?.code(), Some(9));
+        compare_fresh_program(path, revision, &current, 9)?;
         previous = current;
     }
+    verify_integer_entries()?;
     verify_checked_program(FROZEN_READS, "frozen-reads")?;
     verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
     verify_typed_sequences()?;
@@ -454,10 +465,13 @@ fn verify_generator_operations() -> Result<(), Box<dyn std::error::Error>> {
                     "incan_native_runtime::count_generator",
                 ],
             ),
-            ("text_any", &["incan_native_runtime::any_text_callable_generator"]),
-            ("set_flat_map", &["incan_native_runtime::flat_map_int_set_generator"]),
-            ("map_models", &["incan_native_runtime::item_callable_step_generator"]),
-            ("__incan_map_step_", &["incan_native_runtime::once_generator"]),
+            ("text_any", &["incan_native_runtime::any_value_generator"]),
+            ("set_flat_map", &["incan_native_runtime::flat_map_value_generator"]),
+            ("map_models", &["incan_std_primitives::iter::Generator::map"]),
+            (
+                "__incan_generator_step_list_zip",
+                &["incan_native_runtime::once_generator"],
+            ),
             ("gen_zip", &["incan_native_runtime::zip_generators"]),
             ("list_zip", &["incan_native_runtime::zip_lists_generator"]),
         ],
@@ -513,28 +527,90 @@ fn verify_typed_sequences() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(TYPED_SEQUENCES, "typed-sequences")
 }
 
+/// Describe executable source before checking so its Rust-only imports have the graph facts Oven selected.
+/// The descriptor is retained for native compilation, and the fixture directory owns all source and checked files.
+fn issue_program_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = directory.join("lease.incn");
+    fs::write(&path, source)?;
+    let descriptor = describe_native_fixture(&path, "debug")?;
+    let unit = UnitDescription::parse(&descriptor, &path).map_err(|why| why.message)?;
+    let loaves = crate::adapter::fixture_prelude::from_unit(&unit)?;
+    let module = check_fixture_with_loaves(source, None, vec!["lease".into()], loaves)?;
+    issue_fixture_archive(directory, module)?;
+    fs::write(directory.join("unit.comic"), descriptor)?;
+    fs::create_dir(directory.join("native"))?;
+    Ok(())
+}
+
 /// Run a focused probe through two independent checked native program sessions.
 pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
+    verify_program_status(source, revision, 0).map(|_| ())
+}
+
+/// Observe a checked program's exact status and streams, then require an independent session's same bytes and status.
+fn verify_program_status(
+    source: &str,
+    revision: &str,
+    expected_status: i32,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    issue_fixture(path, source)?;
-    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
-    fs::create_dir(path.join("native"))?;
+    issue_program_fixture(path, source)?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
-    assert!(Command::new(&output).status()?.success());
-    compare_fresh_program(path, revision, &fs::read(output)?)
+    let observed = Command::new(&output).output()?;
+    assert_eq!(observed.status.code(), Some(expected_status), "{observed:?}");
+    compare_fresh_program(path, revision, &fs::read(output)?, expected_status)?;
+    Ok(observed)
+}
+
+/// Exercise integer and Result statuses after synchronous or async completion, including buffered owner cleanup.
+fn verify_integer_entries() -> Result<(), Box<dyn std::error::Error>> {
+    for (signature, value, status, revision) in [
+        ("def main() -> int", "3", 3, "integer"),
+        ("async def main() -> int", "3", 3, "async-integer"),
+        ("def main() -> Result[int, str]", "Ok(3)", 3, "integer-result"),
+        (
+            "async def main() -> Result[int, str]",
+            "Ok(3)",
+            3,
+            "async-integer-result",
+        ),
+        ("def main() -> Result[int, str]", r#"Err("bad")"#, 1, "integer-error"),
+        (
+            "async def main() -> Result[int, str]",
+            r#"Err("bad")"#,
+            1,
+            "async-integer-error",
+        ),
+    ] {
+        let source = format!("{signature}:\n    return {value}\n");
+        let observed = verify_program_status(&source, revision, status)?;
+        if status == 1 {
+            assert!(String::from_utf8_lossy(&observed.stderr).contains("Error: \"bad\""));
+        }
+    }
+    for (keyword, revision) in [("def", "buffered-integer"), ("async def", "buffered-async-integer")] {
+        let source = format!(
+            r#"from rust::std::io import BufWriter, Write, stdout
+
+{keyword} main() -> int:
+    mut writer = BufWriter.new(stdout())
+    _ = writer.write_all(b"buffered output\n")
+    return 3
+"#
+        );
+        let observed = verify_program_status(&source, revision, 3)?;
+        assert_eq!(observed.stdout, b"buffered output\n");
+    }
+    Ok(())
 }
 
 /// Compile a program that must fail, run it once and return its standard error.
 fn failed_program_stderr(source: &str) -> Result<String, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    issue_fixture(path, source)?;
-    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
-    fs::create_dir(path.join("native"))?;
+    issue_program_fixture(path, source)?;
     compile_program(path)?;
     let output = Command::new(path.join(EXECUTABLE)).output()?;
     assert!(!output.status.success(), "the failing program succeeded");
@@ -566,5 +642,309 @@ fn a_failed_assert_names_its_condition() -> Result<(), Box<dyn std::error::Error
         let stderr = failed_program_stderr(source)?;
         assert!(stderr.starts_with(expected), "{source}\nreported:\n{stderr}");
     }
+    Ok(())
+}
+
+/// A `raises` assert with a computed message passes when its call raises the expected error, and reports the computed
+/// message when the call raises another error.
+#[test]
+fn a_raises_assert_with_a_computed_message_follows_its_outcome() -> Result<(), Box<dyn std::error::Error>> {
+    const PARSE: &str = "def parse_number(value: str) -> int:\n    return int(value)\n\n";
+    verify_checked_program(
+        &format!(
+            "{PARSE}def main() -> None:\n    label = \"bad\"\n    \
+             assert parse_number(label) raises ValueError, f\"invalid {{label}}\"\n    println(\"passed\")\n"
+        ),
+        "raises-computed-message",
+    )?;
+    let stderr = failed_program_stderr(&format!(
+        "{PARSE}def main() -> None:\n    label = \"bad\"\n    \
+         assert parse_number(label) raises KeyError, f\"expected a key error for {{label}}\"\n"
+    ))?;
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "AssertionError: expected a key error for bad"),
+        "reported:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// A `mut` parameter of a tuple, sized number or frozen value writes through to its caller, and the caller's later
+/// reads see the write, including a tuple built from the changed value; an int argument stays the caller's own copy.
+#[test]
+fn mutable_copy_arguments_reach_the_caller() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = concat!(
+        "const SECOND: FrozenStr = \"b\"\n",
+        "const SECOND_BYTES: FrozenBytes = b\"b\"\n",
+        "const FIRST_LIST: FrozenList[int] = [1]\n",
+        "const SECOND_LIST: FrozenList[int] = [2]\n\n",
+        "def pair(mut value: tuple[int, int]) -> None:\n    value = (3, 4)\n\n",
+        "def narrow(mut value: i16) -> None:\n    value = 2i16\n\n",
+        "def text(mut value: FrozenStr) -> None:\n    value = SECOND\n\n",
+        "def bytes_value(mut value: FrozenBytes) -> None:\n    value = SECOND_BYTES\n\n",
+        "def frozen(mut value: FrozenList[int]) -> None:\n    value = SECOND_LIST\n\n",
+        "def copied(mut value: int) -> None:\n    value = 2\n\n",
+        "def main() -> None:\n",
+        "    mut tuple_value = (1, 2)\n    pair(tuple_value)\n    assert tuple_value == (3, 4)\n",
+        "    mut small = 1i16\n    narrow(small)\n    doubled = (small, small)\n    assert doubled == (2i16, 2i16)\n",
+        "    mut string: FrozenStr = \"a\"\n    text(string)\n    assert string == SECOND\n",
+        "    mut data: FrozenBytes = b\"a\"\n    bytes_value(data)\n    assert data == SECOND_BYTES\n",
+        "    mut values: FrozenList[int] = FIRST_LIST\n    frozen(values)\n    assert values == SECOND_LIST\n",
+        "    mut original = 1\n    copied(original)\n    assert original == 1\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, PROGRAM)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.comic"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = Command::new(path.join(EXECUTABLE)).output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+/// A function item reaches a Callable bound with keyword defaults: a call that omits a keyword takes the item's own
+/// default, held by value or through a `mut` parameter, and a call that supplies it, or omits one of two, runs too.
+#[test]
+fn a_keyword_default_bound_runs_omitted_and_supplied_keywords() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = concat!(
+        "def omitted[F with Callable[(text: str, /, *, limit: int = ...) -> str]](renderer: F) -> str:\n",
+        "    return renderer(\"hello\")\n\n",
+        "def omitted_mut[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:\n",
+        "    return renderer(\"hello\")\n\n",
+        "def supplied[F with Callable[(text: str, /, *, limit: int = ...) -> str]](renderer: F) -> str:\n",
+        "    return renderer(\"hello\", limit=3)\n\n",
+        "def one_of_two[F with Callable[(text: str, /, *, start: int = ..., limit: int = ...) -> str]](renderer: F) -> str:\n",
+        "    return renderer(\"hello\", limit=3)\n\n",
+        "def cut(text: str, /, *, limit: int = 4) -> str:\n    return text[:limit]\n\n",
+        "def window(text: str, /, *, start: int = 1, limit: int = 5) -> str:\n    return text[start:limit]\n\n",
+        "def main() -> None:\n",
+        "    assert omitted(cut) == \"hell\"\n",
+        "    assert omitted_mut(cut) == \"hell\"\n",
+        "    assert supplied(cut) == \"hel\"\n",
+        "    assert one_of_two(window) == \"el\"\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, PROGRAM)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.comic"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = Command::new(path.join(EXECUTABLE)).output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+/// A closed enum that only an instantiated generic frame names has a layout: `Pick[int]` and `Pick[str]` inside
+/// `wrap`, and `Pick[int]` nested in an Option inside `unwrap_held`. The written-out frame is the guard.
+const GENERIC_FRAME_ENUMS: &str = r#"
+enum Pick[T]:
+    One(T)
+    Two
+
+
+def wrap[T](value: T, other: T) -> T:
+    picked: Pick[T] = Pick.One(value)
+    match picked:
+        Pick.One(found) =>
+            return found
+        Pick.Two =>
+            return other
+
+
+def unwrap_held[T](value: T, other: T) -> T:
+    held: Option[Pick[T]] = Some(Pick.One(value))
+    match held:
+        Some(inner) =>
+            match inner:
+                Pick.One(found) =>
+                    return found
+                Pick.Two =>
+                    return other
+        None =>
+            return other
+
+
+def wrap_int(value: int, other: int) -> int:
+    picked: Pick[int] = Pick.One(value)
+    match picked:
+        Pick.One(found) =>
+            return found
+        Pick.Two =>
+            return other
+
+
+def main() -> None:
+    assert wrap(3, 0) == 3
+    assert wrap("a", "b") == "a"
+    assert unwrap_held(5, 0) == 5
+    assert wrap_int(7, 0) == 7
+"#;
+
+/// Enums named only inside a generic frame close with each selected instantiation.
+#[test]
+fn a_generic_frame_closes_the_enums_only_it_names() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GENERIC_FRAME_ENUMS, "generic-frame-enums")
+}
+
+/// Run named functions, bound methods, empty closures, captured closures and stored values through a real generic
+/// Rust callback with an independent path input and a Result output, in warm and fresh native sessions.
+#[test]
+fn rust_callbacks_run_every_checked_storage_form() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = r#"
+from rust::std::io import Error
+from rust::incan_std_primitives::held_files import when_free
+
+
+def step() -> Result[None, Error]:
+    return Ok(None)
+
+
+model Step:
+    value: int
+
+    def run(self) -> Result[None, Error]:
+        assert self.value == 7
+        return Ok(None)
+
+
+def main() -> None:
+    assert when_free([], step).is_ok()
+    reader = Step(value=7)
+    assert when_free([], reader.run).is_ok()
+    assert when_free([], () => step()).is_ok()
+    value = 7
+    assert when_free([], () => Step(value=value).run()).is_ok()
+    stored: Callable[() -> Result[None, Error]] = step
+    assert when_free([], stored).is_ok()
+"#;
+    verify_checked_program(PROGRAM, "rust-callback-storage")?;
+    verify_consuming_thread_source()?;
+    verify_stored_callable_containers()
+}
+
+/// Read the unchanged behavior corpus as runtime test input, compile it through this tree's debug driver,
+/// and compare the exact streams. No contract source is copied into or embedded by the driver crate.
+fn verify_stored_callable_containers() -> Result<(), Box<dyn std::error::Error>> {
+    let current = std::env::current_dir()?;
+    let fixtures = current
+        .ancestors()
+        .map(|root| root.join("workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases"))
+        .find(|path| path.is_dir())
+        .ok_or("stored Callable contract corpus is absent from this checkout")?;
+    for (name, expected) in [
+        ("stored_callable_mutable_bus", "15\n20\n"),
+        ("stored_callable_mutable_dict", "3\n6\n9\n"),
+        ("stored_callable_views", "19\n19\n19\n19\n"),
+    ] {
+        let source = fs::read_to_string(fixtures.join(format!("{name}.incn")))?;
+        let output = verify_program_status(&source, name, 0)?;
+        assert_eq!(output.stdout, expected.as_bytes(), "{name}");
+        assert!(
+            output.stderr.is_empty(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Run bound and inline consuming thread callbacks through native admission, checked archival and execution.
+fn verify_consuming_thread_source() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = r#"
+from rust::std::thread import spawn
+
+
+def consume(value: Owned[str]) -> int:
+    """Consume the callback's captured text."""
+    return len(value)
+
+
+def selected(threaded: bool) -> int:
+    """Use the same consuming storage through a native call or a direct invocation."""
+    text = "branch"
+    callback = () => consume(text)
+    if threaded:
+        worker = spawn(callback)
+        match worker.join():
+            Ok(value) => return value
+            Err(_) => return 0
+    return callback()
+
+
+def main() -> None:
+    """Join bound and inline callbacks and exercise both consuming invocation paths."""
+    assert selected(true) == 6
+    assert selected(false) == 6
+    text = "owned"
+    callback = () => consume(text)
+    worker = spawn(callback)
+    match worker.join():
+        Ok(value) => assert value == 5
+        Err(_) => assert false
+    inline_text = "inline"
+    inline_worker = spawn(() => consume(inline_text))
+    match inline_worker.join():
+        Ok(value) => assert value == 6
+        Err(_) => assert false
+"#;
+    verify_checked_program(PROGRAM, "consuming-thread-callback")
+}
+
+/// Indexed fields execute without materializing a model just to read its selected text field.
+#[test]
+fn indexed_model_fields_compile_and_execute() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#""""Read model fields through each structural collection path."""
+
+model Leaf:
+    """Store the text selected after a second field projection."""
+
+    pub name: str
+
+
+model Item:
+    """Store a directly readable field and one nested model."""
+
+    pub name: str
+    pub leaf: Leaf
+
+
+def first_name(items: list[Item]) -> str:
+    """Return a field directly through a borrowed list element."""
+    return items[0].name
+
+
+def main() -> None:
+    """Observe direct, nested-field, sliced and nested-list projections."""
+    items = [Item(name="first", leaf=Leaf(name="inner")), Item(name="second", leaf=Leaf(name="other"))]
+    println(first_name(items))
+    println(items[0].leaf.name)
+    println(items[1:][0].name)
+    nested = [[Item(name="nested", leaf=Leaf(name="deep"))]]
+    println(nested[0][0].name)
+"#;
+    let output = verify_program_status(source, "indexed-model-fields", 0)?;
+    assert_eq!(output.stdout, b"first\ninner\nsecond\nnested\n");
+    let directory = tempfile::tempdir()?;
+    let plan = super::eager_fixture_plan(directory.path(), source, "program", &[])?;
+    let line = source
+        .lines()
+        .position(|line| line.starts_with("def first_name("))
+        .ok_or("missing field reader")?;
+    let line = i64::try_from(line + 1)?;
+    let reader = plan
+        .functions
+        .iter()
+        .find(|frame| frame.span.line == line)
+        .ok_or("missing field reader frame")?;
+    assert!(
+        reader
+            .locals
+            .iter()
+            .all(|local| !matches!(local.ty, PlanType::Model(..)))
+    );
     Ok(())
 }

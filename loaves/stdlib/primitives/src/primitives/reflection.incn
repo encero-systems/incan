@@ -53,6 +53,7 @@ pub model LifecycleInfo:
     pub issue: Option[FrozenStr] = None
 
 
+@derive(Eq)
 pub model VariantInfo:
     """One enum alternative's stable identity, complete payload and descriptive metadata."""
 

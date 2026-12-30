@@ -1,0 +1,490 @@
+"""
+Add, update and lock dependencies from a registered registry's signed index (RFC 117, RFC 125).
+
+A project whose registry dependencies are all among the toolchain's compiled Loaves is planned and locked from those,
+without a network. A dependency the toolchain does not have comes from a registry the operator registered: the versions
+offered are the ones on that registry's signed pages, and the lock records the source it selects. No command asks a
+registry that is not registered.
+"""
+
+from std.fs import Path
+from pub::incan_registry_contract import IndexVersion
+from pub::incan_registry_contract.registry_models import IndexDependency
+from closure_sources import LockedSource, SourceIndex, issued_source_pins
+from dependency_plans import RegistryDependency
+from error_text import intake_result
+from files import read
+from lock_format import LockLoaf, OvenLock, lock_path, read_lock
+from manifest_intent import parse_document
+from observation import now_seconds
+from project_files import discover_project_file
+from project_lock import LockCommand, LockResult, lock_project as installed_lock, root_project, selected_mode
+from registry_audit_selection import issuing_registries
+from registry_client import RegistryClient
+from registry_configuration import RegistryConfiguration, configured_registries
+from registry_default import default_registries
+from registry_units import RegistryUnit, RegistryUnits
+from rust_activation import version_matches
+from rust_registry import installed_catalog, read_registry_units
+from rust_target import compiler_version, target_configuration
+from semver_req import compare_version_order, parse_version
+from target_source_lock import TargetSources, lock_target_sources
+from toolchain import load_toolchain, rust_compiler
+from version_offers import BuildSelection, PackageOffers, decline_changed_offers, package_offers
+from withdrawn_pins import EVERY_REGISTRY_LOAF, refuse_withdrawn_pins, registry_key
+
+
+pub class RegistryRoute:
+    """One project's dependency command against the one registered registry that publishes what it names."""
+
+    root: Path
+    client: RegistryClient
+    previous: Option[OvenLock]
+    pins: Dict[str, LockedSource]
+    # The Loaves whose offers this command judges and whose withdrawn pins it gives up; empty for a plain lock.
+    moving: list[str]
+    # The registries the toolchain pins itself, which its compiled Loaves come from when their lock entry names none.
+    defaults: list[str]
+    selection: Option[BuildSelection] = None
+    offers: Dict[str, PackageOffers] = {}
+    # The versions of the Loaves the project names, as the requirement planner compares them.
+    pub offered: list[RegistryUnit] = []
+
+    @staticmethod
+    pub def create(
+        root: Path, client: RegistryClient, previous: Option[OvenLock], requests: list[RegistryDependency],
+        moving: list[str], defaults: list[str], plans: bool,
+    ) -> Result[RegistryRoute, str]:
+        """
+        The route of a project that makes these requests, all of Loaves the client's registry publishes. With `plans`
+        the command raises or adds a requirement from the versions offered.
+        """
+        pins = issued_source_pins(previous)?
+        mut route = RegistryRoute(
+            root=root, client=client, previous=previous, pins=pins, moving=moving, defaults=defaults,
+        )
+        named = [request.loaf for request in requests]
+        route.read(named)?
+        if plans:
+            route.settle_links(requests)?
+        route.offered = route.units(named)?
+        return Ok(route)
+
+    def units(mut self, loaves: list[str]) -> Result[list[RegistryUnit], str]:
+        """The versions these Loaves have, each refused one with its reason."""
+        self.read(loaves)?
+        mut units: list[RegistryUnit] = []
+        for loaf in sorted([name for name in set(loaves)]):
+            if let Some(offers) = self.offers.get(loaf):
+                units.extend(offers.units())
+        return Ok(units)
+
+    pub def lock(mut self, moving: list[str], mode: str = "", check: bool = false) -> Result[LockResult, str]:
+        """
+        Lock the project from the registry's sources. `moving` also names the Git revisions and local Loaves an update
+        moves.
+
+        1. Collect the versions the project's requirements reach, page by page and batch by batch.
+        2. Fetch their manifests, then select, compare and publish as a release locks a target from an index.
+        """
+        chosen = selected_mode(self.previous, mode)
+        candidates = self.candidates(chosen)?
+        rows = [self.offers[source.loaf].rows[source.version] for source in candidates]
+        self.client.fetch_manifests(rows)?
+        mut index = self.client.index.clone()
+        for loaf in self.offers.keys():
+            for version in self.offers[loaf].refusals.keys():
+                refusal = self.offers[loaf].refusal(version)
+                if refusal != "":
+                    index.declined[f"{loaf}@{version}"] = refusal
+        plan = TargetSources(
+            index=index, candidates=candidates, released=false, recorded=self.recorded_sources(),
+        )
+        mut result = lock_target_sources(LockCommand(path=self.root.0, mode=mode, check=check, moving=moving), plan)?
+        if len(lock_issuers(self.previous)) == 0:
+            # The lock stays with the registry it is first made from, so its choice is shown.
+            alias = self.client.registration.alias
+            result.admitted.append(f"registry Loaves come from {alias} ({self.client.index.issuer})")
+        return Ok(result)
+
+    def pin_shipped(mut self, loaf: str) -> Result[None, str]:
+        """
+        Pin each version the lock took from the toolchain's compiled Loaves to the signed row of the archive it was
+        compiled from, so that locking from a registry's sources instead moves no version, registry or publisher.
+        """
+        entries = match self.previous:
+            Some(lock) => [entry for entry in lock.loaves if entry.origin == "toolchain" and entry.name == loaf]
+            None => return Ok(None)
+        issuer = self.client.index.issuer.clone()
+        alias = self.client.registration.alias.clone()
+        for entry in entries:
+            mut reason = f"it is not from registry {alias}"
+            if issuer in issuing_registries(entry, self.defaults):
+                if let Some(row) = self.client.locked_row(entry)?:
+                    pin = LockedSource(
+                        loaf=loaf, version=entry.version, issuer=issuer, revision=row.revision(), checksum=row.cksum,
+                    )
+                    self.pins[pin.key()] = pin
+                    continue
+                reason = f"registry {alias} has no signed index entry for this version and archive"
+            return Err(f"{loaf} {entry.version}: the lock took it from the toolchain, and {reason}, so the project "
+                + f"cannot be locked from {alias} without replacing it; to select every version from {alias}, remove "
+                + "oven.lock and run `oven lock`")
+        return Ok(None)
+
+    def recorded_sources(self) -> Option[OvenLock]:
+        """The project's lock with each pinned compiled Loaf named as the source it was compiled from."""
+        if let Some(lock) = self.previous:
+            mut recorded = lock.clone()
+            recorded.loaves = [self.as_source(entry) for entry in lock.loaves]
+            return Some(recorded)
+        return None
+
+    def as_source(self, entry: LockLoaf) -> LockLoaf:
+        """A compiled Loaf's lock entry as its registry's source; any other entry, and one never reached, as it is."""
+        if entry.origin != "toolchain":
+            return entry
+        mut source = entry.clone()
+        source.entry = ""
+        for index in range(len(source.dependencies)):
+            source.dependencies[index].entry = ""
+        if let Some(pin) = self.pins.get(f"{entry.name}@{entry.version}"):
+            source.origin = "registry"
+            source.registry = pin.issuer
+            source.revision = pin.revision
+            source.adopted = pin.revision > 0
+            source.checksum = pin.checksum
+        return source
+
+    def settle_links(mut self, requests: list[RegistryDependency]) -> Result[None, str]:
+        """
+        Refuse each version whose own dependencies only refused versions satisfy, so that the requirement planner
+        passes over it as it does over one that is refused itself.
+
+        1. Walk from the newest version each request can select to the newest one each of its dependencies can.
+        2. Refuse what cannot be linked, and walk again while that changes what is newest.
+        """
+        mut changed = true
+        while changed:
+            changed = false
+            # 1. Pages are read a level at a time and once.
+            mut visited: list[IndexVersion] = []
+            mut seen: set[str] = set()
+            mut frontier = requests.clone()
+            while len(frontier) > 0:
+                self.read([request.loaf for request in frontier])?
+                mut next: list[RegistryDependency] = []
+                for request in frontier:
+                    if let Some(row) = self.newest(request)?:
+                        key = f"{row.name}@{row.version}"
+                        if key not in seen:
+                            seen.add(key)
+                            visited.append(row)
+                            next.extend(unconditional_edges(row))
+                frontier = next
+            # 2. A refusal names the version that is withdrawn or declined, however far down it is.
+            for row in visited:
+                refusal = self.link_refusal(row)?
+                if refusal != "":
+                    mut offers = self.offers[row.name].clone()
+                    offers.refusals[row.version] = f"{row.name} {row.version} links {refusal}"
+                    self.offers[row.name] = offers
+                    changed = true
+        return Ok(None)
+
+    def newest(self, request: RegistryDependency) -> Result[Option[IndexVersion], str]:
+        """The newest version `request` admits that is not refused."""
+        if let Some(offers) = self.offers.get(request.loaf):
+            for version in admitted_versions(offers, request, false)?:
+                if offers.refusal(version) == "":
+                    return Ok(offers.rows.get(version))
+        return Ok(None)
+
+    def link_refusal(self, row: IndexVersion) -> Result[str, str]:
+        """Why no version satisfies one of the dependencies `row` always has; empty when each has one."""
+        for request in unconditional_edges(row):
+            if let Some(offers) = self.offers.get(request.loaf):
+                admitted = admitted_versions(offers, request, false)?
+                if len(admitted) > 0 and offers.refusal(admitted[0]) != "":
+                    return Ok(offers.refusal(admitted[0]))
+        return Ok("")
+
+    def read(mut self, loaves: list[str]) -> Result[None, str]:
+        """Read the pages of these Loaves once and judge their versions; an unpublished Loaf has no offers."""
+        self.client.read_pages(loaves)?
+        for loaf in loaves:
+            if loaf in self.offers:
+                continue
+            if let Some(page) = self.client.package(loaf)?:
+                self.pin_shipped(loaf)?
+                pins = [pin for pin in self.pins.values() if pin.loaf == loaf]
+                mut offers = package_offers(self.client.index, page, pins, self.moves(loaf))
+                if len(self.moving) > 0 and len(pins) > 0:
+                    # An update can also change what the Loaf it names links.
+                    decline_changed_offers(offers, pins, self.build_selection()?)
+                self.offers[loaf] = offers
+        return Ok(None)
+
+    def moves(self, loaf: str) -> bool:
+        """Whether this command was asked to move `loaf`."""
+        return registry_key(EVERY_REGISTRY_LOAF) in self.moving or registry_key(loaf) in self.moving
+
+    def build_selection(mut self) -> Result[BuildSelection, str]:
+        """The compiler release and target of this command, read from the compiler once."""
+        if let Some(known) = self.selection:
+            return Ok(known)
+        rustc = rust_compiler(load_toolchain()?)
+        known = BuildSelection(
+            toolchain=compiler_version(rustc)?.split("\n")[0].strip(), target=target_configuration(rustc)?.triple,
+        )
+        self.selection = Some(known)
+        return Ok(known)
+
+    def candidates(mut self, mode: str) -> Result[list[LockedSource], str]:
+        """
+        The versions a selection in `mode` can need. Each requirement selects its own lowest or highest version, so
+        those and the locked ones are enough, unless a version is refused: another one may then have to serve, and
+        every version a requirement admits is offered.
+        """
+        narrow, refused = self.reached(mode, false)?
+        if not refused:
+            return Ok(narrow)
+        return Ok(self.reached(mode, true)?[0])
+
+    def reached(mut self, mode: str, every: bool) -> Result[tuple[list[LockedSource], bool], str]:
+        """The versions the project's requirements reach, and whether any version they admit is refused."""
+        mut wanted: Dict[str, LockedSource] = {}
+        mut asked: set[tuple[str, str, bool]] = set()
+        mut refused = false
+        mut frontier = declared_requirements(self.root, read(self.root.joinpath("loaf.toml"))?)?
+        while len(frontier) > 0:
+            self.read([request.loaf for request, _ in frontier])?
+            mut next: list[tuple[RegistryDependency, bool]] = []
+            for request, direct in frontier:
+                lowest = mode == "lowest" or (mode == "lowest-direct" and direct)
+                if (request.loaf, request.requirement, lowest) in asked:
+                    continue
+                asked.add((request.loaf, request.requirement, lowest))
+                offers = match self.offers.get(request.loaf):
+                    Some(found) => found
+                    # An optional dependency may never be activated; a missing one is refused where it is selected.
+                    None => continue
+                admitted = admitted_versions(offers, request, lowest)?
+                declined = [offers.refusal(version) for version in admitted if offers.refusal(version) != ""]
+                refused = refused or len(declined) > 0
+                if direct and self.moves(request.loaf) and len(admitted) > 0 and len(declined) == len(admitted):
+                    return Err(f"{declined[0]}; no other version of {request.loaf} satisfies `{request.requirement}`: "
+                        + "change its requirement in loaf.toml, or remove it there, and run `oven update`")
+                taken = match every:
+                    true => admitted
+                    false => admitted[:1]
+                for version in taken + [pin.version for pin in self.pins.values() if pin.loaf == request.loaf]:
+                    key = f"{request.loaf}@{version}"
+                    if key in wanted or version not in offers.sources or self.passed_over(request.loaf, version):
+                        continue
+                    wanted[key] = offers.sources[version]
+                    next.extend([(edge_request(edge), false) for edge in offers.rows[version].deps])
+            frontier = next
+        return Ok(([wanted[key] for key in sorted(wanted.keys())], refused))
+
+    def passed_over(self, loaf: str, version: str) -> bool:
+        """Whether a version its publisher withdrew stays out of the selection: always, except one the lock keeps."""
+        return self.offers[loaf].rows[version].yanked and self.offers[loaf].refusal(version) != ""
+
+    pub def moved(self) -> Result[list[str], str]:
+        """One line for each registry Loaf whose locked versions changed, with a withdrawal that moved one."""
+        before = locked_versions(self.previous)
+        after = locked_versions(Some(read_lock(lock_path(self.root))?))
+        mut lines: list[str] = []
+        for loaf in sorted(before.keys()):
+            now = after.get(loaf).unwrap_or([])
+            gone = [version for version in before[loaf] if version not in now]
+            if len(gone) == 0:
+                continue
+            taken = [version for version in now if version not in before[loaf]]
+            mut why = ""
+            if let Some(offers) = self.offers.get(loaf):
+                for version in gone:
+                    if why == "" and offers.refusal(version) != "":
+                        why = f" ({offers.refusal(version)})"
+            if len(taken) == 0:
+                lines.append(f"{loaf} {", ".join(gone)}: no longer locked{why}")
+            else:
+                lines.append(f"{loaf}: locked {", ".join(gone)} → {", ".join(taken)}{why}")
+        return Ok(lines)
+
+
+def locked_versions(lock: Option[OvenLock]) -> Dict[str, list[str]]:
+    """The versions of each registry Loaf a lock records, from a registry's sources or the toolchain's units."""
+    mut versions: Dict[str, list[str]] = {}
+    if let Some(known) = lock:
+        for entry in known.loaves:
+            if entry.origin in ["registry", "toolchain"]:
+                versions[entry.name] = versions.get(entry.name).unwrap_or([]) + [entry.version]
+    return versions
+
+
+def edge_request(edge: IndexDependency) -> RegistryDependency:
+    """What one signed dependency row asks for."""
+    return RegistryDependency(key=edge.name, loaf=edge.loaf, requirement=edge.req)
+
+
+def unconditional_edges(row: IndexVersion) -> list[RegistryDependency]:
+    """The dependencies a version has whatever feature or target is selected."""
+    return [edge_request(edge) for edge in row.deps if not edge.optional and edge.target is None]
+
+
+pub def registry_route(
+    root: Path, manifest: str, added: list[RegistryDependency], moving: list[str],
+) -> Result[Option[RegistryRoute], str]:
+    """
+    The registry a dependency command reads for the project at `root`, whose manifest text is `manifest`; none when
+    the toolchain's own compiled Loaves serve every requirement, those in `added` included, or no registry is
+    registered and no lock names one.
+
+    1. Compare each requirement's name and version with the toolchain's supply; nothing else is read when it serves all.
+    2. Ask the registered registries, in alias order, for the one that publishes all of it. One lock has one registry,
+       and a lock made from one stays with it, so another registry cannot take over a name the project already uses.
+       A withdrawn version of a lock made from the toolchain's Loaves is refused before a registry replaces it.
+    """
+    # 1. The requirements decide the route; the lock's pins decide the registry.
+    mut previous: Option[OvenLock] = None
+    if discover_project_file(lock_path(root))?:
+        previous = Some(read_lock(lock_path(root))?)
+    declared = [request for request, _ in declared_requirements(root, manifest)?]
+    # The planner offers every version of an added Loaf, whatever version is asked for.
+    requests = declared + [RegistryDependency(key=one.loaf, loaf=one.loaf, requirement="*") for one in added]
+    named = set([request.loaf for request in requests])
+    toolchain = load_toolchain()?
+    mut defaults: list[str] = []
+    if toolchain.registry_units != "":
+        # What is shipped decides here, so a home whose verified feed is too old to select from can still ask.
+        catalog = installed_catalog(Path(toolchain.registry_units))?
+        defaults = default_registries(catalog)
+        mut served = true
+        for request in declared + added:
+            served = served and supplied(catalog, request)?
+        if served:
+            return Ok(None)
+    elif len(named) == 0:
+        return Ok(None)
+    registrations = locked_registrations(previous, configured_registries(root)?)?
+    # 2. A registry that publishes only a part is named with what it lacks. One that cannot be read ends the command:
+    # passing over it could take a private name from a registry that is not its own.
+    mut lacking: list[str] = []
+    for registration in registrations:
+        mut client = RegistryClient.connect(registration, now_seconds()).map_err(
+            (reason) => f"{reason}\nthis project takes Loaves from a registered registry, so adding, updating and "
+                + "locking it, `oven lock --check` included, need the network to read the registry's signed index",
+        )?
+        client.read_pages([loaf for loaf in named])?
+        mut missing: list[str] = []
+        for loaf in sorted([name for name in named]):
+            if client.package(loaf)?.is_none():
+                missing.append(loaf)
+        if len(missing) == 0:
+            if let Some(lock) = previous:
+                shipped = [entry for entry in lock.loaves if entry.origin == "toolchain"]
+                if toolchain.registry_units != "" and len(shipped) > 0:
+                    installed = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
+                    refuse_withdrawn_pins(lock, installed, declared, moving)?
+            plans = len(moving) > 0 or len(added) > 0
+            return RegistryRoute.create(root, client, previous, requests, moving, defaults, plans).map(
+                (route) => Some(route),
+            )
+        lacking.append(f"registry {registration.alias} does not publish {", ".join(missing)}")
+    if len(lacking) == 0:
+        return Ok(None)
+    return Err("; ".join(lacking) + "; a project's registry dependencies come from one registry, or all from the "
+        + "toolchain's own compiled Loaves")
+
+
+def lock_issuers(previous: Option[OvenLock]) -> set[str]:
+    """The registries a lock takes sources from; none for one made from the toolchain's compiled Loaves."""
+    if let Some(lock) = previous:
+        return set([entry.registry for entry in lock.loaves if entry.origin == "registry"])
+    return set()
+
+
+def locked_registrations(
+    previous: Option[OvenLock], registrations: list[RegistryConfiguration],
+) -> Result[list[RegistryConfiguration], str]:
+    """The registrations a command may read: all of them for a new lock, else the one the lock's sources come from."""
+    issuers = lock_issuers(previous)
+    if len(issuers) == 0:
+        return Ok(registrations)
+    kept = [entry for entry in registrations if f"sha256:{entry.root.registry}" in issuers]
+    if len(kept) == 0:
+        return Err(f"the lock takes its Loaves from registry {", ".join(sorted([issuer for issuer in issuers]))}, "
+            + "which is not registered here; register it, or remove oven.lock to select from another registry")
+    return Ok(kept)
+
+
+pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
+    """Lock from the toolchain's compiled Loaves, or from the registered registry the project's requirements need."""
+    if let Some(root) = root_project(Path(command.path))?:
+        if let Some(mut route) = registry_route(root, read(root.joinpath("loaf.toml"))?, [], command.moving)?:
+            return route.lock(command.moving, command.mode, command.check)
+    mut installed = command.clone()
+    installed.compiled = true
+    return installed_lock(installed)
+
+
+def supplied(catalog: RegistryUnits, request: RegistryDependency) -> Result[bool, str]:
+    """Whether the toolchain declares a version that `request` admits, or ships one when it declares no supply."""
+    mut versions = [unit.version for unit in catalog.units if unit.loaf == request.loaf]
+    if let Some(offers) = catalog.offers:
+        versions = [offer.declaration.version for offer in offers.by_loaf.get(request.loaf).unwrap_or([])]
+    for version in versions:
+        if intake_result(version_matches(request.requirement, version, request.key))?:
+            return Ok(true)
+    return Ok(false)
+
+
+def admitted_versions(
+    offers: PackageOffers, request: RegistryDependency, lowest: bool,
+) -> Result[list[str], str]:
+    """The versions `request` admits, the one a selection prefers first; a refused version only after every other."""
+    mut admitted: list[str] = []
+    mut refused: list[str] = []
+    for version in offers.rows.keys():
+        if not intake_result(version_matches(request.requirement, version, request.key))?:
+            continue
+        mut place = 0
+        if offers.refusal(version) != "":
+            refused.append(version)
+            continue
+        for other in admitted:
+            order = compare_version_order(parse_version(version)?, parse_version(other)?)
+            if (lowest and order > 0) or (not lowest and order < 0):
+                place += 1
+        admitted = admitted[:place] + [version] + admitted[place:]
+    return Ok(admitted + refused)
+
+
+def declared_requirements(root: Path, manifest: str) -> Result[list[tuple[RegistryDependency, bool]], str]:
+    """
+    The registry requirements of the manifest text at `root` and of every Loaf it reaches by path, each with whether
+    the root itself declares it, which `lowest-direct` asks. An entry for several targets makes several.
+    """
+    mut found: list[tuple[RegistryDependency, bool]] = []
+    mut pending: list[tuple[Path, str]] = [(root, manifest)]
+    mut seen: set[str] = set([root.0])
+    while len(pending) > 0:
+        directory, text = pending.pop()
+        name = directory.joinpath("loaf.toml").0
+        intent = intake_result(parse_document(text.encode("utf-8"), name))?.intent
+        for request in intent.rust_inputs:
+            if let Some(loaf) = request.loaf:
+                if request.path is None and request.version != "":
+                    found.append((
+                        RegistryDependency(key=request.alias, loaf=loaf, requirement=request.version),
+                        directory.0 == root.0,
+                    ))
+        for path in intent.dependency_paths():
+            # A path that leads nowhere is refused by the lock that follows, which names the dependency.
+            if let Ok(target) = directory.joinpath(path).resolve():
+                if target.0 not in seen and target.joinpath("loaf.toml").is_file():
+                    seen.add(target.0)
+                    pending.append((target, read(target.joinpath("loaf.toml"))?))
+    return Ok(found)

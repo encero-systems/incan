@@ -1,5 +1,7 @@
 """Prepare and retire sibling installations around the home's single executable selector."""
 
+from pub::incan_platform.names import retire_folder
+
 from rust::std::fs import rename
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -11,7 +13,7 @@ from pub::incan_platform.toolchain_location import (
 from core_process import executable
 from files import make_directory
 from installation_page import admitted_identity, restore_selection
-from surfaces import prepare_oven_alias
+from surfaces import expose_oven_program, prepare_oven_alias
 
 pub const SIGNER_DIRECTORY: str = ".admitted"
 pub const DECOMPRESSED_ARCHIVE: str = ".installing.tar"
@@ -70,7 +72,7 @@ pub model InstallSwitch:
         prepare_oven_alias(entry.parent())?
         io_result(self.pending().symlink_to(Path(selector_target(self.generation))))?
         rename(self.pending().0, entry.0).map_err((error) => f"cannot publish toolchain at {entry.0}: {error}")?
-        return Ok(None)
+        return expose_oven_program(entry.parent())
 
     pub def retire_unselected(self) -> Result[None, str]:
         """Remove what the selector no longer names, including an earlier layout left by a stopped migration."""
@@ -129,7 +131,7 @@ def retire(directory: Path) -> Result[None, str]:
     if directory.is_dir():
         if admitted_identity(directory)?.is_some():
             restore_selection(directory, None)?
-        io_result(directory.remove_tree())?
+        _ = retire_folder(directory.0)?
     return Ok(None)
 
 

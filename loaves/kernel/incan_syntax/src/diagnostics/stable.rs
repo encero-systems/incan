@@ -5,7 +5,9 @@
 //! grow narrower codes without making callers scrape terminal prose.
 
 use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::native_positions::{SourceCoordinate, scalar_column};
 use serde::Serialize;
+use std::borrow::Cow;
 
 use crate::ast::{Declaration, Program, Span};
 
@@ -13,8 +15,11 @@ use super::{CompileError, ErrorKind};
 
 mod catalog;
 
-pub(super) use catalog::BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE;
-pub use catalog::{CONSTRAINED_SCALAR_VALUE_CODE, TYPECHECK_CODE, catalog_entries, explain};
+pub(super) use catalog::{
+    BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE, LOCAL_TYPE_NOT_INFERRED_CODE, RESERVED_HOST_CAPABILITY_CODE,
+    RUST_BOUND_STATIC_CALL_CODE,
+};
+pub use catalog::{CONSTRAINED_SCALAR_VALUE_CODE, RUST_SOURCE_REFUSED_CODE, TYPECHECK_CODE, catalog_entries, explain};
 use catalog::{IMPORT, PARSER_SYNTAX, TOOLING, TYPECHECK};
 
 /// Schema version for machine-readable diagnostic reports.
@@ -46,6 +51,8 @@ pub enum DiagnosticOrigin {
     Typechecker,
     /// CLI or surrounding tooling.
     Tooling,
+    /// The pinned Rust compiler analyzing the unit's authored Rust facet.
+    Rust,
     /// The producer is not known precisely enough yet.
     Unknown,
 }
@@ -59,6 +66,7 @@ impl DiagnosticOrigin {
             DiagnosticOrigin::ImportResolver => "import_resolver",
             DiagnosticOrigin::Typechecker => "typechecker",
             DiagnosticOrigin::Tooling => "tooling",
+            DiagnosticOrigin::Rust => "rust",
             DiagnosticOrigin::Unknown => "unknown",
         }
     }
@@ -124,29 +132,54 @@ pub struct SourcePositionIndex {
 }
 
 impl SourcePositionIndex {
-    /// Index one source, retaining byte zero and every byte immediately after a newline.
+    /// Index one source, retaining every byte immediately after a newline and the start of the first line, which is
+    /// after a byte-order mark: no editor shows one, so it takes no column.
     pub fn new(source: &str) -> Self {
         let mut line_starts = Vec::with_capacity(source.lines().count().saturating_add(1));
-        line_starts.push(0);
+        line_starts.push(incan_semantics_core::native_positions::first_line_start(source));
         line_starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
         Self { line_starts }
     }
 
-    /// Convert one byte offset through this source's retained line starts.
+    /// Convert one byte offset through this source's retained line starts into the position a person reads: its
+    /// column counts characters.
     pub fn position_for_offset(&self, source: &str, offset: usize) -> DiagnosticPosition {
         let offset = offset.min(source.len());
-        let line_index = self.line_starts.partition_point(|line_start| *line_start <= offset) - 1;
-        let line_start = self.line_starts[line_index];
-        let column = source[line_start..]
-            .char_indices()
-            .take_while(|(relative, _)| line_start + relative < offset)
-            .count()
-            + 1;
+        let (line_index, line_start) = self.line_of(offset);
+        // An offset inside a character names the column after it; one inside a byte-order mark the first column.
+        let mut at = offset.max(line_start);
+        while !source.is_char_boundary(at) {
+            at += 1;
+        }
+        let line = source.get(line_start..).unwrap_or_default();
+        let bytes = i64::try_from(at - line_start + 1).unwrap_or(i64::MAX);
+        // A character boundary inside the line's text always has a column.
+        let column = scalar_column(line, bytes).map_or(1, |column| usize::try_from(column).unwrap_or(usize::MAX));
         DiagnosticPosition {
             line: line_index + 1,
             column,
             offset,
         }
+    }
+
+    /// The position the compiler uses for one byte offset: its line, and its column counted in bytes from the start
+    /// of the line.
+    pub fn byte_coordinate_for_offset(&self, source: &str, offset: usize) -> SourceCoordinate {
+        let offset = offset.min(source.len());
+        let (line_index, line_start) = self.line_of(offset);
+        SourceCoordinate {
+            line: i64::try_from(line_index + 1).unwrap_or(i64::MAX),
+            column: i64::try_from(offset.saturating_sub(line_start) + 1).unwrap_or(i64::MAX),
+        }
+    }
+
+    /// The zero-based index and the byte offset of the line that holds `offset`.
+    fn line_of(&self, offset: usize) -> (usize, usize) {
+        let line_index = self
+            .line_starts
+            .partition_point(|line_start| *line_start <= offset)
+            .saturating_sub(1);
+        (line_index, self.line_starts[line_index])
     }
 }
 
@@ -184,8 +217,8 @@ pub struct DiagnosticRelatedDeclaration {
 /// Machine-readable diagnostic payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StableDiagnostic {
-    /// Stable public diagnostic code selected from the catalog.
-    pub code: &'static str,
+    /// Stable catalog code, or the owned native code supplied by the Rust compiler.
+    pub code: Cow<'static, str>,
     /// Concrete severity for this diagnostic instance.
     pub severity: &'static str,
     /// Compiler or tooling phase that produced this diagnostic.
@@ -214,6 +247,35 @@ pub struct StableDiagnostic {
     pub related_declarations: Vec<DiagnosticRelatedDeclaration>,
     /// Command users can run to read the catalog explanation for `code`.
     pub explain: String,
+}
+
+impl StableDiagnostic {
+    /// Project an authored Rust diagnostic through the same public payload as Incan diagnostics. Native codes are
+    /// owned by this request; uncoded diagnostics use the specific Rust-source catalog entry. Rust does not report
+    /// an Incan pipeline phase, so its phase stays unknown while its origin names the Rust compiler.
+    pub fn from_rust(
+        code: Option<String>,
+        severity: &'static str,
+        message: String,
+        primary_span: DiagnosticSpan,
+    ) -> Self {
+        let code = code.map_or(Cow::Borrowed(RUST_SOURCE_REFUSED_CODE), Cow::Owned);
+        Self {
+            explain: format!("incan explain {code}"),
+            code,
+            severity,
+            phase: DiagnosticPhase::Unknown,
+            origin: DiagnosticOrigin::Rust,
+            message,
+            primary_span,
+            notes: Vec::new(),
+            hints: Vec::new(),
+            expected: None,
+            actual: None,
+            related_spans: Vec::new(),
+            related_declarations: Vec::new(),
+        }
+    }
 }
 
 /// Select the stable public code for a compiler diagnostic.
@@ -273,7 +335,7 @@ pub fn stable_diagnostic(
         ErrorKind::Lint => "hint",
     };
     StableDiagnostic {
-        code,
+        code: Cow::Borrowed(code),
         severity,
         phase,
         origin: origin_for_phase(phase),
@@ -306,7 +368,7 @@ pub fn stable_diagnostic(
 
 /// Keep every machine-readable diagnostic string safe for terminals and editor renderers.
 fn visible_diagnostic_text(text: &str) -> String {
-    crate::source_security::escape_bidirectional_controls(text).into_owned()
+    crate::source_security::escape_controls(text).into_owned()
 }
 
 /// Select the stable producer identity for one compiler pipeline phase.

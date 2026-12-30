@@ -1,0 +1,20 @@
+# behavior: Declared mainless programs refuse with JSON, including test filenames and unchanged repeats
+# cli-commands:
+#   check src/main.incn --format json
+#   check src/main.incn --format json
+#   check src/test_values.incn --format json
+#   check src/test_values.incn --format json
+# expect-stdout-contains:
+#   {
+#     "schema_version": 2,
+#     "ok": false,
+#         "message": "selected program has no main entrypoint",
+# expect-stderr:
+# expect-exit: 1
+
+"""A declared program that provides a value but has no entry function."""
+
+
+pub def value() -> int:
+    """Return a value without declaring main."""
+    return 1

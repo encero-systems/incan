@@ -3,8 +3,8 @@
 use super::{Scalar, source_parameter_type, source_return_type};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
-/// Scalar parameters and returned reborrows preserve their exact referents; callable objects admit the same numeric
-/// values.
+/// Scalar parameters and returned reborrows preserve their exact referents, frozen values included, so a `mut` frozen
+/// parameter writes through to its caller; callable objects admit the same numeric values.
 #[test]
 fn exclusive_scalar_inputs_keep_exact_referents() {
     for referent in [
@@ -16,6 +16,12 @@ fn exclusive_scalar_inputs_keep_exact_referents() {
         Scalar::Unit,
         Scalar::StringMutRef,
         Scalar::ScalarMutRef(vec![Scalar::Int]),
+        Scalar::FrozenStr,
+        Scalar::FrozenBytes,
+        Scalar::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![Scalar::Int],
+        ),
     ] {
         let borrowed = Scalar::ScalarMutRef(vec![referent]);
         assert!(source_parameter_type(&borrowed));
@@ -50,7 +56,24 @@ fn nested_tuple_signatures_retain_owned_frozen_carriers() -> Result<(), Box<dyn 
     ]);
     assert!(source_parameter_type(&tuple));
     assert!(source_return_type(&tuple));
+    for result in [
+        tuple,
+        Scalar::FrozenStr,
+        Scalar::FrozenBytes,
+        Scalar::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenSet).into(),
+            vec![Scalar::Int],
+        ),
+        Scalar::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![Scalar::String, Scalar::Int],
+        ),
+    ] {
+        assert!(source_return_type(&result));
+        assert!(super::callable_object_signature(&[Scalar::Int, result]));
+    }
     validate_native_call_sites()?;
+    validate_permanent_entry_errors();
     Ok(())
 }
 
@@ -61,6 +84,7 @@ fn validate_native_call_sites() -> Result<(), Box<dyn std::error::Error>> {
     let span = source_span("calls.incn", 1, 1);
     let callback = PlanType::FunctionPointer(vec![PlanType::USize, PlanType::U8]);
     let first = ExternalFunction {
+        loan_contract: Default::default(),
         path: "std::array::from_fn".into(),
         type_arguments: vec![PlanType::U8, callback.clone()],
         parameters: vec![callback],
@@ -116,6 +140,7 @@ fn validate_native_call_sites() -> Result<(), Box<dyn std::error::Error>> {
     };
     validate(&plan)?;
     plan.externals.push(ExternalFunction {
+        loan_contract: Default::default(),
         path: "runtime::shared".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Bool],
@@ -158,4 +183,91 @@ fn validate_native_call_sites() -> Result<(), Box<dyn std::error::Error>> {
     plan.externals[1].span = span;
     assert!(validate(&plan).is_err());
     Ok(())
+}
+
+/// The lent list carrier is an input only of `lent_list`, of a generator expression's lifted step and of that step's
+/// environment constructor; any other function, and any other pointer shape, refuses it.
+#[test]
+fn the_lent_list_carrier_is_an_input_of_generator_steps_only() {
+    use super::signature_types::lent_list_input;
+    let lent = Scalar::RawPointer(false, vec![Scalar::NativeSlice(vec![Scalar::String])]);
+    for holder in [
+        incan_mir_plan_native::plan::LENT_LIST_PATH,
+        "__incan_generator_step_main",
+        "__incan_generator_step_main_new",
+    ] {
+        assert!(lent_list_input(holder, &lent), "{holder}");
+    }
+    for holder in ["main", "helper", "incan_std_primitives::iter::borrowed_list"] {
+        assert!(!lent_list_input(holder, &lent), "{holder}");
+        assert!(!source_parameter_type(&lent), "{holder}");
+    }
+    for other in [
+        Scalar::RawPointer(true, vec![Scalar::NativeSlice(vec![Scalar::String])]),
+        Scalar::RawPointer(false, vec![Scalar::String]),
+        Scalar::RawPointer(false, vec![Scalar::NativeSlice(vec![])]),
+    ] {
+        assert!(!lent_list_input("__incan_generator_step_main", &other), "{other:?}");
+    }
+}
+
+/// Permanent frozen payloads implement Debug for entry reporting; an ordinary borrowed value remains refused.
+fn validate_permanent_entry_errors() {
+    use crate::plan::{Plan, PlanType};
+    use incan_mir_plan_native::source_span;
+
+    let plan = Plan::new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        source_span("entry.incn", 1, 1),
+    );
+    let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);
+    for error in [
+        PlanType::StaticText,
+        PlanType::StaticBytes,
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StaticText, PlanType::Int],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![PlanType::StaticBytes],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StaticText, PlanType::StaticBytes],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![PlanType::FrozenCollection(
+                collections::as_str(CollectionTypeId::FrozenDict).into(),
+                vec![PlanType::StaticText, PlanType::Int],
+            )],
+        ),
+    ] {
+        assert!(super::entry_error(&declarations, &error));
+    }
+    for error in [
+        PlanType::StringRef,
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StringRef, PlanType::Int],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StaticText, PlanType::StringRef],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![PlanType::FrozenCollection(
+                collections::as_str(CollectionTypeId::FrozenDict).into(),
+                vec![PlanType::StaticText, PlanType::StringRef],
+            )],
+        ),
+    ] {
+        assert!(!super::entry_error(&declarations, &error));
+    }
 }

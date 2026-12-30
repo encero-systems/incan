@@ -22,7 +22,7 @@ In Incan, the top level of a module is mostly for declarations the compiler can 
 - models, classes, enums, traits, and functions
 - derives and other compiler-recognized metadata
 
-Runtime behavior normally starts from a function such as `main`.
+Runtime behavior normally starts from a function such as `main`. A project's modules, entry modules included, are compiled once for the project and profile; a program adds only what starting it needs.
 
 ```incan
 const DEFAULT_DISCOUNT_PERCENT: int = 10

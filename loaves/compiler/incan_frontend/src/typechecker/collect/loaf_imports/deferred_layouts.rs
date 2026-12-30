@@ -35,7 +35,7 @@ impl TypeChecker {
             LayoutDeclaration::Root { family, name } => self.build_root_layout(&recipe.library, *family, name)?,
             LayoutDeclaration::Api(qualified) => self.build_authored_layout(&recipe.library, qualified)?,
             LayoutDeclaration::ApiPath(path) => {
-                let (module, name) = Self::normalized_api_declaration_target(path)?;
+                let (module, name) = Self::api_declaration_coordinates(path)?;
                 self.build_authored_layout(&recipe.library, &qualified_name(&module, &name))?
             }
         };

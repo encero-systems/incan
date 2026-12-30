@@ -1,0 +1,32 @@
+"""Own an immutable payload preparation independently of transactions and segment encoding."""
+
+from rust::std::rc import Rc
+from rust::std::cell import RefCell
+from rust::std::ops import Deref
+from loaf.store.path import StorePath
+from loaf.store.installed_extent import InstalledExtent
+from loaf.store.reader_leases import ReaderLease
+
+
+pub model PreparedPayload:
+    """An immutable digest pinned through commit or abandonment, independently of its transaction.
+
+    A private source is protected by publication membership; an installed extent borrows its compared snapshot
+    lease. Those two custody states are mutually exclusive. Ordinary captured payloads use neither coordinate.
+    """
+
+    pub digest: str
+    pub pin: Rc[ReaderLease]
+    # Pending segments are write-once by owner contract, like ordinary segments; no permission change is required.
+    pub source: Option[StorePath] = None
+    # Installed extents borrow a compared snapshot lease; pending extents borrow the publication member lease.
+    pub installed: Option[InstalledExtent] = None
+    promoted: Rc[RefCell[bool]] = Rc.new(RefCell.new(false))
+
+    pub def is_promoted(self) -> bool:
+        """Whether this owner already moved its checked bytes into the segment namespace."""
+        return self.promoted.borrow().deref().clone()
+
+    pub def mark_promoted(self) -> None:
+        """Record a successful atomic move before directory synchronization, so that a failed sync can retry."""
+        _ = self.promoted.replace(true)

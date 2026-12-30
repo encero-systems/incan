@@ -11,10 +11,10 @@ use incan_driver::unit::{ToolchainAccess, UnitKind};
 use super::active_plan::NativeBodySource;
 use super::active_plan::checked_frames::CheckedNativeRoster;
 use super::{
-    COMPILATION, Callbacks, DriverError, FAILURE, MacroSelection, NATIVE_INCREMENTAL_QUALIFIED, PlanReader,
-    SYNTHETIC_SOURCE_NAME, append_native_linkage, compilation_arguments, declared_features, ensure_no_active_plan,
-    force_plan_failure_once, native_incremental, native_object_products, publish_loader_witness, run_plan_compiler,
-    validate_crate_name,
+    COMPILATION, Callbacks, DriverError, FAILURE, MacroSelection, NATIVE_INCREMENTAL_QUALIFIED, OutputScope,
+    PlanReader, SYNTHETIC_SOURCE_NAME, append_native_linkage, compilation_arguments, declared_features,
+    ensure_no_active_plan, force_plan_failure_once, native_incremental, native_object_products, publish_loader_witness,
+    run_plan_compiler, validate_crate_name,
 };
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
@@ -138,14 +138,16 @@ impl CompilationSession<'_> {
         validate_crate_name(self.crate_name)?;
         let kind = self.kind;
         let interface_report = self.plan_record_report;
-        // A library's report may only observe the compile; its products say that it is compiled with records.
-        let recorded = kind == UnitKind::Program || kind == UnitKind::Library && products.is_some();
+        // A report may only observe the compile; the products say that the unit is compiled with records, and only
+        // such a compile keeps native state, under the compiler generation that lowered them. Whether a report was
+        // asked for never changes how a unit is compiled.
+        let producer = products.filter(|_| kind != UnitKind::Test).and_then(producer_profile);
         self.compile_shared(
             Arc::clone(&roster.requirements),
             features,
             Timing::requested(),
             placement,
-            recorded,
+            producer.as_deref(),
             || {
                 PlanReader::for_checked_unit(
                     Arc::clone(&roster.declarations),
@@ -156,7 +158,7 @@ impl CompilationSession<'_> {
                     kind,
                     interface_report,
                     products,
-                    kind == UnitKind::Program,
+                    super::groups_callables(kind),
                 )
             },
         )
@@ -173,24 +175,26 @@ impl CompilationSession<'_> {
         prepare_reader: impl FnOnce(BTreeMap<String, InjectedBody>) -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
         let injected = std::mem::take(&mut requirements.injected_bodies);
-        let recorded = self.kind == UnitKind::Program;
-        self.compile_shared(Arc::new(requirements), features, timing, placement, recorded, || {
+        let producer = (self.kind == UnitKind::Program).then_some("fixture-producer");
+        self.compile_shared(Arc::new(requirements), features, timing, placement, producer, || {
             prepare_reader(injected)
         })
     }
 
-    /// Keep the selected requirements shareable if rustc defers before executing a governed macro. `recorded` admits
-    /// the unit to an incremental session: a published library compiled without records keeps its content identity.
+    /// Keep the selected requirements shareable if rustc defers before executing a governed macro. A `producer`, the
+    /// compiler generation that lowered the unit's records, admits the unit to an incremental session of that
+    /// generation only: a published library compiled without records keeps its content identity.
     fn compile_shared(
         mut self,
         requirements: Arc<NativeRequirements>,
         features: Vec<String>,
         mut timing: Timing,
         placement: NativePlacement<'_>,
-        recorded: bool,
+        producer: Option<&str>,
         prepare_reader: impl FnOnce() -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
         // ---- Optional shared native dependencies ----
+        super::output_file_name(self.output)?;
         let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
         if self.shared_store.is_some() && self.kind == UnitKind::Library {
             return Err(DriverError::Invocation(
@@ -211,23 +215,35 @@ impl CompilationSession<'_> {
         if self.kind == UnitKind::Library && self.reuse_library(&reader, &mut args[additional_options..])? {
             return Ok(None);
         }
+        // The compiles this one shares its private native output with.
+        let scope = OutputScope {
+            crate_name: self.crate_name,
+            kind: self.kind,
+            output: self.output,
+            toolchain: &self.identity.toolchain,
+        };
         let _capture = crate::spans::captured_source_scope(self.captured, crate::spans::CapturedSourceNames::Files)
             .map_err(DriverError::Invocation)?;
-        // A program, or a library compiled with records whose whole archive could not be reused, keeps one
-        // incremental session. A test unit never does.
+        // A program or a library compiled with records, a library only when its whole archive could not be reused,
+        // keeps one incremental session. A test unit never does. A unit compiled with records whose record inputs do
+        // not cover every function is refused: compiling it without its session would give it other bytes.
+        let keeps_session = NATIVE_INCREMENTAL_QUALIFIED && producer.is_some() && self.overflow_checks;
+        if keeps_session && self.plan_record_report.is_some() && !reader.has_record_inputs() {
+            return Err(DriverError::Invocation(format!(
+                "{} is compiled with records, but its record inputs do not name every function",
+                self.crate_name
+            )));
+        }
         let private = match self.plan_record_report {
-            Some(_)
-                if NATIVE_INCREMENTAL_QUALIFIED && recorded && self.overflow_checks && reader.has_record_inputs() =>
-            {
-                native_incremental(
-                    &mut args,
-                    self.crate_name,
-                    &self.identity.toolchain,
-                    &self.identity.target,
-                    placed.state,
-                    &all,
-                )?
-            }
+            Some(_) if keeps_session => native_incremental(
+                &mut args,
+                &scope,
+                &self.identity.target,
+                placed.state,
+                producer.unwrap_or_default(),
+                &all,
+                &mut timing,
+            )?,
             _ => None,
         };
         let stores_objects = self.shared_store.is_some()
@@ -250,7 +266,7 @@ impl CompilationSession<'_> {
             rustc_started: std::time::Instant::now(),
             codegen_started: None,
             completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
-            partition: self.kind == UnitKind::Program,
+            partition: super::groups_callables(self.kind),
             reader: Some(Arc::new(reader)),
             requirements,
             plan_report: None,
@@ -374,7 +390,7 @@ impl CompilationSession<'_> {
     /// Admit or prepare a library archive using the metadata bound to this reader's authored projection.
     fn reuse_library(&mut self, reader: &PlanReader, options: &mut [String]) -> Result<bool, DriverError> {
         let metadata = crate::native_plan_report::library_metadata(&self.identity.target, options, || {
-            incan_mir_plan_native::with_native_positions(&self.captured.documentation, || {
+            incan_mir_plan_native::with_native_positions(self.captured.positions(), || {
                 reader.library_digest(self.project_root)
             })
         })
@@ -401,4 +417,14 @@ impl CompilationSession<'_> {
         }
         Ok(false)
     }
+}
+
+/// Read the compiler generation Oven staged a unit's record products under (`producer-profile` in the products
+/// directory). It names the unit's incremental session, so a compiler never opens the session another one left.
+/// Returns `None` when the profile is absent, unreadable or empty: such a unit keeps no session, since nothing would
+/// tell two compilers' sessions apart.
+fn producer_profile(products: &Path) -> Option<String> {
+    std::fs::read_to_string(products.join("producer-profile"))
+        .ok()
+        .filter(|profile| !profile.is_empty())
 }

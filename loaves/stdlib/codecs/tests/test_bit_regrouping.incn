@@ -1,0 +1,56 @@
+"""
+Base32 and Bech32 regroup bits through a buffer that keeps only the bits not yet written, whatever the input's
+length.
+"""
+
+from encoding._shared import EncodingError
+from encoding.base32 import b32decode, b32encode, b32hexdecode, b32hexencode
+from encoding.bech32 import bech32_decode, bech32_encode, convertbits
+from encoding.hex import unhexlify
+
+# RFC 4648, section 10.
+const RFC_INPUTS: FrozenList[bytes] = [b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"]
+const RFC_BASE32: FrozenList[str] = ["", "MY======", "MZXQ====", "MZXW6===", "MZXW6YQ=", "MZXW6YTB", "MZXW6YTBOI======"]
+const RFC_BASE32HEX: FrozenList[str] = [
+    "", "CO======", "CPNG====", "CPNMU===", "CPNMUOG=", "CPNMUOJ1", "CPNMUOJ1E8======",
+]
+# The 32 bytes 0x00 to 0x1f, a digest's length.
+const COUNTING: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+const COUNTING_BASE32: str = "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQ===="
+const COUNTING_BASE32HEX: str = "000G40O40K30E209185GO38E1S8124GJ2GAHC5OO34D1M70T3OFG===="
+# BIP 173: a version 0 witness program of 32 bytes.
+const WITNESS_PROGRAM: str = "1863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262"
+const WITNESS_ADDRESS: str = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+
+
+pub def test_base32_encodes_and_decodes_the_rfc_vectors() -> Result[None, EncodingError]:
+    """Each RFC 4648 vector encodes to its text in both alphabets and decodes back."""
+    for index in range(len(RFC_INPUTS)):
+        assert b32encode(RFC_INPUTS[index]) == RFC_BASE32[index], RFC_BASE32[index]
+        assert b32hexencode(RFC_INPUTS[index]) == RFC_BASE32HEX[index], RFC_BASE32HEX[index]
+        assert b32decode(RFC_BASE32[index])? == RFC_INPUTS[index], RFC_BASE32[index]
+        assert b32hexdecode(RFC_BASE32HEX[index])? == RFC_INPUTS[index], RFC_BASE32HEX[index]
+    return Ok(None)
+
+
+pub def test_base32_encodes_and_decodes_a_digest_length_input() -> Result[None, EncodingError]:
+    """32 bytes, more than the bits one integer holds, encode and decode in both alphabets."""
+    counting = unhexlify(COUNTING)?
+    assert b32encode(counting) == COUNTING_BASE32
+    assert b32hexencode(counting) == COUNTING_BASE32HEX
+    assert b32decode(COUNTING_BASE32)? == counting
+    assert b32hexdecode(COUNTING_BASE32HEX)? == counting
+    return Ok(None)
+
+
+pub def test_bech32_carries_a_32_byte_witness_program() -> Result[None, EncodingError]:
+    """The BIP 173 address of a 32-byte program decodes to it, and the program encodes to the address."""
+    program = [int(value) for value in unhexlify(WITNESS_PROGRAM)?]
+    words = convertbits(program, 8, 5, true)?
+    assert len(words) == 52
+    assert bech32_encode("bc", [0] + words)? == WITNESS_ADDRESS
+    hrp, data = bech32_decode(WITNESS_ADDRESS)?
+    assert hrp == "bc"
+    assert data[0] == 0
+    assert convertbits(data[1:], 5, 8, false)? == program
+    return Ok(None)

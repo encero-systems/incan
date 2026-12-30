@@ -7,7 +7,7 @@ from pub::incan_platform.error_text import io_result
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.registrations import RegistrationIndex, RegistrationSlot
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from pub::incan_platform.process_lease import ProcessLease, held, hold, hold_for_owner
 from files import make_directory, read
 from observation import query_status
@@ -47,6 +47,15 @@ pub model Registration:
             store=store, project=project, label=label, sequence=sequence, leases=leases, repeat=repeat,
         ))
 
+    pub def previous_units(mut self) -> Result[list[str], str]:
+        """Lease the current slot's identities under the collection lock until this registration ends."""
+        guard = registration_lock(self.store)?
+        index = registration_index(self.store)?
+        names = store_result(index.slot(self.project, self.label))?.identities
+        for identity in names:
+            self.leases.append(open_lease(self.store, identity, false)?)
+        return Ok(names)
+
     pub def commit(self, identities: list[str]) -> Result[None, str]:
         """
         Replace the current result atomically, unless a newer operation for this same slot already committed. A
@@ -59,6 +68,7 @@ pub model Registration:
         if self.repeat:
             return store_result(index.confirm(self.project, self.label, self.sequence, names, legacy))
         return store_result(index.replace(self.project, self.label, self.sequence, names, legacy))
+
 
 pub def register_root(store: Path, project: str, registration: str, identities: list[str]) -> Result[None, str]:
     """
@@ -200,7 +210,7 @@ def open_lease(store: Path, identity: str, inherit: bool) -> Result[ProcessLease
         false => "unit-build-leases"
     directory = store.joinpath(kind)
     make_directory(directory)?
-    name = f"{identity}.{hexlify(session_id()?)}"
+    name = f"{identity}.{hexlify(fresh_identity()?)}"
     if inherit:
         return hold(directory.0, name)
     return hold_for_owner(directory.0, name)

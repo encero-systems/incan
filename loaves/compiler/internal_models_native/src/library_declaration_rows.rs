@@ -147,7 +147,7 @@ static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSche
         .into_iter()
         .map(|kind| {
             let name = kind.name();
-            let path = format!("compiler.library.{name}/4");
+            let path = format!("compiler.library.{name}/5");
             let mut selector = [0; 7];
             selector[..6].copy_from_slice(&Sha256::digest(path.as_bytes())[..6]);
             let description = model_description(&selector, &path, &fields);
@@ -384,15 +384,13 @@ fn canonicalize_signature(
         return Ok(());
     }
     if !rust {
-        if crate::library_signature_wire::is_incan_typed(bytes) {
-            if let Some(project) = project {
-                *bytes = project(kind, address, bytes)?;
-            }
+        *bytes = if let Some(project) = project {
+            project(kind, address, bytes)?
+        } else if bytes.starts_with(crate::library_signature_wire::ROOT_SIGNATURE) {
+            crate::library_root_signature::canonical_digest(bytes)?
         } else {
-            let mut value = crate::library_fact_values::read_embedded(std::mem::take(bytes))?;
-            crate::library_fact_values::strip_source_positions(&mut value);
-            *bytes = crate::library_fact_values::encode_embedded(&value)?;
-        }
+            crate::library_checked_signature::canonical_digest(bytes)?
+        };
         return Ok(());
     }
     if !bytes.starts_with(b"CRMB\x01") && !crate::library_native_macro_signature::matches(bytes) {
@@ -412,7 +410,7 @@ fn canonicalize_signature(
         }
         _ => return Err("unregistered typed library declaration signature".into()),
     };
-    *bytes = crate::library_fact_values::encode_embedded(&value)?;
+    *bytes = crate::library_fact_values::canonical_field_bytes(&value)?;
     Ok(())
 }
 
@@ -614,6 +612,12 @@ fn decode_reference(value: Value) -> Result<LibraryDeclarationKey, String> {
     Ok(LibraryDeclarationKey { kind, identity })
 }
 
+/// Borrow the declaration registry's exact root model without opening any checked signature or body.
+pub(crate) fn publication_model(kind: LibraryDeclarationKind) -> Result<(&'static [u8], &'static Description), String> {
+    let schema = declaration_schema(kind)?;
+    Ok((&schema.selector, &schema.description))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -624,6 +628,16 @@ mod tests {
     /// Schema errors identify the selected record, and complete declaration meaning includes its observable body.
     #[test]
     fn library_declaration_records_bind_schema_separately_from_body() -> Result<(), String> {
+        // Namespace publication must not change the dictionary of this previously published std/system Path alias.
+        let published_alias = crate::hex_text::unhexlify(concat!(
+            "494e435349473031c19f15a6a30239b1a8d077beb9f505d7c3cf248e7d1d6e7c",
+            "e619107cb711d26501305101004e0901004a010001292e2f4142000100162401",
+            "0001091100000000000000000000000000000000000d70726f636573733a3a50",
+            "61746804506174680003010004070c03737464026673045061746800",
+        ))?;
+        let alias = crate::library_checked_signature::decode(&published_alias)?;
+        assert_eq!(crate::library_checked_signature::encode(alias)?, published_alias);
+
         let key = LibraryDeclarationKey {
             kind: Function,
             identity: "facet::read_length".into(),

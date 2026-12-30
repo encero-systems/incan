@@ -9,21 +9,55 @@ use incan_lang::lang::surface::frozen_bytes_methods::FrozenBytesMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
-use incan_lang::lang::surface::string_methods::{self, StringMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolOrigin;
 
 use crate::ast::{CallArg, Expr, Pattern, PatternArg, Span, Spanned, SurfaceExpr, SurfaceExprPayload};
 use crate::symbols::ResolvedType;
-use crate::typechecker::TypeCheckInfo;
+use crate::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::lang::keywords::KeywordId;
 use incan_semantics_core::SurfaceFeatureKey;
 
 use super::flow::{Graph, LoanId};
 
+impl TypeChecker {
+    /// A canonical standard Iterator member already has the registry's retained-input contract. Its opaque cursor
+    /// parameters own their values; only a new list borrow created in the body needs a declared list source.
+    /// Ordinary same-named methods never acquire this contract from their spelling.
+    pub(super) fn registered_iterator_source_body(&self, identity: &incan_semantics_core::CanonicalSymbolId) -> bool {
+        use incan_lang::lang::surface::iterator_methods;
+        use incan_lang::lang::traits;
+        if identity.kind != incan_semantics_core::SemanticSourceTargetKind::Method {
+            return false;
+        }
+        let Some(method) = iterator_methods::from_str(&identity.declaration_name) else {
+            return false;
+        };
+        if iterator_methods::is_terminal(method) {
+            return false;
+        }
+        let iterator = traits::as_str(traits::TraitId::Iterator);
+        let Some(path) = self.standard_declaring_module(identity) else {
+            return false;
+        };
+        if Self::standard_trait_module(iterator).as_ref() != Some(&path) {
+            return false;
+        }
+        self.supertrait_info_for_methods_ref(iterator)
+            .and_then(|info| info.methods.get(&identity.declaration_name))
+            .is_some_and(|method| method.identity.as_ref() == Some(identity))
+    }
+}
+
 /// Authenticate the receiver loan produced by the selected exclusive Option payload accessor.
 pub(super) fn selects_mutable_option_payload(facts: &TypeCheckInfo, span: Span) -> bool {
     facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Option(OptionMethodId::AsMut))
+}
+
+/// Whether the call at `span` is a builtin `dict.setdefault`, whose result is an exclusive view of the entry it
+/// selects, as `Option.as_mut` is of its payload.
+pub(super) fn selects_dictionary_entry(facts: &TypeCheckInfo, span: Span) -> bool {
+    facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Dict(DictMethodId::SetDefault))
 }
 
 /// Whether the checked builtin evaluates its receiver and inputs as reads. These families return independent
@@ -33,12 +67,14 @@ pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg])
         operation,
         BuiltinMethodId::Str(_)
             | BuiltinMethodId::FrozenStr(_)
-            | BuiltinMethodId::Bytes(BytesMethodId::Decode)
+            | BuiltinMethodId::Bytes(BytesMethodId::Decode | BytesMethodId::Len)
             | BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Decode)
             | BuiltinMethodId::Float(..)
             | BuiltinMethodId::IntegerHelper(..)
             | BuiltinMethodId::NumericResize(..)
-            | BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values | DictMethodId::ContainsKey)
+            | BuiltinMethodId::Dict(
+                DictMethodId::Keys | DictMethodId::Values | DictMethodId::Items | DictMethodId::ContainsKey
+            )
             | BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr)
             | BuiltinMethodId::Option(OptionMethodId::Copied)
     ) || (operation == BuiltinMethodId::Dict(DictMethodId::Get) && arguments.len() == 1)
@@ -81,10 +117,18 @@ pub(super) fn retained_iterator_method(facts: &TypeCheckInfo, span: Span) -> Opt
 
 /// A checked dictionary cursor of native iterator type lends its dictionary through the iterator's use.
 pub(super) fn retained_dictionary_iterator(facts: &TypeCheckInfo, span: Span) -> bool {
+    dictionary_source(facts, span) && matches!(facts.expr_type(span), Some(ResolvedType::RustPath(_)))
+}
+
+/// Dictionary keys and values immediately consumed as a lazy source lend their dictionary, even when the ordinary
+/// eager result type is a list. A standalone call keeps its existing materialized value semantics.
+pub(super) fn dictionary_source(facts: &TypeCheckInfo, span: Span) -> bool {
     matches!(
         facts.resolved_builtin_method_call(span),
-        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values))
-    ) && matches!(facts.expr_type(span), Some(ResolvedType::RustPath(_)))
+        Some(BuiltinMethodId::Dict(
+            DictMethodId::Keys | DictMethodId::Values | DictMethodId::Items
+        ))
+    )
 }
 
 /// Return whether a loan descends from a checked lazy-result dependency. The source expression's canonical builtin
@@ -97,6 +141,9 @@ pub(super) fn lazy_result_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanI
         };
         if retained_iterator_method(facts, retained.span).is_some()
             || retained_dictionary_iterator(facts, retained.span)
+            || facts
+                .expr_type(retained.span)
+                .is_some_and(|ty| ty.iterator_item_type().is_some())
             || matches!(facts.expr_type(retained.span),
                 Some(ResolvedType::Generic(name, _))
                     if collections::from_str(name) == Some(CollectionTypeId::Generator))
@@ -179,39 +226,14 @@ pub(super) fn builtin_place_method_writes(facts: &TypeCheckInfo, span: Span) -> 
     match facts.resolved_builtin_method_call(span)? {
         operation @ (BuiltinMethodId::List(_)
         | BuiltinMethodId::Set(_)
-        | BuiltinMethodId::Dict(DictMethodId::Clear)) => Some(operation.changes_receiver()),
+        | BuiltinMethodId::Dict(
+            DictMethodId::Clear | DictMethodId::Pop | DictMethodId::SetDefault | DictMethodId::Insert,
+        )) => Some(operation.changes_receiver()),
         operation @ BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone) => {
             Some(operation.changes_receiver())
         }
         _ => None,
     }
-}
-
-/// Return the receiver of the exact zero-argument runtime `str.encode()` builtin.
-///
-/// The checked operation, canonical builtin member and both endpoint types are all authority. A frozen string,
-/// source method with the same spelling, supplied codec label or subsequently changed fact stays on its existing
-/// call path instead of acquiring this source-less builtin operation route.
-pub(super) fn builtin_str_encode_receiver<'a>(
-    facts: &TypeCheckInfo,
-    expression: &'a Spanned<Expr>,
-) -> Option<&'a Spanned<Expr>> {
-    let Expr::MethodCall(receiver, method, type_args, arguments) = &expression.node else {
-        return None;
-    };
-    let operation = BuiltinMethodId::Str(StringMethodId::Encode);
-    (method == string_methods::as_str(StringMethodId::Encode)
-        && type_args.is_empty()
-        && arguments.is_empty()
-        && facts.resolved_builtin_method_call(expression.span) == Some(operation)
-        && facts.resolved_identity(expression.span)
-            == Some(&crate::symbols::canonical_builtin_member_identity(
-                operation.owner(),
-                operation.member(),
-            ))
-        && reads_runtime_receiver(facts, receiver.span, &ResolvedType::Str)
-        && facts.expr_type(expression.span) == Some(&ResolvedType::Bytes))
-    .then_some(receiver)
 }
 
 /// Return the receiver of the compiler-selected `bytes.as_slice()` view. The retained Body IR result fact proves this

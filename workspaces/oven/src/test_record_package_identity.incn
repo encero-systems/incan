@@ -1,12 +1,13 @@
 """Compiler-generated stored selectors from canonical producer identities."""
 
 from rust::std::process import Command
-from rust::std::os::unix::process import CommandExt
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from files import make_directory, read, write
 from scratch import scratch_directory
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 
 const REGISTRY: str = "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0"
@@ -101,7 +102,8 @@ pub def test_incomplete_package_identities_have_no_stored_selector() -> Result[N
     temporary = scratch_directory()?
     root = temporary.path()
     for package_case in [
-        ("bare", "crm", Some(REGISTRY), "the manifest does not declare a scoped package name"),
+        ("bare", "crm", Some(REGISTRY),
+            "loaf.toml [project].name must be scoped, such as name = \"example/catalog\""),
         ("default_registry", "example/crm", None,
             "the manifest does not declare registry-id and the toolchain has no default"),
     ]:
@@ -315,9 +317,7 @@ def project(package: str, registry: Option[str]) -> str:
 def update_producer(directory: Path, name: str) -> Result[None, str]:
     """Admit the edited local Loaf `name` again for the consumer at `directory`, as `oven update NAME` does."""
     home = get_or("INCAN_HOME", "")
-    output = Command
-        .new(get_or("OVEN_ENGINE_BINARY", f"{home}/bin/incan"))
-        .arg0("oven")
+    output = named_program(get_or("OVEN_ENGINE_BINARY", f"{home}/bin/incan"), host_program("oven"))
         .args(["update", name])
         .current_dir(directory.0)
         .output()

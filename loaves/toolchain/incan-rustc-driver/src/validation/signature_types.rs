@@ -89,6 +89,7 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     }
     if let Scalar::Closure(signature)
     | Scalar::ClosureOnce(signature)
+    | Scalar::BorrowingClosureOnce(signature)
     | Scalar::ClosureRef(signature)
     | Scalar::BorrowingClosure(signature)
     | Scalar::BorrowingClosureRef(signature)
@@ -96,7 +97,8 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     | Scalar::ExclusiveClosureRef(signature)
     | Scalar::LendingClosure(signature)
     | Scalar::LendingClosureRef(signature)
-    | Scalar::NativeClosure(signature, _, _) = ty
+    | Scalar::NativeClosure(signature, _, _)
+    | Scalar::NativeClosureOnce(signature, _, _) = ty
     {
         return callable_object_signature(signature);
     }
@@ -201,9 +203,10 @@ pub(super) fn external_signature_type(ty: &Scalar) -> bool {
         )
 }
 
-/// The scalar reference carrier borrows primitive storage, a checked tuple, a callable owner, a Rust trait object or
-/// a sized reference value. Borrowing an exclusive reference's slot does not copy its access or independently borrow
-/// its referent; the outer reference's mutability still decides whether the stored reference can be reborrowed.
+/// The scalar reference carrier borrows primitive storage, a checked tuple, a frozen collection, a callable owner, a
+/// Rust trait object or a sized reference value. Borrowing an exclusive reference's slot does not copy its access or
+/// independently borrow its referent; the outer reference's mutability still decides whether the stored reference can
+/// be reborrowed.
 pub(super) fn scalar_referent(ty: &Scalar) -> bool {
     if let Scalar::HashedIterator(elements) = ty {
         return matches!(elements.as_slice(), [_] | [_, _]);
@@ -231,6 +234,7 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
             | Scalar::ExclusiveClosure(_)
             | Scalar::LendingClosure(_)
             | Scalar::Tuple(_)
+            | Scalar::FrozenCollection(_, _)
             | Scalar::TypeToken(_)
     ) {
         return source_signature_type(ty);
@@ -251,29 +255,14 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
         )
 }
 
-/// Callable objects accept exact scalars, text, owned models, enums and validation errors, shared views, and
-/// exclusive borrows. Owned collections and generators can also cross the result slot. Nested reusable callable inputs
-/// and results use the same validated object contract. Tuple inputs use the same recursively validated by-value layout
-/// as source function parameters, including captured generator steps over enumerate and zip items. Collection results
-/// retain their full
-/// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
-/// Owned model inputs and variadic packs move through the same validated storage as ordinary by-value parameters.
-/// External metadata still checks the exact native carrier and trait bounds.
+/// Callable objects preserve the ordinary source-function result contract, including nested owned and frozen
+/// carriers. Input admission keeps its existing scalar, nominal, collection, tuple and checked-reference boundary;
+/// external metadata independently validates exact native carriers and trait bounds.
 pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
     let Some((result, inputs)) = signature.split_last() else {
         return false;
     };
-    (callable_object_value(result)
-        || matches!(result, Scalar::Closure(signature) if callable_object_signature(signature))
-        || matches!(
-            result,
-            Scalar::List(_, _)
-                | Scalar::Set(_)
-                | Scalar::Dict(_, _)
-                | Scalar::Generator(_, _)
-                | Scalar::Model(_)
-                | Scalar::Enum(_)
-        ))
+    source_return_type(result)
         && inputs.iter().all(|ty| {
             callable_object_value(ty)
                 || matches!(ty, Scalar::Closure(signature) if callable_object_signature(signature))
@@ -315,4 +304,15 @@ pub(super) fn callable_object_value(ty: &Scalar) -> bool {
                 | Scalar::ValidationError
                 | Scalar::Never
         )
+}
+
+/// Whether one input of `holder` is the lent list carrier, the address of a list's elements (#2426). Only the
+/// runtime's `lent_list`, a generator expression's lifted step and that step's environment constructor take it: the
+/// checker keeps the list in place while the generator that reads it is used. Every other input refuses it.
+pub(super) fn lent_list_input(holder: &str, ty: &Scalar) -> bool {
+    let lent = matches!(ty, Scalar::RawPointer(false, pointee)
+        if matches!(pointee.as_slice(), [Scalar::NativeSlice(elements)]
+            if matches!(elements.as_slice(), [element] if native_sequence_element(element))));
+    lent && (holder == incan_mir_plan_native::plan::LENT_LIST_PATH
+        || holder.starts_with(incan_mir_plan_native::plan::GENERATOR_STEP_PREFIX))
 }

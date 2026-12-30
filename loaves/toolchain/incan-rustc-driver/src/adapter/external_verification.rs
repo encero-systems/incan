@@ -5,11 +5,16 @@ use std::collections::BTreeSet;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def_id::DefId;
+use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt};
 use sha2::{Digest, Sha256};
 
 use super::{PlanError, callees, has_opaque_return_abi};
 use crate::plan::ExternalFunction;
+use incan_mir_plan_native::callable_contains_loan as callback_contains_loan;
+
+#[path = "external_container_loans.rs"]
+mod container_loans;
 use crate::types::native_type;
 
 const MAX_VERIFIED_EXTERNALS: usize = 8192;
@@ -74,7 +79,14 @@ impl VerifiedExternals {
             return verify_signature(tcx, def, args, external, Some(expected), environment).map(|()| false);
         }
         self.select(tcx);
-        let key = signature_key(tcx, def, args, &expected.0, expected.1);
+        let key = signature_key(
+            tcx,
+            def,
+            args,
+            &expected.0,
+            expected.1,
+            external.callable_loan_contract(),
+        );
         if self.signatures.contains(&key) {
             return Ok(true);
         }
@@ -97,7 +109,7 @@ impl VerifiedExternals {
             return callees::verify_bounds(tcx, def, args);
         }
         self.select(tcx);
-        let key = signature_key(tcx, def, args, &[], tcx.types.unit);
+        let key = signature_key(tcx, def, args, &[], tcx.types.unit, None);
         if !self.bounds.contains(&key) {
             callees::verify_bounds(tcx, def, args)?;
             if self.bounds.len() < MAX_VERIFIED_BOUNDS {
@@ -164,6 +176,7 @@ fn signature_key<'tcx>(
     args: GenericArgsRef<'tcx>,
     parameters: &[Ty<'tcx>],
     output: Ty<'tcx>,
+    contract: Option<&incan_mir_plan_native::ExternalLoanContract>,
 ) -> [u8; 16] {
     let fingerprint: Fingerprint = tcx.with_stable_hashing_context(|mut context| {
         let mut hasher = StableHasher::new();
@@ -172,6 +185,10 @@ fn signature_key<'tcx>(
             args.stable_hash(context, &mut hasher);
             parameters.stable_hash(context, &mut hasher);
             output.stable_hash(context, &mut hasher);
+            if let Some(contract) = contract {
+                contract.container_payloads.stable_hash(context, &mut hasher);
+                contract.result_source.stable_hash(context, &mut hasher);
+            }
         });
         hasher.finish()
     });
@@ -192,6 +209,9 @@ fn expected_types<'tcx>(
 }
 
 /// Prove a foreign call's bounds and exact native signature in the environment that owns its type arguments.
+/// The lent-list and retained static-source constructors are unsafe scalar boundaries admitted only for the
+/// compiler's source-loan proof: an item that outlives its cursor is refused or copied before lowering. Every other
+/// unsafe scalar function remains refused.
 pub(crate) fn verify_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: DefId,
@@ -200,12 +220,18 @@ pub(crate) fn verify_signature<'tcx>(
     expected: Option<(Vec<Ty<'tcx>>, Ty<'tcx>)>,
     environment: ty::TypingEnv<'tcx>,
 ) -> Result<(), PlanError> {
-    if external
-        .type_arguments
-        .iter()
-        .any(|ty| matches!(ty, crate::plan::PlanType::BorrowingClosure(_)))
-    {
-        verify_borrowed_callback(tcx, def, external)?;
+    if external.type_arguments.iter().any(callback_contains_loan) {
+        container_loans::verify(tcx, def, external)?;
+        if external.type_arguments.iter().enumerate().any(|(slot, argument)| {
+            callback_contains_loan(argument)
+                && !external
+                    .loan_contract
+                    .container_payloads
+                    .iter()
+                    .any(|payload| usize::try_from(*payload) == Ok(slot))
+        }) {
+            verify_borrowed_callback(tcx, def, external)?;
+        }
     }
     callees::verify_bounds_in(tcx, def, args, environment)?;
     if !args.has_param() {
@@ -233,26 +259,29 @@ pub(crate) fn verify_signature<'tcx>(
         Some(types) => types,
         None => expected_types(tcx, external)?,
     };
+    // The policy belongs to the resolved definition, so re-export spellings share the same cached proof. Lowering's
+    // retained source-loan proof refuses or copies any item that outlives its cursor. This discharges the unsafe
+    // caller duty for both the lent-list carrier and the static cursor's yielded references.
+    let unproven_unsafe = signature.safety().is_unsafe() && !checked_source_loan_constructor(tcx, def);
     if signature.inputs() != parameters
         || signature.output() != tcx.erase_and_anonymize_regions(output)
         || signature.c_variadic()
-        || signature.safety().is_unsafe()
+        || unproven_unsafe
     {
         return Err(PlanError::Invalid {
             function: external.path.clone(),
             reason: format!(
-                "external metadata differs from the admitted safe scalar signature: native {signature:?}, admitted {parameters:?} -> {output:?}"
+                "external metadata differs from the admitted scalar signature: native {signature:?}, admitted {parameters:?} -> {output:?}"
             ),
         });
     }
     Ok(())
 }
 
-/// Bind a borrowed callback only where the Rust declaration proves it cannot leave the call. A single
-/// callable type parameter is passed as the only input and the result is independent owned storage.
-/// The generic predicate check below retains outlives restrictions that the native MIR storage erases.
+/// Bind borrowed callbacks only where the Rust declaration proves they cannot leave the call. Each callback
+/// binder occurs once as a whole input; other inputs cannot store it. Closed structural results cannot retain the
+/// erased callback loan, and the predicate check preserves outlives restrictions erased by native MIR storage.
 fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunction) -> Result<(), PlanError> {
-    use crate::plan::PlanType;
     use rustc_hir::LangItem;
 
     let signature = tcx
@@ -260,13 +289,59 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
         .instantiate_identity()
         .skip_normalization()
         .skip_binder();
-    let takes_callback = matches!(external.parameters.as_slice(), [PlanType::BorrowingClosure(_)])
-        && matches!(external.type_arguments.as_slice(), [PlanType::BorrowingClosure(_)])
-        && matches!(&signature.inputs()[..], [input] if matches!(input.kind(), ty::Param(_)));
-    let result_is_owned = matches!(
-        external.return_type,
-        PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
-    );
+    // ---- Callback input positions ----
+    let generics = tcx.generics_of(def);
+    let callbacks: Vec<_> = callees::explicit_type_parameters(tcx, def, external.type_arguments.len())?
+        .into_iter()
+        .zip(&external.type_arguments)
+        .enumerate()
+        .filter_map(|(slot, (index, argument))| {
+            (callback_contains_loan(argument)
+                && !external
+                    .loan_contract
+                    .container_payloads
+                    .iter()
+                    .any(|payload| usize::try_from(*payload) == Ok(slot)))
+            .then_some(index)
+        })
+        .collect();
+    let takes_callbacks = !callbacks.is_empty()
+        && callbacks.iter().all(|index| {
+            signature
+                .inputs()
+                .iter()
+                .filter(|input| matches!(input.kind(), ty::Param(parameter) if parameter.index == *index))
+                .count()
+                == 1
+                && signature.inputs().iter().all(|input| {
+                    matches!(input.kind(), ty::Param(parameter) if parameter.index == *index)
+                        || !input.walk().any(|argument| {
+                            argument.as_type().is_some_and(
+                                |ty| matches!(ty.kind(), ty::Param(parameter) if parameter.index == *index),
+                            )
+                        })
+                })
+        });
+
+    // ---- Independent owned output ----
+    let result_is_owned = native_type(tcx, &external.return_type)?.walk().all(|argument| {
+        argument.as_type().is_some_and(|ty| {
+            matches!(
+                ty.kind(),
+                ty::Adt(..)
+                    | ty::Bool
+                    | ty::Char
+                    | ty::Int(_)
+                    | ty::Uint(_)
+                    | ty::Float(_)
+                    | ty::Never
+                    | ty::Tuple(_)
+                    | ty::Array(..)
+            )
+        }) || argument.as_const().is_some_and(|value| !value.has_param())
+    });
+
+    // ---- Preserved Rust lifetime constraints ----
     let allowed_traits = [
         LangItem::Sized,
         LangItem::MetaSized,
@@ -276,7 +351,8 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
         LangItem::FnOnce,
     ];
     let declarations = tcx.predicates_of(def);
-    let predicates_are_call_scoped = declarations.parent.is_none()
+    let predicates_are_call_scoped = generics.parent.is_none()
+        && declarations.parent.is_none()
         && declarations
             .predicates
             .iter()
@@ -287,12 +363,26 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
                 ty::ClauseKind::Projection(projection) => tcx.is_lang_item(projection.def_id(), LangItem::FnOnceOutput),
                 _ => false,
             });
-    if takes_callback && result_is_owned && !signature.safety().is_unsafe() && predicates_are_call_scoped {
+    if takes_callbacks && result_is_owned && !signature.safety().is_unsafe() && predicates_are_call_scoped {
         return Ok(());
     }
     Err(PlanError::Unsupported {
         function: external.path.clone(),
-        reason: "a borrowed callback requires a single call-scoped Rust callable input and an independent owned result"
+        reason: "a borrowed callback requires one direct call-scoped input per callback binder and an independent owned result"
             .into(),
     })
 }
+
+/// Admit only the canonical definitions whose generated call sites carry the compiler's complete source-loan proof.
+/// A reexport resolves to that definition; a matching suffix or a user declaration never grants this permission.
+/// The definition's own path is compared: rustc's default printing shows another crate's item by its visible
+/// reexport, which for a helper in a private module is not the canonical path, and a local item has no crate name.
+fn checked_source_loan_constructor(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    let path = with_no_trimmed_paths!(with_no_visible_paths!(tcx.def_path_str(def)));
+    path == incan_mir_plan_native::plan::LENT_LIST_PATH
+        || incan_mir_plan_native::plan::RETAINED_SOURCE_LOAN_PATHS.contains(&path.as_str())
+}
+
+#[cfg(test)]
+#[path = "external_verification_tests.rs"]
+mod tests;

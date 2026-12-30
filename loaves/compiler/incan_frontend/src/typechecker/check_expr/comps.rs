@@ -55,17 +55,21 @@ impl TypeChecker {
     pub(in crate::typechecker::check_expr) fn check_generator_expr(
         &mut self,
         generator: &GeneratorExpr,
-        _span: Span,
+        span: Span,
     ) -> ResolvedType {
         self.note_lazy_result_body();
         self.symbols.enter_scope(ScopeKind::Block);
         let mut previous_views = None;
+        let mut refused_loan = false;
 
         for clause in &generator.clauses {
             match clause {
                 ComprehensionClause::For { pattern, iter } => {
                     let iter_ty = self.check_expr(iter);
                     let elem_ty = self.infer_iterator_element_type_from_expr(iter, &iter_ty);
+                    if !refused_loan {
+                        refused_loan = self.refuse_generator_loan(&elem_ty, iter.span, "input item");
+                    }
                     // The iterated place is resolved before the clause's bindings shadow it.
                     let item_views = self.generator_item_views(iter, &pattern.node);
                     // Record the element type at the pattern's own span, exactly as `check_for_stmt` does for a
@@ -87,6 +91,9 @@ impl TypeChecker {
         }
 
         let result_elem_ty = self.check_expr(&generator.expr);
+        if !refused_loan {
+            self.refuse_generator_loan(&result_elem_ty, span, "yielded item");
+        }
         if let Some(previous) = previous_views {
             self.exit_pattern_views(previous);
         }
@@ -100,7 +107,7 @@ impl TypeChecker {
     /// An expected list destination checks the produced expression against that list's element type, just as it does
     /// for a list literal. Nested comprehensions receive the nested element destination recursively, so an open
     /// constructor such as `None` is settled by the annotation at every level rather than reaching Body IR as
-    /// `Option[?]`.
+    /// `Option[?]`. The produced expression also retains any defaulted Result side in its own checked storage type.
     pub(in crate::typechecker::check_expr) fn check_list_comp(
         &mut self,
         comp: &ListComp,
@@ -127,7 +134,7 @@ impl TypeChecker {
         let expected_elem_ty = self.list_expected_element_type(expected);
         let result_elem_ty = self.check_expr_with_expected(&comp.expr, expected_elem_ty.as_ref());
         // A side an `Ok(...)` or `Err(...)` element leaves open is built with a type all the same (#1561).
-        let result_elem_ty = self.settle_open_constructor_side(&comp.expr, result_elem_ty);
+        let result_elem_ty = self.settle_open_constructor_sides_in_place(&comp.expr, result_elem_ty);
         let result_elem_ty = self.owned_collection_item(result_elem_ty, comp.expr.span);
         self.exit_pattern_views(previous_views);
         self.symbols.exit_scope();
@@ -327,11 +334,8 @@ impl TypeChecker {
         }
         self.finish_closure_captures(params, body, span);
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected_ret),
-                &self.diagnostic_type(&return_ty),
-                body.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&expected_ret, &return_ty, body.span));
         }
 
         self.current_return_error_type = prev_return_error_type;

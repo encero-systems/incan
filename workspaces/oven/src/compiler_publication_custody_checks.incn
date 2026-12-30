@@ -1,0 +1,177 @@
+"""Verify decoded owner custody through the same staging boundaries that publish compiled products."""
+
+from std.fs import Path
+from pub::incan_platform.store import Snapshot, Transaction, begin, commit, stage_put
+from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.error_text import store_result
+from pub::internal_models import (
+    CompiledBodyOutput, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, decode_compiled_body_row,
+    encode_compiled_body_rows,
+)
+from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, admitted_root
+from pub::internal_models.namespace_order import certified_namespace_order
+from pub::internal_models.namespace_references import namespace_layout_key
+from pub::internal_models.overload_members import MethodReads
+from pub::internal_models.records import ReadScope, encode_record_key
+from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
+from compiler_body_keys import body_key, namespace_key
+from compiler_body_publication import namespace_record, stage_compiled_namespaces
+from compiler_body_value_staging import stage_compiled_body_values
+from compiler_executable_scopes import ExecutableScopeInputs
+from compiler_graph_record_fixtures import required
+from compiler_namespace_products import ExecutableCallInputs
+from compiler_owner_records import read_body_frame
+from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_selected_body_roots import BodyRootSelection
+from compiler_source_projection import SourceProjection, compiler_generation_record, project_source
+from compiler_source_staging import stage_source_record, stage_source_value
+from files import write
+from scratch import scratch_directory
+from selected_provider_call_shapes import ProviderCallShapeSelection
+from unit import UnitDescription
+
+
+pub def verify_body_publication_custody() -> Result[None, str]:
+    """
+    Prove custody at the real successful staging boundaries, with two independently encoded owners per collection.
+
+    1. Bind the compiler generation and prepare exact source witnesses, declaration records and valid executable rows.
+    2. Stage namespaces and layouts, requiring both passed collections to release their decoded payload owners.
+    3. Stage checked bodies, require the passed body collection to empty, and verify all persisted products.
+    """
+    # 1. The source and declared owners agree with the production-format checker and executable fixtures.
+    scratch = scratch_directory()?
+    origin = "custody"
+    modules = [("first.incn", "first"), ("second.incn", "second")]
+    unit = publication_unit(scratch.path())
+    empty = store_result(store_snapshot(memory_root()))?
+    generation = compiler_generation_record(origin, "custody fixture compiler")
+    scope = ReadScope(snapshot=generation.basis_name()?, profile=CHECKER_PROFILE)
+    mut transaction = begin(empty)
+    mut source = PreparedBodyRecordSource.open(scope)
+    stage_source_record(transaction, source, generation)?
+    source.bind_compiler(generation.key)
+    mut projections: Dict[str, SourceProjection] = {}
+    mut values: list[CompiledBodyValue] = []
+    mut namespaces: list[CompiledNamespaceValue] = []
+    mut layouts: Dict[str, bytes] = {}
+    for module, name in modules:
+        text = f"def {name}() -> None:\n    pass\n"
+        write(scratch.path().joinpath(module), text)?
+        projection = project_source(origin, module, text)?
+        stage_projection(transaction, source, projection)?
+        projections[module] = projection
+        value = publication_body(module, name)?
+        declaration = body_key(
+            "declaration", origin, value.identity, value.name, admitted_root(value, CheckedFamily.Declaration)?,
+        )
+        stage_source_value(transaction, source, encode_record_key(declaration)?, value.declaration)?
+        values.append(value)
+        namespaces.append(publication_namespace(module)?)
+        layouts[module] = f"planning companion for {module}".encode("utf-8")
+    mut dependencies: Dict[str, list[str]] = {}
+    for module, _name in modules:
+        empty_dependencies: list[str] = []
+        dependencies[module] = empty_dependencies
+    order = certified_namespace_order(origin, dependencies)?
+    for module, _name in modules:
+        stage_put(transaction, "incan.compiler.namespace-order\t" + order[module].evidence, order[module].certificate)
+    assert len(values) == 2 and len(namespaces) == 2 and len(layouts) == 2
+
+    # 2. Reverting the production namespace drain or layout removal leaves a nonempty collection here.
+    stage_compiled_namespaces(
+        transaction, source, scope, projections, namespaces, origin, order, ExecutableCallInputs(), {}, layouts,
+        ExecutableScopeInputs(),
+    )?
+    assert len(namespaces) == 0, "namespace publication retained the decoded output rows"
+    assert len(layouts) == 0, "namespace publication retained consumed planning companions"
+
+    # 3. The actual body publisher must release the decoded output list while preserving its staged products.
+    mut roots = BodyRootSelection(enabled=true)
+    staged = stage_compiled_body_values(
+        transaction, source, scope, projections, values, MethodReads(groups={}, retained=set()), None, unit, origin,
+        [], set([module for module, _name in modules]), order, ExecutableCallInputs(), ExecutableScopeInputs(), roots,
+        ProviderCallShapeSelection(), {}, {}, {},
+    )?
+    match staged:
+        Ok(count) => assert count == 2
+        Err(stale) => return Err(f"publication fixture unexpectedly retained a stale body: {stale.message()}")
+    assert len(values) == 0, "body publication retained the decoded output rows"
+    selected = match roots.selected():
+        Some(found) => found
+        None => return Err("published body custody lost the selected root evidence")
+    assert len(selected) == 2
+    published = store_result(commit(transaction))?
+    return verify_products(published, origin, modules)
+
+
+def publication_unit(root: Path) -> UnitDescription:
+    """Describe the fixture's real source directory; the empty dependency closure needs no native compilation."""
+    return UnitDescription(
+        source=root.joinpath("first.incn").0, project_root=root.0, source_root=root.0, package="custody",
+        version="0.1.0", profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[],
+        contract_models=[], c_headers=[],
+    )
+
+
+def stage_projection(
+    mut transaction: Transaction, mut source: PreparedBodyRecordSource, projection: SourceProjection,
+) -> Result[None, str]:
+    """Prepare the same exact module, owner, placement and documentation witnesses used by publication receipts."""
+    for record in [projection.header, projection.declarations, projection.census, projection.positioned]:
+        stage_source_record(transaction, source, record)?
+    for owner in projection.owners:
+        stage_source_record(transaction, source, owner)?
+    for facet in projection.placements.keys():
+        stage_source_record(transaction, source, projection.placements[facet])?
+    return stage_source_value(
+        transaction, source, encode_record_key(projection.documentation_key())?, projection.encoded_documentation()?,
+    )
+
+
+def publication_body(module: str, name: str) -> Result[CompiledBodyValue, str]:
+    """Authenticate one fixture owner's exact checker and executable bytes through the canonical row codec."""
+    identity = f"custody|module:{name}|{name}|function|module|0|() -> unit"
+    value = CompiledBodyValue(
+        module=module, name=name, identity=identity,
+        declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
+        local=empty_checker_record(identity, CheckedFamily.Local)?,
+        final=empty_checker_record(identity, CheckedFamily.Final)?,
+        body_ir=executable_owner(module, name, identity)?, dependency_reads=[],
+    )
+    rows = encode_compiled_body_rows(CompiledBodyOutputs(namespaces=[], values=[value], fallbacks=[])).map_err(
+        (error) => f"custody owner row encoding failed: {error:?}",
+    )?
+    assert len(rows) == 1, "one custody owner must produce exactly one row"
+    decoded = decode_compiled_body_row(rows[0]).map_err((error) => f"custody owner row admission failed: {error:?}")?
+    match decoded:
+        CompiledBodyOutput.Value(admitted) => return Ok(admitted)
+        _ => return Err("the custody owner row did not decode as a checked owner")
+
+
+def publication_namespace(module: str) -> Result[CompiledNamespaceValue, str]:
+    """Use a real encoded executable namespace, with the same checked semantic/interface fields as existing fixtures."""
+    return Ok(CompiledNamespaceValue(
+        module=module, interface=b"interface", semantic_interface=b"01234567890123456789012345678901",
+        body_ir=executable_namespace(module)?, dependencies=[], identity_proof=b"compiler identity proof",
+    ))
+
+
+def verify_products(graph: Snapshot, origin: str, modules: list[tuple[str, str]]) -> Result[None, str]:
+    """Read exact committed outputs after decoded input owners ended; no expected payload was kept across staging."""
+    for module, name in modules:
+        expected = publication_body(module, name)?
+        for family, kind, value in [
+            ("local", CheckedFamily.Local, expected.local), ("final", CheckedFamily.Final, expected.final),
+        ]:
+            key = body_key(family, origin, expected.identity, "checked", admitted_root(expected, kind)?)
+            assert required(graph, encode_record_key(key)?)? == value
+        body = body_key("body-ir", origin, expected.identity, "checked", admitted_root(expected, CheckedFamily.Final)?)
+        frame = required(graph, encode_record_key(body)?)?
+        assert read_body_frame(body, CHECKER_PROFILE, frame)? == expected.body_ir
+        namespace = namespace_key(origin, module)
+        assert required(graph, encode_record_key(namespace)?)? == namespace_record(publication_namespace(module)?)?
+        layout = namespace_layout_key(origin, module)
+        assert required(graph, encode_record_key(layout)?)? == f"planning companion for {module}".encode("utf-8")
+    return Ok(None)

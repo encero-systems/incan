@@ -1,0 +1,23 @@
+# behavior: JSON derives refuse anonymous unions without a defined JSON representation
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Field 'value' of model 'UnionField' has type 'Union[Int, Str]', which has no JSON form
+#   Field 'values' of model 'NestedUnionField' has type 'List[Union[Int, Str]]', whose 'Union[Int, Str]' has no JSON form
+#   --> <project>/src/main.incn:18:5
+#   --> <project>/src/main.incn:23:5
+
+"""Use a concrete field type or a named serializable enum for a JSON payload."""
+
+from std.serde import json
+
+
+@derive(json)
+model UnionField:
+    value: int | str
+
+
+@derive(json)
+model NestedUnionField:
+    values: list[int | str]

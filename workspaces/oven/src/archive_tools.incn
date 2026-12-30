@@ -1,0 +1,11 @@
+"""Select the host archive program used by toolchain installation."""
+
+from pub::incan_platform.host_conventions import archive_program
+
+
+pub def tar_program() -> str:
+    """
+    The `tar` that lists and unpacks an archive: the one on `PATH`, and on Windows the system's own `tar.exe` in
+    `System32`, since another `tar` found first (Git's GNU tar) reads a drive letter as a remote host.
+    """
+    return archive_program()

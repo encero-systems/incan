@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use internal_models_bindings::FileStatus;
 use rustc_session::search_paths::{PathKind, SearchPath};
 
 /// Bound resident directory listings even when one compiler serves many different dependency graphs.
@@ -18,6 +19,8 @@ static LISTINGS: Mutex<BTreeMap<PathBuf, Listing>> = Mutex::new(BTreeMap::new())
 pub(crate) struct FileGeneration {
     device: u64,
     inode: u64,
+    /// The high half of a 128-bit Windows file id; 0 on every other host.
+    inode_high: u64,
     mode: u32,
     size: u64,
     modified: (i64, i64),
@@ -30,7 +33,7 @@ pub(crate) fn file_identity(path: &Path) -> Option<String> {
     Some(format!(
         "{}:{}:{}:{}:{}.{}:{}.{}",
         value.device,
-        value.inode,
+        value.file_id(),
         value.size,
         value.mode,
         value.modified.0,
@@ -100,27 +103,33 @@ fn listing(listings: &mut BTreeMap<PathBuf, Listing>, path: &Path) -> SearchPath
 
 /// Follow symlinks so replacement or retargeting invalidates a retained observation.
 fn generation(path: &Path) -> Option<FileGeneration> {
-    FileGeneration::observe(&std::fs::metadata(path).ok()?)
+    FileGeneration::of_path(path)
 }
 
 impl FileGeneration {
-    /// Identify a followed file or directory at the exact metadata observation already needed by its reader.
-    #[cfg(unix)]
-    pub(crate) fn observe(metadata: &std::fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
+    /// Identify a file or directory from one status observation, on every host. A followed observation has no link.
+    pub(crate) fn observe(status: &FileStatus) -> Option<Self> {
         Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            mode: metadata.mode(),
-            size: metadata.size(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            device: status.volume.cast_unsigned(),
+            inode: status.file_id.cast_unsigned(),
+            inode_high: status.file_id_high.cast_unsigned(),
+            mode: u32::try_from(status.mode).ok()?,
+            size: status.size.cast_unsigned(),
+            modified: (status.modified_seconds, status.modified_nanos),
+            changed: (status.changed_seconds, status.changed_nanos),
         })
     }
 
-    /// Without a complete filesystem observation, the reader always uses its normal fresh path.
-    #[cfg(not(unix))]
-    pub(crate) fn observe(_metadata: &std::fs::Metadata) -> Option<Self> {
-        None
+    /// Identify the object a path names, following links.
+    pub(crate) fn of_path(path: &Path) -> Option<Self> {
+        Self::observe(&FileStatus::of_path(path, true).ok()?)
+    }
+
+    /// The file id as the stamps spell it: the id alone, and `{id}+{high}` only where a Windows id has a high half.
+    fn file_id(&self) -> String {
+        if self.inode_high == 0 {
+            return self.inode.to_string();
+        }
+        format!("{}+{}", self.inode, self.inode_high)
     }
 }

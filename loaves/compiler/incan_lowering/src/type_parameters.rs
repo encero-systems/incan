@@ -543,7 +543,7 @@ fn owned_callable_parameters(body: &Body, slots: &[i64]) -> Result<Vec<String>, 
 }
 
 /// Mark one function signature as owned, retaining an existing marker when a generic call forwards it.
-fn owned_callable_argument(argument: &IncanType) -> Result<IncanType, String> {
+pub(crate) fn owned_callable_argument(argument: &IncanType) -> Result<IncanType, String> {
     match argument {
         IncanType::Function { .. } => return Ok(generic(OWNED_CALLABLE_STORAGE.to_owned(), vec![argument.clone()])),
         IncanType::Generic { base, args }

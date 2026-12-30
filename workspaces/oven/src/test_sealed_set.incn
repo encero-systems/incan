@@ -1,5 +1,7 @@
 """Sealed sets preserve identities, share contents, refuse damage and admit without selecting a namespace."""
 
+from pub::incan_platform.names import folder_name
+
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest, sha256
@@ -13,6 +15,7 @@ from store_path_conversion import oven_path, payload_path, put_payload, snapshot
 from sealed_local_records import local_receipt, read_local_receipt
 from sealed_set import (
     MANIFEST_ENTRIES_PART,
+    MANIFEST_INDEX_PART,
     MANIFEST_ORIGIN_PART,
     MANIFEST_PROFILE_PART,
     AdmissionLimits,
@@ -47,6 +50,69 @@ def prove_admission_limits(base: Path, transport: Path, root: str, profile: Prof
             Ok(_) => return Err(f"sealed {name} limit installed a partial selection")
             Err(error) => assert error.kind == StoreFailure.Busy, error.message()
         assert not destination.joinpath("CURRENT").exists()
+    return Ok(None)
+
+
+def prove_index_work(base: Path, profile: Profile) -> Result[None, str]:
+    """The public verifier handles a many-frame index larger than its allowance and still refuses one huge member."""
+    allowance = 8 * 1024 * 1024
+    # Repeating this shared provenance in the index makes the index large while its manifest stays small.
+    origin = "".join(["x" for _ in range(65536)])
+    mut spec = specification(profile, origin)
+    spec.records = [
+        Record(key=key, revision="one", payloads=[], references=[])
+        for key in sorted([f"member/{index}" for index in range(512)])
+    ]
+    spec.namespaces = ["member/0"]
+    mut staged = begin(store_result(snapshot(base.joinpath("index-source")))?)
+    for record in spec.records:
+        staged = put(staged, record.key, b"shared value")
+    view = store_result(commit(staged))?
+    directory = base.joinpath("index-work")
+    root = store_result(export_set(view, spec, directory))?
+    path = directory.joinpath("index.seg")
+    assert io_result(io_result(path.stat())?.size())? > allowance * 4
+    limits = AdmissionLimits(working_bytes=allowance)
+    checked = store_result(verify(directory, root, profile, limits))?
+    assert len(checked.records) == len(spec.records)
+    # Leave room for the manifest and bounded readers, but not one frame's decode/encode scratch.
+    manifest_path = directory.joinpath("manifest.json")
+    manifest = read_bytes(manifest_path)?
+    frame_limits = AdmissionLimits(working_bytes=len(manifest) * 32 + len(origin))
+    match verify(directory, root, profile, frame_limits):
+        Ok(_) => return Err("a frame's scratch exceeded its remaining working allowance")
+        Err(error) =>
+            assert error.kind == StoreFailure.Busy, error.message()
+            assert error.object == "sealed index", error.message()
+            assert error.detail == "sealed envelope exceeds working allowance", error.message()
+    encoded = read_bytes(path)?
+    original = io_result(manifest_path.read_text("utf-8", "strict"))?
+    for damaged in [encoded[:len(encoded) - 1], encoded + b"extra", b"damaged"]:
+        io_result(path.write_bytes(damaged))?
+        mut fields = json_result(JsonValue.parse(original).and_then((value) => value.expect_array()))?
+        fields[MANIFEST_INDEX_PART] = JsonValue.string(hexlify(sha256.digest(damaged)))
+        document = json_text(JsonValue.array(fields))?.encode("utf-8")
+        io_result(manifest_path.write_bytes(document))?
+        changed_root = hexlify(sha256.digest(document))
+        match verify(directory, changed_root, profile, limits):
+            Ok(_) => return Err("a rehashed missing, extra or damaged index member was accepted")
+            Err(error) =>
+                assert error.kind == StoreFailure.Integrity, error.message()
+                expected = match len(damaged) > len(encoded):
+                    true => f"transport byte limit {len(encoded)} exceeded"
+                    false => "index does not match its records"
+                assert error.detail == expected, error.message()
+    # Maintenance can prepare a valid individual envelope physically larger than the verification allowance.
+    mut wide = specification(profile, "".join([origin for _ in range(129)]))
+    wide.records = [spec.records[0]]
+    wide.namespaces = [spec.records[0].key]
+    large = base.joinpath("oversized-member")
+    producer_limits = AdmissionLimits(working_bytes=1024 * 1024 * 1024)
+    large_root = store_result(export_set(view, wide, large, producer_limits))?
+    assert io_result(io_result(large.joinpath("index.seg").stat())?.size())? > allowance
+    match verify(large, large_root, profile, limits):
+        Ok(_) => return Err("an individual member exceeded its working allowance")
+        Err(error) => assert error.kind == StoreFailure.Busy, error.message()
     return Ok(None)
 
 
@@ -108,6 +174,7 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     assert inventory(left)? == inventory(right)?
     store_result(verify(left, root, profile))?
     prove_admission_limits(base, left, root, profile)?
+    prove_index_work(base, profile)?
 
     # 2. Ownership remains separate even when all the value bytes are shared.
     home = base.joinpath("home")
@@ -254,7 +321,7 @@ def prove_refusals(
     io_result(payload_file.write_bytes(payload_bytes))?
     prove_manifest_length(left, root, profile, payload, len(payload_bytes))?
     io_result(payload_file.unlink())?
-    io_result(payload_file.symlink_to(base.joinpath("native-file")))?
+    folder_name(base.0, payload_file.0)?
     match verify(left, root, profile):
         Ok(_) =>
             assert false, "a symlinked payload was accepted"

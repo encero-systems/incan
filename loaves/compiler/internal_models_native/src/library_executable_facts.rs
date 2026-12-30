@@ -312,6 +312,17 @@ fn number(value: Value) -> Result<u64, String> {
     }
 }
 
+/// Borrow the registered executable descriptor or range-header model without opening a record.
+pub(crate) fn publication_model(family: RecordFamily) -> Result<Option<(&'static [u8], &'static Description)>, String> {
+    let shape = match family {
+        RecordFamily::ExecutableDescriptor => &*EXECUTABLE,
+        RecordFamily::ExecutableRangeSet => &*RANGE_HEAD,
+        _ => return Ok(None),
+    };
+    let shape = shape.as_ref().map_err(Clone::clone)?;
+    Ok(Some((shape.selector, &shape.description)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -353,7 +364,7 @@ mod tests {
         ];
         for (family, prior, typed) in cases {
             let restored = crate::library_fact_values::read_value(&typed)?;
-            assert_eq!(crate::library_fact_values::encode_value(&restored)?, prior);
+            assert_eq!(crate::library_fact_values::canonical_bytes(&restored)?, prior);
             println!("{family} logical bytes {} -> {}", prior.len(), typed.len());
         }
         Ok(())

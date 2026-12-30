@@ -6,7 +6,7 @@ from rust::std::mem import take
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
-from codegen import RUST_INCREMENTAL_SETTING
+from codegen import RUST_INCREMENTAL_SETTING, debug_info_selection
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from engine_capture import (
     BuildEpoch,
@@ -22,6 +22,7 @@ from engine_capture import (
     selected_home,
 )
 from engine_messages import Submit
+from captured_source_readings import CapturedSources
 from compiler_observations import CompilerObservations
 from engine_overlay import is_editor_view
 from engine_view_names import project_view_source
@@ -39,7 +40,7 @@ from unit_sources import SourceGraph, recorded_program_reach, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_components import names_current_directory, path_below
 
 
 pub model CapturedRequest:
@@ -64,7 +65,7 @@ pub model CapturedRequest:
     pub reach: Option[SourceGraph] = None
     # Whether the request permits capture to select a project's native provider.
     pub project_library: bool = false
-    # The authority doing this capture shares changed bytes only for this activation.
+    # The authority shares newly read and restored source bytes only for this activation.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     # A missing or changed native witness set must be resolved before announcing a replayable identity.
     pub refresh_compiler_inputs: bool = false
@@ -225,6 +226,11 @@ pub def observe_submit(
     admitted = selected.admitted
     # Checks and editor saves need the source bodies. Other builds and runs can select a declared shared provider.
     project_library = submit.command != "check" and not is_editor_view(submit.view)
+    # The selection beyond the profile (a diagnosis, debug information) names its own head as well as its epoch, so a
+    # request never finds the head another selection settled. The ordinary selection adds nothing.
+    selection = InputSelection(
+        command="run", profile=submit.input_selection, features=diagnostic_features()? + debug_info_selection(),
+    )
     # Earlier heads cached manifest declarations without Rust facet edges. Reobserve those inputs once on upgrade.
     inputs = [
         "settled-source-observation/5",
@@ -233,7 +239,7 @@ pub def observe_submit(
         source.0,
         submit.input_selection,
         admitted.pin,
-    ]
+    ] + selection.features
     head = f"incan.engine.capture-head\t{fingerprint(inputs)?}"
     before = store_result(admission.open(submit.view))?
     prior_revision, prior_identity, previous = previous_epoch(before, head)?
@@ -244,14 +250,17 @@ pub def observe_submit(
     reach, reach_reads = select_capture_reach(source, submit.input_selection, previous, selected, discover_standalone)
     request = CaptureRequest(
         roots=[source.0],
-        selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()?),
+        selection=selection,
         whole_unit=true,
         reach=reach,
         project_library=project_library,
         defer_environment=defer_compiler_inputs,
     )
     checking = begin_work()
-    captured = capture(request, previous, admitted, probe_only, reach_reads)?
+    source_graph = selected_source_graph(admission, before, previous)?
+    captured = capture(
+        request, previous, admitted, probe_only, reach_reads, CapturedSources(selected=Some(source_graph)),
+    )?
     record_work(Operation.EngineCaptureInputs, source.0, checking)
     match captured.epoch:
         None =>
@@ -272,6 +281,16 @@ pub def observe_submit(
                 defer_compiler_inputs=defer_compiler_inputs,
             )))
 
+
+
+def selected_source_graph(
+    mut admission: SnapshotAdmission, before: Snapshot, previous: Borrowed[Option[BuildEpoch]],
+) -> Result[Snapshot, str]:
+    """Open the exact graph the preceding capture published, including editor and library-linked views."""
+    if let Some(epoch) = previous:
+        if epoch.source_view != "":
+            return store_result(admission.open(epoch.source_view))
+    return Ok(before)
 
 def select_capture_reach(
     source: Path,
@@ -349,33 +368,52 @@ def diagnostic_features() -> Result[list[str], str]:
         None => return Ok([])
 
 
-pub def after_projection(captured: CapturedRequest, entry_only: bool = false) -> Result[CapturedRequest, str]:
+pub def after_projection(
+    captured: CapturedRequest, entry_only: bool = false, source_view: str = "",
+) -> Result[CapturedRequest, str]:
     """
-    Capture post-projection metadata before the atomic commit; refuse semantic changes during production.
+    Keep compiler source snapshots and recheck other inputs before the atomic commit.
 
     1. A request that publishes nothing has nothing to refresh.
     2. Use the source reach proved by the result when it captures the same identity. A native index hit can
        prove the reach without recording a local source graph. The first repeat checks the published reach.
-    3. Otherwise capture the request's own reach again. Settle changed directory stamps before reading listings.
-       Refuse publication if input contents changed.
+    3. Otherwise capture the request's own reach again, preserving the exact source snapshots supplied to the
+       compiler. Settle changed directory stamps before reading listings; changed non-source inputs still refuse.
     """
+    current = source_graph_placement(captured, source_view)?
     # 1. An unchanged request staged no epoch.
-    if captured.commits == 0:
-        return Ok(captured)
+    if current.commits == 0:
+        return Ok(current)
     # 2. The same inputs by name instead of by listing.
-    if captured.reach is None:
-        if let Some(graphed) = capture_selected_reach(captured, entry_only)?:
+    if current.reach is None:
+        if let Some(graphed) = capture_selected_reach(current, entry_only)?:
             return Ok(graphed)
     # 3. The reach the request was captured with.
-    checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted)?
+    checked = capture(
+        recaptured(current, current.reach), Some(current.epoch), current.selected.admitted,
+        sources=publication_sources(current),
+    )?
     match checked.epoch:
         None => return Err("inputs did not settle before request publication")
         Some(epoch) =>
             if checked.outcome == CaptureOutcome.Changed:
                 return Err("captured inputs changed before request publication")
             if checked.outcome == CaptureOutcome.Unchanged:
-                return Ok(captured)
-            return refreshed_request(captured, epoch, captured.reach)
+                return Ok(current)
+            return refreshed_request(current, epoch, current.reach)
+
+
+def source_graph_placement(captured: CapturedRequest, view: str) -> Result[CapturedRequest, str]:
+    """Change placement once without mutating a borrowed pending request or copying its shared source payloads."""
+    if view == "" or captured.epoch.source_view == view:
+        return Ok(captured)
+    # The pending request keeps its original metadata; the new epoch shares its Rc-owned readings and snapshots.
+    mut placed = captured.clone()
+    placed.epoch.source_view = view
+    placed.commits = 1
+    placed.encodings += 1
+    stage_epoch(placed)?
+    return Ok(placed)
 
 
 pub def initial_program_epoch(
@@ -392,7 +430,7 @@ pub def initial_program_epoch(
     # This source-only projection keeps the manifest and its other declared inputs. Outside probes keep the legacy
     # capture so the published epoch never claims an absence the admitted project scope cannot recheck.
     for path in graph.absent:
-        if not path.startswith(source_root + "/"):
+        if not path_below(path, source_root):
             return Ok(None)
     read_paths = set(graph.read)
     probed = set(graph.absent)
@@ -478,13 +516,24 @@ def capture_selected_reach(captured: CapturedRequest, entry_only: bool) -> Resul
         false => recorded_reach(Path(source), captured.epoch.selection.profile)
     if reach is None:
         return Ok(None)
-    graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted)?
+    graphed = capture(
+        recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted,
+        sources=publication_sources(captured),
+    )?
     match graphed.epoch:
         None => return Ok(None)
         Some(epoch) =>
             if graphed.outcome != CaptureOutcome.Refreshed:
                 return Ok(None)
             return Ok(Some(refreshed_request(captured, epoch, reach)?))
+
+
+def publication_sources(captured: Borrowed[CapturedRequest]) -> CapturedSources:
+    """Keep source snapshots only with a compiler generation that consumes them for checks and builds alike."""
+    toolchain = captured.selected.toolchain
+    if toolchain.captured_source_inputs and toolchain.captured_source_checks:
+        return CapturedSources(held=captured.readings)
+    return CapturedSources()
 
 
 def recaptured(captured: CapturedRequest, reach: Option[SourceGraph]) -> CaptureRequest:
@@ -524,21 +573,29 @@ def stage_epoch(mut captured: BorrowedMut[CapturedRequest]) -> Result[None, str]
 
 
 def previous_epoch(view: Snapshot, head: str) -> Result[tuple[str, str, Option[BuildEpoch]], str]:
-    """Read the selected revision and semantic identity; a revision-only head is upgraded once after capture."""
+    """Reuse a current capture only; a retired head or epoch restarts capture without retaining its old identity."""
     match record_bytes(view, head)?:
         None => return Ok(("", "", None))
         Some(data) =>
-            revision, identity = read_head(data)?
+            revision, identity = match read_head(data)?:
+                Some(current) => current
+                None => return Ok(("", "", None))
             match record_bytes(view, epoch_key(revision))?:
                 None => return Err("capture head names a missing epoch record")
-                Some(encoded) => return Ok((revision, identity, Some(read_epoch(encoded)?)))
+                Some(encoded) =>
+                    match read_epoch(encoded)?:
+                        Some(epoch) => return Ok((revision, identity, Some(epoch)))
+                        None => return Ok(("", "", None))
 
 
 pub def load_epoch(store: Path, revision: str, view: str) -> Result[BuildEpoch, str]:
-    """Activate one exact persisted capture revision for a producer; callers drop it when that activation ends."""
+    """Activate a mandatory current capture after preparation has replaced any obsolete selected epoch."""
     match record_bytes(store_result(snapshot(store, view))?, epoch_key(revision))?:
         None => return Err("captured epoch record is missing")
-        Some(data) => return read_epoch(data)
+        Some(data) =>
+            match read_epoch(data)?:
+                Some(epoch) => return Ok(epoch)
+                None => return Err("captured epoch record is missing")
 
 
 def record_bytes(view: Snapshot, key: str) -> Result[Option[bytes], str]:

@@ -1,0 +1,29 @@
+# behavior: A contained program cannot give an executable it may only start a second name inside the folder it may write, so it can never rewrite that executable through the new name.
+# cli-commands:
+#   run src/main.incn --mode governed
+# expect-stdout-contains:
+#   write folder written
+#   second name refused
+# expect-exit: 0
+
+from rust::std::fs import hard_link
+from std.fs import Path, write_file
+from std.io import IoError
+from std.runtime import CapabilityDenied
+
+
+def main() -> Result[None, str]:
+    """
+    1. The write grant holds: a file is written in the folder.
+    2. A hard link from the granted executable into that folder is refused by the containment.
+    """
+    # 1. The folder is writable, so a refusal below comes from the link and not from the folder.
+    match write_file(Path("writable/control.txt"), b"control"):
+        Ok(_) => println("write folder written")
+        Err(CapabilityDenied(denied)) => return Err(denied.message())
+        Err(IoError(error)) => return Err(error.message())
+    # 2. The link is made natively, past every capability check, so only the containment can refuse it.
+    match hard_link("tools/tool", "writable/tool"):
+        Ok(_) => println("second name made")
+        Err(_) => println("second name refused")
+    return Ok(None)

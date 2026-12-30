@@ -1,0 +1,107 @@
+"""The stored registration records: what a registration program answers, and what a build keeps of the answer."""
+
+# The base checker resolves nested published descriptor shapes from their explicit imports.
+from std.primitives.vocab import (
+    ScopedSurfaceDescriptor, ScopedSurfaceEligibility, ScopedSurfaceFamily, ScopedSurfaceReceiver, ScopedSurfaceSyntax,
+    KeywordActivation, KeywordPlacement, KeywordSurfaceKind, DeclarationHeadKind, DeclarationBodyKind,
+    ClauseBodyKind, ClauseCardinality, ClausePlacement, DesugarTarget, KeywordSpec, KeywordRegistration,
+    ExpressionItemModifierKind, ExpressionItemModifierSurface, ClauseSurface, DeclarationSurface,
+    EmbeddedFragmentSubmode, EmbeddedFragmentDescriptor, DslSurface, LibraryManifest, TypeRef, FunctionExport,
+    TypeExportKind, FieldExport, TypeExport, ModuleExport, VocabRegistration,
+)
+from std.primitives.vocab._versions import VOCAB_SYNTAX_VERSION
+from std.primitives.crumb import EncodedCrumb, operation_budget
+from std.primitives.crumb.typed_value import decode, encode_bytes
+
+pub const REGISTRATION_FORM: str = "incan.vocabulary-registration/2"
+pub const PREPARED_REGISTRATION_MEMBER: str = "registration.crumb"
+
+
+pub model VocabularyRegistrationResult:
+    """The single execution's descriptors and optional requested worker syntax ABI; no producer authority yet."""
+
+    pub metadata_version: int
+    pub keyword_registrations: list[KeywordRegistration]
+    pub dsl_surfaces: list[DslSurface]
+    pub library_manifest: LibraryManifest
+    pub desugarer_abi: Option[int] = None
+
+
+pub model PreparedVocabularyWorker:
+    """A verified native worker's producer, public syntax ABI, packaged location and payload digest."""
+
+    pub unit_identity: str
+    pub abi_version: int
+    pub relative_path: str
+    pub sha256: str
+
+
+pub model PreparedVocabularyRegistration:
+    """One registration result bound to its native producer and optional independently verified worker."""
+
+    pub crate_path: str
+    pub package_name: str
+    pub unit_identity: str
+    pub metadata: VocabularyRegistrationResult
+    pub worker: Option[PreparedVocabularyWorker] = None
+
+
+pub def registration_result(registration: VocabRegistration) -> VocabularyRegistrationResult:
+    """
+    Derive the private result from the live registration, without calling the public JSON metadata API.
+
+    1. Add the parser keyword groups derived from the declared DSL surfaces.
+    2. Carry the descriptors and requested public syntax ABI in typed fields.
+    """
+    # 1. Preserve the same keyword order as the published metadata API.
+    # Appending derived groups needs an owned list; descriptor payloads themselves stay read-only.
+    mut keywords = registration.keyword_registrations.clone()
+    for surface in registration.dsl_surfaces:
+        keywords.append(surface.keyword_registration())
+    # 2. Only custom expansion asks Oven for a worker.
+    mut abi: Option[int] = None
+    if registration.custom_desugaring:
+        abi = Some(VOCAB_SYNTAX_VERSION)
+    return VocabularyRegistrationResult(
+        metadata_version=registration.metadata_version, keyword_registrations=keywords,
+        dsl_surfaces=registration.dsl_surfaces, library_manifest=registration.library_manifest, desugarer_abi=abi,
+    )
+
+
+pub def encode_registration_result(value: VocabularyRegistrationResult) -> Result[bytes, str]:
+    """Encode exactly one typed result for the matched Oven, bounded by the standard single-value allowance."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    return encode_bytes(value, budget).map_err((error) => error.message())
+
+
+pub def decode_registration_result(data: bytes) -> Result[VocabularyRegistrationResult, str]:
+    """Refuse a malformed or differently typed current producer response; there is no other wire reader."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    retained = EncodedCrumb.read(data, budget).map_err((error) => error.message())?
+    return decode[VocabularyRegistrationResult](retained, budget).map_err((error) => error.message())
+
+
+pub def encode_prepared_registration(value: PreparedVocabularyRegistration) -> Result[bytes, str]:
+    """Encode the complete selected prepared record, including producer and verified worker evidence."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    return encode_bytes(value, budget).map_err((error) => error.message())
+
+
+pub def decode_prepared_registration(data: bytes) -> Result[PreparedVocabularyRegistration, str]:
+    """Decode only the selected current prepared form; selection owns absence, and corruption remains a refusal."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    retained = EncodedCrumb.read(data, budget).map_err((error) => error.message())?
+    return decode[PreparedVocabularyRegistration](retained, budget).map_err((error) => error.message())
+
+
+pub def registration_semantic_bytes(value: PreparedVocabularyRegistration) -> Result[bytes, str]:
+    """Identify the same grammar and producers independently of a worker's payload bytes or staging location."""
+    mut normalized: Option[PreparedVocabularyWorker] = None
+    if let Some(worker) = value.worker:
+        normalized = Some(PreparedVocabularyWorker(
+            unit_identity=worker.unit_identity, abi_version=worker.abi_version, relative_path="", sha256="",
+        ))
+    return encode_prepared_registration(PreparedVocabularyRegistration(
+        crate_path=value.crate_path, package_name=value.package_name, unit_identity=value.unit_identity,
+        metadata=value.metadata, worker=normalized,
+    ))

@@ -1,0 +1,106 @@
+"""Verify executable resolution and script-owned child deadlines without an external deadline command."""
+
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::process import Command
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.probes import process_table
+from bounded_child import BoundedOutput, capture
+from check_support import io_result, read
+from check_test_support import write
+from host_tools import executable_on_path
+
+
+def executable(root: Path, name: str, text: str) -> Result[str, str]:
+    """Write `text` as an executable file `root/bin/name` and return its path."""
+    write(root, f"bin/{name}", text)?
+    path = root.joinpath(f"bin/{name}").0
+    set_permissions(path, Permissions.from_mode(493)).map_err((error) => f"{path}: {error}")?
+    return Ok(path)
+
+
+def test_the_search_path_finds_the_first_executable_and_skips_others() -> Result[None, str]:
+    """A plain file of that name is passed over, an absolute path is taken as it is, and a missing name is refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    write(root, "plain/tool", "not executable\n")?
+    found = executable(root, "tool", "#!/bin/sh\n")?
+    plain = root.joinpath("plain").0
+    bin = root.joinpath("bin").0
+    search = f"{plain}::{bin}"
+    assert executable_on_path("tool", search)? == found
+    assert executable_on_path(found, "")? == found
+    match executable_on_path("absent", search):
+        Ok(path) => return Err(f"a missing tool resolved to {path}")
+        Err(message) => assert message == "absent must be executable", message
+    return Ok(None)
+
+
+def shell(root: Path, source: str, seconds: int) -> Result[BoundedOutput, str]:
+    """Run one real shell child in its private directory under the same capture route as examples."""
+    mut command = Command.new("/bin/sh")
+    command.arg("-c").arg(source).current_dir(root.0)
+    return capture(command, seconds)
+
+
+def require_stopped(root: Path, files: list[str]) -> Result[None, str]:
+    """Prove each recorded child is gone using the Platform census after the bounded command has settled."""
+    pids = [int(read(root.joinpath(name))?.strip()) for name in files]
+    remaining = [row.pid for row in process_table()? if row.pid in pids]
+    assert remaining == [], f"bounded command left processes alive: {remaining}"
+    return Ok(None)
+
+
+def test_a_child_finishing_in_time_keeps_output_and_its_own_status() -> Result[None, str]:
+    """Normal completion preserves both streams and status 124 stays distinct from a deadline expiry."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    output = shell(root, "echo through; echo diagnostic >&2; exit 7", 5)?
+    assert output.code == 7 and not output.expired
+    assert output.stdout == b"through\n" and output.stderr == b"diagnostic\n"
+    own = shell(root, "exit 124", 5)?
+    assert own.code == 124 and not own.expired
+    # Both streams exceed a pipe buffer; capture must keep polling instead of waiting for unread pipes.
+    large = shell(root, "i=0; while [ $i -lt 10000 ]; do echo through; echo diagnostic >&2; i=$((i+1)); done", 10)?
+    assert large.code == 0 and not large.expired
+    assert len(large.stdout) == 80000 and len(large.stderr) == 110000
+    return Ok(None)
+
+
+def test_a_child_running_past_its_bound_is_reaped() -> Result[None, str]:
+    """Expiry maps to 124 only after the sleeping child has been stopped and reaped."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    output = shell(root, "echo $$ > root.pid; exec /bin/sleep 30", 1)?
+    assert output.code == 124 and output.expired
+    return require_stopped(root, ["root.pid"])
+
+
+def test_a_child_ignoring_the_first_stop_is_killed_after_grace() -> Result[None, str]:
+    """A TERM handler records the first request but continues, so only escalation can settle this child."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    output = shell(root, "echo $$ > root.pid; trap 'echo requested > term' TERM; while :; do /bin/sleep 30; done", 1)?
+    assert output.code == 124 and output.expired
+    assert read(root.joinpath("term"))?.strip() == "requested"
+    return require_stopped(root, ["root.pid"])
+
+
+def test_a_grandchild_outliving_its_parent_is_stopped() -> Result[None, str]:
+    """A root may exit before the first poll; the owned process group still holds its reparented grandchild."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    output = shell(root, "echo $$ > root.pid; /bin/sh -c '/bin/sleep 30 & echo $! > grandchild.pid' ; exit 7", 5)?
+    assert output.code == 7 and not output.expired
+    return require_stopped(root, ["root.pid", "grandchild.pid"])
+
+
+def test_a_failure_to_start_is_an_error_not_an_expiry() -> Result[None, str]:
+    """A missing executable cannot manufacture a child status or timeout result."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    command = Command.new(temporary.path().joinpath("missing").0)
+    match capture(command, 1):
+        Ok(_) => return Err("a missing executable started")
+        Err(message) => assert "cannot start bounded command" in message, message
+    return Ok(None)

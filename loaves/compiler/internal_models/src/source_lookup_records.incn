@@ -1,0 +1,96 @@
+"""Declared native lookup outcomes persisted by the compiler graph."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.hashes import description_hash
+from std.primitives.crumb.values import Value
+from std.primitives.hex import hexlify
+from crumb_rows import ModelField, model_description, operation_budget, required_value, admit_rows_view
+from graph_crumb_fields import encode_graph_row
+from error_text import crumb_result
+from std.primitives.views import MappedView
+
+pub const RUST_LOOKUP_PROFILE: str = "incan.native-lookup/2"
+# Compared as `ROOT[:]`: the release seed that compiles this Loaf does not compare bytes with a constant.
+const ROOT: bytes = b"rustlk\x00"
+const MODEL: str = "incan.checker.native-lookup/2"
+
+
+def description() -> Description:
+    """One lookup's digest and exact declaration/alias authority, without a serialized source string."""
+    return model_description(ROOT, MODEL, [
+        ModelField(identity=b"alias_", name="alias", storage="option<string>"),
+        ModelField(identity=b"deflib", name="defining_library", storage="option<string>"),
+        ModelField(identity=b"ident_", name="identity", storage="option<string>"),
+        ModelField(identity=b"item__", name="item_digest", storage="binary"),
+        ModelField(identity=b"path__", name="path", storage="string"),
+    ])
+
+
+def form(shape: Description) -> Result[bytes, str]:
+    """Bind the exact current declaration before a reader considers any outcome cells."""
+    mut budget = operation_budget(0)?
+    return Ok(crumb_result(description_hash(shape.metadata, budget, false))?.digest)
+
+
+def optional_text(value: Option[str]) -> Value:
+    """Keep absent declaration authority distinct from an actual empty spelling."""
+    match value:
+        None => return Value.NoneValue
+        Some(text) => return Value.Some([Value.Text(text)])
+
+
+pub def encode_rust_lookup(
+    path: str, item_digest: bytes, identity: Option[str], alias: Option[str], defining_library: Option[str],
+) -> Result[bytes, str]:
+    """
+    Publish a lookup outcome under its declared fields.
+
+    1. Validate the compiler's digest.
+    2. Write the typed row and its selected form identity.
+    """
+    # 1. A digest is authority bytes, never an encoded metadata tree.
+    if len(item_digest) != 32:
+        return Err("native lookup digest must contain 32 bytes")
+    # 2. Project each witnessed fact once.
+    shape = description()
+    row = encode_graph_row(ROOT, shape, [
+        required_value(b"alias_", optional_text(alias)),
+        required_value(b"deflib", optional_text(defining_library)),
+        required_value(b"ident_", optional_text(identity)),
+        required_value(b"item__", Value.Binary(item_digest)),
+        required_value(b"path__", Value.Text(path)),
+    ])?
+    # The release seed that compiles this Loaf does not join bytes with `+`.
+    mut stored: list[u8] = [byte.saturating_resize[u8]() for byte in form(shape)?]
+    for byte in row:
+        stored.append(byte.saturating_resize[u8]())
+    return Ok(stored)
+
+
+pub def validate_rust_lookup_view(view: Borrowed[MappedView]) -> Result[None, str]:
+    """
+    Authenticate the selected lookup form without decoding its fields or copying its payload.
+
+    1. Refuse an unknown selected form with both identities.
+    2. Admit its exact row and description before opaque graph hashing.
+    """
+    # 1. Copy only the fixed form identity; an earlier source-text wrapper has no reader here.
+    shape = description()
+    expected = form(shape)?
+    mut head_size = view.len()
+    if head_size > 32:
+        head_size = 32
+    head = match view.slice(0, head_size):
+        Some(value) => value.to_bytes()
+        None => return Err("native lookup has no selected form")
+    if head != expected:
+        return Err(f"native lookup form {hexlify(head)}; expected {MODEL} {hexlify(expected)}")
+    # 2. Keep the existing immutable backing, and leave all five outcome fields unopened.
+    payload = match view.slice(32, view.len() - 32):
+        Some(value) => value
+        None => return Err("native lookup has no payload")
+    mut budget = operation_budget(view.len())?
+    rows = admit_rows_view(payload, [shape], view.len(), budget)?
+    if rows.len() != 1 or rows.key(0) != ROOT[:]:
+        return Err("invalid native lookup root")
+    return Ok(None)

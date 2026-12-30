@@ -1,8 +1,11 @@
-"""A nested editable declaration keeps its typed result, anchors and identities across the graph boundary."""
+"""Editable declarations and generated bindings retain typed results and identities across the graph boundary."""
 
 from namespace_proof import encode_namespace_proof, read_namespace_proof
+from callable_capacity import callable_inventory_capacity
 from rust::incan_frontend::api_metadata import CHECKED_API_METADATA_SCHEMA_VERSION
-from rust::incan_frontend::typechecker import CheckedNamespaceInterface
+from rust::incan_frontend::lexer import lex
+from rust::incan_frontend::parser import parse
+from rust::incan_frontend::typechecker import CheckedNamespaceInterface, TypeChecker, to_atom
 from executable_scope import (
     ExecutableScopeFault,
     decode_executable_scope,
@@ -24,6 +27,7 @@ from namespace_rows import (
     NamespaceEntry,
     prepare_namespace_reader,
     decode_prepared_namespace,
+    decode_prepared_namespace_view,
     identify_prepared_namespace,
     decode_namespace_interface,
     encode_namespace_interface,
@@ -46,7 +50,18 @@ def field(name: str, value: NamespaceAtom) -> NamespaceField:
     mut key = name.clone()
     if name in ["docstring", "docstring_sections", "return_surface_type_name", "start", "end"]:
         key = "checked_namespace.presentation." + name
-    return NamespaceField(identity=identity(key), value=value)
+    return NamespaceField(identity=field_identity(key), value=value)
+
+
+def field_identity(name: str) -> u64:
+    """Retain the schema's assigned selectors beside the ordinary hashed field identities."""
+    match name:
+        "structural_consts" => return 57897239992776u64
+        "const_refusals" => return 179347759552771u64
+        "const_witness" => return 234970741816423u64
+        "publication_inputs" => return 53416716126368u64
+        "source_identity" => return 126935131317343u64
+        _ => return identity(name)
 
 
 def record(fields: list[NamespaceField]) -> NamespaceAtom:
@@ -61,45 +76,68 @@ def alternative(name: str, fields: list[NamespaceField]) -> NamespaceAtom:
 
 def checked_identity(name: str, owner: NamespaceAtom, span: NamespaceAtom) -> NamespaceAtom:
     """Build the same checked identity for declaration and executable scope fixtures."""
-    return record([
-        field("namespace", alternative("OrdinaryLexical", [])), field("origin", owner),
-        field("declaration_name", NamespaceAtom.Text(name)), field("kind", alternative("Function", [])),
-        field("scope_discriminant", NamespaceAtom.Missing), field("declaration_span", span),
-    ])
+    return record(
+        [
+            field("namespace", alternative("OrdinaryLexical", [])),
+            field("origin", owner),
+            field("declaration_name", NamespaceAtom.Text(name)),
+            field("kind", alternative("Function", [])),
+            field("scope_discriminant", NamespaceAtom.Missing),
+            field("declaration_span", span),
+        ],
+    )
 
 
 def decorated_callable(name: str, return_type: NamespaceAtom, span: NamespaceAtom) -> NamespaceAtom:
     """Supply ordinary decorator reflection beside the independent result proof on the function itself."""
-    callable = record([
-        field("ownership", NamespaceAtom.Missing), field("name", NamespaceAtom.Text(name)),
-        field("anchor", record([field("id", NamespaceAtom.Text(name)), field("span", span)])),
-        field("type_params", NamespaceAtom.Items([])), field("receiver", NamespaceAtom.Missing),
-        field("params", NamespaceAtom.Items([])), field("return_type", return_type),
-        field("is_async", NamespaceAtom.Flag(false)),
-    ])
-    return record([
-        field("source_name", NamespaceAtom.Text("observe")),
-        field("path", NamespaceAtom.Items([NamespaceAtom.Text("observe")])),
-        field("anchor", span), field("type_args", NamespaceAtom.Items([])), field("args", NamespaceAtom.Items([])),
-        field("decorated_callable", NamespaceAtom.Present([callable])),
-    ])
+    callable = record(
+        [
+            field("ownership", NamespaceAtom.Missing),
+            field("name", NamespaceAtom.Text(name)),
+            field("anchor", record([field("id", NamespaceAtom.Text(name)), field("span", span)])),
+            field("type_params", NamespaceAtom.Items([])),
+            field("receiver", NamespaceAtom.Missing),
+            field("params", NamespaceAtom.Items([])),
+            field("return_type", return_type),
+            field("is_async", NamespaceAtom.Flag(false)),
+        ],
+    )
+    return record(
+        [
+            field("source_name", NamespaceAtom.Text("observe")),
+            field("path", NamespaceAtom.Items([NamespaceAtom.Text("observe")])),
+            field("anchor", span),
+            field("type_args", NamespaceAtom.Items([])),
+            field("args", NamespaceAtom.Items([])),
+            field("decorated_callable", NamespaceAtom.Present([callable])),
+        ],
+    )
 
 
 def function_declaration(
-    name: str, return_type: NamespaceAtom, span: NamespaceAtom, doc: str, dependency: Option[NamespaceAtom]
+    name: str,
+    return_type: NamespaceAtom,
+    span: NamespaceAtom,
+    doc: str,
+    dependency: Option[NamespaceAtom],
 ) -> NamespaceAtom:
     """Supply an optional checked result dependency only on the declaration that proves it."""
     mut decorators: list[NamespaceAtom] = []
     if dependency is not None:
         decorators.append(decorated_callable(name, return_type, span))
     mut fields = [
-        field("ownership", NamespaceAtom.Missing), field("name", NamespaceAtom.Text(name)),
+        field("ownership", NamespaceAtom.Missing),
+        field("name", NamespaceAtom.Text(name)),
         field("anchor", record([field("id", NamespaceAtom.Text(name)), field("span", span)])),
         field("docstring", NamespaceAtom.Present([NamespaceAtom.Text(doc)])),
-        field("docstring_sections", NamespaceAtom.Missing), field("decorators", NamespaceAtom.Items(decorators)),
-        field("type_params", NamespaceAtom.Items([])), field("params", NamespaceAtom.Items([])),
-        field("return_type", return_type), field("is_async", NamespaceAtom.Flag(false)),
+        field("docstring_sections", NamespaceAtom.Missing),
+        field("decorators", NamespaceAtom.Items(decorators)),
+        field("type_params", NamespaceAtom.Items([])),
+        field("params", NamespaceAtom.Items([])),
+        field("return_type", return_type),
+        field("is_async", NamespaceAtom.Flag(false)),
         field("return_surface_type_name", NamespaceAtom.Missing),
+        field("source_identity", NamespaceAtom.Missing),
     ]
     if let Some(proof) = dependency:
         fields.append(field("result_dependency", proof))
@@ -107,39 +145,181 @@ def function_declaration(
 
 
 def namespace(
-    return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 31u64,
+    return_type: NamespaceAtom,
+    doc: str = "The labels.",
+    end: u64 = 31u64,
     dependency: Option[NamespaceAtom] = None,
 ) -> NamespaceAtom:
-    """Build a current-schema function beside an ordinary declaration when testing the dependency extension."""
+    """
+    Build a current-schema function beside an ordinary declaration when testing the dependency extension.
+
+    A namespace that names no package declaration has an empty package path table.
+    """
     path = NamespaceAtom.Items([NamespaceAtom.Text("provider")])
-    span = record([
-        field("start", NamespaceAtom.Unsigned(0u64)), field("end", NamespaceAtom.Unsigned(end)),
-        field("expansion", NamespaceAtom.Missing),
-    ])
+    span = record(
+        [
+            field("start", NamespaceAtom.Unsigned(0u64)),
+            field("end", NamespaceAtom.Unsigned(end)),
+            field("expansion", NamespaceAtom.Missing),
+        ],
+    )
     owner = alternative("Module", [field("arg0", path)])
     mut declarations = [function_declaration("labels", return_type, span, doc, dependency)]
     mut identities = [NamespaceEntry(key=NamespaceAtom.Text("labels"), value=checked_identity("labels", owner, span))]
     if dependency is not None:
         declarations.append(function_declaration("other", return_type, span, doc, None))
         identities.append(NamespaceEntry(key=NamespaceAtom.Text("other"), value=checked_identity("other", owner, span)))
-    api = record([
-        field("schema_version", NamespaceAtom.Unsigned(CHECKED_API_METADATA_SCHEMA_VERSION.saturating_resize[u64]())),
-        field("derivable_traits", NamespaceAtom.Items([])),
-        field("module_path", path), field("declarations", NamespaceAtom.Items(declarations)),
-    ])
-    return record([
-        field("schema", NamespaceAtom.Unsigned(CheckedNamespaceInterface.SCHEMA.saturating_resize[u64]())),
-        field("module_name", NamespaceAtom.Text("provider")),
-        field("module_path", path),
-        field("api", api), field("identities", NamespaceAtom.Mapping(identities)),
-        field("members", NamespaceAtom.Mapping([])),
-        field("constructor_defaults", NamespaceAtom.Items([])),
-        field("private_borrows", NamespaceAtom.Mapping([])),
-        field("nominal_scope", NamespaceAtom.Mapping([])),
-        field("provider_carriers", NamespaceAtom.Missing),
-        field("compiled_libraries", NamespaceAtom.Items([])), field("compiled_providers", NamespaceAtom.Items([])),
-        field("compiled_types", NamespaceAtom.Mapping([])),
-    ])
+    api = record(
+        [
+            field("schema_version", NamespaceAtom.Unsigned(CHECKED_API_METADATA_SCHEMA_VERSION.saturating_resize[u64]())),
+            field("derivable_traits", NamespaceAtom.Items([])),
+            field("module_path", path),
+            field("declarations", NamespaceAtom.Items(declarations)),
+        ],
+    )
+    return record(
+        [
+            field("schema", NamespaceAtom.Unsigned(CheckedNamespaceInterface.SCHEMA.saturating_resize[u64]())),
+            field("publication", NamespaceAtom.Missing),
+            field("module_name", NamespaceAtom.Text("provider")),
+            field("module_path", path),
+            field("api", api),
+            field("identities", NamespaceAtom.Mapping(identities)),
+            field("members", NamespaceAtom.Mapping([])),
+            field("constructor_defaults", NamespaceAtom.Items([])),
+            field("private_borrows", NamespaceAtom.Mapping([])),
+            field("nominal_scope", NamespaceAtom.Mapping([])),
+            field("provider_carriers", NamespaceAtom.Missing),
+            field("compiled_libraries", NamespaceAtom.Items([])),
+            field("compiled_providers", NamespaceAtom.Items([])),
+            field("compiled_types", NamespaceAtom.Mapping([])),
+            field("package_paths", NamespaceAtom.Items([])),
+            field("structural_consts", NamespaceAtom.Mapping([])),
+            field("const_refusals", NamespaceAtom.Mapping([])),
+            field("const_witness", NamespaceAtom.Binary(b"")),
+            field("publication_inputs", NamespaceAtom.Missing),
+        ],
+    )
+
+
+def generated_namespace(count: int) -> Result[NamespaceAtom, str]:
+    """Check actual generated bindings and project the complete frontend-owned API and identity tables."""
+    mut lines: list[str] = []
+    for index in range(count):
+        suffix = str(index)
+        name = "binding" + "".join(list.repeat("0", 25 - len(suffix))) + suffix
+        assert len(name) == 32
+        lines.append(f"pub static {name}: int = 0\n")
+    tokens = lex("".join(lines)).map_err((errors) => f"generated namespace lexer: {errors:?}")?
+    program = parse(tokens).map_err((errors) => f"generated namespace parser: {errors:?}")?
+    mut checker = TypeChecker.new()
+    checker.set_current_module_path(Some(["provider"]))
+    checker.check_program(program).map_err((errors) => f"generated namespace checker: {errors:?}")?
+    captured = CheckedNamespaceInterface
+        .from_checked("provider", ["provider"], program, checker)
+        .map_err((error) => error.to_string())?
+    match captured:
+        Some(checked) => return Ok(to_atom(checked.wire_value().map_err((error) => error.to_string())?))
+        None => return Err("generated public statics did not produce a complete checked namespace")
+
+
+def namespace_counts(root: NamespaceAtom) -> Tuple[int, int]:
+    """Count the actual API declarations and canonical identity bindings without copying their payloads."""
+    mut declarations = 0
+    mut identities = 0
+    if let NamespaceAtom.Fields(fields) = root:
+        for selected in fields:
+            if selected.identity == identity("api"):
+                if let NamespaceAtom.Fields(api) = selected.value:
+                    for entry in api:
+                        if entry.identity == identity("declarations"):
+                            if let NamespaceAtom.Items(items) = entry.value:
+                                declarations = len(items)
+            if selected.identity == identity("identities"):
+                if let NamespaceAtom.Mapping(entries) = selected.value:
+                    identities = len(entries)
+    return (declarations, identities)
+
+
+def generated_namespace_capacity() -> Result[None, str]:
+    """Publish 15,000 public statics and retain exact bytes and semantic identity after byte and mapped reads."""
+    count = 15000
+    # API and identity-map canonical hashing alone exceeded the former fixed element allowance.
+    assert 295 * count - 199 > 4194304
+    root = generated_namespace(count)?
+    assert namespace_counts(root) == (count, count)
+    published = publish_namespace_interface(root)?
+    assert published.interface[:4] == b"CRMB" and len(published.semantic_interface) == 32
+    reader = prepare_namespace_reader()?
+    decoded = decode_prepared_namespace(reader, published.interface)?
+    assert namespace_counts(decoded) == (count, count)
+    mapped = MappedFile.owned(published.interface)?
+    match mapped.view(0, mapped.len()):
+        Some(view) =>
+            reopened = decode_prepared_namespace_view(reader, view)?
+            assert reopened == decoded
+            # One republish proves both canonical bytes and the digest after reconstruction.
+            republished = publish_namespace_interface(reopened)?
+            assert republished.interface == published.interface
+            assert republished.semantic_interface == published.semantic_interface
+        None => return Err("generated namespace did not yield a complete immutable view")
+    print(f"typed namespace with {count} public statics: {len(published.interface)} bytes")
+    return Ok(None)
+
+
+def nested_namespace_byte_work() -> Result[None, str]:
+    """Retain a large typed-codec leaf through nested references whose ancestor copies exceeded the old byte work allowance."""
+    mut name = "n"
+    for _ in range(22):
+        name = name + name
+    assert len(name) == 4194304
+    # This schema fixture exercises codec work, rather than source-level type-name resolution.
+    mut reference = alternative(
+        "Named",
+        [field("name", NamespaceAtom.Text(name)), field("origin", NamespaceAtom.Missing)],
+    )
+    for _ in range(20):
+        reference = alternative("Ref", [field("inner", reference)])
+    published = publish_namespace_interface(namespace(reference))?
+    assert len(published.interface) < 67108864
+    decoded = decode_namespace_interface(published.interface)?
+    reopened = publish_namespace_interface(decoded)?
+    assert reopened.interface == published.interface
+    assert reopened.semantic_interface == published.semantic_interface
+    print(f"typed namespace with 20 nested references and a 4 MiB leaf: {len(published.interface)} bytes")
+    return Ok(None)
+
+
+def check_namespace_dependencies(result_type: NamespaceAtom) -> Result[None, str]:
+    """Retain absent and present result-dependency values through namespace reconstruction."""
+    for subject in [NamespaceAtom.Missing, NamespaceAtom.Present([NamespaceAtom.Unsigned(0u64)])]:
+        proof = NamespaceAtom.Items([subject])
+        with_dependency = publish_namespace_interface(namespace(result_type, dependency=Some(proof)))?
+        reopened_dependency = decode_namespace_interface(with_dependency.interface)?
+        assert encode_namespace_interface(reopened_dependency)? == with_dependency.interface
+        republished = publish_namespace_interface(reopened_dependency)?
+        assert republished.semantic_interface == with_dependency.semantic_interface
+    return Ok(None)
+
+
+def namespace_refusal_controls(encoded: bytes) -> Result[None, str]:
+    """Keep the production owned and mapped admission diagnostics located, counted and faithful to the codec."""
+    damaged = b"NOPE" + encoded[4:]
+    reader = prepare_namespace_reader()?
+    mapped = MappedFile.owned(damaged)?
+    view = match mapped.view(0, mapped.len()):
+        Some(value) => value
+        None => return Err("damaged namespace did not yield a complete immutable view")
+
+    for result in [decode_prepared_namespace(reader, damaged), decode_prepared_namespace_view(reader, view)]:
+        match result:
+            Err(message) =>
+                assert message.startswith("INCAN-I0114: checked_namespace.CheckedNamespaceInterface: admit:")
+                assert "Crumb binary bad_magic at byte 0" in message
+                assert "byte work " in message and "element work " in message
+                assert message.endswith("report this compiler record and phase")
+            Ok(_) => return Err("a damaged namespace passed admission")
+    return Ok(None)
 
 
 pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Result[None, str]:
@@ -150,16 +330,20 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     2. Reopen prepared namespace readers and refuse mismatched, old and damaged inputs.
     3. Round-trip executable scopes and refuse crossed source identities.
     4. Reuse an unchanged scope and distinguish missing bindings from refused reads.
+    5. Publish generated namespace and callable bindings beyond the former element allowance.
     """
     # 1. Round-trip the current declaration schema and its independent physical and semantic proofs.
     schema = CheckedNamespaceInterface.SCHEMA
     previous_schema = schema - 1u32
     text = alternative("Named", [field("name", NamespaceAtom.Text("str")), field("origin", NamespaceAtom.Missing)])
-    result_type = alternative("Applied", [
-        field("name", NamespaceAtom.Text("List")),
-        field("args", NamespaceAtom.Items([text])),
-        field("origin", NamespaceAtom.Missing),
-    ])
+    result_type = alternative(
+        "Applied",
+        [
+            field("name", NamespaceAtom.Text("List")),
+            field("args", NamespaceAtom.Items([text])),
+            field("origin", NamespaceAtom.Missing),
+        ],
+    )
     encoded = encode_namespace_interface(namespace(result_type))?
     first = publish_namespace_interface(namespace(result_type))?
     moved = publish_namespace_interface(namespace(result_type, "The updated labels.", 47u64))?
@@ -177,13 +361,7 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     assert changed.semantic_interface != first.semantic_interface
     decoded = decode_namespace_interface(encoded)?
     assert encode_namespace_interface(decoded)? == encoded
-    for subject in [NamespaceAtom.Missing, NamespaceAtom.Present([NamespaceAtom.Unsigned(0u64)])]:
-        proof = NamespaceAtom.Items([subject])
-        with_dependency = publish_namespace_interface(namespace(result_type, dependency=Some(proof)))?
-        reopened_dependency = decode_namespace_interface(with_dependency.interface)?
-        assert encode_namespace_interface(reopened_dependency)? == with_dependency.interface
-        republished = publish_namespace_interface(reopened_dependency)?
-        assert republished.semantic_interface == with_dependency.semantic_interface
+    check_namespace_dependencies(result_type)?
 
     # 2. Reopen prepared readers and retain every namespace refusal control.
     reader = prepare_namespace_reader()?
@@ -194,21 +372,24 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     assert identify_prepared_namespace(reader, encoded, previous_schema).is_err()
     assert identify_prepared_namespace(reader, encoded[:len(encoded) - 1], schema).is_err()
     assert decode_prepared_namespace(reader, b'{"schema":6}').is_err()
-    assert decode_namespace_interface(b'{"schema":6,"module_name":"provider"}').is_err()
+    namespace_refusal_controls(encoded)?
+    assert decode_namespace_interface(b"{\"schema\":6,\"module_name\":\"provider\"}").is_err()
     assert decode_namespace_interface(encoded[:len(encoded) - 1]).is_err()
     assert encode_namespace_interface(namespace(NamespaceAtom.Text("List[str]"))).is_err()
     # 3. An executable scope has its own schema and retains each checked binding's full source span.
     owner = alternative("Module", [field("arg0", NamespaceAtom.Items([NamespaceAtom.Text("provider")]))])
-    span = record([
-        field("start", NamespaceAtom.Unsigned(7u64)),
-        field("end", NamespaceAtom.Unsigned(31u64)),
-        field("expansion", NamespaceAtom.Present([NamespaceAtom.Binary(physical)])),
-    ])
+    span = record(
+        [
+            field("start", NamespaceAtom.Unsigned(7u64)),
+            field("end", NamespaceAtom.Unsigned(31u64)),
+            field("expansion", NamespaceAtom.Present([NamespaceAtom.Binary(physical)])),
+        ],
+    )
     binding = NamespaceEntry(key=NamespaceAtom.Text("Provider"), value=checked_identity("labels", owner, span))
-    scope = encode_executable_scope("src/provider.incn", [binding])?
+    scope = encode_executable_scope("src/provider.incn", [binding], NamespaceAtom.Items([]))?
     assert scope[:4] == b"CRMB"
     restored_scope = decode_executable_scope(scope, "src/provider.incn")?
-    assert encode_executable_scope("src/provider.incn", restored_scope)? == scope
+    assert encode_executable_scope("src/provider.incn", restored_scope.bindings, restored_scope.paths)? == scope
     scope_reader = prepare_executable_scope_reader()?
     mapped_scope = MappedFile.owned(scope)?
     match mapped_scope.view(0, mapped_scope.len()):
@@ -252,4 +433,8 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
         Err(ExecutableScopeFault.Admission(_)) => pass
         _ => return Err("a refused scope index read must remain an admission error")
     print(f"typed namespace with nested function, schema and canonical declaration identity: {len(encoded)} bytes")
+    # 5. Generated bindings retain their complete checked surface beyond the former element allowance.
+    generated_namespace_capacity()?
+    callable_inventory_capacity()?
+    nested_namespace_byte_work()?
     return Ok(None)

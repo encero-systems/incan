@@ -1,29 +1,14 @@
 //! What one checked namespace reads from each public API declaration: its name, identity key, source span, symbol and
 //! exports.
 
+use super::row_facts;
+use super::{CheckedNamespaceInterface, DependencyMemberReexport, RestoredDeclarations};
 use std::collections::HashMap;
-
-use incan_semantics_core::SemanticRegistryValue;
 
 use super::{
     CanonicalSymbolId, ExportedSymbol, SemanticSourceTargetKind, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
 };
 use crate::typechecker::PUBLIC_LIBRARY_NAMESPACE;
-
-/// Project a provider's evaluated numeric constant into the existing structural const table.
-pub(super) fn namespace_numeric_const(
-    declaration: &crate::api_metadata::ApiDeclaration,
-) -> Option<SemanticRegistryValue> {
-    use crate::api_metadata::{ApiDeclaration, SafeMetadataValue};
-    let ApiDeclaration::Const(item) = declaration else {
-        return None;
-    };
-    match item.value.as_ref()? {
-        SafeMetadataValue::Int(value) => crate::typechecker::ConstValue::Int(*value).registry_numeric_value(),
-        SafeMetadataValue::Float(value) => crate::typechecker::ConstValue::Float(*value).registry_numeric_value(),
-        _ => None,
-    }
-}
 
 /// Return the declaration spelling shared by the frozen API row, symbol table and stable identity map.
 pub(super) fn namespace_declaration_name(declaration: &crate::api_metadata::ApiDeclaration) -> Option<&str> {
@@ -136,6 +121,12 @@ pub(super) fn namespace_declaration_symbol(
     identity: &CanonicalSymbolId,
 ) -> Option<SymbolKind> {
     if let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration
+        && identity.kind == SemanticSourceTargetKind::TypeAlias
+        && alias.projected_type.is_some()
+    {
+        return Some(SymbolKind::Type(crate::symbols::TypeInfo::TypeAlias));
+    }
+    if let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration
         && identity.kind == SemanticSourceTargetKind::Function
         && alias
             .target_path
@@ -194,5 +185,129 @@ pub(super) fn namespace_exports(declaration: &crate::api_metadata::ApiDeclaratio
         crate::api_metadata::ApiDeclaration::Static(item) => vec![ExportedSymbol::Static(item.name.clone())],
         crate::api_metadata::ApiDeclaration::Alias(item) => vec![ExportedSymbol::Reexported(item.name.clone())],
         crate::api_metadata::ApiDeclaration::Partial(item) => vec![ExportedSymbol::Function(item.name.clone())],
+    }
+}
+
+/// Require a complete representable declaration surface. A capability's checked source contract is supplied only
+/// by a library publication capsule; ordinary editable namespaces retain their existing supported forms.
+pub(super) fn supports_namespace(program: &crate::ast::Program, publication: bool) -> bool {
+    use crate::ast::Declaration;
+    program.declarations.iter().all(|declaration| {
+        matches!(
+            declaration.node,
+            Declaration::Function(_)
+                | Declaration::Model(_)
+                | Declaration::Class(_)
+                | Declaration::Trait(_)
+                | Declaration::Enum(_)
+                | Declaration::Newtype(_)
+                | Declaration::TypeAlias(_)
+                | Declaration::Const(_)
+                | Declaration::Static(_)
+                | Declaration::Alias(_)
+                | Declaration::Partial(_)
+                | Declaration::Import(_)
+                | Declaration::Docstring(_)
+        ) || publication && matches!(declaration.node, Declaration::Capability(_))
+    })
+}
+
+impl CheckedNamespaceInterface {
+    /// Restore checked declaration rows in source order. Unmaterialized aliases retain their exact facade links.
+    /// A reexport span belongs to this declaring namespace, while its target retains its canonical owner.
+    pub(super) fn restore_declared_symbols(
+        &self,
+        converter: &mut TypeChecker,
+        foreign_aliases: &HashMap<String, String>,
+        keys: &[String],
+    ) -> Result<RestoredDeclarations, String> {
+        let mut symbols = HashMap::new();
+        let mut reexports = HashMap::new();
+        let mut registry_consts = HashMap::new();
+        let mut symbol_rows = Vec::new();
+        let mut overload_sets = self.overload_sets(converter, foreign_aliases, keys)?;
+        let mut local_aliases = Vec::new();
+        for (declaration, key) in self.api.declarations.iter().zip(keys) {
+            let name = namespace_declaration_name(declaration)
+                .ok_or("checked namespace interface contains an unsupported declaration")?;
+            // An overload set is installed once, where its first member is declared, as the checker declared it.
+            if key != name {
+                if let Some(overloads) = overload_sets.remove(name) {
+                    let span = overloads.first().map(|overload| overload.span).unwrap_or_default();
+                    let kind = SymbolKind::FunctionOverloads(overloads);
+                    symbols.insert(name.to_owned(), kind.clone());
+                    symbol_rows.push((
+                        Symbol {
+                            name: name.to_owned(),
+                            kind,
+                            span,
+                            scope: 0,
+                        },
+                        None,
+                    ));
+                }
+                continue;
+            }
+            let identity = self
+                .identities
+                .get(key)
+                .ok_or_else(|| format!("checked namespace declaration `{name}` has no identity"))?
+                .clone();
+            let kind = namespace_declaration_symbol(converter, declaration, &identity);
+            let Some(mut kind) = kind else {
+                let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
+                    return Err(format!("checked namespace declaration `{name}` has no semantic symbol"));
+                };
+                let Some((target_name, target_module)) = alias.target_path.split_last() else {
+                    return Err(format!("checked namespace alias `{name}` has no target"));
+                };
+                if target_module.is_empty() {
+                    local_aliases.push(row_facts::LocalAlias {
+                        name: name.to_owned(),
+                        target: target_name.clone(),
+                        identity,
+                        span: namespace_declaration_span(declaration),
+                    });
+                    continue;
+                }
+                reexports.insert(
+                    name.to_owned(),
+                    DependencyMemberReexport {
+                        target_module: super::alias_target_module(target_module),
+                        target_name: target_name.clone(),
+                        declaration_origin: self.reexport_origin(),
+                        declaration_span: namespace_declaration_span(declaration),
+                    },
+                );
+                continue;
+            };
+            converter.remap_checked_namespace_aliases(&mut kind, &self.nominal_scope, foreign_aliases);
+            if let Some(members) = self.members.get(name) {
+                members.restore(&mut kind, declaration);
+            }
+            converter.record_api_nominal_type_param_bounds(declaration, &identity);
+            if let Some(value) = self.restored_const(name) {
+                registry_consts.insert(identity.clone(), value);
+            }
+            symbols.insert(name.to_owned(), kind.clone());
+            symbol_rows.push((
+                Symbol {
+                    name: name.to_owned(),
+                    kind,
+                    span: namespace_declaration_span(declaration),
+                    scope: 0,
+                },
+                Some(identity),
+            ));
+        }
+        self.restore_library_capabilities(&mut symbols, &mut symbol_rows)?;
+        let mut restored = RestoredDeclarations {
+            symbols,
+            reexports,
+            registry_consts,
+            symbol_rows,
+        };
+        self.install_local_aliases(local_aliases, &mut restored);
+        Ok(restored)
     }
 }

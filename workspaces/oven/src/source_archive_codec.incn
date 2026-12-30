@@ -4,7 +4,7 @@ POSIX tar: reading a crates.io package archive and writing a source Loaf archive
 Reading accepts what package archives contain: ustar and GNU headers, GNU long names, and pax extended headers that
 carry a `path` or a `size`. Directories are skipped; any other entry kind (a link, a device, a FIFO) is refused rather
 than guessed at, and so is a pax size that disagrees with its header, a path that is not relative printable ASCII
-with plain components, and two paths that name one file where case folds (`path_problem`, `checked_paths`), as
+with plain components, and two paths that name one file or folder where case folds (`path_problem`, `checked_paths`), as
 crates.io itself refuses them, without relying on it having done so. Integrity is the caller's business: an archive
 is read only after its digest has been checked, so header checksums are not re-checked.
 
@@ -15,9 +15,10 @@ same bytes, which is what makes the archive digest a source Loaf's identity.
 """
 
 from std.encoding.hex import hexlify
-from std.hash import sha256
+from std.hash import Sha256Hasher, sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.archive_entries import ArchiveNames
+from pub::incan_platform.path_components import portable_path_problem
 
 const BLOCK: int = 512
 const NAME_WIDTH: int = 100
@@ -91,15 +92,11 @@ pub def read_archive(data: bytes) -> Result[list[TarEntry], str]:
 
 pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
     """The deterministic archive of `entries`; refuses two entries with one path."""
-    mut by_path: Dict[str, TarEntry] = {}
-    for entry in entries:
-        if entry.path in by_path:
-            return Err(f"{entry.path}: two entries with one path")
-        by_path[entry.path] = entry
+    by_path = archive_members(entries)?
     out = BytesIO()
     # `str` ordering compares Unicode scalars, which is the order of their UTF-8 bytes.
     for path in sorted(list(by_path.keys())):
-        entry = by_path[path]
+        let entry: Borrowed[TarEntry] = entries[by_path[path]]
         write_member_header(out, path, file_mode(entry.executable), len(entry.data), "0", "")?
         write_data(out, entry.data)?
     write_zeros(out, 2 * BLOCK)?
@@ -108,7 +105,60 @@ pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
 
 pub def archive_digest(entries: list[TarEntry]) -> Result[str, str]:
     """A source tree's identity: `sha256:` and the digest of its deterministic archive, as a pin records it."""
-    return Ok("sha256:" + hexlify(sha256.digest(write_archive(entries)?)))
+    by_path = archive_members(entries)?
+    mut archive = ArchiveDigest()
+    for path in sorted(list(by_path.keys())):
+        let entry: Borrowed[TarEntry] = entries[by_path[path]]
+        archive.start_file(path, entry.executable, len(entry.data))?
+        archive.write(entry.data)
+        archive.end_file(len(entry.data))
+    return Ok(archive.finish())
+
+
+pub def encoded_archive_digest(archive: bytes) -> str:
+    """Hash already encoded archive bytes before reading them, or after the canonical writer serialized them once."""
+    return "sha256:" + hexlify(sha256.digest(archive))
+
+
+def archive_members(entries: list[TarEntry]) -> Result[Dict[str, int], str]:
+    """Index member positions without copying payloads; writing and digesting share duplicate-path refusal."""
+    mut by_path: Dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if entry.path in by_path:
+            return Err(f"{entry.path}: two entries with one path")
+        by_path[entry.path] = index
+    return Ok(by_path)
+
+
+pub class ArchiveDigest:
+    """
+    Incremental identity of the codec's canonical archive, shared by placement and placed-source verification.
+
+    Callers supply files in path-byte order, write exactly their stated size, and finish each file before the next.
+    Only the hash state and one canonical header or padding block are retained here; content stays with the caller.
+    """
+
+    hasher: Sha256Hasher = sha256.new()
+    # One shared terminal block also supplies every file's shorter padding.
+    zeros: bytes = "".join(list.repeat(nul(), 2 * BLOCK)).encode()
+
+    pub def start_file(mut self, path: str, executable: bool, size: int) -> Result[None, str]:
+        """Hash the codec's existing canonical header, including any long-path pax member."""
+        self.hasher.update(member_header(path, file_mode(executable), size, "0")?)
+        return Ok(None)
+
+    pub def write(mut self, data: bytes) -> None:
+        """Hash one bounded piece of file content without retaining it."""
+        self.hasher.update(data)
+
+    pub def end_file(mut self, size: int) -> None:
+        """Complete a file with the same block padding the archive writer uses."""
+        self.hasher.update(self.zeros[0:padding(size)])
+
+    pub def finish(mut self) -> str:
+        """Hash the two terminal blocks and return the pin's prefixed digest; consumes this archive's state."""
+        self.hasher.update(self.zeros)
+        return "sha256:" + hexlify(self.hasher.finalize_bytes())
 
 
 def file_mode(executable: bool) -> str:
@@ -270,32 +320,28 @@ def pax_value(content: bytes, key: str) -> Result[Option[str], str]:
 
 pub def path_problem(path: str) -> Option[str]:
     """
-    Why an archive path cannot be extracted as written, or `None`. A path is relative, its components are neither
-    empty, `.` nor `..`, and it is printable ASCII without a backslash: a name no platform reads two ways, and every
-    archive adopted so far has only such names.
+    Why an archive path cannot be extracted as written, or `None`. It is a portable relative path, which every host
+    reads as the same entries, of printable ASCII: every archive adopted so far has only such names.
     """
-    if len(path) == 0 or path.startswith("/"):
-        return Some("is not a relative path")
     for character in path:
-        if character < " " or character > "~" or character == "\\":
-            return Some("holds a character other than printable ASCII, or a backslash")
-    for component in path.split("/"):
-        if names_no_entry(component):
-            return Some("has an empty, `.` or `..` component")
+        if character < " " or character > "~":
+            return Some("holds a character other than printable ASCII")
+    if let Some(problem) = portable_path_problem(path):
+        return Some(problem)
     return None
 
 
 pub def checked_paths(entries: list[TarEntry]) -> Result[list[TarEntry], str]:
-    """Refuse a path no file system extracts as written, and two paths a case-folding file system takes for one file."""
-    mut folded: Dict[str, str] = {}
+    """
+    Refuse a path no file system extracts as written, and two paths a case-folding file system takes for one file or
+    one folder (`ArchiveNames`), before the first entry is written.
+    """
+    mut names = ArchiveNames()
     for entry in entries:
         match path_problem(entry.path):
             Some(problem) => return Err(f"{entry.path}: {problem}")
             None => pass
-        key = entry.path.lower()
-        if key in folded:
-            return Err(f"{entry.path}: names the same file as `{folded[key]}` where case folds")
-        folded[key] = entry.path
+        names.admit(entry.path, false)?
     return Ok(entries)
 
 

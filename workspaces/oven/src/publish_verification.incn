@@ -1,0 +1,111 @@
+"""
+Verify a prepared source Loaf by building its packed bytes alone (RFC 125), and take the executable representation
+(RFC 123) that build produced.
+"""
+
+from rust::std::process import Command
+pub from source_loaf import REPRESENTATION_SUFFIX
+from source_loaf import source_representation_name
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import place_below
+from pub::incan_platform.path_places import folded_path
+from pub::incan_platform.program_name import named_program
+from files import make_directory, read_bytes
+from home import dependency_artifact_dir
+from registry_mirror import IDENTITY_REQUEST_TOKEN, IDENTITY_REQUEST_URL
+from source_archive_codec import TarEntry
+from source_archive_stage import extract_source_archive
+from target_selection import host_program
+from unix_source_mode import set_unix_source_mode
+
+# The verification builds the default profile; the representation describes the same surface in either profile.
+const VERIFY_PROFILE: str = "debug"
+# How rustc names a file a compiled source reads and the compile cannot find.
+const MISSING_READ: str = "couldn't read `"
+
+
+pub def undeclared_publication_input(relative: str, name: str, origin: str) -> str:
+    """
+    The refusal of a file Loaf `name` at `origin` reads when it compiles that its source archive does not carry, in
+    the words a source copy's failed compile uses for the same omission.
+    """
+    return (
+        f"`{relative}` is read when Loaf {name} compiles but is not in its source archive; "
+        + f'write inputs = ["{relative}"] under [rust.source] in {origin}/loaf.toml, keeping any other inputs, '
+        + "then publish again"
+    )
+
+
+pub def verified_representation(
+    archive: bytes, name: str, author: Path, members: list[str], oven: str,
+) -> Result[Option[TarEntry], str]:
+    """
+    Build the packed bytes alone and return the executable representation that build produced, if the Loaf has one.
+
+    1. Extract the canonical archive into an empty scratch placement through the registry codec's checked stage.
+    2. Build that placement with the ordinary `oven build`, as its own invocation of `oven`, without the publisher's
+       identity.
+    3. A failure that names a file the author has and the archive lacks names that file and its declaration; any
+       other failure keeps the build's own words.
+    4. Read the library's representation from the placement's library outputs; a Loaf without an Incan library has
+       none.
+    """
+    # 1. The scratch placement is released with the temporary directory, whatever the outcome.
+    scratch = io_result(TemporaryDirectory.try_new())?
+    placement = io_result(scratch.path().resolve())?.joinpath("loaf")
+    make_directory(placement)?
+    extract_source_archive(archive, placement, set_unix_source_mode)?
+    # 2. The build is the ordinary one: the same program, its own process, the placement's own lock.
+    mut command = verification_command(oven, placement)
+    result = command.output().map_err((error) => f"{name}: cannot run the verification build: {error}")?
+    if not result.status.success():
+        failure = text_of(result.stderr) + text_of(result.stdout)
+        # 3. Each missing file is named once, relative to the Loaf, as the author's manifest declares it.
+        missing = missing_inputs(failure, placement, author, set(members))
+        if len(missing) > 0:
+            return Err("\n".join([undeclared_publication_input(relative, name, author.0) for relative in missing]))
+        return Err(f"{name}: the packed source Loaf does not build on its own:\n{failure.strip()}")
+    # 4. The compiler names the representation after the Loaf; the author never names it.
+    file = source_representation_name(name)
+    built = dependency_artifact_dir(placement.0, name, VERIFY_PROFILE).joinpath(file)
+    if not built.is_file():
+        return Ok(None)
+    return Ok(Some(TarEntry(path=file, executable=false, data=read_bytes(built)?)))
+
+
+pub def verification_command(oven: str, placement: Path) -> Command:
+    """
+    `oven build` of the unpacked source Loaf. The build runs compile-time code of the Loaf and its dependencies, so it
+    does not get the variables a publishing workflow requests its identity with.
+    """
+    mut command = named_program(oven, host_program("oven"))
+    command.arg("build").arg(placement.0).current_dir(placement.0)
+    command.env_remove(IDENTITY_REQUEST_URL).env_remove(IDENTITY_REQUEST_TOKEN)
+    return command
+
+
+def missing_inputs(failure: str, placement: Path, author: Path, members: set[str]) -> list[str]:
+    """The files a failed compile could not read that the author's Loaf has and the archive does not carry."""
+    mut found: list[str] = []
+    for part in failure.split(MISSING_READ)[1:]:
+        # Only a file that is not there: a read refused for another reason is the build's own failure.
+        first = part.split("\n")[0]
+        if "(os error 2)" not in first and "(os error 3)" not in first:
+            continue
+        # rustc names an include as its source spells it, `src/../data/x`; the archive names the folded place.
+        path = folded_path(placement.0, part.split("`")[0])
+        relative = match place_below(path, placement.0):
+            Some(below) => below
+            None => continue
+        if relative not in members and relative not in found and author.joinpath(relative).is_file():
+            found.append(relative)
+    return found
+
+
+def text_of(value: bytes) -> str:
+    """A child's output as text; invalid UTF-8 is replaced rather than lost."""
+    match value.decode("utf-8", "replace"):
+        Ok(text) => return text
+        Err(_) => return ""

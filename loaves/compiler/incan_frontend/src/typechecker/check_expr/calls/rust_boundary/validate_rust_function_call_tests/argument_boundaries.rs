@@ -14,12 +14,310 @@ fn rust_arg_boundary_accepts_structural_list_to_vec() {
     assert!(checker.rust_arg_matches_boundary(&arg_ty, "Vec<String>"));
 }
 
-/// An `Option[int]` argument structurally matches an `Option<i64>` boundary.
+/// Optional arguments match Rust boundaries, and absent literals retain a specialized native parameter's payload.
 #[test]
-fn rust_arg_boundary_accepts_structural_option_int_to_option_i64() {
+fn rust_arg_boundary_accepts_structural_option_int_to_option_i64() -> Result<(), Box<dyn std::error::Error>> {
     let checker = TypeChecker::new();
     let arg_ty = ResolvedType::Generic("Option".to_string(), vec![ResolvedType::Int]);
     assert!(checker.rust_arg_matches_boundary(&arg_ty, "Option<i64>"));
+    for path in ["Option<i64>", "core::option::Option<alloc::sync::Arc<std::fs::File>>"] {
+        let mut checker = TypeChecker::new();
+        let absent = Spanned::new(Expr::Literal(Literal::None), Span::new(100, 104));
+        let expression = Spanned::new(Expr::Paren(Box::new(absent)), Span::new(99, 105));
+        let provisional = checker.check_expr(&expression);
+        let checked = checker
+            .contextual_rust_argument_type(&expression, &provisional, &ResolvedType::RustPath(path.into()))
+            .ok_or("an absent native Option has no parameter context")?;
+        assert!(checked.option_inner_type().is_some(), "{checked:?}");
+        assert!(!checked.has_inference_hole(), "{checked:?}");
+        assert!(checker.rust_arg_matches_boundary(&checked, path), "{path}: {checked:?}");
+        assert_eq!(checker.body_ir_checked_value_type(expression.span), Some(&checked));
+        assert_eq!(checker.body_ir_checked_value_type(Span::new(100, 104)), Some(&checked));
+    }
+    check_specialized_rust_literal_arguments()?;
+    check_native_context_does_not_skip_nested_call();
+    check_open_native_context_keeps_literals_open();
+    check_free_function_context_reaches_native_constructor()?;
+    super::native_variants::check_native_variant_argument_context()?;
+    Ok(())
+}
+
+/// A closed contextual snapshot is not a newly settled source carrier. A nested factory must still be checked
+/// against its owner's specialized parameter so its retained native signature agrees with the source expression.
+fn check_native_context_does_not_skip_nested_call() {
+    let mut checker = TypeChecker::new();
+    let span = Span::new(100, 120);
+    let expression = Spanned::new(
+        Expr::MethodCall(
+            Box::new(Spanned::new(Expr::Ident("Cell".into()), Span::new(100, 104))),
+            "new".into(),
+            Vec::new(),
+            vec![CallArg::Positional(Spanned::new(
+                Expr::Literal(Literal::None),
+                Span::new(109, 113),
+            ))],
+        ),
+        span,
+    );
+    let provisional = ResolvedType::Generic("native::Cell".into(), vec![ResolvedType::Unknown]);
+    let target = ResolvedType::Generic("native::Cell".into(), vec![ResolvedType::Int]);
+    checker.record_expr_type(span, provisional.clone());
+    checker.retain_body_ir_value_type(span, target.clone());
+    assert!(
+        checker
+            .retain_rust_argument_carrier(&expression, &provisional, &target)
+            .is_none()
+    );
+    assert_eq!(checker.body_ir_checked_value_type(span), Some(&target));
+}
+
+/// Native `_` and foreign binders supply no concrete storage, including inside nested dictionary owners. Signature
+/// intake retains their unknown status so a later declared destination can fill them rather than preserve a fake item.
+fn check_open_native_context_keeps_literals_open() {
+    let mut checker = TypeChecker::new();
+
+    // ---- Intake: underscores remain inference placeholders ----
+    for display in ["_", "Vec<_>", "HashMap<_, _>"] {
+        let source = checker.resolved_type_from_rust_display(display);
+        let native = checker.native_rust_signature_type(display, "");
+        let boundary = checker.resolved_rust_boundary_target_from_param_display(display);
+        assert!(source.has_inference_hole(), "{display}: {source:?}");
+        assert!(native.has_inference_hole(), "{display}: {native:?}");
+        assert!(boundary.has_inference_hole(), "{display}: {boundary:?}");
+    }
+
+    // ---- Storage: an open native parameter cannot settle an empty source carrier ----
+    let value = Spanned::new(Expr::Dict(Vec::new()), Span::new(100, 102));
+    let provisional = checker.check_expr(&value);
+    for target in [
+        ResolvedType::Generic("Dict".into(), vec![ResolvedType::RustPath("_".into()); 2]),
+        ResolvedType::Generic(
+            "Dict".into(),
+            vec![ResolvedType::TypeVar("K".into()), ResolvedType::TypeVar("V".into())],
+        ),
+    ] {
+        assert!(
+            checker
+                .retain_rust_argument_carrier(&value, &provisional, &target)
+                .is_none()
+        );
+        assert_eq!(checker.body_ir_checked_value_type(value.span), Some(&provisional));
+    }
+
+    // ---- Opaque types: inferred element syntax remains open ----
+    assert!(checker.rust_inference_value_has_open_native_binder(&ResolvedType::RustPath("[_; 2]".into())));
+}
+
+/// Native owner parameters reach constructors through both function/method calls, parentheses and borrow layers.
+/// The Loaf facts exercise normal import and call selection without requiring an installed Rust provider.
+fn check_free_function_context_reaches_native_constructor() -> Result<(), Box<dyn std::error::Error>> {
+    let loaves = std::sync::Arc::new(native_owner_argument_facts());
+    for expression in [
+        "select[Cell[list[int]]](Cell.new([]))",
+        "select[Cell[list[int]]]((Cell.new([])))",
+        "borrow[Cell[list[int]]]((Cell.new([])))",
+        "Inspect.take(Cell.new([]))",
+        "Inspect.take((Cell.new([])))",
+        "Inspect.borrow((Cell.new([])))",
+        "select[list[Cell[list[int]]]]([Cell.new([])])",
+        "select[dict[str, Cell[list[int]]]]({\"cache\": Cell.new([])})",
+        "select[tuple[int, Cell[list[int]]]]((1, Cell.new([])))",
+    ] {
+        // ---- Source: only the outer parameter states the constructor's collection type ----
+        let source = format!(
+            "from rust::demo import Cell, Inspect, select, borrow\n\ndef main() -> None:\n    value = {expression}\n"
+        );
+        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(std::sync::Arc::clone(&loaves));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+
+        // ---- Publication: the nested source literal has concrete storage ----
+        let start = source.rfind("[]").ok_or("missing constructor literal")?;
+        assert_eq!(
+            checker.body_ir_checked_value_type(Span::new(start, start + 2)),
+            Some(&ResolvedType::Generic("List".into(), vec![ResolvedType::Int]))
+        );
+    }
+    // A computed byte buffer already has storage. A borrowed slice parameter must not recheck its source list's
+    // elements as inference-only List[u8] values after signature specialization (the compiler projection-reader case).
+    for expression in ["buffers([buffer()])", "Inspect.buffers([buffer()])"] {
+        let source = format!(
+            "from rust::demo import Inspect, buffer, buffers\n\ndef main() -> None:\n    value = {expression}\n"
+        );
+        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(std::sync::Arc::clone(&loaves));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+    }
+    Ok(())
+}
+
+/// One generic native owner, a generic function and a nongeneric owner whose methods borrow or own that value.
+/// Each checker borrows these immutable facts through one shared Loaf index.
+fn native_owner_argument_facts() -> crate::loaf_index::LoafIndex {
+    use incan_lang::interop::{RustItemKind, RustItemMetadata, RustMethodSig, RustTypeInfo, RustVisibility};
+
+    // ---- Signatures: the native declarations own their parameter and result binders ----
+    let signature = |parameters, argument: &str, result: &str| RustFunctionSig {
+        receiver_contract: None,
+        type_params: parameters,
+        bounds: Vec::new(),
+        params: vec![RustParam {
+            name: Some("value".into()),
+            type_display: argument.into(),
+        }],
+        return_type: result.into(),
+        is_async: false,
+        is_unsafe: false,
+    };
+
+    // ---- Owners: construction and borrowing use the same declared Cell type ----
+    let owner = RustTypeInfo {
+        type_params: vec!["T".into()],
+        methods: vec![RustMethodSig {
+            name: "new".into(),
+            impl_type_params: vec!["T".into()],
+            impl_self_type: Some("demo::Cell<T>".into()),
+            signature: signature(Vec::new(), "T", "Self"),
+        }],
+        ..RustTypeInfo::default()
+    };
+    let inspect = RustTypeInfo {
+        methods: vec![
+            RustMethodSig {
+                name: "buffers".into(),
+                impl_type_params: Vec::new(),
+                impl_self_type: Some("demo::Inspect".into()),
+                signature: signature(Vec::new(), "&[Vec<u8>]", "bool"),
+            },
+            RustMethodSig {
+                name: "take".into(),
+                impl_type_params: Vec::new(),
+                impl_self_type: Some("demo::Inspect".into()),
+                signature: signature(Vec::new(), "demo::Cell<Vec<i64>>", "bool"),
+            },
+            RustMethodSig {
+                name: "borrow".into(),
+                impl_type_params: Vec::new(),
+                impl_self_type: Some("demo::Inspect".into()),
+                signature: signature(Vec::new(), "&demo::Cell<Vec<i64>>", "bool"),
+            },
+        ],
+        ..RustTypeInfo::default()
+    };
+
+    // ---- Index: every case shares these immutable import facts ----
+    let item = |path: &str, kind| {
+        (
+            path.into(),
+            RustItemMetadata {
+                canonical_path: path.into(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind,
+            },
+        )
+    };
+    let mut loaves = crate::loaf_index::LoafIndex::default();
+    loaves.add_rust_facts(
+        &Default::default(),
+        std::collections::BTreeMap::from([
+            item("demo::Cell", RustItemKind::Type(owner)),
+            item("demo::Inspect", RustItemKind::Type(inspect)),
+            item(
+                "demo::buffer",
+                RustItemKind::Function(RustFunctionSig {
+                    params: Vec::new(),
+                    ..signature(Vec::new(), "", "Vec<u8>")
+                }),
+            ),
+            item(
+                "demo::buffers",
+                RustItemKind::Function(signature(Vec::new(), "&[Vec<u8>]", "bool")),
+            ),
+            item(
+                "demo::select",
+                RustItemKind::Function(signature(vec!["U".into()], "U", "U")),
+            ),
+            item(
+                "demo::borrow",
+                RustItemKind::Function(signature(vec!["U".into()], "&U", "bool")),
+            ),
+        ]),
+    );
+    loaves
+}
+
+/// Generic free calls settle literal storage after explicit arguments bind their inspected parameter, for named and
+/// positional slots. This exercises the actual function-call entry point, rather than only its contextual helper.
+fn check_specialized_rust_literal_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::ast::Type;
+
+    for (name, literal, boundary) in [
+        ("Option", Expr::Literal(Literal::None), "Option<i64>"),
+        ("List", Expr::List(Vec::new()), "Vec<i64>"),
+    ] {
+        for named in [false, true] {
+            // ---- Case: an independent literal and argument slot ----
+            let mut checker = TypeChecker::new();
+            let span = Span::new(100, 104);
+            let value = Spanned::new(literal.clone(), span);
+            let args = [if named {
+                CallArg::Named(Spanned::new("value".into(), Span::new(90, 95)), value)
+            } else {
+                CallArg::Positional(value)
+            }];
+
+            // ---- Signature: the explicit argument fixes the native parameter ----
+            let signature = RustFunctionSig {
+                receiver_contract: None,
+                bounds: Vec::new(),
+                type_params: vec!["T".into()],
+                params: vec![RustParam {
+                    name: Some("value".into()),
+                    type_display: "T".into(),
+                }],
+                return_type: "T".into(),
+                is_async: false,
+                is_unsafe: false,
+            };
+            let explicit = [Spanned::new(
+                Type::Generic(
+                    name.into(),
+                    vec![Spanned::new(Type::Simple("int".into()), Span::new(20, 23))],
+                ),
+                Span::new(10, 24),
+            )];
+
+            // ---- Proof: source storage and the result contain no inference holes ----
+            let returned = checker.validate_rust_function_call_with_type_arguments(
+                "rust::demo::select",
+                &signature,
+                &explicit,
+                &args,
+                Span::new(0, 105),
+                None,
+            );
+            assert!(checker.errors.is_empty(), "{name}: {:?}", checker.errors);
+            assert!(!returned.has_inference_hole(), "{name}: {returned:?}");
+            let checked = checker
+                .body_ir_checked_value_type(span)
+                .ok_or("missing specialized literal type")?;
+            assert!(!checked.has_inference_hole(), "{name}: {checked:?}");
+            assert!(
+                checker.rust_arg_matches_boundary(checked, boundary),
+                "{name}: {checked:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A frozen `str`-to-`float` dict does not match a `HashMap<&str, f32>` boundary, where its `float` values would narrow
@@ -290,7 +588,8 @@ fn rust_method_call_rejects_missing_required_arguments_after_receiver() {
     );
 }
 
-/// A method's first authored argument is checked after the receiver and retains structured mismatch facts.
+/// A method's first authored argument is checked after the receiver and names the actual callee and parameter alongside
+/// structured mismatch facts.
 #[test]
 fn rust_method_call_rejects_type_mismatch_after_receiver() {
     let mut checker = TypeChecker::new();
@@ -322,6 +621,8 @@ fn rust_method_call_rejects_type_mismatch_after_receiver() {
     assert!(
         checker.errors.iter().any(|error| {
             error.span == span
+                && error.message.contains("rust::regex::Regex.is_match")
+                && error.message.contains("pattern")
                 && error.expected() == Some("&str")
                 && error.actual() == Some(numerics::descriptor(NumericTypeId::I64))
         }),

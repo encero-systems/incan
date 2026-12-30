@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use incan_lang::lang::conventions::ENTRYPOINT_NAME;
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitializer};
 use incan_semantics_core::executable_representation::{
     AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
@@ -351,6 +352,28 @@ fn demand_package<'a>(
     }))
 }
 
+/// Whether a requested root is the entry `main` the requesting program links from its own project library, which
+/// publishes it in the implementation part of its surface rather than in its public index. The requester is the unit
+/// the index was opened for: only a program whose entry module its project library holds binds that library here, so
+/// another package naming the library, or any other non-public root, is refused as an ordinary public root.
+fn linked_program_entry(
+    loaves: &LoafIndex,
+    library: &str,
+    package: &PackageArtifact,
+    identity: &CanonicalSymbolId,
+) -> bool {
+    if identity.declaration_name != ENTRYPOINT_NAME || loaves.program_entry_library() != Some(library) {
+        return false;
+    }
+    let Ok(Some(manifest)) = loaves.execution_manifest(&package.key) else {
+        return false;
+    };
+    manifest
+        .package_internal
+        .as_ref()
+        .is_some_and(|section| section.program_entry_identities().any(|entry| &entry == identity))
+}
+
 /// Load every required declaration and its published closure from one package catalog.
 fn resolve_from_catalog(
     loaves: &LoafIndex,
@@ -406,7 +429,7 @@ fn resolve_from_catalog(
                 return Ok(());
             }
             let surface = admit_catalog_surface(loaves, library, package, &identity, &mut opened, &mut resolved)?;
-            let coverage = if implementation_allowed {
+            let coverage = if implementation_allowed || linked_program_entry(loaves, library, package, &identity) {
                 surface.index.execution_coverage(&identity)
             } else {
                 surface.index.coverage(&identity)
@@ -562,12 +585,13 @@ pub fn stale_namespace_requirement<'a>(
     if artifacts.any(|other| other.identity != artifact.identity) {
         return None;
     }
-    let current = artifact
+    // Every identity carries its declaration's position, so a moved function is as stale as a moved model.
+    artifact
         .manifest
         .contract_metadata
         .identity_graph
-        .retained_type_declaration(root)?;
-    (!current.represents(root)).then_some(root.as_ref())
+        .moved_declaration(root)
+        .then_some(root.as_ref())
 }
 
 /// Name the checked package and authored declaration even if artifact admission failed before yielding a version.

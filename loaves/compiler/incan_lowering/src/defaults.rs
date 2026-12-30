@@ -9,6 +9,7 @@ use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
+use crate::declared_content::{DefaultRead, HeldDefaults, Taken};
 use crate::default_storage::default_local_count;
 use crate::explicit_arguments::{argument_access, parameter_accesses, reference_contract};
 use crate::frame::{
@@ -71,7 +72,8 @@ pub fn model_default_arguments(
     }
     let mut operands = written_operands(builder, binding, elements, &types, span, true, &[], None)?;
     for slot in omitted_slots(binding, types.len())? {
-        let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
+        let body = program
+            .take_field_supplier(index, slot)?
             .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
         operands[slot] = evaluate_default(module, builder, body, slot, &types[slot], span, true)?;
     }
@@ -111,11 +113,23 @@ pub(crate) fn field_default_frame<'a>(
     Ok((!matches!(body.params[slot].default, CallableParamDefault::Required)).then_some(body))
 }
 
-/// The declaration frame that owns a call's defaults, the slots its receiver takes, and the passing policy.
+/// The checked owner and binding of a partial's retained template, independent of the target method's identity.
+pub(crate) struct PartialDefault<'a> {
+    /// The declaring nominal, including its checked owner specialization.
+    pub(crate) owner: &'a NominalDeclaration,
+    /// The partial's source binding within that owner.
+    pub(crate) binding: &'a str,
+    /// The retained preset template from which `DefaultCall::body` was specialized.
+    pub(crate) template: &'a Body,
+}
+
+/// The selected frame's ownership and optional declaring partial binding, which cannot be inferred from its target.
 pub struct DefaultCall<'a> {
     pub body: &'a Body,
     pub parameter_offset: usize,
     pub owned: bool,
+    /// Explicit source authority for a method partial; absent for ordinary/default-frame calls.
+    pub(crate) partial: Option<PartialDefault<'a>>,
 }
 
 /// Fill canonical slots, using a fresh declaration-local frame for each deferred default.
@@ -148,7 +162,17 @@ pub fn default_arguments(
     )?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = index + call.parameter_offset;
-        operands[index] = evaluate_default(module, builder, call.body, parameter, &types[index], span, call.owned)?;
+        let access = call.body.params[parameter].input_access;
+        operands[index] = evaluate_default_from(
+            module,
+            builder,
+            call.body,
+            parameter,
+            (&types[index], access),
+            span,
+            call.owned,
+            call.partial.as_ref(),
+        )?;
     }
     Ok(operands)
 }
@@ -162,8 +186,8 @@ pub(crate) fn open_method_arguments(
     elements: &[ArgumentElement],
     types: &[PlanType],
     parameters: &[CallableParam],
+    declaration: Option<&HeldDefaults>,
     span: &SourceSpan,
-    local_types: &[IncanType],
     native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
 ) -> Result<Vec<Operand>, String> {
     let accesses = parameters
@@ -173,12 +197,14 @@ pub(crate) fn open_method_arguments(
     let mut operands = written_operands(builder, binding, elements, types, span, false, &accesses, Some(1))?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = &parameters[index];
-        let computation = checked_computation(&parameter.default)?;
+        let source = declaration.ok_or("open method declares no default for an omitted argument")?;
+        let declaration = source.frame();
+        let computation = builder.program.take_held_source(source, index + 1)?;
         operands[index] = evaluate_computation(
             module,
             builder,
-            computation,
-            local_types,
+            &computation,
+            declaration.locals.iter().map(|local| &local.ty),
             &native,
             parameter.input_access,
             &types[index],
@@ -190,7 +216,7 @@ pub(crate) fn open_method_arguments(
 }
 
 /// Read the declaration-owned computation or preserve the precise refusal attached during checking.
-fn checked_computation(default: &CallableParamDefault) -> Result<&DefaultComputation, String> {
+pub(crate) fn checked_computation(default: &CallableParamDefault) -> Result<&DefaultComputation, String> {
     match default {
         CallableParamDefault::Source(computation) => Ok(computation),
         CallableParamDefault::Unsupported { description, .. } => {
@@ -224,6 +250,7 @@ pub fn library_default_arguments(
             body: frame,
             parameter_offset,
             owned: false,
+            partial: None,
         };
         return default_arguments(module, builder, binding, elements, types, &call, span);
     }
@@ -243,7 +270,14 @@ pub fn library_default_arguments(
     )?;
     for index in omitted_slots(binding, types.len())? {
         operands[index] = builder.at_helper_site(HelperSite::Default(index + parameter_offset), |builder| {
-            library_default(builder, &defaults[index + parameter_offset], &types[index], span)
+            library_default(
+                module,
+                builder,
+                declaration,
+                index + parameter_offset,
+                &types[index],
+                span,
+            )
         })?;
     }
     Ok(operands)
@@ -329,12 +363,15 @@ fn omitted_slots(binding: &ArgumentBinding, count: usize) -> Result<Vec<usize>, 
 
 /// Pass a stdlib default, which a crate-call record holds only as a closed constant with no statements to run.
 pub(crate) fn library_default(
+    module: &BodyIrModule,
     builder: &mut Builder,
-    default: &CallableParamDefault,
+    callable: &LoafCallable,
+    slot: usize,
     ty: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    match default {
+    let default = builder.program.take_constant_default(module, callable, slot)?;
+    match *default {
         CallableParamDefault::Source(computation) => {
             if !computation.stmts.is_empty() {
                 return Err("unsupported Body IR stdlib default with statements".into());
@@ -386,10 +423,30 @@ pub(crate) fn evaluate_default_input(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let parameter = body.params.get(index).ok_or("invalid Body IR default parameter slot")?;
+    evaluate_default_from(module, builder, body, index, (ty, access), span, owned, None)
+}
+
+/// Evaluate the selected source or partial default with its explicit declaring binding before placing its value.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_default_from(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+    index: usize,
+    (ty, access): (&PlanType, IncanInputAccess),
+    span: &SourceSpan,
+    owned: bool,
+    partial: Option<&PartialDefault<'_>>,
+) -> Result<Operand, String> {
     builder.at_helper_site(HelperSite::Default(index), |builder| {
-        let recorded = builder.program.recorded.clone();
-        let computation = recorded.source_default(body, index, checked_computation(&parameter.default)?)?;
+        // Shared handles let the builder mutate while an inline default stays borrowed.
+        let program = builder.program.clone();
+        let computation = match partial {
+            Some(partial) => {
+                program.take_partial_default(module, partial.owner, partial.binding, partial.template, body, index)?
+            }
+            None => program.take_supplied_default(module, body, index)?,
+        };
         evaluate_computation(
             module,
             builder,
@@ -419,7 +476,7 @@ pub(crate) fn evaluate_default_input(
 fn evaluate_computation<'a>(
     module: &BodyIrModule,
     builder: &mut Builder,
-    computation: &DefaultComputation,
+    computation: &Taken<DefaultRead<'_>>,
     local_types: impl IntoIterator<Item = &'a IncanType>,
     native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
     access: IncanInputAccess,
@@ -435,7 +492,6 @@ fn evaluate_computation<'a>(
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
     let incoming = builder.owned.clone();
-    let saved = builder.local_offset;
     // A default owns only its referenced prefix, never the ordinary supplier body's later locals.
     let offset = plan_index(builder.locals.len());
     builder.locals.push(Local {
@@ -443,26 +499,28 @@ fn evaluate_computation<'a>(
         span: span.clone(),
     });
     let required = default_local_count(computation);
-    let mut supplied = 0;
+    let mut checked = Vec::with_capacity(required);
     for local in local_types.into_iter().take(required) {
         let ty = native(builder, local)?;
         builder.locals.push(Local { ty, span: span.clone() });
-        supplied += 1;
+        checked.push(local.clone());
     }
+    let supplied = checked.len();
     if supplied != required {
         return Err(format!(
             "default argument in {} at {}:{}:{} requires {required} checked local slots, but its supplier provides {supplied}; report this compiler error with the default's declaration",
             builder.name, span.file, span.line, span.column,
         ));
     }
-    builder.local_offset = offset;
+    let caller = CallerFrame::enter(builder, offset, checked.into());
+    crate::closure_inputs::lay_out_cursors(builder, &computation.stmts, Some(&computation.result))?;
     // The computation runs for this construction or call, so its statements report that site.
     let anchor = builder.anchor.replace(span.clone());
-    for (index, statement) in computation.stmts.iter().enumerate() {
-        lower_statement(module, builder, statement, index)?;
+    for (index, group) in crate::assertion_messages::statement_groups(&computation.stmts) {
+        lower_statement(module, builder, group, index)?;
         if builder.closed[builder.current] {
             builder.anchor = anchor;
-            builder.local_offset = saved;
+            caller.restore(builder);
             builder.owned = incoming;
             return Ok(unreachable_slot(builder, ty, span));
         }
@@ -484,7 +542,7 @@ fn evaluate_computation<'a>(
             false,
             IncanInputAccess::Inferred,
         )?;
-        builder.local_offset = saved;
+        caller.restore(builder);
         forget_moved_arguments(builder, std::slice::from_ref(&value));
         let owner = temporary(builder, referent, span);
         builder.emit(assign(owner.clone(), RvalueKind::Use(value), span));
@@ -514,14 +572,47 @@ fn evaluate_computation<'a>(
     if !owned && (is_list(ty) || is_collection(ty)) {
         result_owner = borrowed_default_owner(builder, &computation.result, &before, span)?;
     }
-    builder.local_offset = saved;
+    caller.restore(builder);
     let retained = builder.owned.clone();
     for owner in retained.iter().rev() {
-        if !incoming.contains(owner) && *owner != result_owner {
+        if incoming.contains(owner) || *owner == result_owner {
+            continue;
+        }
+        // A lent result, such as a lending closure over the default's closure object, still reads the storage the
+        // computation built: that storage is released after the invocation, not before it.
+        if owned {
             drop_owned(builder, *owner, span);
+        } else {
+            crate::frame::retain_invocation_loan(builder, *owner, &result);
         }
     }
     Ok(result)
+}
+
+/// The caller's local frame while a default's computation lowers in its place.
+///
+/// The computation numbers its own locals from zero, so its local offset and its checked local types move together:
+/// every reader of a checked local type, a closure lifted from the computation included, then reads the default's own
+/// slot.
+struct CallerFrame {
+    offset: i64,
+    checked_local_types: std::sync::Arc<[IncanType]>,
+}
+
+impl CallerFrame {
+    /// Install the default's local offset and checked local types, keeping the caller's to restore.
+    fn enter(builder: &mut Builder, offset: i64, checked_local_types: std::sync::Arc<[IncanType]>) -> Self {
+        Self {
+            offset: std::mem::replace(&mut builder.local_offset, offset),
+            checked_local_types: std::mem::replace(&mut builder.checked_local_types, checked_local_types),
+        }
+    }
+
+    /// Put the caller's local offset and checked local types back once the computation's own reads are lowered.
+    fn restore(self, builder: &mut Builder) {
+        builder.local_offset = self.offset;
+        builder.checked_local_types = self.checked_local_types;
+    }
 }
 
 /// Find the collection a borrowed default argument refers to.

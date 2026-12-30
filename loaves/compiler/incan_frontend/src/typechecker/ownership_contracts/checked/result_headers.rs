@@ -7,6 +7,29 @@ use crate::ast::{Expr, Spanned};
 use crate::ownership_metadata::{builtin_carrier_payload, owned_result_source, returned_view};
 
 impl TypeChecker {
+    /// Compare result dependencies for both method and property conformance. An implementation may narrow a
+    /// receiver source to one of its fields, but cannot change the source slot or widen a promised field view.
+    pub(in crate::typechecker) fn result_ownership_compatible(
+        &self,
+        expected: Option<&incan_semantics_core::CanonicalSymbolId>,
+        found: Option<&incan_semantics_core::CanonicalSymbolId>,
+    ) -> bool {
+        let contract = |identity: Option<&incan_semantics_core::CanonicalSymbolId>| {
+            identity.and_then(|identity| self.type_info.declarations.ownership_contracts.get(identity))
+        };
+        let expected = contract(expected).and_then(|contract| contract.result_source.as_ref());
+        let found = contract(found).and_then(|contract| contract.result_source.as_ref());
+        match (expected, found) {
+            (None, None) => true,
+            (Some(expected), Some(found)) => {
+                expected.slot == found.slot
+                    && found.fields.starts_with(&expected.fields)
+                    && expected.aggregate == found.aggregate
+            }
+            _ => false,
+        }
+    }
+
     /// Compare a return's selected native signature with the declared physical carrier. The body flow still
     /// authenticates the source loan. Ordinary return checking continues to use the expression's source type.
     pub(in crate::typechecker) fn matches_declared_native_carrier(
@@ -67,7 +90,8 @@ impl TypeChecker {
     }
 
     /// A returned view needs a source that grants its access. Only a builtin carrier proved by its body may
-    /// store a reference whose type differs from the source place.
+    /// store a reference whose type differs from the source place. An abstract trait receiver defers concrete
+    /// layout compatibility to each implementation; its declared result dependency is still checked here.
     pub(super) fn check_returned_view_header(
         &self,
         contract: &CheckedOwnershipContract,
@@ -114,6 +138,11 @@ impl TypeChecker {
             source.node.binding.span,
         )?;
         let (_, held) = self.resolve_ownership_source_fields(&source_type, source)?;
+        // An abstract trait receiver has no concrete layout to compare yet. Its adopter must check a concrete
+        // source and prove the body; conformance may narrow this receiver promise to one of the adopter's fields.
+        if view.source.slot == SourceSlot::Receiver && source.node.fields.is_empty() && held == ResolvedType::SelfType {
+            return Ok(());
+        }
         if view.source.aggregate && carrier.is_some() {
             return Ok(());
         }

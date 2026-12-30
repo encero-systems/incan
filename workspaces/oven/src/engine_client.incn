@@ -1,7 +1,6 @@
 """Submit program requests to the records engine, hand off execution and relay only the caller's console."""
 
 from rust::std::io import Write, stderr, stdout
-from rust::std::string import String as RustString
 from std.fs import Path
 from std.environ import get_optional, get_or
 from std.json import JsonValue
@@ -9,12 +8,12 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
-from pub::incan_platform.ipc import session_id
+from pub::incan_platform.entropy import fresh_identity
 from bakery import bakery
 from core_process import executable, service_inputs
 from compiler_worker import collect_console, relay_console
 from engine_channel import Channel, SendOutcome
-from engine_endpoint import connect, connect_with, engine_ending, owner_uid
+from engine_endpoint import connect, connect_with, engine_ending, store_owner
 from engine_environment import EnvironmentReply, encode_entries
 from engine_epochs import probe_submit
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Release, Submit
@@ -23,12 +22,11 @@ from engine_programs import read_program, program_handle, selected_program, rest
 from engine_proofs import report
 from engine_replies import send as report_send
 from engine_state import IDLE_SECONDS, Identity
-pub from engine_state import service_generation
+pub from engine_state import service_generation, ENGINE_UNIT_PROFILE
 from engine_wire import Refusal, RefusalKind
 from error_text import json_result
 from incan_units import ProgramLaunch
 from program_authority import ProgramPolicy
-from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
 from pub::incan_platform.store.failure_kind import StoreFailure
@@ -40,7 +38,7 @@ from installation_page import admitted_identity_at
 from unit_freshness import compiler_fingerprint, fingerprint
 from rust_target import inherited_deployment_configuration
 from home import home
-from home_paths import installation_catalog
+from home_paths import installation_catalog, written_installation_catalog
 from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
 from engine_view_names import PROJECT_PREFIX, linked_project_view, project_view_source
 from home_views import selected_home_view
@@ -83,13 +81,13 @@ pub model CheckAnswer:
     pub settlement: str
 
 
-pub def build_overlay(editor: str, target: Path, profile: str) -> Result[i32, str]:
-    """Build a saved overlay in its editor view, collecting the compiler's console instead of relaying it."""
+pub def build_overlay(editor: str, target: Path, profile: str) -> Result[tuple[i32, str, str], str]:
+    """Build a saved overlay and retain its exit code, output and errors for the editor's answer."""
     begin_console_capture()
     mut admission = ClientStoreAdmission()
     built = execute_in("build", target, profile, [], None, "", false, editor, None, admission)
-    _ = end_console_capture()
-    return built
+    output, errors = end_console_capture()
+    return Ok((built?, output, errors))
 
 
 def begin_console_capture() -> None:
@@ -114,7 +112,7 @@ pub def submit_check(
     proofs: bool,
 ) -> Result[CheckAnswer, str]:
     """Submit one check of `target` in `view` and collect the compiler's report from the request's console."""
-    request = session_id()?
+    request = fresh_identity()?
     mut policy = ""
     if proofs:
         policy = "proofs"
@@ -498,7 +496,7 @@ def installed_compiler() -> Result[CompilerSelection, str]:
     of its bakery, or, for an `INCAN_BAKERY` invocation, which binds no view, in the home's installation catalog.
     """
     admitting = begin_work()
-    mut store = installation_catalog()?
+    mut store = written_installation_catalog()?
     mut view = str(HOME_VIEW)
     if let Some(bound) = selected_home_view()?:
         store = bakery()?
@@ -519,10 +517,10 @@ def identity_for(store: Path, compiler: CompilerSelection) -> Result[Identity, s
     return Ok(
         Identity(
             store_id=physical_store_identity(store)?,
-            profile=f"incan.engine.unit-records/1/{compiler.placement}/{launch}",
+            profile=f"{ENGINE_UNIT_PROFILE}/{compiler.placement}/{launch}",
             service_generation=generation,
             compiler_generation=compiler.compiler,
-            uid=owner_uid(store).map_err(detail)?,
+            owner=store_owner(store).map_err(detail)?,
         ),
     )
 
@@ -539,7 +537,7 @@ pub def resident_settings(settings: dict[str, str]) -> list[str]:
 def physical_store_identity(store: Path) -> Result[str, str]:
     """Name the physical root by its filesystem identity, independent of homes, aliases and directory contents."""
     match file_metadata(store)?:
-        Some(found) => return fingerprint(["incan.engine.physical-store/1", str(found.device), str(found.inode)])
+        Some(found) => return fingerprint(["incan.engine.physical-store/1", str(found.device), found.file_id()])
         None => return Err("engine store root disappeared during admission")
 
 
@@ -606,15 +604,11 @@ def selected_installation(directory: Path) -> Result[tuple[str, Snapshot], str]:
 def admitted_compiler(selected: Snapshot, key: str, admission: str) -> Result[Option[str], str]:
     """Read the portable compiler identity selected by the immutable installation-page identity in its key."""
     if let Some(data) = store_result(get(selected, key))?:
-        if data[:4] == b"CRMB":
-            fields = decode_graph_row(data, INSTALLATION_ROW, compiler_admission_description(), 2)?
-            if text(fields[0].value)? == admission:
-                return Ok(Some(text(fields[1].value)?))
+        if data[:4] != b"CRMB":
             return Ok(None)
-        prior = RustString.from_utf8(data).map_err((error) => str(error))?
-        previous = parse_json(str(prior))?
-        if required_text(previous, "admission")? == admission:
-            return Ok(Some(required_text(previous, "compiler")?))
+        fields = decode_graph_row(data, INSTALLATION_ROW, compiler_admission_description(), 2)?
+        if text(fields[0].value)? == admission:
+            return Ok(Some(text(fields[1].value)?))
     return Ok(None)
 
 
@@ -728,7 +722,7 @@ pub class RequestDelivery:
     def attempt(self, submit: Submit, connected: Channel) -> Result[Answered, Lost]:
         """Submit the request once through `connected` and await its completion."""
         mut channel = connected.clone()
-        request = session_id().map_err(answer)?
+        request = fresh_identity().map_err(answer)?
         match channel.send(request, Message.Submit(submit)):
             Ok(SendOutcome.Sent(_)) => pass
             Ok(SendOutcome.Blocked) => return Err(Lost(detail="engine request blocked without credit"))

@@ -1,0 +1,212 @@
+"""Typed caller-plan facts in native build receipts; JSON is only the existing report and caller API boundary."""
+
+from std.json import JsonValue
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import MapEntry, Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import text, tuple_items
+from native_unit_records import CALLER_TYPE, CallerReference, NativeCallerVerification, record_fields
+from rust_caller_plan import CallerPlan
+from json_fields import required_text
+from error_text import json_result
+
+
+pub const PLAN_ROW: bytes = b"nplan_\x00"
+pub const PLAN_TYPE: str = "record@6e706c616e5f"
+pub const SELECTION_ROW: bytes = b"nsel__\x00"
+pub const SELECTION_TYPE: str = "record@6e73656c5f5f"
+const USES_TYPE: str = "map<string,map<string,map<string,string>>>"
+
+
+pub model NativeCallerPlan:
+    """The report's selected uses, authenticated callers and retained direct native bindings."""
+
+    pub uses: Dict[str, Dict[str, Dict[str, str]]]
+    pub libraries: Dict[str, CallerReference]
+    pub standard: Dict[str, CallerReference]
+    pub retained: Dict[str, Dict[str, tuple[str, str, str]]]
+
+    pub def value(self) -> Value:
+        """Keep every report fact in a typed field, without persisting report field names."""
+        retained = Value.Map([MapEntry(key=Value.Text(key), value=Value.Map([
+            MapEntry(key=Value.Text(alias), value=Value.Tuple([
+                Value.Text(self.retained[key][alias][0]), Value.Text(self.retained[key][alias][1]),
+                Value.Text(self.retained[key][alias][2]),
+            ])) for alias in self.retained[key].keys()
+        ])) for key in self.retained.keys()])
+        return Value.Record([
+            required_value(b"librar", caller_values(self.libraries)),
+            required_value(b"retain", retained),
+            required_value(b"std___", caller_values(self.standard)),
+            required_value(b"uses__", uses_value(self.uses)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[NativeCallerPlan, str]:
+        """Restore the selected report facts; caller authentication happens only when they are consumed."""
+        fields = record_fields(value)?
+        mut retained: Dict[str, Dict[str, tuple[str, str, str]]] = {}
+        for entry in map_entries(fields[b"retain"])?:
+            mut bindings: Dict[str, tuple[str, str, str]] = {}
+            for binding in map_entries(entry.value)?:
+                parts = tuple_items(binding.value, 3)?
+                bindings[text(binding.key)?] = (text(parts[0])?, text(parts[1])?, text(parts[2])?)
+            retained[text(entry.key)?] = bindings
+        return Ok(NativeCallerPlan(
+            uses=read_uses(fields[b"uses__"])?, libraries=read_callers(fields[b"librar"])?,
+            standard=read_callers(fields[b"std___"])?, retained=retained,
+        ))
+
+    pub def report(
+        self, mut verification: NativeCallerVerification = NativeCallerVerification(),
+    ) -> Result[JsonValue, str]:
+        """Recreate exactly the existing caller-plan report, verifying each selected carrier once."""
+        mut libraries: Dict[str, JsonValue] = {}
+        mut standard: Dict[str, JsonValue] = {}
+        for name in self.libraries.keys():
+            libraries[name] = verification.verify(self.libraries[name])?.document()?
+        for name in self.standard.keys():
+            standard[name] = verification.verify(self.standard[name])?.document()?
+        retained = {key: JsonValue.object({alias: JsonValue.object({
+            "package": JsonValue.string(self.retained[key][alias][0]),
+            "artifact": JsonValue.string(self.retained[key][alias][1]),
+            "status": JsonValue.string(self.retained[key][alias][2]),
+        }) for alias in self.retained[key].keys()}) for key in self.retained.keys()}
+        return Ok(JsonValue.object({
+            "uses": uses_document(self.uses), "libraries": JsonValue.object(libraries),
+            "standard": JsonValue.object(standard), "migration_native_bindings": JsonValue.object(retained),
+        }))
+
+
+pub model WorkerCallerSelection:
+    """The parent's consumer aliases and provider item locations for one scheduled build."""
+
+    pub users: Dict[str, Dict[str, Dict[str, str]]]
+    pub providers: Dict[str, Dict[str, str]]
+
+    @staticmethod
+    pub def retain(plan: CallerPlan) -> Result[WorkerCallerSelection, str]:
+        """Convert the caller API's dynamic maps to their declared item/location types once."""
+        users = caller_uses(plan.users)?
+        mut providers: Dict[str, Dict[str, str]] = {}
+        for key in plan.providers.keys():
+            providers[key] = text_fields(json_result(plan.providers.require(key))?)?
+        return Ok(WorkerCallerSelection(users=users, providers=providers))
+
+    pub def selected(self) -> CallerPlan:
+        """Restore the existing runtime caller API without reading or writing JSON text."""
+        return CallerPlan(users=uses_document(self.users), providers=JsonValue.object({
+            key: text_document(self.providers[key]) for key in self.providers.keys()
+        }))
+
+    pub def value(self) -> Value:
+        """Encode both selection maps under independent field identities."""
+        return Value.Record([
+            required_value(b"provid", Value.Map([MapEntry(key=Value.Text(key), value=text_values(self.providers[key]))
+                for key in self.providers.keys()])),
+            required_value(b"users_", uses_value(self.users)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[WorkerCallerSelection, str]:
+        """Restore each consumer and provider inventory exactly once."""
+        fields = record_fields(value)?
+        mut providers: Dict[str, Dict[str, str]] = {}
+        for entry in map_entries(fields[b"provid"])?:
+            providers[text(entry.key)?] = read_text_fields(entry.value)?
+        return Ok(WorkerCallerSelection(users=read_uses(fields[b"users_"])?, providers=providers))
+
+
+pub def plan_descriptions() -> list[Description]:
+    """Declare the types of the report plan and worker selection's distinct stored fields."""
+    return [model_description(PLAN_ROW, "incan.oven.native-caller-plan/2", [
+        ModelField(identity=b"librar", name="libraries", storage=f"map<string,{CALLER_TYPE}>"),
+        ModelField(identity=b"retain", name="retained", storage="map<string,map<string,tuple<string,string,string>>>"),
+        ModelField(identity=b"std___", name="standard", storage=f"map<string,{CALLER_TYPE}>"),
+        ModelField(identity=b"uses__", name="uses", storage=USES_TYPE),
+    ]), model_description(SELECTION_ROW, "incan.oven.worker-caller-selection/1", [
+        ModelField(identity=b"provid", name="providers", storage="map<string,map<string,string>>"),
+        ModelField(identity=b"users_", name="users", storage=USES_TYPE),
+    ])]
+
+
+pub def caller_uses(document: JsonValue) -> Result[Dict[str, Dict[str, Dict[str, str]]], str]:
+    """Retain only consumer aliases and item locations, without decoding an unused provider inventory."""
+    mut users: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for key in document.keys():
+        mut aliases: Dict[str, Dict[str, str]] = {}
+        selected = json_result(document.require(key))?
+        for alias in selected.keys():
+            aliases[alias] = text_fields(json_result(selected.require(alias))?)?
+        users[key] = aliases
+    return Ok(users)
+
+
+pub def text_fields(document: JsonValue) -> Result[Dict[str, str], str]:
+    """Admit the existing caller API's item-to-source-location map at its boundary."""
+    mut result: Dict[str, str] = {}
+    for key in document.keys():
+        result[key] = required_text(document, key)?
+    return Ok(result)
+
+
+def caller_values(callers: Dict[str, CallerReference]) -> Value:
+    """Encode each exact caller reference under its graph-selected name."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=callers[key].value()) for key in callers.keys()])
+
+
+def read_callers(value: Value) -> Result[Dict[str, CallerReference], str]:
+    """Restore named references without performing filesystem work during representation admission."""
+    mut result: Dict[str, CallerReference] = {}
+    for entry in map_entries(value)?:
+        result[text(entry.key)?] = CallerReference.restore(entry.value)?
+    return Ok(result)
+
+
+def uses_value(uses: Dict[str, Dict[str, Dict[str, str]]]) -> Value:
+    """Encode consumer, alias and item maps as typed maps, never a named-field value tree."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Map([
+        MapEntry(key=Value.Text(alias), value=text_values(uses[key][alias])) for alias in uses[key].keys()
+    ])) for key in uses.keys()])
+
+
+def read_uses(value: Value) -> Result[Dict[str, Dict[str, Dict[str, str]]], str]:
+    """Restore the consumer and alias indexes in one pass over their entries."""
+    mut result: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for entry in map_entries(value)?:
+        mut aliases: Dict[str, Dict[str, str]] = {}
+        for alias in map_entries(entry.value)?:
+            aliases[text(alias.key)?] = read_text_fields(alias.value)?
+        result[text(entry.key)?] = aliases
+    return Ok(result)
+
+
+def map_entries(value: Value) -> Result[list[MapEntry], str]:
+    """Read an admitted map without accepting other container forms."""
+    match value:
+        Value.Map(entries) => return Ok(entries)
+        _ => return Err("expected native caller map")
+
+
+def text_values(sites: Dict[str, str]) -> Value:
+    """Encode one item-to-location map."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(sites[key])) for key in sites.keys()])
+
+
+def read_text_fields(value: Value) -> Result[Dict[str, str], str]:
+    """Restore one item-to-location map after full Crumb admission."""
+    mut result: Dict[str, str] = {}
+    for entry in map_entries(value)?:
+        result[text(entry.key)?] = text(entry.value)?
+    return Ok(result)
+
+
+def text_document(sites: Dict[str, str]) -> JsonValue:
+    """Project typed item locations for the existing runtime caller API."""
+    return JsonValue.object({key: JsonValue.string(sites[key]) for key in sites.keys()})
+
+
+def uses_document(uses: Dict[str, Dict[str, Dict[str, str]]]) -> JsonValue:
+    """Project selected uses for the existing caller API and byte-compatible inspection report."""
+    return JsonValue.object({key: JsonValue.object({alias: text_document(uses[key][alias])
+        for alias in uses[key].keys()}) for key in uses.keys()})

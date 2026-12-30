@@ -54,6 +54,25 @@ pub fn malformed_unicode_scalar_escape(spelling: &str, reason: &str, span: Span)
         .with_stable_code("INCAN-P0102")
 }
 
+/// Refuse a carriage return without a line feed where more text follows it.
+pub fn stray_carriage_return(span: Span) -> CompileError {
+    CompileError::syntax("Carriage return without a line feed in source".to_string(), span)
+        .with_primary_label("an editor may show the text after this on a line of its own")
+        .with_hint("Save the file with line breaks of one kind, LF or CRLF")
+        .with_stable_code("INCAN-P0103")
+}
+
+/// Refuse a control character in code, naming it by the escape that a string may hold instead.
+pub fn control_character_in_code(character: char, span: Span) -> CompileError {
+    let escape = unicode_scalar_escape(character);
+    CompileError::syntax(format!("Control character `{escape}` in code"), span)
+        .with_primary_label("most editors do not show this character")
+        .with_hint(format!(
+            "Delete it; only a comment or a string may hold one, and a string can spell it `{escape}`"
+        ))
+        .with_stable_code("INCAN-P0104")
+}
+
 // -- Token-level -------------------------------------------------------------
 
 pub fn expected_token(expected: &str, found: &str, span: Span) -> CompileError {
@@ -433,6 +452,47 @@ pub fn unmatched_right_brace_in_fstring(span: Span) -> CompileError {
 
 pub fn unterminated_fstring_escape(span: Span) -> CompileError {
     CompileError::new("Unterminated escape in f-string".to_string(), span)
+}
+
+/// The form an f-string interpolation's braces hold, named in the hints of its refusals.
+const FSTRING_INTERPOLATION_FORM: &str = "An f-string interpolation holds one expression, optionally followed by `:?`";
+
+/// Refuse an f-string interpolation whose braces hold no expression.
+pub fn empty_fstring_interpolation(span: Span) -> CompileError {
+    CompileError::syntax(
+        "Expected an expression in the f-string interpolation, found `}`".to_string(),
+        span,
+    )
+    .with_hint(FSTRING_INTERPOLATION_FORM)
+    .with_hint("Write `{{` for a literal `{`")
+}
+
+/// Refuse the first token after the one expression of an f-string interpolation.
+pub fn fstring_interpolation_trailing_token(found: &str, span: Span) -> CompileError {
+    CompileError::syntax(
+        format!("Expected '}}' after the expression of the f-string interpolation, found `{found}`"),
+        span,
+    )
+    .with_hint(FSTRING_INTERPOLATION_FORM)
+}
+
+/// Refuse `if` after the expression of an f-string interpolation: Incan has no `a if condition else b` expression.
+pub fn conditional_expression_in_fstring_interpolation(span: Span) -> CompileError {
+    CompileError::syntax(
+        "Expected '}' after the expression of the f-string interpolation, found `if`".to_string(),
+        span,
+    )
+    .with_note("Incan has no conditional expression of the form `a if condition else b`")
+    .with_hint("Bind the value with a `match` expression before the f-string, and interpolate that name")
+}
+
+/// Refuse text after the `:?` format spec of an f-string interpolation.
+pub fn fstring_format_spec_trailing_text(found: &str, span: Span) -> CompileError {
+    CompileError::syntax(
+        format!("Expected '}}' after the ':?' format spec, found `{found}`"),
+        span,
+    )
+    .with_hint(FSTRING_INTERPOLATION_FORM)
 }
 
 /// Refuse an f-string format specifier other than `:?`, the one specifier an interpolation accepts.

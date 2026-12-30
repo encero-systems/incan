@@ -158,7 +158,10 @@ fn command_of(arguments: &[String]) -> Result<WorkerCommand, String> {
     if arguments.len() < minimum {
         return Err(format!("a compiler worker {flag} request is incomplete"));
     }
-    if absolute.iter().any(|index| !arguments[*index].starts_with('/')) {
+    if absolute
+        .iter()
+        .any(|index| !std::path::Path::new(&arguments[*index]).is_absolute())
+    {
         return Err("compiler worker unit, output and sysroot paths must be absolute".to_owned());
     }
     Ok(command)
@@ -168,7 +171,9 @@ fn command_of(arguments: &[String]) -> Result<WorkerCommand, String> {
 fn absolute_field(document: &serde_json::Value, name: &str) -> Result<String, String> {
     match text(document, name) {
         None => Err(format!("missing `{name}`")),
-        Some(path) if !path.starts_with('/') => Err(format!("compiler worker `{name}` path must be absolute")),
+        Some(path) if !std::path::Path::new(&path).is_absolute() => {
+            Err(format!("compiler worker `{name}` path must be absolute"))
+        }
         Some(path) => Ok(path),
     }
 }
@@ -341,7 +346,10 @@ fn compile_packet(packet: &Packet) -> Result<CompileRequest, String> {
     let cwd = field_text(value_of(packet, b"cwd___")?)?;
     let stdout = field_text(value_of(packet, b"stdout")?)?;
     let stderr = field_text(value_of(packet, b"stderr")?)?;
-    if !cwd.starts_with('/') || !stdout.starts_with('/') || !stderr.starts_with('/') {
+    if ![&cwd, &stdout, &stderr]
+        .iter()
+        .all(|path| std::path::Path::new(path.as_str()).is_absolute())
+    {
         return Err("compiler worker console paths and working directory must be absolute".to_owned());
     }
     Ok(CompileRequest {
@@ -414,6 +422,22 @@ pub fn ready_frame(generation: &str, pid: i64) -> Result<Vec<u8>, String> {
         return Ok(encode_ready(generation, pid));
     }
     write_packet(READY, generation, vec![required_value(b"pid___", integer(pid))])
+}
+
+/// The bytes a starter answers a valid readiness announcement with, so the worker knows a starter took it.
+const READY_ACKNOWLEDGMENT: &[u8] = b"incan-worker-ready-taken";
+
+/// The frame a starter sends back once it has checked a worker's readiness announcement.
+pub fn ready_acknowledgment() -> Vec<u8> {
+    READY_ACKNOWLEDGMENT.to_vec()
+}
+
+/// Require the starter's answer to this worker's readiness announcement.
+pub fn read_ready_acknowledgment(payload: &[u8]) -> Result<(), String> {
+    if payload != READY_ACKNOWLEDGMENT {
+        return Err("compiler worker readiness was answered with something else than its acknowledgment".to_owned());
+    }
+    Ok(())
 }
 
 /// Require a readiness acknowledgment of this generation and PID.

@@ -15,6 +15,7 @@ use incan_lang::lang::types::ownership;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::{BTreeMap, HashMap};
 
+mod property_headers;
 mod prospective_receiver;
 mod result_headers;
 
@@ -28,7 +29,7 @@ struct Signature<'a> {
     receiver_mode: Option<Receiver>,
 }
 
-/// The mode of a result that is one whole view type: the caller owns the value, and the value keeps its source.
+/// The mode of a view value or a declared lazy result: the caller owns the value, and the value keeps its source.
 fn owned_view_result(result: &ResolvedType) -> AccessMode<ResolvedType> {
     AccessMode {
         mode: ownership::OwnershipMode::Owned,
@@ -161,6 +162,7 @@ impl TypeChecker {
 
     /// Retain a successful call through a callable parameter or an explicitly typed held value. Ordinary local
     /// closures keep the existing capture-aware route.
+    /// A local partial's presets are not inputs of the call, so they never make it an explicit input call.
     pub(in crate::typechecker) fn record_indirect_input_call(
         &mut self,
         expression: Option<&Spanned<crate::ast::Expr>>,
@@ -171,7 +173,13 @@ impl TypeChecker {
         let Some(owner) = self.current_body_identity().cloned() else {
             return;
         };
-        let explicit = self.note_held_function_input_modes(parameters);
+        // A partial's presets are bound when it is built, so only the slots this call supplies set its input modes.
+        let supplied: Vec<CallableParam> = parameters
+            .iter()
+            .filter(|parameter| !parameter.is_partial_preset)
+            .cloned()
+            .collect();
+        let explicit = self.note_held_function_input_modes(&supplied);
         let callee = expression
             .and_then(|value| self.held_function_source(value))
             .or_else(|| self.type_info.resolved_identity(callee_span));
@@ -265,7 +273,7 @@ impl TypeChecker {
     ) -> Option<SourceSlot> {
         let borrowed: Vec<_> = bindings
             .iter()
-            .filter(|(_, argument)| self.type_holds_borrow(argument))
+            .filter(|(_, argument)| self.type_holds_borrow(argument) || super::source::holds_lazy_reader(argument))
             .map(|(binder, _)| binder.clone())
             .collect();
         if borrowed.is_empty() || self.type_holds_borrow(result) {
@@ -537,7 +545,9 @@ impl TypeChecker {
             if identity.origin == origin
                 && matches!(
                     identity.kind,
-                    SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Function
+                    SemanticSourceTargetKind::Method
+                        | SemanticSourceTargetKind::Function
+                        | SemanticSourceTargetKind::Property
                 )
             {
                 self.dependency_input_contracts
@@ -551,14 +561,15 @@ impl TypeChecker {
     /// and generated expansions. Failed signatures remain owned by the normal declaration diagnostic path.
     fn collect_method_ownership_headers(&mut self, program: &Program) {
         for declaration in &program.declarations {
-            let (owner, methods) = match &declaration.node {
-                Declaration::Model(owner) => (&owner.name, &owner.methods),
-                Declaration::Class(owner) => (&owner.name, &owner.methods),
-                Declaration::Enum(owner) => (&owner.name, &owner.methods),
-                Declaration::Newtype(owner) => (&owner.name, &owner.methods),
-                Declaration::Trait(owner) => (&owner.name, &owner.methods),
+            let (owner, methods, properties) = match &declaration.node {
+                Declaration::Model(owner) => (&owner.name, owner.methods.as_slice(), owner.properties.as_slice()),
+                Declaration::Class(owner) => (&owner.name, owner.methods.as_slice(), owner.properties.as_slice()),
+                Declaration::Enum(owner) => (&owner.name, owner.methods.as_slice(), &[][..]),
+                Declaration::Newtype(owner) => (&owner.name, owner.methods.as_slice(), &[][..]),
+                Declaration::Trait(owner) => (&owner.name, owner.methods.as_slice(), owner.properties.as_slice()),
                 _ => continue,
             };
+            self.collect_property_ownership_headers(properties);
             for method in methods {
                 let Some((header, receiver_type)) = self.collected_ownership_method(owner, method) else {
                     continue;
@@ -881,7 +892,8 @@ impl TypeChecker {
             &aliases,
             &mut contract,
         );
-        if self.direct_nominal_view_type(signature.result_type)
+        if (self.direct_nominal_view_type(signature.result_type)
+            || (signature.source.is_some() && signature.result_type.iterator_item_type().is_some()))
             && !contract.modes.iter().any(|mode| mode.component.parameter.is_none())
         {
             contract.modes.push(owned_view_result(signature.result_type));

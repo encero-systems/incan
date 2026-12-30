@@ -53,6 +53,15 @@ pub fn is_nominal_type(ty: &PlanType) -> bool {
     }
 }
 
+/// Whether a carrier owns resources, so that a read of it moves and the frame holding it drops it: text, nominals,
+/// generators, zips, tuples holding an owner, owned collections and owned callables. Shared views and scalars copy.
+pub fn owns_resources(ty: &PlanType) -> bool {
+    *ty == PlanType::String
+        || is_nominal_type(ty)
+        || crate::collections::is_owned_collection(ty)
+        || is_owned_callable(ty)
+}
+
 /// Text and source nominals compare only through runtime operations, never through a native binary operator.
 pub fn is_text_or_nominal(ty: &PlanType) -> bool {
     matches!(
@@ -66,6 +75,9 @@ pub fn is_owned_callable(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::Closure(_)
+            | PlanType::ClosureOnce(_)
+            | PlanType::NativeClosureOnce(..)
+            | PlanType::BorrowingClosureOnce(_)
             | PlanType::BorrowingClosure(_)
             | PlanType::ExclusiveClosure(_)
             | PlanType::LendingClosure(_)
@@ -146,8 +158,9 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
     }
     crate::static_loop_loans::prepare(module, builder, block)?;
     // Borrow each statement: a copied statement would copy every block nested inside it.
-    for (index, statement) in block.stmts.iter().enumerate() {
-        if let Err(reason) = lower_statement(module, builder, statement, index) {
+    for (index, group) in crate::assertion_messages::statement_groups(&block.stmts) {
+        let statement = group.statement;
+        if let Err(reason) = lower_statement(module, builder, group, index) {
             builder.refusal_span.get_or_insert(statement.span);
             return Err(reason);
         }
@@ -162,11 +175,15 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
 pub fn lower_statement(
     module: &BodyIrModule,
     builder: &mut Builder,
-    statement: &SourceStatement,
+    group: crate::assertion_messages::StatementGroup<'_>,
     index: usize,
 ) -> Result<(), String> {
     builder.at_helper_site(HelperSite::Statement(index), |builder| {
-        emit_statement(module, builder, statement)
+        if let Some(message) = group.deferred_message {
+            crate::assertions::lower_deferred_message(module, builder, group.statement, message, index)
+        } else {
+            emit_statement(module, builder, group.statement)
+        }
     })
 }
 
@@ -445,6 +462,7 @@ fn constant_boolean(builder: &Builder, operand: &Operand) -> Option<bool> {
 
 /// Lower a normalized loop, retaining invariant scalar checkpoints across backedges and releasing them on exit.
 fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: &SourceSpan) -> Result<(), String> {
+    // ---- Loop frame and body ----
     let enclosing_positions = text_positions::enter(builder, body, span)?;
     let header = builder.new_block(span);
     let after = builder.new_block(span);
@@ -465,6 +483,8 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
     builder.loops.pop();
     builder.loop_owners.pop();
     builder.loop_scopes.pop();
+
+    // ---- Common exits ----
     let ends = builder.loop_exit_blocks.pop().unwrap_or_default();
     let owners = builder.loop_exit_owners.pop().unwrap_or_default();
     finish_fallthrough(builder, header, span);
@@ -473,7 +493,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
         builder.owned = join_branch_owners(builder, after, &ends, &owners, span)?;
     }
     builder.select(after);
-    // Exhaustion and break share this exit; drop the iterator once, including any unvisited items.
+    // ---- Release iterator storage after exhaustion or break ----
     for statement in &body.stmts {
         if let SourceStatementKind::IterNext {
             iterator: SourceOperand::Place(read),
@@ -481,7 +501,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
         } = &statement.kind
         {
             let receiver = scalar_place(builder, &read.place, span)?;
-            if let PlanType::ListIntoIter(..) = place_type(&builder.locals, &receiver) {
+            if crate::owned_iteration::is_owned_iterator(&place_type(&builder.locals, &receiver)) {
                 drop_owned(builder, receiver.local, span);
             }
             crate::static_loop_loans::release(builder, receiver.local, span);
@@ -532,7 +552,10 @@ fn lower_yield(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) 
         if !builder.loops.is_empty() {
             return Err("unsupported Body IR generator expression with a later for clause".into());
         }
-        let operand = value_operand(builder, value, span)?;
+        let operand = match crate::static_generator_loans::yield_operand(builder, value, &element, span)? {
+            Some(lent) => lent,
+            None => value_operand(builder, value, span)?,
+        };
         let accepted = coerce_numeric_operand(builder, operand, &element, span)?;
         let result = step_result(builder, Some(accepted), span)?;
         return finish_return(builder, result, span);

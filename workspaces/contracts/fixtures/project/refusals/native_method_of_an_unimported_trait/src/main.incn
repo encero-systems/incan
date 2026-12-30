@@ -1,0 +1,13 @@
+# behavior: A Rust method only an unimported trait supplies is refused with the trait and the import that admits it.
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   Rust method `rust::native_obligation_facts::ProjectionOwner::emit` comes from the Rust trait `native_obligation_facts::Emit`, which is not imported; add `from rust::native_obligation_facts import Emit`
+
+from rust::native_obligation_facts import projection_owner
+
+
+def main() -> None:
+    """Call the trait method without importing its trait."""
+    assert projection_owner().emit().value == 7

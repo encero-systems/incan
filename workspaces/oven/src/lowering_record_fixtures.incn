@@ -36,7 +36,7 @@ pub def debug_probe_archive(app: Path) -> Result[bytes, str]:
     output = app.joinpath("target/incan/rust/debug")
     mut archives: list[Path] = []
     for facet in io_result(output.iterdir())?:
-        if not facet.is_dir() or not facet.name().starts_with("debug_repro_native-"):
+        if not facet.is_dir():
             continue
         for file in io_result(facet.iterdir())?:
             if file.name().starts_with("libdebug_repro_native-") and file.name().ends_with(".rlib"):

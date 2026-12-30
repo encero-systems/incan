@@ -1,6 +1,8 @@
 //! Declaration dispatch, capabilities, type aliases, partials, method partials, and test modules.
 
 use crate::typechecker::diagnostic_values::DiagnosticPositions;
+use incan_lang::lang::stdlib::HOST_CAPABILITY_NAMESPACE;
+use incan_semantics_core::authority::host_capability;
 
 use super::{
     CallArg, CallableMarkerOwner, CanonicalSymbolId, CapabilityDecl, CapabilityDeclarationInfo, CompileError,
@@ -135,6 +137,24 @@ impl TypeChecker {
         self.validate_decorators_rejecting_user_defined(&cap.decorators, "capability");
         self.reject_registry_description_decorators(&cap.decorators, "capability");
 
+        // ---- Declaration owner and reserved namespace ----
+        // The policy path, not a directory named host elsewhere in a module tree, is reserved.
+        if let Some(identity) = self
+            .symbols
+            .lookup(&cap.name)
+            .and_then(|id| self.symbols.identity_of(id))
+            && host_capability(identity).is_none()
+        {
+            let path = identity.declaration_path();
+            if path
+                .strip_prefix(HOST_CAPABILITY_NAMESPACE)
+                .is_some_and(|rest| rest.starts_with('.'))
+            {
+                self.errors.push(errors::capability_reserved_namespace(&path, span));
+            }
+        }
+
+        // ---- Declaration description ----
         match cap.description.as_ref() {
             None => self
                 .errors
@@ -148,6 +168,7 @@ impl TypeChecker {
             Some(_) => {}
         }
 
+        // ---- Checked requirements ----
         let mut requires = Vec::new();
         for entry in &cap.requires {
             let Some(path) = dotted_path_segments(&entry.node) else {
@@ -228,10 +249,7 @@ impl TypeChecker {
             return None;
         }
 
-        let module = ImportPath::simple(module_segments.to_vec());
-        let resolved = self
-            .dependency_member_identity(&module, item_name)
-            .or_else(|| self.imported_module_capability_identity(module_segments, item_name));
+        let resolved = self.capability_requirement_identity(module_segments, item_name);
         match resolved {
             Some(identity) if identity.kind == SemanticSourceTargetKind::Capability => Some(identity),
             Some(identity) => {
@@ -248,22 +266,29 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve a dotted capability reference that travels through a module imported into this file.
+    /// Resolve a dotted capability reference through its bound namespace, or its unbound full module path.
     ///
-    /// `from std.runtime import host` binds `host` to the module `std.runtime.host`, so `host.fs.read` names the
-    /// `read` capability of `std.runtime.host.fs`. Dependency resolution alone cannot answer that: it resolves
-    /// package dependencies, while the reserved `host.*` namespace is declared by the compiler's own bundled stdlib
-    /// source. RFC 104 asks for exactly one declaration mechanism, so the reference has to resolve through the
-    /// import that brought the module into scope, the same way any other member reference does.
-    pub(super) fn imported_module_capability_identity(
+    /// A lexical module alias is authoritative, including a missing member: a same-spelled collected module must
+    /// never replace its declaration or rescue its miss. Source modules and installed Loaves use the canonical
+    /// namespace member reader and link directory. An unbound full module path uses the same dependency link walker;
+    /// neither route reconstructs a capability identity from a spelling.
+    fn capability_requirement_identity(
         &mut self,
         module_segments: &[String],
         item_name: &str,
     ) -> Option<CanonicalSymbolId> {
         let (root, nested) = module_segments.split_first()?;
-        let mut module_path = self.module_namespace_path(root)?;
-        module_path.extend(nested.iter().cloned());
-        self.loaf_member_identity(&module_path, item_name)
+        if let Some(mut module_path) = self.module_namespace_path(root) {
+            module_path.extend(nested.iter().cloned());
+            return self
+                .resolve_module_namespace_member(&module_path, item_name)
+                .ok()?
+                .canonical;
+        }
+        if self.lookup_symbol(root).is_some() {
+            return None;
+        }
+        self.dependency_member_identity(&ImportPath::simple(module_segments.to_vec()), item_name)
     }
 
     /// Name a symbol kind for a diagnostic that reports the wrong kind was referenced.
@@ -338,11 +363,7 @@ impl TypeChecker {
             if let Some(param) = info.params.iter().find(|param| param.name() == Some(arg.name.as_str()))
                 && !self.types_compatible(&actual, &param.ty)
             {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&param.ty),
-                    &self.diagnostic_type(&actual),
-                    arg.value.span,
-                ));
+                self.errors.push(self.type_mismatch(&param.ty, &actual, arg.value.span));
             }
         }
     }
@@ -478,11 +499,8 @@ impl TypeChecker {
                 if let Some(expected_ty) = expected
                     && !self.types_compatible(&actual, &expected_ty)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&expected_ty),
-                        &self.diagnostic_type(&actual),
-                        arg.value.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&expected_ty, &actual, arg.value.span));
                 }
             }
         }

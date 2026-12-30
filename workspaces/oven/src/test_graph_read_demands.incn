@@ -1,5 +1,6 @@
 """An immutable semantic demand names only its selected revision even when later or unrelated values exist."""
 
+from compiler_stored_receipts import RECEIPT_PREFIX, REQUEST_PREFIX, stage_receipt, request_identity, snapshot_record
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
@@ -9,7 +10,6 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.store.codec import binding_revision
 from pub::incan_platform.store.index import find, page_reads
-from pub::internal_models import encode_read_receipt
 from pub::internal_models.records import (
     PreparationEvidence, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
     StoreRecordSource, encode_record_key,
@@ -207,10 +207,11 @@ def typed_receipt_controls(store: Path, start: Snapshot) -> Result[None, str]:
     match reads.read(source, request):
         RecordRead.Found(_) => pass
         _ => return Err("fixture lacks a typed witness")
-    receipt = encode_read_receipt(reads.finish().map_err((_) => "fixture receipt did not complete")?)?
+    mut publication = begin(seeded)
+    receipt, _ = stage_receipt(publication, reads.finish().map_err((_) => "fixture receipt did not complete")?)?
     root = hexlify(sha256.digest(receipt))
-    receipt_key = "incan.engine.receipt\t" + root
-    selected = store_result(commit(put(begin(seeded), receipt_key, receipt)))?
+    receipt_key = RECEIPT_PREFIX + root
+    selected = store_result(commit(put(publication, receipt_key, receipt)))?
 
     begin_graph_demands(true)
     note_graph_demand("capture-mode", selected, "".join(list.repeat("a", 64)))
@@ -220,8 +221,12 @@ def typed_receipt_controls(store: Path, start: Snapshot) -> Result[None, str]:
     report = JsonValue.object({"graph_demands": JsonValue.array([item.to_json() for item in demands])})
     frames = required_graph_frames(report, store)?
     assert len(frames.unknown) == 0
-    assert len(frames.lengths) == 2
-    for key_and_size in [(encoded, len(input)), (receipt_key, len(receipt))]:
+    request_key = REQUEST_PREFIX + hexlify(request_identity(request)?)
+    assert len(frames.lengths) == 3
+    for key_and_size in [
+        (encoded, len(input)), (receipt_key, len(receipt)),
+        (request_key, len(snapshot_record(selected, request_key)?)),
+    ]:
         wanted_key, size = key_and_size
         match find(selected.root, selected.index, wanted_key).map_err((error) => error.detail)?:
             Some(location) =>

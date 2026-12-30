@@ -183,7 +183,7 @@ def check_context_formats(
         if (
             external_anchor != ""
             and text_of(record, "kind") == "declaration"
-            and text_of(record, "label") == "graph_checked::main::checked_helper"
+            and text_of(record, "label") == "graph_checked::lib::checked_helper"
         ):
             if (
                 kind != "dependency"

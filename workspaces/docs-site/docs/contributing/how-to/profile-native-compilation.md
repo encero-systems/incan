@@ -20,7 +20,7 @@ For a test unit, replace `run src/main.incn` with `test tests/test_value.incn`. 
 
 The channel holds the native driver's `invocation` records in `engine-compiler-<pid>.jsonl`. `INCAN_NATIVE_TIMING`, when set, additionally writes rustc phase timings as `native_timing` records; `time` is seconds. It enables timing diagnostics within the pinned driver without granting unstable command-line options. Oven relays a resident compiler's diagnostics through the ordinary request console.
 
-The requested diagnostic settings select the resident project owner as well as the compiler worker. Enabling or disabling them takes effect on the next command, including when this project already has a running owner. The compiler phase timings also apply to hand-written Rust units compiled through the driver.
+The requested diagnostic settings select the engine as well as the compiler worker. Enabling or disabling them takes effect on the next command, including when an engine is already running for the Bakery. The compiler phase timings also apply to hand-written Rust units compiled through the driver.
 
 ## Attribute the intervals
 
@@ -30,7 +30,7 @@ Within native compilation, inspect `macro_expand_crate`, `type_check_crate`, `MI
 
 The driver also emits `native-time: {"boundary":...,"elapsed":...,"interval":...}`. Seconds are measured from entry to that invocation and from its previous boundary. These records separate plan validation, shared-library preparation, argument/search preparation, rustc options, session setup, Incan declaration injection, expansion, native signature verification, analysis, dynamic-input observation and the combined codegen/link/teardown interval. Compare that last interval with rustc's nested codegen and link phases to locate teardown. `unit_descriptor` uses a separate origin immediately before reading the unit JSON. These opt-in measurements include diagnostic writes; they are not acceptance timings.
 
-Oven's `oven: prepare epoch=SECONDS boundary=NAME` records locate command entry, project and owner selection, owner receipt, current toolchain, prepared unit, source key, descriptor writing and worker selection/connection on the same Unix clock. Compare successive boundaries and the driver's first span to attribute work before compilation, including transport or scheduling gaps. Owner records are relayed with the reply, so use their timestamps rather than their display order.
+Oven's `oven: prepare epoch=SECONDS boundary=NAME` records locate command entry, unit description writing, the compiler request and worker selection/connection on the same Unix clock. Compare successive boundaries and the driver's first span to attribute work before compilation, including transport or scheduling gaps. The command and the engine's processes each write their own file in the channel, so order records by their timestamps.
 
 Oven writes `oven: launch epoch=SECONDS program=PATH` immediately before a program's `exec` or a collected test's spawn. Compare that timestamp with the observed first output, or test completion, to separate preparation from execution. That interval includes operating-system launch checks, dynamic loading and program work before the observation; the timestamp alone cannot distinguish those causes. It also includes writing the trace line. Program output and test outcome rules are unchanged.
 
@@ -44,7 +44,7 @@ Debug builds of Rust facets, libraries, binaries and test harnesses use rustc in
 INCAN_RUST_INCREMENTAL=1 incan build loaves/toolchain/incan-rustc-driver --profile release
 ```
 
-Set `INCAN_RUST_INCREMENTAL=0` to disable it, including for debug builds. An unset variable enables it only for debug; `1` enables it for release iteration as well. Ordinary release builds and `scripts/release.incn` qualification remain non-incremental. Use qualification outputs for packaging; iteration changes rustc's code generation policy and symbol namespace.
+Set `INCAN_RUST_INCREMENTAL=0` to disable it, including for debug builds. An unset variable enables it only for debug; `1` enables it for release iteration as well. Ordinary release builds and `scripts/relink_start/release.incn` qualification remain non-incremental. Use qualification outputs for packaging; iteration changes rustc's code generation policy and symbol namespace.
 
 Scratch lives below the requesting build's `target/incan/rust/<profile>/`, separately for each library, binary and test role. It can be removed to recover disk space without invalidating the source or published artifacts. The scratch directory is never part of a unit identity, store record or bundle. Freshness still checks all source and linked inputs; a stable iteration symbol namespace lets rustc reuse unchanged work across edits. Incan-generated native units remain non-incremental because their pinned adapter does not yet track per-definition query inputs.
 

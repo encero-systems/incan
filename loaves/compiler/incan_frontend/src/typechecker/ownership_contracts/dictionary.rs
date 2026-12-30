@@ -54,6 +54,22 @@ impl TypeChecker {
         }
     }
 
+    /// Mark the active callable when `value`, the initializer of a new unannotated local, is a `setdefault` call. The
+    /// local is then a view of the stored entry, as a local bound to a declared returned view is, and the body needs
+    /// the executable ownership proof that lets Body IR alias it.
+    pub(in crate::typechecker) fn note_entry_view_binding(&mut self, value: &Spanned<Expr>) {
+        let call = super::builtins::view_call(value);
+        if self.type_info.resolved_builtin_method_call(call.span)
+            != Some(BuiltinMethodId::Dict(DictMethodId::SetDefault))
+        {
+            return;
+        }
+        if let Some(identity) = self.current_body_identity().cloned() {
+            self.candidate_set_write(|checker| &mut checker.entry_view_bodies, &identity);
+            self.entry_view_bodies.insert(identity);
+        }
+    }
+
     /// Refuse every lookup whose canonical graph did not prove an in-place observation of an uncopyable value.
     pub(in crate::typechecker) fn refuse_copying_dict_lookups_of_uncopyable_values(&mut self) {
         self.check_work.dictionary_settlements += 1;
@@ -215,9 +231,10 @@ fn lookup_is_read_only(graph: &Graph, analysis: &Analysis, lookup: &DictionaryLo
 /// Associate permission and active-loan conflicts with the dictionary loan that caused them.
 fn conflict_uses_loan(graph: &Graph, conflict: &Conflict, loan: LoanId) -> bool {
     match conflict.kind {
-        ConflictKind::ActiveLoan(active) | ConflictKind::UnavailableLoan(active) | ConflictKind::Outlives(active) => {
-            descends_from(graph, active, loan)
-        }
+        ConflictKind::ActiveLoan(active)
+        | ConflictKind::UnavailableLoan(active)
+        | ConflictKind::Outlives(active)
+        | ConflictKind::Escapes(active, _) => descends_from(graph, active, loan),
         ConflictKind::Permission | ConflictKind::Moved(_) => matches!(
             graph.nodes.get(conflict.node).map(|node| &node.event),
             Some(Event::Access { through: Some(used), .. }) if descends_from(graph, *used, loan)

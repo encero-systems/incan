@@ -48,22 +48,22 @@ mod tests {
 
     use super::{CheckedBodies, encode};
 
+    /// The private record preserves the public totals and the compiler's physical checking-decode count.
     #[test]
     fn private_counts_preserve_public_check_totals_and_physical_decodes() -> Result<(), Box<dyn std::error::Error>> {
-        let observations = CheckedBodies {
-            modules: vec![
-                ModuleBodies {
-                    module: "app".into(),
-                    checked: vec!["entry".into()],
-                    reused: vec!["one".into(), "two".into()],
-                },
-                ModuleBodies {
-                    module: "model".into(),
-                    checked: vec!["read".into()],
-                    reused: Vec::new(),
-                },
-            ],
-        };
+        let mut observations = CheckedBodies::default();
+        observations.modules = vec![
+            ModuleBodies {
+                module: "app".into(),
+                checked: vec!["entry".into()],
+                reused: vec!["one".into(), "two".into()],
+            },
+            ModuleBodies {
+                module: "model".into(),
+                checked: vec!["read".into()],
+                reused: Vec::new(),
+            },
+        ];
         let public: serde_json::Value = serde_json::from_str(&observations.to_json()?)?;
         let encoded = encode(&observations, 1)?;
         let private = internal_models::decode_checked_body_counts(&encoded)?;

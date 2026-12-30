@@ -1,0 +1,289 @@
+"""Check narrowed native and source enum members at argument, assignment and return boundaries."""
+
+from rust::std::task import Poll
+
+
+model Payload:
+    """A non-scalar payload whose field identifies the value carried by an enum."""
+
+    value: int
+
+
+enum Selection[T]:
+    """A source enum with the same payload and pending alternatives as Poll."""
+
+    Ready(T)
+    Pending
+
+
+pub def check_narrowed_members() -> None:
+    """
+    1. Pass, assign and return each native enum member after narrowing.
+    2. Repeat those boundaries with a source enum carrying the same payloads.
+    """
+    # 1. Native enum members keep their selected payload type.
+    check_native_list()
+    check_native_dict()
+    check_native_model()
+    check_native_text()
+    # 2. Source enum members obey the same value boundary rules.
+    check_source_list()
+    check_source_dict()
+    check_source_model()
+    check_source_text()
+
+
+def check_native_list() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_native_list()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_native_list(choice) == 1
+        assigned: Poll[list[int]] = choice
+        assert count_native_list(assigned) == 1
+    assert count_native_list(return_native_list(ready_native_list())) == 1
+
+
+def ready_native_list() -> Poll[list[int]] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Poll.Ready([1])
+
+
+def return_native_list(choice: Poll[list[int]] | int) -> Poll[list[int]]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Poll.Ready([1])
+    else:
+        return choice
+
+
+def count_native_list(value: Poll[list[int]]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Poll.Ready(items) => return items[0]
+        Poll.Pending => return -1
+
+
+def check_native_dict() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_native_dict()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_native_dict(choice) == 1
+        assigned: Poll[dict[str, int]] = choice
+        assert count_native_dict(assigned) == 1
+    assert count_native_dict(return_native_dict(ready_native_dict())) == 1
+
+
+def ready_native_dict() -> Poll[dict[str, int]] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Poll.Ready({"key": 1})
+
+
+def return_native_dict(choice: Poll[dict[str, int]] | int) -> Poll[dict[str, int]]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Poll.Ready({"key": 1})
+    else:
+        return choice
+
+
+def count_native_dict(value: Poll[dict[str, int]]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Poll.Ready(items) => return items["key"]
+        Poll.Pending => return -1
+
+
+def check_native_model() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_native_model()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_native_model(choice) == 1
+        assigned: Poll[Payload] = choice
+        assert count_native_model(assigned) == 1
+    assert count_native_model(return_native_model(ready_native_model())) == 1
+
+
+def ready_native_model() -> Poll[Payload] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Poll.Ready(Payload(value=1))
+
+
+def return_native_model(choice: Poll[Payload] | int) -> Poll[Payload]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Poll.Ready(Payload(value=1))
+    else:
+        return choice
+
+
+def count_native_model(value: Poll[Payload]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Poll.Ready(items) => return items.value
+        Poll.Pending => return -1
+
+
+def check_native_text() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_native_text()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_native_text(choice) == 1
+        assigned: Poll[str] = choice
+        assert count_native_text(assigned) == 1
+    assert count_native_text(return_native_text(ready_native_text())) == 1
+
+
+def ready_native_text() -> Poll[str] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Poll.Ready("x")
+
+
+def return_native_text(choice: Poll[str] | int) -> Poll[str]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Poll.Ready("x")
+    else:
+        return choice
+
+
+def count_native_text(value: Poll[str]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Poll.Ready(items) => return len(items)
+        Poll.Pending => return -1
+
+
+def check_source_list() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_source_list()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_source_list(choice) == 1
+        assigned: Selection[list[int]] = choice
+        assert count_source_list(assigned) == 1
+    assert count_source_list(return_source_list(ready_source_list())) == 1
+
+
+def ready_source_list() -> Selection[list[int]] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Selection.Ready([1])
+
+
+def return_source_list(choice: Selection[list[int]] | int) -> Selection[list[int]]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Selection.Ready([1])
+    else:
+        return choice
+
+
+def count_source_list(value: Selection[list[int]]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Selection.Ready(items) => return items[0]
+        Selection.Pending => return -1
+
+
+def check_source_dict() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_source_dict()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_source_dict(choice) == 1
+        assigned: Selection[dict[str, int]] = choice
+        assert count_source_dict(assigned) == 1
+    assert count_source_dict(return_source_dict(ready_source_dict())) == 1
+
+
+def ready_source_dict() -> Selection[dict[str, int]] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Selection.Ready({"key": 1})
+
+
+def return_source_dict(choice: Selection[dict[str, int]] | int) -> Selection[dict[str, int]]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Selection.Ready({"key": 1})
+    else:
+        return choice
+
+
+def count_source_dict(value: Selection[dict[str, int]]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Selection.Ready(items) => return items["key"]
+        Selection.Pending => return -1
+
+
+def check_source_model() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_source_model()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_source_model(choice) == 1
+        assigned: Selection[Payload] = choice
+        assert count_source_model(assigned) == 1
+    assert count_source_model(return_source_model(ready_source_model())) == 1
+
+
+def ready_source_model() -> Selection[Payload] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Selection.Ready(Payload(value=1))
+
+
+def return_source_model(choice: Selection[Payload] | int) -> Selection[Payload]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Selection.Ready(Payload(value=1))
+    else:
+        return choice
+
+
+def count_source_model(value: Selection[Payload]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Selection.Ready(items) => return items.value
+        Selection.Pending => return -1
+
+
+def check_source_text() -> None:
+    """Observe the selected member, assign it, and read an independently returned member."""
+    choice = ready_source_text()
+    if isinstance(choice, int):
+        assert false
+    else:
+        assert count_source_text(choice) == 1
+        assigned: Selection[str] = choice
+        assert count_source_text(assigned) == 1
+    assert count_source_text(return_source_text(ready_source_text())) == 1
+
+
+def ready_source_text() -> Selection[str] | int:
+    """Construct the enum as one member of a union from an inferred payload."""
+    return Selection.Ready("x")
+
+
+def return_source_text(choice: Selection[str] | int) -> Selection[str]:
+    """Return the narrowed member using its ordinary ownership contract."""
+    if isinstance(choice, int):
+        return Selection.Ready("x")
+    else:
+        return choice
+
+
+def count_source_text(value: Selection[str]) -> int:
+    """Read the selected payload, preserving the pending alternative."""
+    match value:
+        Selection.Ready(items) => return len(items)
+        Selection.Pending => return -1

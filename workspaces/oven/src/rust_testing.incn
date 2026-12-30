@@ -6,11 +6,11 @@ from observation import PassReads
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_units import build_dependencies
 from rust_binaries import BuiltBinary, compile_binary
-from rust_build import RustBuild, prepared_build, rust_output, selected_toolchain
+from rust_build import RustBuild, prepared_build, rust_output, selected_toolchain, support_producers
 from rust_caller_graph import CallerIntake
 from source_security import NativeSourceScanner
 from rust_caller_plan import plan_callers
-from rust_registry import bind_installed_standard_registry, selected_registry
+from rust_registry import installed_source_registry, selected_registry
 from rust_manifest import RustBinary, rust_facet
 from toolchain_access import ToolchainAccess
 from rust_target import target_configuration
@@ -43,7 +43,7 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
         prepared.private_rust_test_views = verification_execution_root()? is not None
     declared = rust_facet(root.0)?
     # 1. Harness dependencies retain their target domain; a procedural macro's production library is a host root.
-    integrations = integration_sources(declared.library)?
+    integrations = integration_tests(root, declared.source_root)?
     needs_library = declared.kind != "" and (len(declared.binaries) > 0 or len(integrations) > 0)
     demand = LocalDemand(
         project=root.0,
@@ -58,7 +58,7 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
     native_closures = toolchain.native_closures
     intake = CallerIntake(
         root=root, toolchain=Some(toolchain), profile=prepared.profile,
-        test_sources=[source.0 for source in integrations],
+        test_sources=[binary.source for binary in integrations],
         native_admission=NativeSourceScanner.for_pass(prepared.source_pass),
     )
     facets = local_facets(
@@ -70,9 +70,17 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
         caller_intake=Some(intake),
     )?
     # 2. A binary harness may link the root's production library, while a library harness compiles its own source.
-    # Test-only dependencies also keep the installed standard producers' exact registry bindings.
-    bind_installed_standard_registry(prepared.registry, facets, native_closures)?
-    prepared.registry = selected_registry(prepared.registry, facets, prepared.profile)?
+    # Test-only dependencies also keep the installed support and standard producers' exact registry bindings.
+    installed = installed_source_registry(
+        prepared.registry,
+        facets,
+        native_closures,
+        support_producers(facets, toolchain, prepared.manifests)?,
+        prepared.manifests,
+    )?
+    prepared.registry = selected_registry(
+        installed, facets, prepared.profile, prepared.provider_body_work, prepared.unattended, prepared.project,
+    )?
     built = build_dependencies(prepared, facets, needs_library and declared.kind != "proc-macro")?
     library_key = production_library_key(root, facets, len(producers) > 0)?
     callers = plan_callers(facets)?
@@ -104,10 +112,9 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
                     binary, facet, declared, output, prepared, built, [], true, "bin", library_key, execute,
                 )?,
             )
-        for source in integrations:
-            name = source.name()[0:len(source.name()) - len(".rs")]
+        for selected_test in integrations:
             binary = compile_binary(
-                RustBinary(name=name, source=source.0, access=ToolchainAccess()),
+                selected_test,
                 facet,
                 declared,
                 output,
@@ -151,15 +158,29 @@ def production_library_key(root: Path, facets: list[LocalFacet], host: bool) -> 
     return Err("procedural macro test graph has no host library producer")
 
 
-def integration_sources(library: str) -> Result[list[Path], str]:
-    """Find direct Rust tests/*.rs entries relative to the facet's library source root, never another Loaf's tests."""
-    if library == "":
-        return Ok([])
-    directory = Path(library).parent().parent().joinpath("tests")
+def integration_tests(root: Path, source_root: str) -> Result[list[RustBinary], str]:
+    """Select named tests/*.rs and tests/*/main.rs harnesses, never helper modules or other build roles."""
+    base = match source_root:
+        "" => root
+        _ => Path(source_root)
+    directory = base.joinpath("tests")
     if not directory.is_dir():
         return Ok([])
     mut paths: list[str] = []
     for source in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
         if source.is_file() and source.name().endswith(".rs"):
             paths.append(source.0)
-    return Ok([Path(path) for path in sorted(paths)])
+        elif source.is_dir() and source.joinpath("main.rs").is_file():
+            paths.append(source.joinpath("main.rs").0)
+    mut selected: list[RustBinary] = []
+    mut names: set[str] = set()
+    for path in sorted(paths):
+        source = Path(path)
+        name = match source.parent().0 == directory.0:
+            true => source.stem()
+            false => source.parent().name()
+        if name in names:
+            return Err(f"Rust integration test name `{name}` selects both a file and a directory harness")
+        names.add(name)
+        selected.append(RustBinary(name=name, source=path, access=ToolchainAccess()))
+    return Ok(selected)

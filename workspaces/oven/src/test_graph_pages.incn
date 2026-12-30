@@ -1,0 +1,61 @@
+"""Graph preparation pages retain typed observations and bounded requested text answers."""
+
+from rust::incan_std_testing import TestEnv
+from files import make_directory, read_bytes, write
+from graph_pages import publish_page, warm_page
+from home_paths import BAKERY_OVERRIDE
+from observation import WatchedInputs, file_metadata
+from rust_freshness import environment_observation
+from scratch import scratch_directory
+
+
+pub def test_an_earlier_graph_page_is_absent_and_prepared_again(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Treat the older filename and older bytes as a cold request.
+    2. Retain a fresh page and reuse its bounded preference answers.
+    3. Invalidate changed inputs, anchor markers and environment observations.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    env.set(BAKERY_OVERRIDE, store.0)
+    pages = store.joinpath("pages")
+    make_directory(pages)?
+    key = "page-request"
+    earlier = (
+        '{"schema":"incan.graph.page/4","identity":"older inputs","snapshot":"older snapshot",' +
+        '"inputs":[],"variables":[],"answers":[]}'
+    )
+    write(pages.joinpath(key + ".json"), earlier)?
+    assert warm_page(key)? is None
+    write(pages.joinpath(key + ".crumb"), earlier)?
+    assert warm_page(key)? is None
+    source = scratch.path().joinpath("source.incn")
+    write(source, "source")?
+    metadata = match file_metadata(source)?:
+        Some(found) => found
+        None => return Err("fixture source has no metadata")
+    observed = WatchedInputs(stamps={source.0: metadata.stamp()})
+    assert publish_page(key, observed, "snapshot", {}, "answer\n")?
+    assert read_bytes(pages.joinpath(key + ".crumb"))?[:4] == b"CRMB"
+    for ordinal in range(10):
+        assert publish_page(key, observed, "snapshot", {"rank": ordinal}, f"answer {ordinal}")?
+    page = match warm_page(key)?:
+        Some(found) => found
+        None => return Err("fresh preparation was not retained")
+    assert page.snapshot == "snapshot" and len(page.order) == 8
+    assert page.answer({})? is None and page.answer({"rank": 0})? is None
+    assert page.answer({"rank": 9})? == Some("answer 9")
+    write(source, "changed source")?
+    assert warm_page(key)? is None
+    anchor = WatchedInputs(stamps={source.0: "older stamp"}, anchor_markers=[source.0])
+    assert publish_page(key, anchor, "snapshot", {}, "anchor")?
+    assert warm_page(key)? is None
+    env.set("INCAN_PAGE_FIXTURE", "first")
+    variable = WatchedInputs(
+        stamps={}, variables={"INCAN_PAGE_FIXTURE": environment_observation("INCAN_PAGE_FIXTURE")?},
+    )
+    assert publish_page(key, variable, "snapshot", {}, "environment")?
+    assert warm_page(key)? is not None
+    env.set("INCAN_PAGE_FIXTURE", "second")
+    assert warm_page(key)? is None
+    return Ok(None)

@@ -29,7 +29,7 @@ Choose one case or area during development. Run the affected families at commit 
 make examples
 ```
 
-Use an installed 0.6 toolchain; Oven prepares dependencies automatically. Tune the per-command deadline with `INCAN_EXAMPLES_TIMEOUT` (default 120 seconds). The runner needs GNU `timeout` or `gtimeout` from coreutils and writes `target/examples/examples.tsv`. Entries in `examples/check-only.txt` are checked; other entry points run. Every failure, including a timeout, fails the target.
+Use an installed 0.6 toolchain; Oven prepares dependencies automatically. Tune the per-command deadline with `INCAN_EXAMPLES_TIMEOUT` (default 120 seconds). The runner enforces the deadline itself, stops the child's process group on expiry and writes `target/examples/examples.tsv`. Entries in `examples/check-only.txt` are checked; other entry points run. Every failure, including a timeout, fails the target.
 
 ## Package a toolchain
 

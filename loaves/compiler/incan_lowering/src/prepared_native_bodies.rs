@@ -4,6 +4,17 @@
 //! each frame by its position, its checked input and the staged record that holds its product, so the process that
 //! runs rustc reads one product at a time and never a checked body, a declaration context or a layout table.
 
+#[path = "prepared_native_frame_rows.rs"]
+mod frame_rows;
+
+use frame_rows::NativeFrames;
+
+#[path = "prepared_native_receipts.rs"]
+mod receipts;
+
+#[cfg(test)]
+pub(super) use receipts::verify_native_receipt;
+
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,9 +33,8 @@ use crate::plan_modules::PlanAdmissions;
 use crate::runtime_calls::RuntimeRedirects;
 
 /// The settled products of one unit, in native order.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct NativeBodies {
-    frames: Vec<NativeFrame>,
+    frames: NativeFrames,
     /// What a library's metadata names every frame by, independently of where its sources lie.
     library_input: Option<[u8; 32]>,
     redirects: RuntimeRedirects,
@@ -34,14 +44,11 @@ pub struct NativeBodies {
     generation: Option<String>,
     admissions: PlanAdmissions,
     /// Every module page that the unit read, for its transfer to a worker.
-    #[serde(skip)]
     selected_pages: Vec<(String, [u8; 32])>,
-    #[serde(skip)]
     products: StagedProducts,
 }
 
 /// One frame as rustc asks for it.
-#[derive(serde::Serialize, serde::Deserialize)]
 struct NativeFrame {
     /// The checked input that rustc reuses the frame under.
     input: Option<String>,
@@ -74,7 +81,7 @@ impl PreparedOrdinaryFrames {
             admissions = products.pages.into_admissions(&products.report)?;
         }
         Ok(NativeBodies {
-            frames,
+            frames: frames.into(),
             library_input,
             redirects: self.runtime,
             source_enums,
@@ -122,13 +129,14 @@ impl PreparedOrdinaryFrames {
             _ => None,
         };
         let products = match held {
-            Some((product, record)) => {
+            Some((product, rows)) => {
                 self.verify_product(frame, &product)?;
-                std::iter::once(&product.0)
-                    .chain(&product.3)
-                    .enumerate()
-                    .map(|(function, restored)| NativeProduct::retained(record, function, restored))
-                    .collect::<Result<_, _>>()?
+                if rows.len() != product.3.len() + 1 {
+                    return Err(
+                        "restored frame has a different staged helper count; rebuild the native request".into(),
+                    );
+                }
+                rows
             }
             None => {
                 let lines = self
@@ -256,7 +264,7 @@ impl NativeBodies {
 
     /// Lend the checked input that rustc reuses a frame under. A frame has none when nothing identifies its executable.
     pub fn input(&self, position: usize) -> Result<Option<&str>, String> {
-        let frame = self.frames.get(position).ok_or("missing native frame")?;
+        let frame = self.frames.get(position)?;
         Ok(frame.input.as_deref())
     }
 
@@ -270,10 +278,33 @@ impl NativeBodies {
         &self.admissions
     }
 
-    /// Read one frame's product under the unit's native positions, with the calls it makes. Its runtime calls go to the
-    /// functions that the unit's runtime modules define.
+    /// Read one frame for publication or a report under this unit's positions and runtime calls. Completed reads
+    /// use the bounded body cache and may replay immutable publication bytes after a native take.
     pub fn open(&self, position: usize) -> Result<(Arc<PositionedFunction>, Vec<ExternalFunction>), String> {
-        let product = &self.frames.get(position).ok_or("missing native frame")?.product;
+        let product = &self.frames.get(position)?.product;
+        self.products
+            .open_cached(position, product, || self.open_product(product))
+            .map_err(|why| format!("native body at position {position}: {why}"))
+    }
+
+    /// Transfer one selected executable to rustc. The caller must enforce one native take per position. Retained
+    /// groups keep only unopened members; the completed executable has no strong pending-cache reference.
+    pub fn take(&self, position: usize) -> Result<(Arc<PositionedFunction>, Vec<ExternalFunction>), String> {
+        let product = &self.frames.get(position)?.product;
+        if matches!(product, NativeProduct::Retained { .. }) {
+            return self
+                .products
+                .take_retained(product, |(function, externals)| self.place_product(function, externals))
+                .map_err(|why| format!("native body at position {position}: {why}"));
+        }
+        self.open(position)
+    }
+
+    /// Restore and redirect one uncached selected product under this request's immutable inputs.
+    fn open_product(
+        &self,
+        product: &NativeProduct,
+    ) -> Result<(Arc<PositionedFunction>, Vec<ExternalFunction>), String> {
         if let NativeProduct::Positioned { module, member } = product {
             let lease = self
                 .modules
@@ -281,10 +312,19 @@ impl NativeBodies {
                 .ok_or("positioned frame has no selected page")?;
             return Ok((lease.member(*member)?.share_body(), Vec::new()));
         }
-        let (mut function, mut externals) = self.products.read(product)?;
+        let (function, externals) = self.products.read(product)?;
         if let NativeProduct::Placed(_) = product {
             return Ok((FunctionSlot::from(function).share_body(), externals));
         }
+        self.place_product(function, externals)
+    }
+
+    /// Redirect and fold one owned decoded function without opening another body or retaining a publication reader.
+    fn place_product(
+        &self,
+        mut function: Function,
+        mut externals: Vec<ExternalFunction>,
+    ) -> Result<(Arc<PositionedFunction>, Vec<ExternalFunction>), String> {
         if !self.redirects.bindings.is_empty() {
             self.redirects.redirect_owned(&mut function)?;
             externals.retain(|external| self.redirects.binding(&declared_callee(external)).is_none());
@@ -299,7 +339,7 @@ impl NativeBodies {
         self.products
             .transfer(directory)
             .map_err(|why| format!("cannot transfer the staged frame products: {why}"))?;
-        postcard::to_io(self, writer).map(|_| ()).map_err(|why| why.to_string())
+        self.write_receipt(writer)
     }
 
     /// Write the filename and digest of each selected module page, for its transfer before native code generation.
@@ -318,13 +358,10 @@ impl NativeBodies {
         output.flush()
     }
 
-    /// Reopen settled frames where the native handoff left them. `records` is the worker's copy of the directory that
-    /// the unit's published products were selected from.
-    pub fn read(encoded: &[u8], directory: &Path, records: Option<&Path>) -> Result<Self, String> {
-        let (mut bodies, trailing): (Self, _) = postcard::take_from_bytes(encoded).map_err(|why| why.to_string())?;
-        if !trailing.is_empty() {
-            return Err("trailing bytes after the unit's settled frames".into());
-        }
+    /// Move the authenticated receipt into its immutable owner and reopen the settled frame products.
+    /// `records` is the worker's copy of the directory from which the unit selected its published products.
+    pub fn read(encoded: Vec<u8>, directory: &Path, records: Option<&Path>) -> Result<Self, String> {
+        let mut bodies = Self::read_owned_receipt(encoded)?;
         bodies.products = StagedProducts::reopen(directory)
             .map_err(|why| format!("cannot reopen the staged frame products: {why}"))?;
         if let Some(generation) = &bodies.generation {

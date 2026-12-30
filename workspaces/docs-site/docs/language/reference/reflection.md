@@ -2,6 +2,8 @@
 
 Models and classes provide built-in reflection helpers for runtime introspection. Generic type-argument reflection also exposes stable source names for primitive type arguments.
 
+The generated `__class_name__()` and `__fields__()` methods take no arguments and no explicit type arguments; incorrect argument counts and explicit type arguments are refused with `INCAN-T0001`.
+
 For the curated `std.reflection` module surface, see [Standard library reference: `std.reflection`](stdlib/reflection.md).
 
 For examples and the distinction between value metadata, type metadata and field values, see [Reflection contracts and use](../explanation/reflection.md).
@@ -36,7 +38,7 @@ def main() -> None:
 
 ## Generic Value Reflection
 
-Generic helpers may call `value.__class_name__()` and `value.__fields__()` on a type parameter. A reflectable model or class has the same immutable field metadata, declaration order and visibility rules through a generic value as through a direct concrete call. The metadata result is `FrozenList[FieldInfo]`. An authored method named `__fields__` remains an ordinary method with its declared result. A non-reflectable receiver without an authored method is refused.
+Generic helpers may call `value.__class_name__()` and `value.__fields__()` on a type parameter. A reflectable model or class has the same immutable field metadata, declaration order and visibility rules through a generic value as through a direct concrete call. The metadata result is `FrozenList[FieldInfo]`. An authored method named `__fields__` remains an ordinary method with its declared result. A non-reflectable receiver without an authored method is refused with `INCAN-T0001`.
 
 ```incan
 model User:
@@ -88,7 +90,7 @@ println(primitive_target[str]())
 println(primitive_target[bool]())
 ```
 
-Primitive type arguments do not support `T.__fields__()`.
+Primitive type arguments do not support `T.__fields__()`; the call is refused with `INCAN-T0001`.
 
 ## Type Tokens
 
@@ -102,7 +104,7 @@ target: Type[int] = int
 schemas: list[Type[Schema]] = [Schema, return_schema()]
 ```
 
-Token targets include `int`, `float`, `str`, `bool`, visible models, enums and traits, constrained scalar types, transparent type aliases, and newtypes. Trait tokens retain the checked trait declaration through aliases, source facades, and compiled packages. A transparent alias normalizes through its complete target chain for compatibility and overload selection. Distinct aliases of the same target therefore cannot declare separate overloads. A newtype remains a distinct token target.
+Token targets include `int`, `float`, `str`, `bool`, visible models, enums and traits, constrained scalar types, transparent type aliases, and newtypes. Trait tokens retain the checked trait declaration through aliases, source facades, and compiled packages. A transparent alias normalizes through its complete target chain for compatibility and overload selection. Distinct aliases of the same target cannot declare separate overloads; such declarations are refused with `INCAN-T0001`. A newtype remains a distinct token target.
 
 An overload may select a precise return type from a value-position token:
 
@@ -130,7 +132,7 @@ integer_column = cast[int](column)
 float_column = cast[float](column)
 ```
 
-Callable aliases and public reexports preserve the complete overload set and its selected return types. A token is not a runtime type object: equality, ordering, hashing, serialization, pattern matching, fields, methods, and arbitrary introspection are not available on token values. Without an expected `Type[...]` context, a type name in value position is an error.
+Callable aliases and public reexports preserve the complete overload set and its selected return types. Checked API metadata exposes each constrained overload's type bounds and return type. For resolved type-directed calls, semantic inspection exposes the selected canonical declaration, including alias and facade calls. An alias remains a separate public name; canonical declaration queries select its target. Transparent alias spelling, such as `Type[Count]`, is retained in diagnostics, hovers, and generated API documentation while compatibility uses the normalized target. A token is not a runtime type object: equality, ordering, hashing, serialization, pattern matching, fields, methods, and arbitrary introspection are refused on token values with `INCAN-T0001`. Without an expected `Type[...]` context, a type name in value position is refused with `INCAN-T0001`.
 
 ## `FieldInfo` structure
 

@@ -1,0 +1,10 @@
+"""An integer entry of the same project."""
+
+from values import answer
+
+
+def main() -> int:
+    """Print the library's value and the next one, and return the next one."""
+    println(answer())
+    println(answer() + 1)
+    return answer() + 1

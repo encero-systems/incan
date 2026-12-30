@@ -1,8 +1,0 @@
-"""Start the Oven test runner on the installed seed."""
-
-from seed_scripts import run_seed_script
-
-
-def main() -> None:
-    """Run the Oven tests with the installed seed's Platform and standard Loaves."""
-    run_seed_script("scripts/oven_tests.incn")

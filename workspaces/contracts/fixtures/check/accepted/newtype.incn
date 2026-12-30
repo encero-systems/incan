@@ -1,5 +1,13 @@
-# behavior: newtypes over int and str type function parameters and model fields
+# behavior: newtypes type parameters and fields; generic native path inputs borrow text beside an owned output call
 # expect-accepted:
+
+"""Check newtype storage and shared native path inputs."""
+
+from rust::std::fs import File as NativeFile
+from rust::std::env import var as native_var
+from rust::std::path import PathBuf
+from std.fs import Path
+
 
 type UserId = newtype int
 type Email = newtype str
@@ -12,3 +20,31 @@ def get_user_id(id: UserId) -> int:
 model User:
     id: UserId
     email: Email
+
+
+def create_archive(pending: Path) -> Result[None, str]:
+    """The native path input remains a view while an error callback formats that same field."""
+    output = NativeFile.create(pending.0).map_err((error) => f"{pending.0}: {error}")?
+    return finish_archive(output)
+
+
+def finish_archive(output: Owned[NativeFile]) -> Result[None, str]:
+    """The explicit owned call activates the containing caller's full input proof."""
+    return Ok(None)
+
+
+def create_path_view(pending: Path) -> Result[None, str]:
+    """The complete text-backed path also supplies the generic native view without a copied string."""
+    output = NativeFile.create(pending).map_err((error) => f"{pending.0}: {error}")?
+    return finish_archive(output)
+
+
+def native_path_and_os_text() -> Result[None, str]:
+    """Native path owners and OS-string arguments stay reusable after their generic view calls."""
+    let pending: Owned[PathBuf] = PathBuf.from("pending")
+    output = NativeFile.create(pending).map_err((error) => f"{pending.display()}: {error}")?
+    _ = pending.exists()
+    let name: Owned[str] = "INCAN_PATH_INPUT_TEST"
+    _ = native_var(name)
+    _ = len(name)
+    return finish_archive(output)

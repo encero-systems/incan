@@ -1,6 +1,7 @@
 """Refresh authored DWARF rows and declarations in a private ELF image without changing loadable bytes."""
 
 from rust::std::str import from_utf8
+from std.compression.zlib import compress as zlib_compress, decompress as zlib_decompress
 from std.fs import File, Path
 from std.io import BytesIO, Endian
 from pub::incan_platform.error_text import io_result
@@ -26,6 +27,12 @@ const RELA_BYTES: int = 24
 const DWARF64: int = 4294967295
 # Prevent a position view from reading an unbounded debug section in a single allocation.
 const MAX_DEBUG_BYTES: int = 256 * 1024 * 1024
+# Section flags: a loadable section is mapped with the program; a compressed one starts with a compression header.
+const SHF_ALLOC: int = 2
+const SHF_COMPRESSED: int = 2048
+# The ELF64 compression header, and the zlib type the Linux test link writes with `--compress-debug-sections=zlib`.
+const COMPRESSION_HEADER: int = 24
+const ELFCOMPRESS_ZLIB: int = 1
 
 
 model Section:
@@ -77,8 +84,8 @@ pub def write_authored_elf_positions(path: Path, positions: Dict[str, list[LineA
     relocations = info_relocations(file, elf)?
     line_section = elf.sections[".debug_line"]
     info_section = elf.sections[".debug_info"]
-    lines = read_section(file, line_section)?
-    info = relocations.read_info(read_section(file, info_section)?)?
+    lines = section_contents(file, line_section)?
+    info = relocations.read_info(section_contents(file, info_section)?)?
     abbreviations = debug_data(file, elf, ".debug_abbrev")?
     strings = debug_data(file, elf, ".debug_str")?
     line_strings = debug_data(file, elf, ".debug_line_str")?
@@ -153,8 +160,8 @@ def publish_indexes(file: File, elf: ElfDebug, debug: ElfAttributes) -> Result[N
     for name in [".debug_aranges", ".debug_pubnames", ".debug_pubtypes", ".debug_gnu_pubnames", ".debug_gnu_pubtypes"]:
         if name in elf.sections:
             section = elf.sections[name]
-            updated = authored_debug_index(read_section(file, section)?, debug.units, name)?
-            write_at(file, section.start, updated)?
+            updated = authored_debug_index(section_contents(file, section)?, debug.units, name)?
+            write_debug_section(file, section, updated)?
     return Ok(None)
 
 
@@ -204,8 +211,11 @@ def debug_sections(file: File) -> Result[ElfDebug, str]:
     for name in selected.keys():
         if name.startswith(".debug") or name == ".gdb_index":
             section = selected[name]
-            if section.flags & 2050 != 0 or section.kind != PROGBITS:
-                return Err(f"ELF {name} must be uncompressed and outside the loadable segments")
+            if section.flags & SHF_ALLOC != 0 or section.kind != PROGBITS:
+                return Err(f"ELF {name} must be outside the loadable segments")
+            # A relocatable object's relocations address uncompressed offsets, so only a linked image may compress.
+            if compressed(section) and kind == RELOCATABLE:
+                return Err(f"ELF {name} must be uncompressed in a relocatable object")
     for target in [".debug_line", ".debug_info"]:
         name = ".rela" + target
         if name not in selected:
@@ -296,8 +306,12 @@ def update_relocations(data: bytes, addresses: Dict[int, int]) -> Result[bytes, 
     return Ok(output.getvalue())
 
 
-def write_debug_section(file: File, section: Section, data: bytes) -> Result[None, str]:
-    """Reuse a nonallocated extent when it fits, or append a new aligned section and bind its header."""
+def write_debug_section(file: File, section: Section, contents: bytes) -> Result[None, str]:
+    """
+    Store `contents` the way the section stores them, then reuse its nonallocated extent when that fits, or append a
+    new aligned extent, and bind the header to it. A compressed section stays compressed.
+    """
+    data = stored_contents(file, section, contents)?
     mut start = section.start.clone()
     if len(data) > section.size:
         mut end = io_result(file.seek(0, 2))?
@@ -318,10 +332,66 @@ def write_debug_section(file: File, section: Section, data: bytes) -> Result[Non
 
 
 def debug_data(file: File, elf: ElfDebug, name: str) -> Result[bytes, str]:
-    """Read a debug section only when the image contains it."""
+    """Read a debug section's contents only when the image contains it."""
     if name in elf.sections:
-        return read_section(file, elf.sections[name])
+        return section_contents(file, elf.sections[name])
     return Ok(b"")
+
+
+def compressed(section: Section) -> bool:
+    """Whether the section's bytes are a compression header followed by its compressed contents."""
+    return section.flags & SHF_COMPRESSED != 0
+
+
+def section_contents(file: File, section: Section) -> Result[bytes, str]:
+    """Read a debug section's contents, expanding a compressed section to the size its header records."""
+    data = read_section(file, section)?
+    if not compressed(section):
+        return Ok(data)
+    expected = compression_size(data)?
+    expanded = match zlib_decompress(data[COMPRESSION_HEADER:]):
+        Ok(contents) => contents
+        Err(error) => return Err(f"ELF compressed debug section: {error.message()}")
+    if len(expanded) != expected:
+        return Err("ELF compressed debug section does not expand to the size its header records")
+    return Ok(expanded)
+
+
+def stored_contents(file: File, section: Section, contents: bytes) -> Result[bytes, str]:
+    """Encode `contents` as the section stores them: as they are, or compressed behind a header like its own."""
+    if not compressed(section):
+        return Ok(contents)
+    original = read_at(file, section.start, COMPRESSION_HEADER)?
+    _ = compression_size(original)?
+    data = match zlib_compress(contents):
+        Ok(packed) => packed
+        Err(error) => return Err(f"ELF compressed debug section: {error.message()}")
+    # The header keeps its type and the contents' alignment; only the recorded size follows the new contents.
+    kept_alignment = word(original, 16, 8)?
+    header = BytesIO(b"")
+    kind: u32 = ELFCOMPRESS_ZLIB.wrapping_resize()
+    reserved: u32 = 0
+    size: u64 = len(contents).wrapping_resize()
+    alignment: u64 = kept_alignment.wrapping_resize()
+    _ = io_result(header.write(kind, Endian.Little))?
+    _ = io_result(header.write(reserved, Endian.Little))?
+    _ = io_result(header.write(size, Endian.Little))?
+    _ = io_result(header.write(alignment, Endian.Little))?
+    _ = io_result(header.write_bytes(data))?
+    return Ok(header.getvalue())
+
+
+def compression_size(data: bytes) -> Result[int, str]:
+    """Admit a zlib compression header and return the contents size it records, within the position view limit."""
+    if len(data) < COMPRESSION_HEADER:
+        return Err("ELF compressed debug section is shorter than its compression header")
+    kind = word(data, 0, 4)?
+    if kind != ELFCOMPRESS_ZLIB:
+        return Err(f"ELF debug section uses compression type {kind}; only zlib is supported")
+    size = word(data, 8, 8)?
+    if size > MAX_DEBUG_BYTES:
+        return Err("ELF debug section exceeds the position view limit")
+    return Ok(size)
 
 
 def read_section(file: File, section: Section) -> Result[bytes, str]:

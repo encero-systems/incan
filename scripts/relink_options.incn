@@ -1,0 +1,31 @@
+"""Read the options of a home relink after its launcher selected the bootstrap."""
+
+from link_owners import take_link_owner
+
+
+pub model RelinkOptions:
+    """The selected profile, whether the whole home is rebuilt, and the named owner for C link facts, if any."""
+
+    pub profile: str
+    pub standard: bool
+    pub link_owner: str = ""
+
+
+pub def relink_arguments(arguments: list[str], installs: bool) -> Result[RelinkOptions, str]:
+    """Select the profile and link owner, and require a complete home relink when installing."""
+    remaining, link_owner = take_link_owner(arguments)?
+    mut profile = "debug"
+    mut standard = false
+    for argument in remaining:
+        if argument == "--release":
+            profile = "release"
+        elif argument == "--standard":
+            standard = true
+        else:
+            return Err(f"unknown option: {argument}")
+    if installs and not standard:
+        return Err(
+            "a relink that installs its driver needs --standard: without it the home would keep an Oven and standard "
+            + "Loaves of another compiler; set INCAN_DRIVER_INSTALL=0 to build the driver only",
+        )
+    return Ok(RelinkOptions(profile=profile, standard=standard, link_owner=link_owner))

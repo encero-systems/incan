@@ -1,0 +1,16 @@
+# behavior: a direct Rust async call is awaitable only as an `await` operand and `Awaitable[T]` is a bound only, so returning the call as `Awaitable[None]` is refused at check time
+# expect-stderr-contains:
+#   The async call `incan_std_async::task::yield_now` creates a future, not its eventual output value
+# expect-exit: 1
+
+from rust::incan_std_async::task import yield_now
+
+
+def pending[T](value: T) -> Awaitable[None]:
+    """Return the Rust async call as a value."""
+    return yield_now()
+
+
+def main() -> None:
+    """Run after the pending function has checked."""
+    println("checked")

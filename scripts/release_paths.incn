@@ -1,0 +1,71 @@
+"""
+Host path text as the release scripts and repository checks read it: whether a path is absolute, a manifest path
+placed against the folder that names it, and the place of a path below a root.
+
+Each answer follows the host's own path rules through Rust's standard path type, so a Windows drive or network path is
+absolute and `\` separates components there, while every other host reads exactly what it read before. A place is
+compared component by component, as both paths are spelled: resolve both, or neither, before asking.
+
+This module is the seed-side twin of the Platform's `path_components`: the release scripts compile with the seed's
+Platform, which does not export `place_below` yet. It is deleted, and its callers import the Platform's functions,
+once the seed exports them.
+"""
+
+from rust::std::path import Path as RustPath, PathBuf
+from std.fs import Path
+
+
+pub def is_absolute_path(text: str) -> bool:
+    """Whether `text` is an absolute path on this host: from `/` on Unix, from a drive or a share on Windows."""
+    return RustPath.new(text).is_absolute()
+
+
+pub def placed_path(base: Path, value: str) -> Path:
+    """`value` as it is when absolute, or placed below `base`, the folder of the document that names it."""
+    if is_absolute_path(value):
+        return Path(value)
+    return base.joinpath(value)
+
+
+pub def folded_path(base: str, path: str) -> str:
+    """`path`, absolute or relative to `base`, as an absolute path with its `.` and `..` components folded away."""
+    mut folded = PathBuf.new()
+    for part in RustPath.new(base).join(path).iter():
+        text = str(part.to_string_lossy())
+        if text == "..":
+            _ = folded.pop()
+        elif text != ".":
+            folded.push(part)
+    return str(folded.to_string_lossy())
+
+
+pub def place_in(path: str, root: str) -> Option[str]:
+    """
+    The place of `path` below `root`, its components joined with `/` and empty for `root` itself, or `None` when
+    `path` is not `root` or below it, compared component by component. A place that steps out with `..` is not below.
+    """
+    match RustPath.new(path).strip_prefix(root):
+        Ok(rest) =>
+            parts = [str(part.to_string_lossy()) for part in rest.iter()]
+            if ".." in parts:
+                return None
+            return Some("/".join(parts))
+        Err(_) => return None
+
+
+pub def is_within(path: str, root: str) -> bool:
+    """Whether `path` is `root` or below it, compared component by component."""
+    return place_in(path, root).is_some()
+
+
+pub def relative_text(path: str, root: str) -> str:
+    """
+    The place of `path` below `root` with `/` between its components, or `path` as given when it is not below `root`
+    or is `root` itself.
+    """
+    match place_in(path, root):
+        Some(place) =>
+            if place != "":
+                return place
+            return path
+        None => return path

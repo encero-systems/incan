@@ -84,7 +84,7 @@ A module path segment that starts with one underscore, and not two, marks a modu
 | `name`, `visibility` | The source name, and `public` or `private`. |
 | `type_params` | Generic parameter names. |
 | `signature` | A rendered signature, or `null`. |
-| `canonical_identity`, `stable_identity` | See [Identities](#identities). |
+| `canonical_identity`, `stable_identity` | See [Identities](#identities). An `alias` has its own `id` and `name` and carries the identities of the declaration it resolves to; an alias of an overload set carries none. |
 | `semantic_digest` | A `sha256:` digest of checked executable facts; omitted when not proven. It does not guarantee stability across position-only source edits. |
 | `doc_digest` | A `sha256:` digest of the declaration's documentation; omitted when there is none. |
 | `span` | The declaration's source span. |

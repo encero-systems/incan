@@ -10,7 +10,9 @@ from native_build import (
     standard_build_waves,
     standard_profiles,
 )
-from release_support import reserved_admitted
+from std.tempfile import TemporaryDirectory
+from check_support import io_result
+from release_support import ReservedStep, Step, oversized_reservations, reserved_admitted, run_reserved_steps
 
 
 def test_release_build_admission_uses_declared_lowering_project_and_standard_memory() -> Result[None, str]:
@@ -39,4 +41,29 @@ def test_release_profiles_keep_seed_consumption_and_candidate_shipping_distinct(
     """The seed generation needs release providers; the candidate ships release and debug providers."""
     assert standard_profiles(StandardGeneration.SourceClosure) == [StandardProfile.Release]
     assert standard_profiles(StandardGeneration.Candidate) == [StandardProfile.Release, StandardProfile.Debug]
+    return Ok(None)
+
+
+def test_a_child_that_needs_more_than_the_host_allows_is_refused_before_any_child_starts() -> Result[None, str]:
+    """A 10 GiB child under 6 GiB is named with both figures, and its 1 GiB sibling never starts either."""
+    gib = 1073741824
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    marker = root.joinpath("started")
+    large = Step(
+        name="large-build", executable="/usr/bin/true", arguments=[], environment={}, remove_environment=[],
+        directory=None, log=root.joinpath("large.log"), timeout_seconds=30,
+    )
+    small = Step(
+        name="small-build", executable="/usr/bin/touch", arguments=[marker.0], environment={}, remove_environment=[],
+        directory=None, log=root.joinpath("small.log"), timeout_seconds=30,
+    )
+    planned = [ReservedStep(child=small, reservation=gib), ReservedStep(child=large, reservation=10 * gib)]
+    expected = "large-build needs 10240 MiB of memory and this host allows 6144 MiB; it was not started"
+    assert oversized_reservations(planned, 6 * gib) == [expected]
+    assert oversized_reservations(planned, 0) == []
+    match run_reserved_steps(planned, 2, 6 * gib, root.joinpath("timings.tsv")):
+        Ok(failures) => return Err(f"an oversized child was admitted: {failures}")
+        Err(reason) => assert reason == expected, reason
+    assert not marker.exists(), "a child started before the refusal"
     return Ok(None)

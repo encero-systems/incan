@@ -161,7 +161,7 @@ Common decoding error kinds:
 
 ## Counter
 
-`Counter[T]` stores counts by element. Missing elements read as zero. Elements need equality and hashing (`T with (Eq, Hash)`), as `dict` keys do, so each lookup or update hashes the element once, in expected O(1) time. A count that reaches zero removes its element, moving each later element one place, in O(d) time for `d` distinct elements.
+`Counter[T]` stores counts by element. Missing elements read as zero. Elements need equality and hashing (`T with (Eq, Hash)`), as `dict` keys do, so each lookup or update searches for the element once and hashes it once, in expected O(1) time. A count that reaches zero removes its element with a second search, moving each later element one place, in O(d - i) time for `d` distinct elements when the element is at position `i`, without searching for any of them; removing the newest element moves none.
 
 | API | Returns | Description |
 | --- | --- | --- |
@@ -191,7 +191,7 @@ Common decoding error kinds:
 | `default_dict.values()` | `list[V]` | Current values. |
 | `default_dict.items()` | `list[tuple[K, V]]` | Current key/value pairs. |
 
-Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do, so `default_dict[key]`, `get()`, `set()` and `key in default_dict` each hash the key once, in expected O(1) time. `keys()`, `values()` and `items()` copy in O(n) time for n keys.
+Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do, so `default_dict[key]`, `get()`, `set()` and `key in default_dict` each search for the key once and hash it once, in expected O(1) time. A key that `default_dict[key]` or `set()` adds is copied once, for the hashed index. A default that cannot be made leaves the map unchanged. `keys()`, `values()` and `items()` copy in O(n) time for n keys.
 
 ## Ordered Collections
 
@@ -214,7 +214,7 @@ Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do, so `def
 | `ordered_set.contains(value)` | `bool` | Membership check. |
 | `ordered_set.to_list()` | `list[T]` | Values in insertion order. |
 
-`OrderedDict` keys and `OrderedSet` values need equality and hashing (`with (Eq, Hash)`), as `dict` keys and `set` values do. Each keeps a hashed index beside its entries, so `set()`, `get()`, `add()`, `contains()` and membership each hash the key once, in expected O(1) time. `remove()` finds the key the same way, then moves each later entry one place, in O(n) time for n entries; `ordered_dict.remove(key)` moves the removed value out without copying it. `OrderedDict.from_items(items)` and `OrderedSet.from_iter(items)` hash once per item. `keys()`, `values()`, `items()` and `to_list()` copy in O(n) time.
+`OrderedDict` keys and `OrderedSet` values need equality and hashing (`with (Eq, Hash)`), as `dict` keys and `set` values do. Each keeps a hashed index beside its entries, so `set()`, `get()`, `add()`, `contains()` and membership each search for the key once and hash it once, in expected O(1) time, and a key that `set()` or `add()` adds is copied once, for the hashed index. `remove()` finds the key the same way, then moves each later entry one place, in O(n - i) time for n entries when the key is at position i, without searching for any other key, so removing the last key moves none; `ordered_dict.remove(key)` moves the removed value out without copying it. `OrderedDict.from_items(items)` and `OrderedSet.from_iter(items)` reserve room for every item once, then search once per item. `keys()`, `values()`, `items()` and `to_list()` copy in O(n) time.
 
 ## Sorted Collections
 

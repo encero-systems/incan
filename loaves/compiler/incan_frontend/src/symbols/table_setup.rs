@@ -26,6 +26,7 @@ impl SymbolTable {
             refinement_origins: HashMap::new(),
             module_path: Vec::new(),
             package_identity: None,
+            capability_package_identity: None,
             minting_builtins: false,
             dependency_interface_bindings: None,
             dependency_interface_symbol_ids: HashSet::new(),
@@ -56,20 +57,39 @@ impl SymbolTable {
         self.package_identity = package_identity;
     }
 
+    /// Preserve the selected standard source package as capability owner without changing executable-local lookup.
+    pub(crate) fn set_capability_package_identity(&mut self, package: &'static str) {
+        self.capability_package_identity = Some(package);
+    }
+
+    /// Select a declaration's package owner. Standard source capabilities retain theirs in executable checks;
+    /// ordinary declarations still follow the library-or-module origin selected by the caller.
+    pub(super) fn declaration_package(&self, kind: &SemanticSourceTargetKind) -> Option<&str> {
+        self.package_identity.as_deref().or_else(|| {
+            (*kind == SemanticSourceTargetKind::Capability)
+                .then_some(self.capability_package_identity)
+                .flatten()
+        })
+    }
+
+    /// Mint the origin for the selected declaration kind from its source owner's package and module path.
+    pub(super) fn declaration_origin_for(&self, kind: &SemanticSourceTargetKind) -> SymbolOrigin {
+        self.declaration_package(kind)
+            .map(|library| SymbolOrigin::Package {
+                library: library.to_owned(),
+                module_path: self.module_path.clone(),
+            })
+            .unwrap_or_else(|| SymbolOrigin::Module(self.module_path.clone()))
+    }
+
     /// Return the compiled package that owns the declarations being checked, when the check produces one.
     pub fn package_identity(&self) -> Option<&str> {
         self.package_identity.as_deref()
     }
 
-    /// Return the origin that owns declarations in the currently checked module.
+    /// Return the ordinary module origin, without the capability-specific standard source owner.
     pub(crate) fn declaration_origin(&self) -> SymbolOrigin {
-        self.package_identity
-            .as_ref()
-            .map(|library| SymbolOrigin::Package {
-                library: library.clone(),
-                module_path: self.module_path.clone(),
-            })
-            .unwrap_or_else(|| SymbolOrigin::Module(self.module_path.clone()))
+        self.declaration_origin_for(&SemanticSourceTargetKind::Module)
     }
 
     /// Return the RFC 120 canonical identity minted for a defined symbol, if the definition proved one.

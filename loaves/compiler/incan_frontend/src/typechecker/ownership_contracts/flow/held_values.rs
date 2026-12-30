@@ -85,7 +85,7 @@ fn used_root(graph: &Graph, node: usize) -> Option<&CanonicalSymbolId> {
     };
     match &place.root {
         Root::Binding(local) => Some(local),
-        Root::Temporary { .. } => None,
+        Root::Temporary { .. } | Root::DeferredEnvironment { .. } => None,
     }
 }
 

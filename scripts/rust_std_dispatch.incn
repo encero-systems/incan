@@ -105,11 +105,17 @@ def linker_inputs(scratch: Path, exports: list[str], metadata: bytes) -> Result[
     return write(scratch.joinpath("std.exports"), "\n".join(exports) + "\n")
 
 
+pub def macos_sdk() -> Result[str, str]:
+    """The macOS SDK this host selects: `SDKROOT`, or the one of its selected developer directory."""
+    selected = get_or("SDKROOT", "")
+    if selected != "":
+        return Ok(selected)
+    return Ok(command_text("xcrun", ["--sdk", "macosx", "--show-sdk-path"])?.strip())
+
+
 def build_dylib(stock: Path, scratch: Path, shim: Path, install_name: str, exports: list[str]) -> Result[None, str]:
     """Compile the shim and metadata and link just the pinned archive closure."""
-    mut sdk = get_or("SDKROOT", "")
-    if sdk == "":
-        sdk = command_text("xcrun", ["--sdk", "macosx", "--show-sdk-path"])?.strip()
+    sdk = macos_sdk()?
     version = manifest_string(read_json(Path(sdk).joinpath("SDKSettings.json"))?, "Version")?
     clang = command_text("xcrun", ["--find", "clang"])?.strip()
     ld = command_text("xcrun", ["--find", "ld"])?.strip()
@@ -122,9 +128,12 @@ def build_dylib(stock: Path, scratch: Path, shim: Path, install_name: str, expor
         symbols.append(f"-D{definition}={matches[0][1:]}")
     run(clang, compile + symbols + ["-c", shim.0, "-o", "dispatch.o"], scratch)?
     run(clang, compile + ["-c", "metadata.s", "-o", "metadata.o"], scratch)?
+    # Without `-S` the linker writes a debug map naming every archive it took objects from, the toolchain's sysroot
+    # in the build home. The shipped library is never debugged from that map, as a procedural macro is not.
     mut arguments = [
         "-dylib", "-arch", "arm64", "-platform_version", "macos", "11.0", version, "-syslibroot", sdk,
-        "-install_name", install_name, "-dead_strip", "-exported_symbols_list", "std.exports", "dispatch.o", "metadata.o",
+        "-install_name", install_name, "-dead_strip", "-S", "-exported_symbols_list", "std.exports", "dispatch.o",
+        "metadata.o",
     ]
     for crate_name in STANDARD_ARCHIVES:
         matches = io_result(stock.parent().glob(f"lib{crate_name}-*.rlib"))?

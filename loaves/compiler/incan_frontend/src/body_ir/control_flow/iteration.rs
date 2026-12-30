@@ -156,7 +156,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Poll a nonrange source using its checked native, source, or builtin collection iteration protocol.
     /// Special collection adapters retain the same pattern callback and exclusive receiver adjustments.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lower_nonrange_iteration(
+    pub(in crate::body_ir) fn lower_nonrange_iteration(
         &mut self,
         iter_expr: &ast::Spanned<ast::Expr>,
         pattern_local: bir::LocalId,
@@ -202,6 +202,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         if !custom && let Some(source) = self.dictionary_values_source(effective_iter_expr) {
             self.lower_dictionary_values_iteration(source, pattern_local, outer_scope, loop_scope, span, out, body_fn);
+            return;
+        }
+        if !custom
+            && self.pair_pattern_is_normalizable(pattern_local)
+            && let Some(source) = self.dictionary_items_source(effective_iter_expr)
+        {
+            self.lower_dictionary_items_iteration(source, pattern_local, outer_scope, loop_scope, span, out, body_fn);
             return;
         }
 

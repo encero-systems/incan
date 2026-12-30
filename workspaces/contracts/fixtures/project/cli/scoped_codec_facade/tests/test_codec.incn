@@ -1,0 +1,10 @@
+"""Exercise the same public generic facade from a scoped project's test unit."""
+
+from std.primitives.crumb import encode, operation_budget
+
+
+def test_encode() -> Result[None, str]:
+    """Preserve the declaring function and mutable parameter when linking the test."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    _ = encode(1, budget)
+    return Ok(None)

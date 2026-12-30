@@ -1,0 +1,169 @@
+"""Restore captured compiler text from the selected exact source record, without retaining a second payload."""
+
+from rust::std::rc import Rc
+from std.encoding.hex import hexlify
+from rust::incan_std_primitives::crumb import RowRequest
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.metadata_values import encode as encode_metadata
+from std.primitives.views import MappedFile, MappedView
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, operation_budget, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer, number, text
+from pub::internal_models.records import RecordKey, encode_record_key
+from build_state import decoded_build_state
+from pub::incan_platform.store import Lookup, Snapshot, Transaction, lookup, stage_put
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.index import view_digest
+from pub::incan_platform.trace import Operation
+from compiler_source_projection import raw_source_key
+from jec import begin, record
+from observation import SourceReading
+
+const SOURCE_REFERENCE: bytes = b"srcref\x00"
+
+
+pub model CapturedSources:
+    """One activation's pinned source records, or its already admitted readings during publication recapture."""
+
+    pub selected: Option[Snapshot] = None
+    pub held: Option[Rc[Dict[str, SourceReading]]] = None
+    pub lookups: int = 0
+
+    pub def holds(self, path: str, digest: str) -> bool:
+        """Only a reading this request owns can supersede an authored-file check during publication."""
+        if let Some(readings) = self.held:
+            captured = readings.as_ref()
+            return path in captured and captured[path].raw_digest == digest
+        return false
+
+    pub def read(mut self, path: str, digest: str, stamp: str = "") -> Result[Option[SourceReading], str]:
+        """
+        Restore one exact raw source with two direct lookups, independent of the number of captured modules.
+
+        1. Admit only the current typed path reference from this pinned snapshot.
+        2. Open its existing raw source and authenticate its bytes against the captured digest.
+        3. Retain the request's mapped reading; absent or obsolete evidence requires ordinary source admission.
+        """
+        # 1. The reference owns no source bytes and shares the selected source record's lifetime.
+        selected = match self.selected:
+            None => return Ok(None)
+            Some(found) => found
+        clock = begin()
+        self.lookups += 1
+        reference = match selected_reference(selected, path)?:
+            None => return Ok(None)
+            Some(identity) => identity
+        # 2. Another selected revision is a miss, never permission to pair new bytes with an old digest.
+        key = raw_source_key(reference.origin, reference.module)
+        self.lookups += 1
+        raw = match selected_text(selected, key, reference)?:
+            None => return Ok(None)
+            Some(content) => content
+        if hexlify(view_digest(raw)) != digest:
+            return Ok(None)
+        # 3. The mapping is the store's existing payload, retained only for this request.
+        record(Operation.EngineSelect, "captured-source-restore\t" + path, clock, raw.len())
+        return Ok(Some(SourceReading.restored(raw, digest, stamp, selected.view)))
+
+
+pub def stage_source_reference(
+    mut transaction: Transaction, path: str, origin: str, module: str, encoded_source: bytes,
+) -> Result[None, str]:
+    """Bind an authored path to its existing exact text in the same source-projection transaction."""
+    start, size = source_extent(encoded_source)?
+    encoded = encode_graph_row(SOURCE_REFERENCE, reference_description(), [
+        required_value(b"length", integer(size)),
+        required_value(b"module", Value.Text(module)),
+        required_value(b"origin", Value.Text(origin)),
+        required_value(b"start_", integer(start)),
+    ])?
+    stage_put(transaction, source_reference_key(path), encoded)
+    return Ok(None)
+
+
+pub def source_reference_key(path: str) -> str:
+    """Name one path reference directly; no record inventory or per-module epoch scan is needed."""
+    return "incan.engine.source-reference\t" + path
+
+
+
+def selected_reference(selected: Snapshot, path: str) -> Result[Option[SourceReference], str]:
+    """Admit one optional typed path reference, without interpreting earlier representations."""
+    match store_result(lookup(selected, source_reference_key(path)))?:
+        Lookup.Absent | Lookup.Deleted => return Ok(None)
+        Lookup.Found(found) => return Ok(decoded_build_state(decode_reference(found.view.0.as_bytes())))
+
+
+def selected_text(selected: Snapshot, key: RecordKey, reference: SourceReference) -> Result[Option[MappedView], str]:
+    """Select the source extent recorded during publication, without decoding its containing source row again."""
+    match store_result(lookup(selected, encode_record_key(key)?))?:
+        Lookup.Absent | Lookup.Deleted => return Ok(None)
+        Lookup.Found(found) =>
+            encoded = found.view.0.as_bytes()
+            if encoded[:5] not in [b"CRMB\x01", b"CRMB\x02"]:
+                return Ok(None)
+            return Ok(found.view.slice(reference.start, reference.length))
+
+
+model SourceReference:
+    """The existing raw record and the exact source byte range admitted in the same publication transaction."""
+
+    origin: str
+    module: str
+    start: int
+    length: int
+
+
+def reference_description() -> Description:
+    """Only references carrying an admitted source extent can restore bytes without a source-record decode."""
+    return model_description(SOURCE_REFERENCE, "incan.engine.source-reference/2", [
+        ModelField(identity=b"length", name="length", storage="i64"),
+        ModelField(identity=b"module", name="module", storage="string"),
+        ModelField(identity=b"origin", name="origin", storage="string"),
+        ModelField(identity=b"start_", name="start", storage="i64"),
+    ])
+
+
+def decode_reference(data: bytes) -> Result[SourceReference, str]:
+    """Reject previous forms and invalid extents at this optional custody boundary."""
+    fields = decode_graph_row(data, SOURCE_REFERENCE, reference_description(), 4)?
+    start = number(fields[3].value)?
+    size = number(fields[0].value)?
+    if start < 0 or size < 0:
+        return Err("a captured source reference has a negative extent")
+    return Ok(SourceReference(origin=text(fields[2].value)?, module=text(fields[1].value)?, start=start, length=size))
+
+
+def source_extent(encoded: bytes) -> Result[tuple[int, int], str]:
+    """
+    Admit the current source row once at publication and retain its UTF-8 field's coordinates, not another payload.
+    The temporary owned mapping is released after deriving the range; readers retain the store's mapping instead.
+    """
+    owner = MappedFile.owned(encoded)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("captured source row has no complete view")
+    description = model_description(b"srctxt\x00", "incan.source-text/1", [
+        ModelField(identity=b"source", name="source", storage="string"),
+    ])
+    mut budget = operation_budget(0)?
+    # Share the mapping anchor; the original view supplies coordinates after admission.
+    mut request = RowRequest.from_view(view.0.clone(), false, true)
+    request.supply(encode_metadata(description.metadata, budget).map_err((error) => error.message())?)
+    bytes_left, elements_left = budget.codec_allowance()
+    request.allow(bytes_left, elements_left, budget.depth_allowance())
+    admitted = request.admit()
+    if not admitted.admitted() or admitted.records != 1 or admitted.key(0) != b"srctxt\x00":
+        return Err("captured source row differs from the current source-text contract")
+    cell = admitted.field_cell(0, b"source", bytes_left, elements_left, budget.depth_allowance())
+    if cell.category != "" or not cell.present:
+        return Err("captured source row has no required source field")
+    selected = match view.slice(cell.origin, cell.length):
+        Some(found) => found
+        None => return Err("captured source cell is outside its row")
+    mut cursor = EncodingCursor.create(selected).map_err((error) => error.message())?
+    raw = cursor.frame(budget).map_err((error) => error.message())?
+    if cursor.remaining() != 0:
+        return Err("captured source cell has trailing bytes")
+    return Ok((cell.origin + cell.length - raw.len(), raw.len()))

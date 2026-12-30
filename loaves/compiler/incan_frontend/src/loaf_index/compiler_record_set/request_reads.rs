@@ -1,14 +1,14 @@
 //! Own the selected installed payloads and their optional report for one compiler activation.
 
 use super::{RecordEntry, RecordSet};
-use serde::Serialize;
+use internal_models::{InstalledRecordObservation, InstalledRecordSelection};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const REQUEST: &str = "installed-record-reads.request";
-const REPORT: &str = "installed-record-reads.json";
+const REPORT: &str = "installed-record-reads.crumb";
 
 thread_local! {
     static ACTIVE: RefCell<Option<SharedReads>> = const { RefCell::new(None) };
@@ -33,37 +33,14 @@ impl Drop for ThreadReads {
     }
 }
 
-/// Evidence resolved from a pinned set before the selected payload is opened.
-#[derive(Serialize)]
-struct Selection {
-    store: PathBuf,
-    pin: String,
-    key: String,
-    revision: String,
-}
-
-/// One independently measured authenticated payload read.
-#[derive(Serialize)]
-struct Observation {
-    key: String,
-    revision: String,
-    bytes: usize,
-}
-
-/// The report of all installed payloads consumed by the compilation.
-#[derive(Default, Serialize)]
-struct Evidence {
-    demands: Vec<Selection>,
-    reads: Vec<Observation>,
-}
-
 #[derive(Default)]
 struct Reads {
     /// One installation authorizes every logical address reused by this activation.
     installation: Option<(PathBuf, String)>,
     values: BTreeMap<String, Arc<Vec<u8>>>,
     destination: Option<PathBuf>,
-    evidence: Evidence,
+    demands: Vec<InstalledRecordSelection>,
+    observations: Vec<InstalledRecordObservation>,
 }
 
 /// Keep installed payloads for one activation, with exact witnesses when its report requests them.
@@ -99,7 +76,14 @@ impl InstalledRecordReads {
     pub fn finish(self) -> Result<(), Box<dyn std::error::Error>> {
         let mut reads = self.reads.lock().map_err(|_| "installed record reader is poisoned")?;
         if let Some(path) = reads.destination.take() {
-            std::fs::write(path, serde_json::to_vec(&reads.evidence)?)?;
+            let evidence = internal_models::InstalledRecordReads {
+                demands: std::mem::take(&mut reads.demands),
+                reads: std::mem::take(&mut reads.observations),
+            };
+            std::fs::write(
+                path,
+                incan_semantics_core::incan_call!(internal_models::encode_installed_record_reads(&evidence))?,
+            )?;
         }
         Ok(())
     }
@@ -131,8 +115,12 @@ pub(super) fn select(
             return Ok(Arc::clone(bytes));
         }
         if reads.destination.is_some() {
-            reads.evidence.demands.push(Selection {
-                store: set.root.clone(),
+            reads.demands.push(InstalledRecordSelection {
+                store: set
+                    .root
+                    .to_str()
+                    .ok_or("installed record store is not UTF-8")?
+                    .to_owned(),
                 pin: pin.clone(),
                 key: entry.key.clone(),
                 revision: entry.revision.clone(),
@@ -140,10 +128,13 @@ pub(super) fn select(
         }
         let bytes = Arc::new(open()?);
         if reads.destination.is_some() {
-            reads.evidence.reads.push(Observation {
+            reads.observations.push(InstalledRecordObservation {
                 key: entry.key.clone(),
                 revision: entry.revision.clone(),
-                bytes: bytes.len(),
+                bytes: bytes
+                    .len()
+                    .try_into()
+                    .map_err(|_| "installed record size exceeds its proof domain")?,
             });
         }
         reads.values.insert(entry.key.clone(), Arc::clone(&bytes));
@@ -191,10 +182,10 @@ mod tests {
         assert_eq!(other.reads().records, 0);
         activation.finish()?;
 
-        let witness: serde_json::Value = serde_json::from_slice(&fs::read(root.join(REPORT))?)?;
-        assert_eq!(witness["demands"][0]["key"], entry.key);
-        assert_eq!(witness["reads"][0]["revision"], entry.revision);
-        assert_eq!(witness["reads"][0]["bytes"], payload.len());
+        let witness = internal_models::decode_installed_record_reads(&fs::read(root.join(REPORT))?)?;
+        assert_eq!(witness.demands[0].key, entry.key);
+        assert_eq!(witness.reads[0].revision, entry.revision);
+        assert_eq!(witness.reads[0].bytes, i64::try_from(payload.len())?);
         Ok(())
     }
 }

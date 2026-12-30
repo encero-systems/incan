@@ -1,7 +1,12 @@
 """Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
 
-from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, read_link, rename, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from pub::incan_platform.host_conventions import open_member_hint as native_open_member_hint
+from rust::std::path import Path as RustPath
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.names import immutable_file_name, name_leads_to
+from rust::std::fs import OpenOptions, copy as copy_file, metadata, rename
+from rust::incan_std_primitives::file_mode import set_file_mode
+from pub::incan_platform.owner_only import restrict_to_owner
 from rust::std::process import id
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -16,18 +21,19 @@ from home_paths import installed
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
-from publication import place
+from publication import place, replace_entry
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
 from store_path_conversion import payload_intact, payload_path
+from rust_library_item_paths import graph_fact_set_file
 from unit_publication import record_path, record_verified_payload, source_origins, verified_payload
 from view_lock import read_view_lock, write_view_lock
 
 const OPEN_FILE: u32 = 420
 const OPEN_PROGRAM: u32 = 493
-const PRIVATE_DIRECTORY: u32 = 448
 const RECORD_SUFFIX: str = ".oven-unit"
 # The authored archive one library layout publishes for every consumer view, beside its filename bindings.
 const AUTHORED_BINDINGS: str = ".authored-archive"
@@ -44,6 +50,34 @@ pub def view_test_dependencies(store: Path, fact: Fact, destination: Path) -> Re
     return publish_directory_view(canonical, fact, destination, "", true)
 
 
+pub def restore_directory_view(
+    store: Path, fact: Fact, destination: Path, link_test_inputs: bool = false,
+) -> Result[bool, str]:
+    """
+    Keep or restore this exact selected unit under one view lock; false preserves another unit's selection.
+
+    A selector alone does not certify complete members or their producer companions. Validate this unit's exact
+    roster, replacing an incomplete or foreign binding atomically through the ordinary view publisher. Private
+    verifier views retain their read-only bindings when selected by the caller, which supplies the physical store
+    root for those bindings. A linked directory is replaced without following its selector.
+    """
+    clock = begin_work()
+    held = write_view_lock(destination)?
+    mut same = false
+    if not destination.is_symlink():
+        if let Some(selected) = read_view(destination)?:
+            if selected.identity != fact.identity:
+                return Ok(false)
+            same = true
+    if same and not link_test_inputs:
+        repair_view(store, fact, destination)?
+        return Ok(true)
+    changed = view_unit_directory(store, fact, destination, "", link_test_inputs, Some(same))?
+    if changed:
+        record_work(Operation.BakeryView, destination.0, clock)
+    return Ok(true)
+
+
 def publish_directory_view(
     store: Path, fact: Fact, destination: Path, prefix: str, link_test_inputs: bool,
 ) -> Result[bool, str]:
@@ -57,6 +91,7 @@ def publish_directory_view(
 
 def view_unit_directory(
     store: Path, fact: Fact, destination: Path, prefix: str = "", link_test_inputs: bool = false,
+    known_selection: Option[bool] = None,
 ) -> Result[bool, str]:
     """
     Make the directory `destination` a view of a whole unit, or of its files below `prefix`.
@@ -64,6 +99,8 @@ def view_unit_directory(
     1. Keep a complete view of the selected unit.
     2. Assemble and settle a replacement in private sibling scratch.
     3. Swap in the complete directory, including its whole-unit selection when applicable.
+
+    `known_selection` reuses a selector read by the caller under the same exclusive lock, avoiding a second read.
     """
     # 1. An intact view keeps every member's file generation.
     mut files = fact.files.clone()
@@ -75,7 +112,9 @@ def view_unit_directory(
     if let Some(authored) = archive:
         files = [file for file in files if not authored.replaces(file)]
     mut same_identity = prefix != ""
-    if prefix == "":
+    if let Some(known) = known_selection:
+        same_identity = known
+    elif prefix == "":
         if let Some(selection) = read_view(destination)?:
             same_identity = selection.identity == fact.identity
     if (
@@ -92,7 +131,8 @@ def view_unit_directory(
     # 2. Only the publisher can write the copies before their receipts are bound.
     scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
     private = scratch.path()
-    set_permissions(private.0, Permissions.from_mode(PRIVATE_DIRECTORY)).map_err((error) => f"{private.0}: {error}")?
+    # Windows has no mode bits; there the folder's access list names only its owner.
+    restrict_to_owner(private.0)?
     staged = private.joinpath("view")
     io_result(staged.mkdir(false, false))?
     for file in files:
@@ -102,7 +142,7 @@ def view_unit_directory(
         if link_test_inputs and test_dependency_input(file):
             if not payload_current(store, file):
                 return Err(f"{source.0}: cannot bind an unverified test dependency")
-            io_result(target.symlink_to(source))?
+            immutable_file_name(source.0, target.0)?
         else:
             clone(source, target, file.program)?
     if prefix == "":
@@ -187,6 +227,8 @@ pub def link_dependency_view(destination: Path, bindings: Path, fact: Borrowed[F
             # A record is copied, so the view can bind it to its own file generation.
             if is_record(file):
                 clone(root.joinpath(file.path), target, false)?
+            elif not file.program and root.0 == bindings.0:
+                immutable_file_name(root.joinpath(file.path).0, target.0)?
             else:
                 io_result(target.symlink_to(root.joinpath(file.path)))?
     write_view(staged, ViewSelection(identity=fact.identity.clone()))?
@@ -241,22 +283,18 @@ def linked_members(destination: Path, sources: Borrowed[list[tuple[Path, list[Fa
                 if not path.is_file():
                     return false
             else:
-                if not path.is_symlink():
+                if name_leads_to(path.0, root.joinpath(file.path).0) != Ok(true):
                     return false
-                match (path.resolve(), root.joinpath(file.path).resolve()):
-                    (Ok(found), Ok(expected)) =>
-                        if found.0 != expected.0:
-                            return false
-                    _ => return false
     return true
 
 def swap_in(staged: Path, destination: Path) -> Result[None, str]:
-    """Replace the directory while its exclusive hold excludes every other reader or maker."""
+    """Replace the exclusively held view, waiting for held files on each move and restoring it if placement fails."""
     if not destination.is_dir() and not destination.is_symlink():
-        return rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")
-    retired = Path(f"{destination.0}.retired-{id()}")
-    rename(destination.0, retired.0).map_err((error) => f"{destination.0}: {error}")?
-    match rename(staged.0, destination.0):
+        return rename_directory(staged.0, destination.0)
+    sweep_retired(destination)
+    retired = destination.parent().joinpath(retired_view_name(destination, str(id())))
+    rename_directory(destination.0, retired.0).map_err((error) => f"{error}{open_member_hint()}")?
+    match rename_directory(staged.0, destination.0):
         Ok(_) =>
             if retired.is_symlink():
                 _ = retired.unlink()
@@ -264,10 +302,47 @@ def swap_in(staged: Path, destination: Path) -> Result[None, str]:
                 _ = retired.remove_tree()
             return Ok(None)
         Err(error) =>
-            rename(retired.0, destination.0).map_err(
+            rename_directory(retired.0, destination.0).map_err(
                 (rollback) => f"{destination.0}: {error}; restoring view: {rollback}",
             )?
             return Err(f"{destination.0}: {error}")
+
+
+def retired_view_name(destination: Path, generation: str) -> str:
+    """Digest the complete destination and process ID; retain the ID suffix so a sweep can rederive the exact name."""
+    return f"{component(f"{destination.name()}.retired-{generation}")}.retired-{generation}"
+
+
+def sweep_retired(destination: Path) -> None:
+    """
+    Remove earlier views of `destination` that a swap renamed aside but could not remove, as Windows refuses while a
+    file in one is open; one that is still held stays for a later swap.
+    """
+    match destination.parent().iterdir():
+        Ok(entries) =>
+            for entry in entries:
+                name = entry.name()
+                if let Some(generation) = retired_view_generation(name):
+                    if name == retired_view_name(destination, generation) and entry.is_dir() and not entry.is_symlink():
+                        _ = entry.remove_tree()
+        Err(_) => pass
+
+
+def retired_view_generation(name: str) -> Option[str]:
+    """Read a bounded process ID suffix; only rederiving the complete name establishes the retired destination."""
+    parts = name.split(".retired-")
+    if len(parts) != 2 or parts[1] == "" or len(parts[1]) > 10:
+        return None
+    generation = parts[1]
+    for digit in generation:
+        if digit not in "0123456789":
+            return None
+    return Some(generation)
+
+
+def open_member_hint() -> str:
+    """What a refused view swap says on Windows, which refuses to rename a folder while a file in it is open."""
+    return native_open_member_hint()
 
 
 def same_file(source: Path, view: Path, digest: str) -> bool:
@@ -293,7 +368,8 @@ def matched_view_stamp(source: Path, view: Path, digest: str, just_published: bo
     ):
         return None
     if original.same_inode(copied):
-        return Some(copied.stamp())
+        # An editable view must not share the sealed payload's inode or its read-only attribute.
+        return None
     stamp = copied.stamp()
     proof = PROVEN_STAMP_PREFIX + stamp
     if let Ok(Some(known)) = observed_file_digest(view, proof):
@@ -328,14 +404,14 @@ def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_t
         if is_record(file):
             if not target.is_file():
                 return false
-        elif target.is_symlink():
-            if not link_test_inputs or not test_dependency_input(file):
+        elif link_test_inputs and test_dependency_input(file):
+            if name_leads_to(target.0, source.0) == Ok(true):
+                if not payload_current(store, file):
+                    return false
+            elif target.is_symlink() or not same_file(source, target, file.digest):
                 return false
-            match read_link(target.0):
-                Ok(link) =>
-                    if str(link.to_string_lossy().into_owned()) != source.0 or not payload_current(store, file):
-                        return false
-                Err(_) => return false
+        elif target.is_symlink():
+            return false
         elif not same_file(source, target, file.digest):
             return false
     return true
@@ -346,7 +422,7 @@ def test_dependency_input(file: FactFile) -> bool:
     return not file.program and (
         file.path.endswith(".rlib")
         or file.path.endswith(".incngraph")
-        or file.path.endswith(".incngraph.rustabi")
+        or graph_fact_set_file(file.path)
         or file.path.endswith(".incnchecked")
     )
 
@@ -376,7 +452,7 @@ pub def repair_view(store: Path, fact: Fact, directory: Path) -> Result[None, st
     """
     Repair members of a verified unit view independently, preserving every intact member's file generation.
 
-    The caller holds the project's exclusive lock and has verified its marker against the selected Bakery;
+    The caller holds the view's exclusive lock and has verified its marker against the selected Bakery;
     each damaged member is atomically replaced from its verified canonical payload instead of replacing its siblings.
     Producer records already bound to intact views stay bound to them. A linked directory is replaced without
     modifying its referent.
@@ -420,9 +496,9 @@ pub def view_file(store: Path, file: FactFile, destination: Path) -> Result[str,
 def publish_file_view(source: Path, destination: Path, digest: str, program: bool) -> Result[str, str]:
     """Place the new file and verify its stamp after rename, when its status change time is final."""
     make_directory(destination.parent())?
-    staged = Path(f"{destination.0}.view-{id()}")
+    staged = destination.parent().joinpath(component(f"{destination.name()}.view-{id()}"))
     clone(source, staged, program)?
-    rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")?
+    replace_entry(staged, destination).map_err((error) => f"{destination.0}: {error}")?
     # Certify the bytes and metadata at the published path once, while making the changed view.
     if let Some(stamp) = matched_view_stamp(source, destination, digest, just_published=true):
         return Ok(stamp)
@@ -435,7 +511,7 @@ pub def clone(source: Path, destination: Path, program: bool) -> Result[None, st
     mut mode = OPEN_FILE
     if program:
         mode = OPEN_PROGRAM
-    set_permissions(destination.0, Permissions.from_mode(mode)).map_err((error) => f"{destination.0}: {error}")?
+    set_file_mode(RustPath.new(destination.0), mode).map_err((error) => f"{destination.0}: {error}")?
     # A clone keeps the payload's modification time, so an unchanged view is recognized without reading it.
     modified = metadata(source.0).map_err((error) => f"{source.0}: {error}")?.modified().map_err(
         (error) => f"{source.0}: {error}",

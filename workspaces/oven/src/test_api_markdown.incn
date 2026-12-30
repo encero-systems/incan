@@ -1,0 +1,118 @@
+"""Checked API Markdown preserves every TypeRef kind and callable passing role."""
+
+from std.json import JsonValue
+from api_markdown import api_markdown
+
+
+pub def test_markdown_preserves_all_checked_type_references() -> Result[None, str]:
+    """Render checked types and passing roles without interpreting presentation as semantic input.
+
+    1. Render every TypeRef alternative through API aliases.
+    2. Require declaration parameters to use the same passing-role separators.
+    """
+    # 1. Compare complete sections, so no type alternative or nested marker can disappear.
+    mut declarations: list[JsonValue] = []
+    mut expected = "# Checked API API\n\n## Module `types`\n\n"
+    for index, example in enumerate(type_examples()):
+        reference, spelling = example
+        name = f"Example{index}"
+        declarations.append(JsonValue.object({
+            "kind": JsonValue.string("type_alias"),
+            "name": JsonValue.string(name),
+            "type_alias": JsonValue.object({"target": reference}),
+        }))
+        expected += f"### `{name}`\n\n```incan\npub type {name} = {spelling}\n```\n\n"
+    # 2. Declaration fields and nested slots share the source passing-role spelling.
+    mut slots: list[JsonValue] = []
+    for name, kind, default in [("text", "positional_only", false), ("limit", "keyword_only", true)]:
+        mut fields = slot_fields(name, kind, default, false)
+        fields["ty"] = named("int")
+        slots.append(JsonValue.object(fields))
+    declarations.append(JsonValue.object({
+        "kind": JsonValue.string("function"),
+        "name": JsonValue.string("render"),
+        "params": JsonValue.array(slots),
+        "return_type": named("str"),
+    }))
+    expected += "### `render`\n\n```incan\npub def render(text: int, /, *, limit: int = ...) -> str\n```\n\n"
+    module = JsonValue.object({
+        "module_path": JsonValue.array([JsonValue.string("types")]),
+        "declarations": JsonValue.array(declarations),
+    })
+    api = JsonValue.object({"modules": JsonValue.array([module])})
+    assert api_markdown(api, None)? == expected
+    return Ok(None)
+
+
+def type_examples() -> list[tuple[JsonValue, str]]:
+    """One example per TypeRef alternative, with callable composition and all five passing roles."""
+    integer = named("int")
+    plain = function([integer])
+    rich = function([slot("text", "positional_only"), slot("limit", "keyword_only", default=true)])
+    variadic = function([
+        slot("first", "positional_only"),
+        slot("second", "positional_only"),
+        slot("value", "normal", default=true),
+        slot("rest", "rest_positional"),
+        slot("limit", "keyword_only", default=true),
+        slot("options", "rest_keyword"),
+    ])
+    return [
+        (integer, "int"),
+        (variant("Applied", {"name": JsonValue.string("List"), "args": JsonValue.array([integer])}), "List[int]"),
+        (plain, "Callable[(int) -> str]"),
+        (variant("TypeToken", {"inner": integer}), "Type[int]"),
+        (variant("Tuple", {"elements": JsonValue.array([integer, named("str")])}), "(int, str)"),
+        (variant("TypeParam", {"name": JsonValue.string("T")}), "T"),
+        (JsonValue.string("SelfType"), "Self"),
+        (variant("Ref", {"inner": integer}), "Borrowed[int]"),
+        (variant("RustPath", {"path": JsonValue.string("std::path::PathBuf")}), "rust::std::path::PathBuf"),
+        (JsonValue.string("Unknown"), "unknown"),
+        (variant("NativeUnion", {"members": JsonValue.array([integer, named("str")])}), "int | str"),
+        (variant("MutParam", {"inner": integer}), "mut int"),
+        (variant("Ownership", {"mode": JsonValue.string("owned"), "inner": integer}), "Owned[int]"),
+        (variant("Trait", {"identity": JsonValue.object({"declaration_name": JsonValue.string("Display")})}),
+            "Display"),
+        (slot("value", "normal", mutable=true), "mut value: int"),
+        (rich, "Callable[(text: int, /, *, limit: int = ...) -> str]"),
+        (variadic,
+            "Callable[(first: int, second: int, /, value: int = ..., "
+            + "*rest: int, limit: int = ..., **options: int) -> str]"),
+        (variant("Applied", {"name": JsonValue.string("Callable"), "args": JsonValue.array([rich])}),
+            "Callable[(text: int, /, *, limit: int = ...) -> str]"),
+        (variant("Applied", {"name": JsonValue.string("<owned-callable>"), "args": JsonValue.array([rich])}),
+            "Callable[(text: int, /, *, limit: int = ...) -> str] (read-only)"),
+        (variant("Applied", {"name": JsonValue.string("<mutable-callable>"), "args": JsonValue.array([rich])}),
+            "Callable[(text: int, /, *, limit: int = ...) -> str] (requires mutable access)"),
+    ]
+
+
+def named(name: str) -> JsonValue:
+    """A checked named type, without a foreign nominal origin."""
+    return variant("Named", {"name": JsonValue.string(name)})
+
+
+def function(slots: list[JsonValue]) -> JsonValue:
+    """A checked function type returning a string."""
+    return variant("Function", {"params": JsonValue.array(slots), "return_type": named("str")})
+
+
+def slot(name: str, kind: str, default: bool = false, mutable: bool = false) -> JsonValue:
+    """One named SignatureParam slot inside a checked function TypeRef."""
+    return variant("SignatureParam", slot_fields(name, kind, default, mutable))
+
+
+def slot_fields(name: str, kind: str, default: bool, mutable: bool) -> Dict[str, JsonValue]:
+    """The shared passing-role fields, with the nested checked type in `inner`."""
+    return {
+        "name": JsonValue.string(name),
+        "kind": JsonValue.string(kind),
+        "has_default": JsonValue.bool(default),
+        "is_mut": JsonValue.bool(mutable),
+        "inner": named("int"),
+    }
+
+
+def variant(name: str, fields: Dict[str, JsonValue]) -> JsonValue:
+    """Construct the externally tagged shape of a checked TypeRef."""
+    return JsonValue.object({name: JsonValue.object(fields)})

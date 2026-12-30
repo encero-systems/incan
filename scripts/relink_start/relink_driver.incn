@@ -1,0 +1,84 @@
+"""Start the stock relink without selecting a native provider from the checkout."""
+
+from host_programs import program_name
+from rust::std::env import args
+from rust::std::process import Command, exit
+from std.fs import Path
+from bootstrap_io import io_result, make_directory, write_stderr
+from bootstrap_selection import select_bootstrap
+from bootstrap_check import BOOTSTRAP_CHECK_OPTION, check_home_bootstrap
+from check_after import CHECK_AFTER_OPTION, check_after
+from home_bootstrap import HOME_BOOTSTRAP_OPTION, committed_generation, home_bootstrap
+from options import relink_location
+from projection import BOOTSTRAP_PACKAGE, bootstrap_build, prepare_bootstrap
+from relink_tree_standard import require_tree_standard
+from seed_scripts import installed, seed_script
+
+
+def main() -> None:
+    """Validate the relink options, then run the seed-built bootstrap with inherited streams."""
+    arguments = [argument for argument in args()]
+    match start(arguments[1:]):
+        Ok(code) => exit(code)
+        Err(reason) =>
+            write_stderr(f"{reason}\n")
+            exit(1)
+
+
+def start(arguments: list[str]) -> Result[i32, str]:
+    """
+    1. Select the same installed source generation for the relink and its first support tool.
+    2. Build their shared executable from the selected providers and current scripts.
+    3. Start the relink. Later support calls use the same executable.
+    4. When the relink committed a new generation, the home builds its own bootstrap (`home_bootstrap`).
+    """
+    # 1. A bootstrap selects a physical source generation before using any checkout providers.
+    location = relink_location()?
+    if len(arguments) > 0 and arguments[0] == "--seed-scripts":
+        if len(arguments) != 3 or arguments[1] != "check":
+            return Err("--seed-scripts expects check and a release script path")
+        return seed_script(location, "check", arguments[2], [])
+    make_directory(location.lane)?
+    # The outer relink holds the stock lock; this read-only check must dispatch before acquiring it again.
+    if len(arguments) > 0 and arguments[0] == BOOTSTRAP_CHECK_OPTION:
+        return check_home_bootstrap(location, arguments[1:])
+    held = io_result(location.lane.joinpath("stock-relink").lock_exclusive())?
+    if len(arguments) > 0 and arguments[0] == HOME_BOOTSTRAP_OPTION:
+        if len(arguments) != 1:
+            return Err(f"{HOME_BOOTSTRAP_OPTION} takes no other option")
+        home_bootstrap(location)?
+        _ = held
+        return Ok(0)
+    before = committed_generation(location.home)?
+    selection = select_bootstrap(location)?
+    seed = selection.seed
+    require_tree_standard(location.repo, location.helper_home, installed(location.helper_home)?)?
+
+    # 2. The projected workspace binds every platform edge to the installed sources.
+    project = prepare_bootstrap(location, selection.platform, seed)?
+    bootstrap_home = location.helper_home.clone()
+    mut build = bootstrap_build(bootstrap_home, project)
+    if len(arguments) > 0 and arguments[0] == CHECK_AFTER_OPTION:
+        if len(arguments) != 1:
+            return Err(f"{CHECK_AFTER_OPTION} takes no other option")
+        check_after(location, build)?
+        _ = held
+        return Ok(0)
+    compiled = build.status().map_err((error) => f"cannot build the relink bootstrap: {error}")?
+    if not compiled.success():
+        return Err(f"the relink bootstrap build failed: {compiled}")
+
+    # 3. The same executable dispatches the native helper's existing command line.
+    executable = project.joinpath("target/incan/release/bin").joinpath(program_name(BOOTSTRAP_PACKAGE))
+    mut relink = Command.new(executable.0)
+    # Unix reads its temporary folder from `TMPDIR`, Windows from `TMP` and then `TEMP`.
+    for name in ["TMPDIR", "TMP", "TEMP"]:
+        relink.env(name, location.lane.0)
+    relink.args(["--relink-home", location.repo.0, location.lane.0, location.home.0, location.builder.0, seed])
+    relink.arg(str(selection.rebuild)).args(arguments)
+    status = relink.status().map_err((error) => f"cannot start the relink bootstrap: {error}")?
+    # 4. Every clone of a committed home replays the bootstrap its next relink builds.
+    if status.success() and committed_generation(location.home)? != before:
+        home_bootstrap(location)?
+    _ = held
+    return Ok(status.code().unwrap_or(1))

@@ -78,6 +78,15 @@ fn read_record_index<'a>(
     Ok((bitmap, index))
 }
 
+/// Admit a record's presence bitmap and complete field index without materializing any field values. The enclosing
+/// envelope already bound `stored` to its supplied current description; selected field readers retain responsibility
+/// for interpreting values inside the admitted extents.
+pub(super) fn admit_record_index(stored: &Stored, raw: &[u8], origin: usize, budget: &mut Budget) -> Positioned<()> {
+    let mut cursor = Span::new(raw, origin);
+    read_record_index(&stored.fields, &mut cursor, budget)?;
+    cursor.finished()
+}
+
 /// Read every field cell in identity order, naming the stored field of any refusal inside it.
 fn read_fields(
     fields: &[StoredField],
@@ -241,7 +250,6 @@ fn scalar(
         "string" => Value::Text(read_text(&mut cursor, budget)?),
         "binary" => {
             let raw = cursor.frame(budget)?;
-            budget.bytes(raw.len()).place(origin)?;
             let bytes = match mapped {
                 Some(backing) => {
                     let start = cursor.absolute() - raw.len();
@@ -250,7 +258,10 @@ fn scalar(
                         .ok_or_else(|| at("invalid_offsets", start))?;
                     hash::Binary::Mapped(view)
                 }
-                None => hash::Binary::Owned(raw.to_vec()),
+                None => {
+                    budget.bytes(raw.len()).place(origin)?;
+                    hash::Binary::Owned(raw.to_vec())
+                }
             };
             Value::Binary(bytes)
         }

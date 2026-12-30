@@ -1,0 +1,68 @@
+"""
+A program that names declarations of other Loaves in each way a stored body addresses them: it constructs a class,
+matches a model by its fields, and names and matches enum members. A stored body names each by the declaration's
+package path. `--check-compiler` builds it with this tree's compiler, so its stored namespace is written: checking a
+Loaf writes none.
+
+It also moves an owned Path into a read-only native worker, so capture storage must preserve that imported declaration.
+"""
+
+from rust::std::thread import spawn
+from std.encoding.bech32 import Bech32Variant, Decoded
+from std.fs import Path
+from std.logging import Level
+
+
+def absolute(text: str) -> bool:
+    """Construct a class another Loaf declares."""
+    return Path(text).absolute().is_ok()
+
+
+def human_part(decoded: Decoded) -> str:
+    """Match a model another Loaf declares by its fields."""
+    match decoded:
+        case Decoded(hrp=hrp, data=_, variant=_):
+            return hrp
+
+
+def checksum(variant: Bech32Variant) -> str:
+    """Name and match the members of an enum another Loaf declares."""
+    match variant:
+        case Bech32Variant.Bech32:
+            return "bech32"
+        case _:
+            return "other"
+
+
+
+def captured_absolute() -> Result[bool, str]:
+    """
+    Read an independently owned imported value on a native worker.
+
+    1. Transfer the Path into the worker's read-only Callable.
+    2. Join the worker and preserve its result or panic context.
+    """
+    # 1. The caller never reads this owner after constructing the worker.
+    path: Owned[Path] = Path(".")
+    worker = spawn(() => path.absolute().is_ok())
+    # 2. A panic cannot become a successful cross-Loaf check.
+    match worker.join():
+        Ok(value) => return Ok(value)
+        Err(_) => return Err("the path worker panicked")
+
+
+def main() -> None:
+    """
+    Check imported declarations and thread-owned storage.
+
+    1. Join a worker that reads its imported Path capture.
+    2. Read the other imported declarations through their public surface.
+    """
+    # 1. The worker's success requires an owned capture environment.
+    match captured_absolute():
+        Ok(value) => assert value, "the worker could not read its owned Path"
+        Err(reason) => assert false, reason
+    println("owned Path worker passed")
+    # 2. These reads exercise the stored declarations' package paths.
+    decoded = Decoded(hrp="a", data=[1], variant=Bech32Variant.Bech32)
+    println(f"{absolute(".")} {human_part(decoded)} {checksum(decoded.variant)} {Level.TRACE.value()}")

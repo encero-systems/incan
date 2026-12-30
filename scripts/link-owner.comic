@@ -1,0 +1,10 @@
+n_459684cf020700.ImageRef = Record { digest: string, tag: string, repository: string }
+
+n_7ec5066165de00.CToolchainRelease = Record { sysroots: map<string, n_459684cf020700.ImageRef>, llvm_source_sha256: string, clang: map<string, n_459684cf020700.ImageRef>, llvm: string }
+
+n_7ec5066165de00.CToolchainRelease << (
+    sysroots={"x86_64-unknown-linux-gnu": (digest="sha256:4e773fbb0544206f9f12b800c21790ca921a81c4cfd43e6153859679b73dacf5", tag="glibc-2.28-x86_64-unknown-linux-gnu-b023530dcdcc", repository="toolchain/c-sysroot")},
+    llvm_source_sha256="922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888",
+    clang={"x86_64-unknown-linux-gnu": (digest="sha256:22c991fea017b1f73895d9eba9dfb1c8531679ad4c6ca5ca5176d2ae433f8d91", tag="22.1.8-x86_64-unknown-linux-gnu-3beca9dbfbbc", repository="toolchain/clang")},
+    llvm="22.1.8",
+)

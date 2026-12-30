@@ -58,11 +58,7 @@ impl TypeChecker {
             if let Some(value_ty) = arg_types.first()
                 && !self.types_compatible(value_ty, &element_ty)
             {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&element_ty),
-                    &self.diagnostic_type(&value_ty),
-                    span,
-                ));
+                self.errors.push(self.type_mismatch(&element_ty, &value_ty, span));
             } else {
                 self.refuse_operation_without_comparison(&element_ty, DeriveId::PartialEq, &callee, span);
             }

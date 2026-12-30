@@ -1,6 +1,7 @@
 """Permanent RFC 125 signing-key, publisher and artifact revocations with their distinct authorities."""
 
 from registry_trust import Root, Signature, StatementKind, Trust, verify_root_revocation, verify_statement
+from revocation_targets import archive_digest, publisher_identity
 
 
 pub enum RevocationKind(str):
@@ -58,6 +59,7 @@ pub def verify_revocation(trust: Trust, revocation: Revocation, signature: Signa
         return Err("only the registry root can revoke a registry signing key")
     if revocation.sequence < 0 or not plain(revocation.target) or not plain(revocation.reason):
         return Err("the registry revocation is malformed")
+    require_canonical(revocation)?
     payload = revocation_payload(revocation)
     _ = verify_statement(trust, StatementKind.Event, revocation.sequence, payload, signature)?
     return Ok(
@@ -100,6 +102,19 @@ def revocation_payload(revocation: Revocation) -> bytes:
         f"reason={revocation.reason}\n"
     )
     return text.encode("utf-8")
+
+
+def require_canonical(revocation: Revocation) -> Result[None, str]:
+    """Refuse a target in a spelling that no publisher or artifact is compared by: it would revoke nothing."""
+    mut canonical = archive_digest(revocation.target)
+    mut form = "`sha256:` and 64 lowercase hexadecimal digits"
+    if revocation.kind == RevocationKind.Publisher:
+        canonical = publisher_identity(revocation.target)
+        form = "a workflow identity or a repository's maintainers"
+    if canonical:
+        return Ok(None)
+    return Err(f"the registry's {revocation.kind.value()} revocation at sequence {revocation.sequence} is malformed: "
+        + f"`{revocation.target}` is not {form}")
 
 
 def plain(value: str) -> bool:

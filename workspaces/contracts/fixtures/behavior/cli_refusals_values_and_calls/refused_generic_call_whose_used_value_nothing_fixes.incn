@@ -1,0 +1,9 @@
+# behavior: a generic call whose value is used, here bound to a name with no annotation, is refused when nothing fixes its type parameter, naming the call and the parameter
+# expect-diagnostic: INCAN-T0001
+
+from rust::incan_std_testing import fail_t
+
+
+def main() -> None:
+    reason = fail_t("no reason")
+    println("unreachable")
