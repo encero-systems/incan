@@ -240,17 +240,30 @@ root = "sources/c"
 
 `loaves.pub` is the authoritative and default backend for every Loaf, third-party Rust packages included (as the Loaves `loaves.pub` adopted them into). Beside it, every Oven installation has its **local store**, which is always available. The local store keeps what came from `loaves.pub`, and it is also where Oven keeps what it had to bake itself because `loaves.pub` did not have it yet: a compiled unit, or a build fact for a particular target and feature selection. Oven always looks in the local store first, then asks `loaves.pub`, and bakes into the local store only when neither has what it needs. The local store is a cache in front of the authority, never a second authority: it never overrides which published version a dependency resolves to. Only when no published version satisfies a requirement can a local provider adopt one, as a separate visible step that `oven.lock` marks (RFC 125).
 
-Users or organizations explicitly register additional registries in Oven-controlled user or organization configuration. Registry configuration identifies the registry kind, its identity (a registry id derived from a pinned root public key, per RFC 125), one or more endpoints that serve that registry's signed content, trust policy, and a reference to credentials held outside the project. Endpoints are transport: any endpoint whose content verifies under the pinned root is the registry, so a mirror is an additional endpoint, not a separate trust decision.
+Users or organizations explicitly register additional registries in Oven-controlled user or organization configuration. Registry configuration identifies the registry kind, its identity (a registry id derived from a pinned root public key, or from the two keys of a paired root, per RFC 125), one or more endpoints that serve that registry's signed content, trust policy, and a reference to credentials held outside the project. Endpoints are transport: any endpoint whose content verifies under the pinned root is the registry, so a mirror is an additional endpoint, not a separate trust decision.
 
 ```toml
 # Illustrative Oven user/organization configuration, not loaf.toml.
 [registries.encero]
 kind = "loaf"
 id = "sha256:9f3a…"                 # digest of the root key; never changes
-root-keys = ["ed25519:MCow…"]       # pinned; rotated only through signed events
+root-keys = ["ed25519:MCow…"]       # pinned; rotated only through signed events; a move to a pair is a new id
 endpoints = ["https://packages.encero.dev", "https://mirror.example.org/encero"]
 trust = "require-signature"
 ```
+
+A registry whose root is a pair of keys (RFC 125) is registered with both of them, in either order, and with the id that covers both:
+
+```toml
+[registries.acme]
+kind = "loaf"
+id = "sha256:41d7…"                 # digest of both root keys and their algorithms
+root-keys = ["ed25519:MCow…", "slh-dsa-sha2-128s:MDAw…"]
+endpoints = ["https://loaves.acme.example"]
+trust = "require-signature"
+```
+
+`root-keys` names one Ed25519 key, or one Ed25519 key and one SLH-DSA-SHA2-128s key. A registration that names one key of a pair is an error and is never read as a registry with a single root key.
 
 The project can select a registered source and the workspace can allow-list source identities:
 
