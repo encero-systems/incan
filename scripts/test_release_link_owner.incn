@@ -1,0 +1,109 @@
+"""Prove the pinned Linux link owner's inputs, layout and refusals without a download."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
+from release_link_files import empty_owner, owner_argument, require_contained_links
+from release_link_owner import owner_pins, pinned_image, place_owner
+
+const SYSROOT: str = "sysroot-x86_64-unknown-linux-gnu"
+
+
+def test_the_committed_pins_name_one_clang_and_one_sysroot_by_digest() -> Result[None, str]:
+    """
+    1. The typed record pins both artifacts of the one supported host, each by its manifest digest.
+    2. A target without a pin is refused by the pin file's name.
+    """
+    # 1. The two pins move together in this file only.
+    pins = owner_pins(repository_from_working_directory()?)?
+    assert pins.llvm.startswith("22.") and len(pins.clang) == 1 and len(pins.sysroots) == 1
+    for image, repository in [
+        (pinned_image(pins.clang, "clang")?, "toolchain/clang"),
+        (pinned_image(pins.sysroots, "sysroots")?, "toolchain/c-sysroot"),
+    ]:
+        assert image.repository == repository and image.digest.startswith("sha256:") and len(image.digest) == 71
+    # 2. The refusal names the file to edit and the map that lacks the target.
+    match pinned_image({}, "sysroots"):
+        Ok(_) => return Err("an absent pin was accepted")
+        Err(message) => assert "scripts/link-owner.comic" in message and "`sysroots`" in message, message
+    return Ok(None)
+
+
+def test_the_owner_holds_the_two_unpacked_trees_and_nothing_that_leaves_them() -> Result[None, str]:
+    """
+    1. The Clang archive's one top directory and the sysroot take their recorded places, with their own links.
+    2. A link out of either tree, a second top directory and a missing compiler are refused.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    # 1. Links between members stay links: they belong to the archive's inventory.
+    owner, clang, sysroot = trees(root.joinpath("good"))?
+    io_result(clang.joinpath("clang-22.1.8/bin/clang").symlink_to(Path("clang-22")))?
+    io_result(sysroot.joinpath("lib64").symlink_to(Path("usr/lib64")))?
+    place_owner(owner, clang, sysroot)?
+    assert read(owner.joinpath("clang/bin/clang-22"))? == "compiler"
+    assert owner.joinpath("clang/bin/clang").is_symlink()
+    assert read(owner.joinpath(SYSROOT + "/lib64/libc.so"))? == "library"
+    assert not clang.joinpath("clang-22.1.8").exists() and not sysroot.exists(), "a tree was copied instead of moved"
+    # 2. Each refusal leaves the owner without the tree at fault.
+    outside = root.joinpath("outside.h")
+    write(outside, "a host header")?
+    for name, target in [
+        ("absolute", outside), ("dangling", Path("absent.h")), ("climbing", Path("../../outside.h")),
+    ]:
+        linked, linked_clang, linked_sysroot = trees(root.joinpath(name))?
+        io_result(linked_sysroot.joinpath("escape.h").symlink_to(target))?
+        match place_owner(linked, linked_clang, linked_sysroot):
+            Ok(_) => return Err(f"accepted a {name} link")
+            Err(message) => assert "escape.h" in message and "INCAN-LINK-OWNER-001" in message, message
+        assert not linked.joinpath("clang").exists() and not linked.joinpath(SYSROOT).exists()
+        assert require_contained_links(linked_clang).is_ok()
+    doubled, doubled_clang, doubled_sysroot = trees(root.joinpath("doubled"))?
+    make_directory(doubled_clang.joinpath("second"))?
+    assert place_owner(doubled, doubled_clang, doubled_sysroot).is_err()
+    bare, bare_clang, bare_sysroot = trees(root.joinpath("bare"))?
+    io_result(bare_clang.joinpath("clang-22.1.8/bin/clang-22").unlink())?
+    match place_owner(bare, bare_clang, bare_sysroot):
+        Ok(_) => return Err("accepted an owner without its compiler")
+        Err(message) => assert "clang/bin/clang-22" in message, message
+    return Ok(None)
+
+
+def test_owner_arguments_and_directories_refuse_invalid_inputs() -> Result[None, str]:
+    """Argument errors and occupied, absent or linked output roots are explicit refusals."""
+    assert owner_argument(["--help"])? == None
+    assert owner_argument([]).is_err()
+    assert owner_argument([""]).is_err()
+    assert owner_argument(["one", "two"]).is_err()
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    assert empty_owner(root.joinpath("absent")).is_err()
+    owner = root.joinpath("owner")
+    make_directory(owner)?
+    assert empty_owner(owner)?.0 == owner.0
+    write(owner.joinpath("occupied"), "file")?
+    assert empty_owner(owner).is_err()
+    alias = root.joinpath("alias")
+    io_result(alias.symlink_to(owner))?
+    assert empty_owner(alias).is_err()
+    return Ok(None)
+
+
+def trees(root: Path) -> Result[tuple[Path, Path, Path], str]:
+    """An empty owner and the two unpacked archives as the published ones are laid out, with made-up contents."""
+    owner = root.joinpath("owner")
+    make_directory(owner)?
+    clang = root.joinpath("clang")
+    fixture(clang, "clang-22.1.8/bin/clang-22", "compiler")?
+    fixture(clang, "clang-22.1.8/lib/clang/22/include/stddef.h", "resource header")?
+    sysroot = root.joinpath("sysroot")
+    fixture(sysroot, "usr/include/stdio.h", "header")?
+    fixture(sysroot, "usr/lib64/libc.so", "library")?
+    return Ok((owner, clang, sysroot))
+
+
+def fixture(root: Path, place: str, text: str) -> Result[None, str]:
+    """Write one made-up archive member below its explicitly owned fixture root."""
+    path = root.joinpath(place)
+    make_directory(path.parent())?
+    return write(path, text)

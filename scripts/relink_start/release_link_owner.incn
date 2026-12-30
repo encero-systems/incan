@@ -1,0 +1,8 @@
+"""Prepare a hosted release's native link owner on the installed seed's source selection."""
+
+from seed_scripts import LINK_OWNER_ENTRY, run_seed_script
+
+
+def main() -> None:
+    """Forward owner preparation arguments through the normal seed projection."""
+    run_seed_script(LINK_OWNER_ENTRY)

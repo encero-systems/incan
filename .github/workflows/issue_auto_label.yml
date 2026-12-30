@@ -2,14 +2,19 @@ name: Auto-label issues and PRs (sync)
 "on":
   issues:
     types: [opened, edited]
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize, ready_for_review]
+  # GitHub refuses `pull_request_target` on a public repository by default. Under `pull_request`, a pull request from a
+  # branch of this repository gets the repository's secrets. Labels and the milestone follow the body and the base, so
+  # a push to the branch needs no run.
+  pull_request:
+    types: [opened, edited, reopened, ready_for_review]
 
 permissions:
   issues: write
 
 jobs:
   triage:
+    # A pull request from a fork runs without the repository's secrets, so it cannot mint the app's token.
+    if: github.event_name == 'issues' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     env:
       # Centralized mapping so we don't duplicate it across the PR and Issue scripts.
@@ -66,7 +71,7 @@ jobs:
           echo "token=$token" >> "$GITHUB_OUTPUT"
 
       - name: Sync PR labels (Area(s) -> labels)
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         uses: actions/github-script@v8
         with:
           github-token: ${{ steps.app_token.outputs.token }}
@@ -129,7 +134,7 @@ jobs:
             }
 
       - name: Set a PR's milestone from its release line
-        if: github.event_name == 'pull_request_target' && (github.event.action == 'opened' || github.event.action == 'reopened')
+        if: github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'reopened')
         uses: actions/github-script@v8
         with:
           github-token: ${{ steps.app_token.outputs.token }}

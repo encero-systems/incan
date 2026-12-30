@@ -85,7 +85,7 @@ extra_javascript:
   - _snippets/javascripts/mathjax.js
   - _snippets/javascripts/incan_home_motion.js?v=20260810-learning-refresh-1
   - shared/incapunk/incus-library/manifest.js?v=20260810-learning-refresh-1
-  - _snippets/javascripts/incan_docs_components.js?v=20261113-1
+  - _snippets/javascripts/incan_docs_components.js?v=20261229-1
   - _snippets/javascripts/incan_mermaid.js?v=20260824-v06-roadmap-9
   - https://unpkg.com/tablesort@5.3.0/dist/tablesort.min.js
   - _snippets/javascripts/tablesort.js

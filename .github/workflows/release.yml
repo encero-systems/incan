@@ -49,7 +49,7 @@ jobs:
         run: |
           # runner, target, program suffix (- for none)
           rows=(
-            "macos-26 aarch64-apple-darwin -"
+            "xcode-27 aarch64-apple-darwin -"
             "ubuntu-24.04 x86_64-unknown-linux-gnu -"
             "windows-2025 x86_64-pc-windows-msvc .exe"
           )
@@ -113,6 +113,19 @@ jobs:
           cat "$report"
           # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
           { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Select the Xcode of the pinned bundle on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The seed's installer requires the SDK recorded by the pinned bundle.
+          developer=/Applications/Xcode_27.2.app/Contents/Developer
+          DEVELOPER_DIR="$developer" xcrun --sdk macosx --show-sdk-build-version
+          printf 'DEVELOPER_DIR=%s\n' "$developer" >> "$GITHUB_ENV"
+      - name: Install GNU timeout on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The release-script tests start timeout by name on PATH.
+          brew install coreutils
+          timeout --version
       - name: Free disk on Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -157,6 +170,33 @@ jobs:
         with:
           target: ${{ matrix.target }}
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Require the native link owner on macOS
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        run: |
+          owner=/Library/Developer/CommandLineTools
+          missing=0
+          if [ ! -f "$owner/usr/bin/clang" ] || [ -L "$owner/usr/bin/clang" ]; then
+            echo "::error::RELEASE-OWNER-001: $owner/usr/bin/clang must be a regular file; provision the required Command Line Tools layout"
+            missing=1
+          fi
+          for place in usr/lib/clang/21 SDKs/MacOSX27.0.sdk; do
+            if [ ! -d "$owner/$place" ]; then
+              echo "::error::RELEASE-OWNER-001: missing $owner/$place; provision the required Command Line Tools layout"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          printf 'RELEASE_LINK_OWNER=%s\n' "$owner" >> "$GITHUB_ENV"
+      - name: Prepare the native link owner on Linux
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        timeout-minutes: 30
+        env:
+          SELFBUILD_SEED_SOURCE: ${{ steps.seed.outputs.source }}
+        run: |
+          owner="$RUNNER_TEMP/release-link-owner"
+          mkdir "$owner"
+          env -u INCAN_STDLIB incan run scripts/relink_start/release_link_owner.incn -- "$owner"
+          printf 'RELEASE_LINK_OWNER=%s\n' "$owner" >> "$GITHUB_ENV"
       # A tag's release is stamped with scripts/release-signer.json, and a stamped incan installs only what the sign job
       # signed, so a tag's run packs here and leaves installed verification to the verify job. A run started by hand
       # builds unstamped and runs every phase here. Pull requests and pushes run phases 1, 5 and 6 on the pinned bundle
@@ -215,7 +255,9 @@ jobs:
             sampler=$!
           fi
           if [ "$FROM_SOURCE" = "true" ]; then
-            mode=(--prove-fixed-point $STAMP)
+            : "${RELEASE_LINK_OWNER:?RELEASE-OWNER-002: source build has no prepared native link owner; run the host owner preparation step}"
+            mode=(--prove-fixed-point --link-owner "$RELEASE_LINK_OWNER")
+            if [ -n "$STAMP" ]; then mode+=("$STAMP"); fi
           else
             mode=(--verify-pinned "$PINNED_BUNDLE")
           fi
@@ -426,6 +468,19 @@ jobs:
           cat "$report"
           # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
           { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Select the Xcode of the pinned bundle on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The seed's installer requires the SDK recorded by the pinned bundle.
+          developer=/Applications/Xcode_27.2.app/Contents/Developer
+          DEVELOPER_DIR="$developer" xcrun --sdk macosx --show-sdk-build-version
+          printf 'DEVELOPER_DIR=%s\n' "$developer" >> "$GITHUB_ENV"
+      - name: Install GNU timeout on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The release-script tests start timeout by name on PATH.
+          brew install coreutils
+          timeout --version
       - name: Free disk on Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -582,6 +637,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [verify, docs]
     runs-on: ubuntu-24.04
+    outputs:
+      docs_version: ${{ steps.publish.outputs.docs_version }}
     permissions:
       contents: write
     steps:
@@ -645,12 +702,29 @@ jobs:
           path: bootstrap
           if-no-files-found: error
       - name: Publish archives, launchers, manifests, and signature bundles
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           options=(--verify-tag --generate-notes)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${options[@]}" assets/*
+          # Only a final release gets versioned docs; the callable deployment uses this release's source tag.
+          if [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            printf 'docs_version=v%s.%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-docs:
+    name: Deploy the published version's docs
+    needs: publish-packages
+    if: needs.publish-packages.result == 'success' && needs.publish-packages.outputs.docs_version != ''
+    permissions:
+      contents: write
+      packages: read
+    uses: ./.github/workflows/docs_site_deploy.yml
+    with:
+      docs_version: ${{ needs.publish-packages.outputs.docs_version }}
+      source_ref: ${{ github.ref_name }}
 
   docs:
     name: US English and strict docs

@@ -63,9 +63,10 @@ def forward(entry: str, arguments: list[str]) -> None:
             exit(1)
 
 
-# The public release and Oven test entries, as callers name them from the checkout root.
+# The public release, owner preparation and Oven test entries, as callers name them from the checkout root.
 pub const RELEASE_ENTRY: str = "scripts/relink_start/release.incn"
 pub const OVEN_TESTS_ENTRY: str = "scripts/relink_start/oven_tests.incn"
+pub const LINK_OWNER_ENTRY: str = "scripts/relink_start/release_link_owner.incn"
 
 # The repository checks, which read this checkout from the working directory. They compile on the seed's Platform as
 # the release scripts do, so a checkout whose Platform differs from the installed one still runs them.
@@ -93,7 +94,8 @@ const SEED_BUILT_PROGRAMS: FrozenList[str] = [
 
 pub def seed_script_entries() -> list[str]:
     """Every entry `--seed-scripts check` takes: the public entries, the seed-built programs and the checks."""
-    return [str(RELEASE_ENTRY), str(OVEN_TESTS_ENTRY)] + seed_built_programs() + [str(entry) for entry in CHECK_ENTRIES]
+    public = [str(RELEASE_ENTRY), str(OVEN_TESTS_ENTRY), str(LINK_OWNER_ENTRY)]
+    return public + seed_built_programs() + [str(entry) for entry in CHECK_ENTRIES]
 
 
 def seed_built_programs() -> list[str]:
@@ -111,6 +113,8 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     mut program = "scripts/release_program.incn"
     if entry == OVEN_TESTS_ENTRY:
         program = "scripts/oven_test_program.incn"
+    elif entry == LINK_OWNER_ENTRY:
+        program = "scripts/release_link_owner.incn"
     elif entry in CHECK_ENTRIES:
         program = entry
     elif entry != RELEASE_ENTRY:

@@ -378,28 +378,22 @@ def retain_seed_digests(run: ReleaseRun, seed: Path) -> Result[None, str]:
     return write(run.paths.output.joinpath("seed.sha256"), text)
 
 
-def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
-    """Pull this target's pinned Clang artifact and unpack its sole gzip-compressed tar layer in Incan."""
-    registry = manifest_string(pins, "registry")?
-    clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
-    repository = manifest_string(clang, "repository")?
-    digest_value = manifest_string(clang, "digest")?
-    download = run.paths.output.joinpath("c-toolchain-download")
+pub def unpack_pinned_archive(
+    run: ReleaseRun, name: str, reference: str, download: Path, unpacked: Path,
+) -> Result[None, str]:
+    """
+    Pull one digest-pinned artifact into `download` and unpack its sole gzip-compressed tar layer into `unpacked` in
+    Incan. The pull admits only content the reference's digest names.
+    """
     require_release_step(
         run,
         release_step(
-            run,
-            "c-toolchain-pull",
-            "oras",
-            ["pull", f"{registry}/{repository}@{digest_value}", "--output", download.0],
-            run.paths.source,
-            {},
+            run, f"{name}-pull", "oras", ["pull", reference, "--output", download.0], run.paths.source, {},
         ),
     )?
     archives = io_result(download.rglob("*.tar.gz"))?
     if len(archives) != 1:
-        return Err("pinned Clang artifact must contain one .tar.gz layer")
-    unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
+        return Err(f"pinned artifact {reference} must contain one .tar.gz layer")
     make_directory(unpacked)?
     program = bundle_programs().archive_unpack
     source, held = prepare_seed_program(
@@ -410,7 +404,7 @@ def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
         run,
         release_step(
             run,
-            "c-toolchain-unpack",
+            f"{name}-unpack",
             run.seed_oven.0,
             arguments + ["--", archives[0].0, unpacked.0],
             run.paths.source,
@@ -418,6 +412,18 @@ def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
         ),
     )?
     _ = held
+    return Ok(None)
+
+
+pub def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
+    """Place this target's pinned Clang in the toolchain, from its published artifact."""
+    registry = manifest_string(pins, "registry")?
+    clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
+    repository = manifest_string(clang, "repository")?
+    digest_value = manifest_string(clang, "digest")?
+    download = run.paths.output.joinpath("c-toolchain-download")
+    unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
+    unpack_pinned_archive(run, "c-toolchain", f"{registry}/{repository}@{digest_value}", download, unpacked)?
     roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
     if len(roots) != 1 or not roots[0].joinpath(program_name("bin/clang")).is_file():
         return Err("pinned Clang archive has an unexpected root")
