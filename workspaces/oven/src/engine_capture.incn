@@ -33,6 +33,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from authority_config import USER_CONFIG, organization_config
 from engine_capture_identity import capture_identity
+from captured_source_readings import CapturedSources
 from engine_capture_roots import installed_frozen_roots
 from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
 from manifest_intent import ManifestDocument, ManifestGeneration, document_from_snapshot_with, manifest_generation
@@ -127,6 +128,10 @@ pub enum InputRole(str):
     Compiler = "compiler"
     Authority = "authority"
     MacroInput = "macro-input"
+
+    pub def supplies_module_text(self) -> bool:
+        """Whether an Incan path with this role supplies captured compiler module text."""
+        return self in [InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved]
 
 
 @derive(Eq)
@@ -264,6 +269,8 @@ pub model BuildEpoch:
     pub admitted: list[str] = []
     # None denotes a capture made before native preparation attested its dep-info.
     pub compiler_environment: Option[list[tuple[str, str]]] = None
+    # The graph retaining this epoch's exact source records; placement is not part of input identity.
+    pub source_view: str = ""
 
     pub def identity(self) -> Result[str, str]:
         """The digest of the roots, the selection and what each path in reach held; metadata never enters it."""
@@ -321,6 +328,7 @@ pub model CaptureCounters:
     pub out_of_reach: ClassCounters = ClassCounters()
     # Reads repeated because the file changed while it was read.
     pub retries: int = 0
+    pub source_lookups: int = 0
 
     pub def of(self, kind: InputClass) -> ClassCounters:
         """The row of one class of input."""
@@ -388,7 +396,7 @@ pub model CaptureResult:
     # The inputs that kept changing while they were read.
     pub unstable: list[str]
     pub counters: CaptureCounters
-    # Changed Incan text belongs to this request only, outside the durable epoch.
+    # Admitted Incan text, newly read or restored, belongs to this request outside the durable epoch.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     pub frozen: list[str] = []
     pub rust_reach: bool = false
@@ -432,12 +440,14 @@ pub def capture(
     admitted: AdmittedHome,
     probe_only: bool = false,
     reach_reads: Dict[str, ReachRead] = {},
+    sources: CapturedSources = CapturedSources(),
 ) -> Result[CaptureResult, str]:
     """
     Capture `request`, or probe an existing epoch without reading candidate source bytes. `reach_reads` are the sources
     the request's reach collection read; each still showing the metadata it was read under is admitted unread.
+    With `sources`, a reused compiler module also requires its exact selected text; missing evidence is read anew.
     """
-    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only, reach_reads)
+    return capture_with(request, previous, admitted, (path) => read_file(path), probe_only, reach_reads, sources)
 
 
 pub def capture_with(
@@ -447,6 +457,7 @@ pub def capture_with(
     reader: Callable[(Path) -> Result[bytes, str]],
     probe_only: bool = false,
     reach_reads: Dict[str, ReachRead] = {},
+    sources: CapturedSources = CapturedSources(),
 ) -> Result[CaptureResult, str]:
     """
     Capture `request` against the previous epoch, reading files with `reader` unless its reach collection read them.
@@ -462,7 +473,7 @@ pub def capture_with(
         return Err(f"capture knows the roots of `run`, `build` and `bake`, not of `{request.selection.command}`")
     mut state = Capture(
         admitted=admitted, reader=reader, probe_only=probe_only, after_projection=request.after_projection,
-        reach_reads=reach_reads,
+        reach_reads=reach_reads, sources=sources,
     )
     state.remember(previous)
     # 1. Frozen roots come first, so that nothing under them is ever checked.
@@ -499,6 +510,7 @@ model Capture:
     manifest_snapshots: Dict[str, ManifestGeneration] = {}
     root_membership: Option[WorkspaceMembers] = None
     readings: Dict[str, SourceReading] = {}
+    sources: CapturedSources = CapturedSources()
     # The sources the request's reach collection read, admitted without a second read while their metadata holds.
     reach_reads: Dict[str, ReachRead] = {}
     clock: ObservationClock = ObservationClock()
@@ -897,7 +909,7 @@ model Capture:
 
         1. A path this capture already checked is not checked again.
         2. One status query: no regular file there is an absent input.
-        3. A settled record with the same metadata keeps its digest, and the file is not read.
+        3. A settled record keeps its digest when metadata matches and its compiler text is available.
         4. Otherwise the reach collection's read of the same metadata is admitted, or the file is read until a read is
            stable, then hashed.
         """
@@ -909,6 +921,11 @@ model Capture:
         if path in self.missing:
             return Ok(Admission.Missing)
         self.counters.in_reach.inputs += 1
+        if self.after_projection and path in self.recorded and role.supplies_module_text():
+            if self.sources.holds(path, self.recorded[path].digest):
+                self.found[path] = self.recorded[path]
+                self.found[path].role = role
+                return Ok(Admission.Reused)
         self.counters.in_reach.stats += 1
         # 2. Nothing there, or a directory where a file was looked up, is recorded as absent.
         mut observed = FileMetadata(device=0, inode=0, size=0, mode=0, modified_ns=0, changed_ns=0)
@@ -924,14 +941,12 @@ model Capture:
         if path in self.recorded:
             recorded = self.recorded[path]
             if recorded.settled and recorded.metadata == observed:
-                self.found[path] = CapturedInput(
-                    path=path,
-                    role=role,
-                    metadata=observed,
-                    digest=recorded.digest,
-                    settled=true,
+                candidate = CapturedInput(
+                    path=path, role=role, metadata=observed, digest=recorded.digest, settled=true,
                 )
-                return Ok(Admission.Reused)
+                if self.reuse_source(path, role, candidate)?:
+                    self.found[path] = candidate
+                    return Ok(Admission.Reused)
         # 4. Changed or new metadata is a reason to read the bytes, unless the reach collection just read them.
         if self.probe_only:
             self.unstable.append(path)
@@ -939,6 +954,19 @@ model Capture:
         if self.admit_reach_read(path, role, observed):
             return Ok(Admission.Reused)
         return self.admit(path, role, observed)
+
+    def reuse_source(mut self, path: str, role: InputRole, recorded: CapturedInput) -> Result[bool, str]:
+        """Reuse a compiler input only with its exact text; a missing selected record takes ordinary admission."""
+        if self.probe_only or not is_incan_source_name(path) or not role.supplies_module_text():
+            return Ok(true)
+        if self.sources.selected is None:
+            return Ok(true)
+        restored = self.sources.read(path, recorded.digest, recorded.metadata.stamp())?
+        self.counters.source_lookups = self.sources.lookups
+        if let Some(reading) = restored:
+            self.readings[path] = reading
+            return Ok(true)
+        return Ok(false)
 
     def admit_reach_read(mut self, path: str, role: InputRole, observed: FileMetadata) -> bool:
         """
@@ -955,7 +983,7 @@ model Capture:
             Err(_) => return false
             Ok(source) =>
                 settled = self.clock.proves(Path(path), observed)
-                mut selected = source_reading(str(source), read.digest, retain_comments=true)
+                mut selected = source_reading(str(source), read.digest)
                 if settled:
                     selected.stamp = observed.stamp()
                 self.readings[path] = selected
@@ -1017,7 +1045,7 @@ model Capture:
                         settled = proved and (before == after or self.clock.proves(Path(path), after))
                         if is_incan_source_name(path):
                             if let Ok(source) = content.decode("utf-8", "strict"):
-                                mut selected = source_reading(source, digest, retain_comments=true)
+                                mut selected = source_reading(source, digest)
                                 if settled:
                                     selected.stamp = after.stamp()
                                 self.readings[path] = selected
@@ -1056,7 +1084,9 @@ model Capture:
         # 1. Bytes that never held still for a read are not admitted.
         if len(self.unstable) > 0:
             return Ok(self.outcome(CaptureOutcome.Unstable, None))
-        epoch = self.epoch(request)
+        mut epoch = self.epoch(request)
+        if let Some(prior) = previous:
+            epoch.source_view = prior.source_view
         match previous:
             None => return Ok(self.outcome(CaptureOutcome.Changed, Some(epoch)))
             Some(prior) =>

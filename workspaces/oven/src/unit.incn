@@ -272,7 +272,7 @@ pub model UnitDescription:
         if let Some(readings) = self.source_readings:
             captured = readings.as_ref()
             if path.0 in captured:
-                return Ok(captured[path.0].text)
+                return captured[path.0].text()
         return io_result(path.read_text("utf-8", "strict"))
 
     pub def native_crate(self) -> str:

@@ -36,9 +36,10 @@ from compiler_projection_cache import editable_dependency_projection_key
 from compiler_rust_witnesses import stage_rust_replay
 from compiler_signature_documentation import SignatureDocSelection, stage_current_documentation
 from core_process import executable
+from captured_source_readings import source_reference_key, stage_source_reference
 from loaf.observation import FileMetadata, Ledger, observe, source_reading, trace
 from jec import begin as begin_work, record as record_work
-from compiler_graph_records import EditCutoff, decode_record_key
+from compiler_graph_records import EditCutoff, EditReaders, decode_record_key
 from compiler_plan_reads import PlanReads
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
@@ -81,7 +82,7 @@ pub model PreparedSourceInputs:
     # Authored changes confined to a published dependency's documentation or trivia.
     pub provider_trivia_only: set[Tuple[str, str]] = set()
 
-    pub def changes_plan_inputs(self, origin: str, cutoff: EditCutoff = EditCutoff()) -> Result[bool, str]:
+    pub def changes_plan_inputs(self, origin: str, readers: Borrowed[EditReaders]) -> Result[bool, str]:
         """
         Whether the capture changes something the selected graph's retained plans were made from, as each family
         declares it (`SourceFamily.plan_reading`). A native Bakery hit publishes these projections without plans of
@@ -94,12 +95,27 @@ pub model PreparedSourceInputs:
         Dependency documentation, comments and blank lines can move raw declarations while the projected native
         code stays the same. The executable's key still authenticates the provider's published semantics and archive.
         An active cutoff also proves which origins read an edit: changed provider records with no reader in this unit
-        do not invalidate its plans. An inactive cutoff retains the conservative rule.
+        do not invalidate its plans. A newly discovered digest-addressed Rust declaration has no retained plan to
+        invalidate unless the same authoritative sweep names a reader in this unit. An inactive cutoff retains the
+        conservative rule. This decision reuses that sweep without reading the graph again.
         """
+        let cutoff: Borrowed[EditCutoff] = readers.cutoff
+        mut read_declarations: set[str] = set()
+        if cutoff.active:
+            for input in readers.direct:
+                if input.input.family != SourceFamily.LibraryDeclaration.value():
+                    continue
+                for reader in input.readers:
+                    if reader.output.origin == origin:
+                        read_declarations.add(encode_record_key(input.input)?)
+                        break
         for key in self.keys:
             family = source_family(key)?
             if key.origin != origin and cutoff.active and origin not in cutoff.reader_origins:
                 continue
+            if cutoff.active and family == SourceFamily.LibraryDeclaration:
+                if encode_record_key(key)? not in read_declarations:
+                    continue
             module = (key.origin, key.identity)
             if module in self.provider_trivia_only:
                 continue
@@ -260,9 +276,7 @@ model SourceStaging:
         mut chosen: list[tuple[int, tuple[str, str]]] = []
         for index in range(len(inputs)):
             input = inputs[index]
-            if not is_incan_source_name(input.path) or input.role not in [
-                InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
-            ]:
+            if not is_incan_source_name(input.path) or not input.role.supplies_module_text():
                 continue
             if let Some(identity) = self.identity(input.path, input.role == InputRole.ProjectMember)?:
                 package, module = identity
@@ -319,6 +333,7 @@ model SourceStaging:
         )
         carried = not self.validated and self.carry_selected(capture, identity)?
         if carried:
+            self.retain_carried_source(input, identity)?
             if local:
                 self.carried.add(identity[1])
             return Ok(None)
@@ -412,7 +427,7 @@ model SourceStaging:
                 self.provider_trivia_only.add(identity)
                 return Ok(None)
             prior_digest = hexlify(sha256.digest(raw))
-            if source_reading(previous, prior_digest).positioned_digest == code:
+            if source_reading(previous, prior_digest).positioned_digest()? == code:
                 return Ok(None)
         self.moved.append(identity)
         return Ok(None)
@@ -463,6 +478,7 @@ model SourceStaging:
         slot = encode_record_key(key)?
         header = capture_root_header(self.engine, record, directory)?
         mut previous: list[str] = []
+        mut previous_paths: Dict[str, str] = {}
         if let Some(stored) = self.prior(slot, "source-tree")?:
             text = source_text(key, stored)?
             held = text.startswith(header) and not self.validated
@@ -472,6 +488,7 @@ model SourceStaging:
                     self.carry_module(parts[0], (package, parts[1]))
                 elif len(parts) == 2:
                     previous.append(parts[1])
+                    previous_paths[parts[1]] = parts[0]
             if held:
                 return Ok(None)
         mut lines = [header]
@@ -496,6 +513,8 @@ model SourceStaging:
             self.stage(input, (package, module))?
             lines.append(f"{path}\t{module}\n")
         for module in previous:
+            if module not in current or previous_paths[module] != current[module]:
+                stage_delete(self.prepared, source_reference_key(previous_paths[module]))
             if module not in current:
                 self.retired(package, module)?
         self.staged(SourceProjectionRecord(key=key, text="".join(lines), start=0, end=0))?
@@ -518,6 +537,14 @@ model SourceStaging:
         if self.retain_projections:
             self.dependency_modules[path] = identity
 
+    def retain_carried_source(mut self, input: CapturedInput, identity: tuple[str, str]) -> Result[None, str]:
+        """Repair missing raw-source custody without reprojecting or invalidating an unchanged semantic module."""
+        if let Some(readings) = self.unit.source_readings:
+            captured = readings.as_ref()
+            if input.path in captured and captured[input.path].source_view != self.selected.view:
+                _ = self.source_input(input, identity, Path(input.path))?
+        return Ok(None)
+
     def source_input(
         mut self, input: CapturedInput, identity: Tuple[str, str], path: Path,
     ) -> Result[tuple[str, str], str]:
@@ -531,8 +558,10 @@ model SourceStaging:
                 reading = captured[path.0]
                 if reading.raw_digest != input.digest:
                     return Err(f"captured source {path.0}: selected bytes differ from their input digest")
-                self.source_witnesses(identity, reading.text, reading.comments)?
-                return Ok((reading.text, reading.positioned_digest))
+                projected = reading.projection()?
+                source = reading.text()?
+                self.source_witnesses(identity, path.0, source, projected[1])?
+                return Ok((source, projected[0]))
 
         # An uncaptured projection still uses filesystem text semantics, derived from the same byte read as the witness.
         reading = begin_work()
@@ -545,18 +574,21 @@ model SourceStaging:
             Ok(source) => source
             Err(error) => return Err(f"captured source {path.0}: invalid UTF-8: {str(error)}")
         semantic = io_result(_decode_text(path, content, "utf-8", "strict"))?
-        observed = source_reading(raw, digest, retain_comments=true)
-        self.source_witnesses(identity, raw, observed.comments)?
-        return Ok((semantic, observed.positioned_digest))
+        observed = source_reading(raw, digest)
+        projected = observed.projection()?
+        self.source_witnesses(identity, path.0, raw, projected[1])?
+        return Ok((semantic, projected[0]))
 
 
     def source_witnesses(
-        mut self, identity: Tuple[str, str], raw: str, comments: str,
+        mut self, identity: Tuple[str, str], path: str, raw: str, comments: str,
     ) -> Result[None, str]:
         """Publish observed text in the existing transaction without adding compiler invalidation inputs."""
         raw_slot = encode_record_key(raw_source_key(identity[0], identity[1]))?
         comment_slot = encode_record_key(source_comments_key(identity[0], identity[1]))?
-        stage_put(self.prepared, raw_slot, encode_source_text(raw)?)
+        encoded = encode_source_text(raw)?
+        stage_source_reference(self.prepared, path, identity[0], identity[1], encoded)?
+        stage_put(self.prepared, raw_slot, encoded)
         stage_put(self.prepared, comment_slot, encode_source_text(comments)?)
         return Ok(None)
 

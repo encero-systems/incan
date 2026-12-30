@@ -193,11 +193,11 @@ def verify_captured_reading(source: Path, text: str, digest: str, root: Path) ->
     named = root.joinpath("captured-ledger.crumb")
     mut first = load_ledger(named)
     first.readings = Some(Rc.new({source.0: reading}))
-    assert first.digest(source)? == reading.raw_digest and first.code_digest(source)? == reading.positioned_digest
+    assert first.digest(source)? == reading.raw_digest and first.code_digest(source)? == reading.positioned_digest()?
     assert first.hashed == 0
     first.save()?
     mut next = load_ledger(named)
-    assert next.digest(source)? == reading.raw_digest and next.code_digest(source)? == reading.positioned_digest
+    assert next.digest(source)? == reading.raw_digest and next.code_digest(source)? == reading.positioned_digest()?
     assert next.hashed == 0
     return Ok(None)
 

@@ -52,7 +52,7 @@ const EPOCH: bytes = b"bldepo\x00"
 const EPOCH_PAGE: bytes = b"bldepg\x00"
 const HEAD: bytes = b"bldhd3\x00"
 const META_ID: str = "tuple<i64,i64,i64,i64,i64,i64,string,i64>"
-const CURRENT_EPOCH_VERSION: int = 10
+const CURRENT_EPOCH_VERSION: int = 11
 const METADATA_VOLUME_PART: int = 6
 const METADATA_INODE_HIGH_PART: int = 7
 # Each capture frame keeps the graph record family's existing encoded-byte boundary.
@@ -82,6 +82,7 @@ def epoch_description() -> Description:
         ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
         ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"),
         ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
+        ModelField(identity=b"srcvue", name="source_view", storage="string"),
         ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
         ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
     ])
@@ -248,6 +249,7 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
     witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
     fields.append(required_value(b"witenv", Value.List([])))
     fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
+    fields.append(required_value(b"srcvue", Value.Text(epoch.source_view)))
     fields.extend([
         required_value(b"birthi", Value.List([])),
         required_value(b"birthl", Value.List([])),
@@ -344,6 +346,7 @@ pub def read_epoch(data: bytes) -> Result[Option[BuildEpoch], str]:
         declarations=declarations,
         admitted=read_texts(fields[b"admitt"])?,
         compiler_environment=environment,
+        source_view=text(fields[b"srcvue"])?,
     )))
 
 
@@ -385,7 +388,7 @@ def paged_epoch_fields(data: bytes) -> Result[Option[tuple[list[ValueField], boo
     if data[:4] != b"CRMB":
         return Ok(None)
     envelope = read_page_envelope(data)?
-    mut fields = match retained_fields(data[envelope.start:envelope.end], EPOCH, epoch_description(), 11)?:
+    mut fields = match retained_fields(data[envelope.start:envelope.end], EPOCH, epoch_description(), 12)?:
         Some(found) => found
         None => return Ok(None)
     if envelope.count is None:
