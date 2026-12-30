@@ -3,9 +3,13 @@
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry, registry_document
+from pub::incan_registry_contract import (
+    INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry, NativeOwner, registry_document,
+)
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
-from installed_registry_files import own_seed_registry, select_seed_registry, write_registry, write_selection
+from installed_registry_files import (
+    own_receipt, own_seed_registry, select_seed_registry, unit_owners, write_registry, write_selection,
+)
 from registry_checksums import prepare_seed_registry
 from release_helpers import read_json
 from release_registry_fixture import assert_paired_registry
@@ -62,7 +66,7 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     document = json_result(JsonValue.parse(CLOSURE))?
     selection = json_result(JsonValue.parse(SELECTION))?
     # 1. The projection is compared as text, which is what an earlier Oven and its digests see.
-    write_registry(registry.joinpath("closure.json"), document)?
+    write_registry(registry.joinpath("closure.json"), document, {})?
     write_selection(registry.joinpath("selected.json"), selection)?
     assert_paired_registry(registry)?
     typed = InstalledRegistry.read(io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?)?
@@ -78,13 +82,13 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     mut fields = json_result(document.expect_object())?
     fields["units"] = JsonValue.array([])
     fields["externs"] = JsonValue.object({})
-    write_registry(candidate.joinpath("closure.json"), JsonValue.object(fields))?
+    write_registry(candidate.joinpath("closure.json"), JsonValue.object(fields), {})?
     assert_paired_registry(candidate)?
     assert io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())? == before
     # 3. An unknown resolution mode has no typed form.
     kept = read(registry.joinpath("closure.json"))?
     unknown = json_result(JsonValue.parse(CLOSURE.replace("\"lowest\"", "\"latest\"")))?
-    assert write_registry(registry.joinpath("closure.json"), unknown).is_err()
+    assert write_registry(registry.joinpath("closure.json"), unknown, {}).is_err()
     assert read(registry.joinpath("closure.json"))? == kept
     assert_paired_registry(registry)?
     return Ok(None)
@@ -158,4 +162,42 @@ pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None,
     write(seed.parent().joinpath("toolchain.json"), '{"registry_units":"registry/closure.json"}')?
     select_seed_registry(toolchain, seed.parent())?
     assert read_json(toolchain.joinpath("toolchain.json"))?.get("registry_lock").is_none()
+    return Ok(None)
+
+
+pub def test_the_typed_record_alone_keeps_each_units_native_owners() -> Result[None, str]:
+    """
+    1. A unit's compiler owners are written to the typed record and copied from it, never to the JSON document.
+    2. A home without a record, or with one of another revision, names no owner.
+    3. A damaged record is refused by its path, since dropping its owners would hide a substitute.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    seed = temporary.path().joinpath("seed")
+    make_directory(seed)?
+    closure = seed.joinpath("closure.json")
+    document = json_result(JsonValue.parse(CLOSURE))?
+    entry = "sha256:" + "".join(list.repeat("1", 64))
+    # 1. The seeded home reads them back from its own copy.
+    owner = NativeOwner(library="zstd", recorded="sha256:aa", substitute=Some("sha256:bb"))
+    write_registry(closure, document, {entry: [owner]})?
+    assert "sha256:bb" not in read(closure)?
+    assert json_result(read_json(closure)?.to_json())? == json_result(document.to_json())?
+    home = temporary.path().joinpath("home")
+    make_directory(home)?
+    own_receipt(closure, home)?
+    copied = unit_owners(home.joinpath("closure.json"))?
+    assert list(copied.keys()) == [entry] and copied[entry] == [owner]
+    assert_paired_registry(home)?
+    # 2. The record of a contract without the field has every other declaration unchanged.
+    record = seed.joinpath(INSTALLED_REGISTRY)
+    current = read(record)?
+    write(record, current.replace("refusal", "refused"))?
+    assert len(unit_owners(closure)?) == 0
+    io_result(record.unlink())?
+    assert len(unit_owners(closure)?) == 0
+    # 3. Truncated bytes are no revision of anything.
+    write(record, current[:len(current) // 2])?
+    match unit_owners(closure):
+        Ok(_) => return Err("a damaged record was read as one without owners")
+        Err(reason) => assert record.0 in reason, reason
     return Ok(None)

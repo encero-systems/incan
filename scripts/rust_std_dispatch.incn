@@ -105,11 +105,17 @@ def linker_inputs(scratch: Path, exports: list[str], metadata: bytes) -> Result[
     return write(scratch.joinpath("std.exports"), "\n".join(exports) + "\n")
 
 
+pub def macos_sdk() -> Result[str, str]:
+    """The macOS SDK this host selects: `SDKROOT`, or the one of its selected developer directory."""
+    selected = get_or("SDKROOT", "")
+    if selected != "":
+        return Ok(selected)
+    return Ok(command_text("xcrun", ["--sdk", "macosx", "--show-sdk-path"])?.strip())
+
+
 def build_dylib(stock: Path, scratch: Path, shim: Path, install_name: str, exports: list[str]) -> Result[None, str]:
     """Compile the shim and metadata and link just the pinned archive closure."""
-    mut sdk = get_or("SDKROOT", "")
-    if sdk == "":
-        sdk = command_text("xcrun", ["--sdk", "macosx", "--show-sdk-path"])?.strip()
+    sdk = macos_sdk()?
     version = manifest_string(read_json(Path(sdk).joinpath("SDKSettings.json"))?, "Version")?
     clang = command_text("xcrun", ["--find", "clang"])?.strip()
     ld = command_text("xcrun", ["--find", "ld"])?.strip()

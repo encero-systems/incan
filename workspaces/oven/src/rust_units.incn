@@ -536,7 +536,10 @@ pub def build_dependencies(
 ) -> Result[Dict[str, BuiltUnit], str]:
     """Prepare reached dependencies against one installed compiler generation."""
     mut prepared = prepared_build(request)?
-    prepared.registry = selected_registry(prepared.registry, facets, prepared.profile)?
+    prepared.registry = selected_registry(
+        prepared.registry, facets, prepared.profile,
+        prepared.provider_body_work, prepared.unattended, prepared.project,
+    )?
     return build_prepared_dependencies(prepared, facets, include_root)
 
 
@@ -872,7 +875,9 @@ pub def library_compile_arguments(
     producer_profile: str = "",
 ) -> Result[list[str], str]:
     """Frame one facet's native command, optionally using an installed producer's fixed profile policy."""
-    profile = selected_producer_profile(request.profile, producer_profile)
+    profile = match producer_profile:
+        "" => request.profile
+        _ => producer_profile
     unit = artifact_context(facet, declared, profile)?
     dependencies = directory.joinpath("library.d")
     arguments = library_arguments(declared)
@@ -900,13 +905,6 @@ pub def library_compile_arguments(
         + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?
         + macro_link_arguments(declared.kind, f"lib{declared.crate_name}-{unit}", linked),
     )
-
-
-def selected_producer_profile(requested: str, producer: str) -> str:
-    """Use an installed producer's policy when supplied, or the local consumer's requested profile otherwise."""
-    if producer != "":
-        return producer
-    return requested
 
 
 def compile_local_rust_library(

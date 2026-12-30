@@ -39,7 +39,8 @@ def test_components_replace_sealed_names_and_a_failed_description_removes_its_st
     triple = "x86_64-pc-windows-msvc"
     make_directory(home.joinpath("bin"))?
     io_result(home.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-fixture/bin/incan")))?
-    context = later_context(["registry", source.0, home.0, triple, "builder", "helper", root.joinpath("out").0])?
+    context = later_context(["registry", source.0, home.0, triple, "builder", "helper", root.joinpath("out").0], "/owner")?
+    assert context.link_owner == "/owner"
     assert context.toolchain_directory().0 == release.joinpath("targets").joinpath(triple).0
     assert context.with_repo(root).toolchain_directory().0 == context.toolchain_directory().0
     make_directory(source.joinpath("scripts/target_facts"))?

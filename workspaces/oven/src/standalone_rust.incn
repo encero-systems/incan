@@ -14,6 +14,8 @@ from publication import publish_binary
 from source_graph_records import IMPORTS_SCHEMA, decode_imports, encode_imports
 from build_state import decoded_build_state
 from rust_registry import read_registry_units
+from registry_profile_bakes import realize_profiles
+from provider_body_work import ProviderBodyWork
 from registry_units import RegistrySelection
 from rust_target import decoded
 from registry_units import RegistryDemand, RegistryUnits
@@ -41,6 +43,7 @@ pub def standalone_selection(
     described: UnitDescription,
     toolchain: Toolchain,
     asked: Option[UnitDescription] = None,
+    work: Option[ProviderBodyWork] = None,
 ) -> Result[tuple[list[NativeCrate], RegistryUnits], str]:
     """
     Resolve standalone Rust imports that need compiled registry units. The linked description already binds the
@@ -74,12 +77,13 @@ pub def standalone_selection(
         [request.crate_name for request in requests],
         roots,
     )?
-    registry = available.select(
+    planned = available.select(
         [RegistryDemand(selection=selections[name], domain="target") for name in sorted(
             [name for name in selections.keys()],
         )],
         described.profile,
     )?
+    registry = realize_profiles(planned, described.profile, work, described.unattended, described.project_root)?
     mut externs: list[NativeCrate] = []
     for name in sorted([name for name in selections.keys()]):
         artifact = registry.artifact_for(selections[name], "target")?

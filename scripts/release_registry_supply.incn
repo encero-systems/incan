@@ -10,14 +10,16 @@ from archive_registry_generation import (
     select_registry_generation, selected_document,
 )
 from check_support import io_result, json_result, read, required_items, required_text, write
-from installed_registry_files import write_registry
+from installed_registry_files import unit_owners, write_registry
+from link_owners import named_owner_refusal, record_link_owners
 from native_build import (
-    NativeContext, StandardGeneration, common_environment, readmit_build_home, require_native_step, standard_profiles,
+    NativeContext, common_environment, readmit_build_home, require_native_step,
     step,
 )
 from registry_checksums import PreparedRegistrySupply, checked_offer_document
 from registry_pin_transition import RefreshDemand, RegistryPinTransition
 from registry_supply import qualify_registry_modes
+from registry_profiles import registry_profile, require_profile_supply, require_registry_profiles
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
 from release_git import command_text
@@ -26,8 +28,10 @@ from release_paths import placed_path
 from release_registry_index import (
     RegistryIndex, STAGED_PLAN, STAGED_SUPPLY, enroll_index, prepare_index, quoted,
 )
-from release_registry_records import oven_handoff, read_closure, read_resolution, release_roots, reused_roots
-from release_support import digest, write_json
+from release_registry_records import (
+    other_contract_remedy, oven_handoff, read_closure, read_resolution, release_roots, reused_roots,
+)
+from release_support import Step, digest, write_json
 
 const REFRESH: str = "registry-pin-refresh"
 const PUBLISHER_VIEW: str = "registry-pin-publisher-view"
@@ -58,13 +62,15 @@ pub def publish_registry_supply(
     Publish the candidate's declared registry offer and say whether its toolchain changed, so the caller readmits it.
 
     1. Resolve the declarations against the pinned source index and compare their exact graphs with the seed's.
-    2. Publish the exact graphs the seed lacks in the shipped profiles.
-    3. Qualify the declared offer; an offer the candidate already holds changes nothing.
+    2. Publish the exact graphs the seed lacks in the release profile.
+    3. Qualify the declared offer; an offer the candidate already holds changes nothing. Either way the evidence
+       names the compiler owner of every native library in the registry the candidate ends with.
     """
     toolchain = context.toolchain_directory()
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     selected = selected_document(toolchain, manifest, "registry_units")?
     closure = read_json(selected)?
+    require_registry_profiles(closure)?
     root = context.lane.joinpath(STAGED_SUPPLY)
     io_result(root.mkdir(true, false))?
     physical = io_result(root.resolve())?
@@ -73,16 +79,18 @@ pub def publish_registry_supply(
         None => prepare_index(context, physical, supply.pins)?
     linked = installed_links(toolchain, manifest, closure)?
     publication = resolve_and_publish(context, physical, target, supply, closure, index, linked)?
+    mut changed = true
     if len(publication.producers) == 0:
         qualified = qualify_registry_modes(closure, supply.offers, publication.modes, target)?
         complete = checked_offer_document(qualified, supply.offers, target)?
-        if json_result(closure.to_json())? == json_result(complete.to_json())?:
-            return Ok(false)
-        write_registry(selected, complete)?
+        changed = json_result(closure.to_json())? != json_result(complete.to_json())?
+        if changed:
+            write_registry(selected, complete, unit_owners(selected)?)?
     else:
         prepared = prepare_registry_generation(
             toolchain, STAGED_SUPPLY, publication.producers, supply.pins, Some(supply.offers), Some(publication.modes),
         )?
+        require_registry_profiles(read_json(toolchain.joinpath(STAGED_SUPPLY).joinpath("closure.json"))?)?
         select_registry_generation(toolchain, STAGED_SUPPLY, prepared)?
         write_json(context.evidence.joinpath("registry-release-supply.json"), JsonValue.object({
             "schema": JsonValue.string("incan.release.registry-supply/1"),
@@ -91,16 +99,23 @@ pub def publish_registry_supply(
             "selected_sha256": JsonValue.string(prepared.selected_sha256),
             "issued_entries": JsonValue.array(prepared.issued_entries),
         }))?
-    return Ok(true)
+    record_link_owners(selected_closure(toolchain)?, context.evidence)?
+    return Ok(changed)
+
+
+def selected_closure(toolchain: Path) -> Result[Path, str]:
+    """The registry closure the toolchain manifest names now, after a publication selected its own."""
+    return selected_document(toolchain, read_json(toolchain.joinpath("toolchain.json"))?, "registry_units")
 
 
 pub def refresh_registry_pins(
     context: NativeContext, target: str, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
+    staged_sources: Option[Path] = None,
 ) -> Result[RegistryIndex, str]:
     """
     Replace stale registry bindings before the candidate's first source provider builds.
 
-    1. Lock the affected source demands with the conductor and publish them in their original profiles.
+    1. Lock affected demands with the conductor, using release for targets and retained profiles for hosts.
     2. Require their replacements and select one checked registry generation for candidate compilation. The
        inherited entries nothing links are retired without a replacement, each reported by name and version.
     """
@@ -109,6 +124,14 @@ pub def refresh_registry_pins(
     # 1. The ordinary publisher borrows unchanged inputs from the stage graph it still keeps, never a retired entry.
     toolchain = context.toolchain_directory()
     retired = transition.retired()
+    selected = selected_document(toolchain, read_json(toolchain.joinpath("toolchain.json"))?, "registry_units")?
+    source_inputs = registry_source_inputs(context)
+    if let Some(staged) = staged_sources:
+        if staged.exists() and staged != source_inputs:
+            io_result(source_inputs.symlink_to(staged))?
+    require_profile_supply(
+        read_json(selected)?, supply.pins, sorted(list(transition.entries.keys())),
+    )?
     stage = select_publisher_view(toolchain, PUBLISHER_VIEW, retired)?
     index_root = context.lane.joinpath(STAGED_SUPPLY)
     io_result(index_root.mkdir(true, false))?
@@ -121,7 +144,7 @@ pub def refresh_registry_pins(
     rustc = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--version"])?.strip()
     mut by_profile: Dict[str, list[RegistryLock]] = {}
     mut locks: list[RegistryLock] = []
-    profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
+    profiles = ["release", "debug"]
     for profile in profiles:
         requested = refresh_locks(
             context, physical, oven, environment, transition.roots, profile, transition.requested(),
@@ -129,7 +152,10 @@ pub def refresh_registry_pins(
         if len(requested) != 0:
             by_profile[profile] = requested
             locks.extend(requested)
-    stage_locked_archives(context, index, locks, REFRESH)?
+    mut missing: list[RegistryLock] = []
+    for profile in by_profile.keys():
+        missing.extend([lock for lock in by_profile[profile] if len(lock.reused[profile]) == 0])
+    stage_locked_archives(context, index, missing, REFRESH)?
     mut producers: list[RegistryProducerSelection] = []
     for profile in [profile for profile in profiles if profile in by_profile]:
         producers.append(compile_profile(
@@ -143,6 +169,7 @@ pub def refresh_registry_pins(
     )?
     for note in transition.feature_notes(prepared.issued_entries)?:
         println(f"registry pin refresh: {note}")
+    require_registry_profiles(read_json(toolchain.joinpath(REFRESH).joinpath("closure.json"))?)?
     select_registry_generation(toolchain, REFRESH, prepared)?
     write_json(context.evidence.joinpath(f"{REFRESH}.json"), JsonValue.object({
         "target": JsonValue.string(target),
@@ -151,6 +178,7 @@ pub def refresh_registry_pins(
         "selected_sha256": JsonValue.string(prepared.selected_sha256),
         "published_entries": JsonValue.array(prepared.issued_entries),
     }))?
+    record_link_owners(selected_closure(toolchain)?, context.evidence)?
     return Ok(index)
 
 
@@ -163,7 +191,7 @@ pub def refresh_carriers(
     """
     mut requests: list[tuple[str, str]] = []
     for row in rows:
-        if required_text(row, "profile")? != profile:
+        if registry_profile(row)? != profile:
             continue
         loaf = required_text(row, "loaf")?
         version = required_text(row, "version")?
@@ -241,7 +269,7 @@ def resolve_and_publish(
     oven = oven_surface(root, Path(context.builder))?
     environment = publisher_environment(context, root)
     locks = lock_declarations(context, root, oven, environment, screen.demands)?
-    profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
+    profiles = ["release"]
     stage_missing_archives(context, index, locks, profiles)?
     rustc = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--version"])?.strip()
     mut producers: list[RegistryProducerSelection] = []
@@ -295,7 +323,7 @@ pub def installed_links(toolchain: Path, manifest: JsonValue, closure: JsonValue
     return Ok(linked)
 
 
-def publisher_environment(context: NativeContext, index_root: Path) -> Dict[str, str]:
+pub def publisher_environment(context: NativeContext, index_root: Path) -> Dict[str, str]:
     """Use one pinned source plan for stage publication and shipped-Oven qualification."""
     mut environment = common_environment(context)
     environment["INCAN_TARGET_SOURCES"] = index_root.joinpath(STAGED_PLAN).0
@@ -378,7 +406,7 @@ def lock_carrier(
     require_native_step(context, step(
         context, name, oven.0, ["lock", "--versions", mode, project.0], environment, project,
         context.evidence.joinpath(f"{name}.log"),
-    ))?
+    )).map_err((reason) => reason.strip() + other_contract_remedy(reason))?
     lock = project.joinpath("oven.lock")
     text = read(lock)?
     document = TomlValue.parse(text).map_err((error) => f"{lock.0}: {error.message()}")?
@@ -414,6 +442,12 @@ def published_roots(closure: Path, locks: list[RegistryLock]) -> Result[Dict[str
     return Ok(roots)
 
 
+pub def run_publisher(context: NativeContext, child: Step, seed: bool = false) -> Result[None, str]:
+    """Run one registry publication; a refusal for want of a compiler owner names the option it lacks."""
+    return require_native_step(context, child)
+        .map_err((reason) => named_owner_refusal(reason, context.link_owner, seed))
+
+
 def compile_profile(
     context: NativeContext, root: Path, oven: Path, index: RegistryIndex, locks: list[RegistryLock], target: str,
     profile: str, rustc: str, environment: Dict[str, str],
@@ -426,9 +460,9 @@ def compile_profile(
         "--profile", profile, "--sources", registry_source_inputs(context).joinpath("sources").0,
         "--index", index.root.0, "--out", output.0,
     ]
-    require_native_step(context, step(
+    run_publisher(context, step(
         context, name, oven.0, arguments, environment, root, context.evidence.joinpath(f"{name}.log"),
-    ))?
+    ), locks[0].seed)?
     compiler = locks[0].compiler
     for lock in locks:
         if digest(lock.path)? != lock.digest or lock.compiler != compiler:

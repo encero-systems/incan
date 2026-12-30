@@ -1,6 +1,7 @@
 """Options and selected-graph verification for the registry publisher's ordinary compile-closure command."""
 
 from std.fs import Path
+from pub::incan_registry_contract import NativeOwner
 from closure_sources import (
     ClosureLock, LockedSource, SourceIndex, StagedSource, archive_digest, coordinates, locked_source, source_entry,
 )
@@ -169,6 +170,8 @@ pub model RealizedUnit:
     pub library: ProductFile
     pub graph: ProductFile
     pub portable: ProductFile
+    # The compiler owners of the native libraries built into it. A reused unit's stay with its installed record.
+    pub native_owners: list[NativeOwner] = []
     pub reused: bool = false
 
 
@@ -558,6 +561,7 @@ def publication_difference(left: RealizedUnit, right: RealizedUnit) -> str:
         ("library", left.library.digest == right.library.digest),
         ("graph", left.graph.digest == right.graph.digest),
         ("portable inputs", left.portable.digest == right.portable.digest),
+        ("native owners", left.native_owners == right.native_owners),
         ("edges", linked_units(left.edges) == linked_units(right.edges)),
     ]
     return ", ".join([name for name, same in checks if not same])

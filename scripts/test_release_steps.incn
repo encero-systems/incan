@@ -82,6 +82,9 @@ def test_a_step_record_round_trips_every_typed_field_in_canonical_text() -> Resu
     read_back = read_step_record(path, text)?
     assert read_back.step == CANDIDATE_COMPILER
     assert read_back.identity.differences(identity()) == []
+    mut named = identity()
+    named.link_owner = "/owner"
+    assert named.differences(read_back.identity) == ["link_owner: recorded , now /owner"]
     assert read_back.conductor == "/out/lane/oven" and read_back.driver == "/out/driver"
     assert read_back.evidence.units == 31 and read_back.evidence.bytes == 4096
     assert read_back.evidence.manifest_member == "driver-units/ee/manifest.comic"

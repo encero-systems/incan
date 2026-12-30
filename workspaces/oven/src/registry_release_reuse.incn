@@ -5,6 +5,7 @@ from closure_compile import Binding, SelectedEdge, binding_edges, dependency_bin
 from closure_sources import locked_source
 from lock_format import OvenLock
 from registry_units import RegistryUnit, RegistryUnits, ReusedRegistryUnit
+from registry_profile_selection import matches_profile
 from json_fields import required_text
 from target_selection import build_host
 
@@ -67,6 +68,8 @@ class SeedProducers:
         provenance and native dependency evidence.
         """
         if unit.domain != binding.domain or not unit.recorded or unit.refusal != "":
+            return Ok(false)
+        if not matches_profile(unit, binding.domain, self.profile):
             return Ok(false)
         if not unit.compiled_for(binding.target, build_host()):
             return Ok(false)

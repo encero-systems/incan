@@ -25,6 +25,7 @@ Options:
 
 - `--jobs N` and `--timeout SECONDS` set the process budgets: how many cases and builds run at once, and how long one step may run before the release stops it. The defaults are 4 and 3600. The timeout default fits the longest step the release runs, the support-tool build, which takes about 20 minutes on a Mac and longer on Linux; the release workflow passes the same value. A step that times out is stopped together with the build work it handed to its home's engine, so nothing it started keeps running.
 - `--prove-fixed-point` rebuilds the toolchain with itself twice more and requires the second and third generations to be byte-identical. Release production uses it; an ordinary check can leave it out, because it builds two more generations.
+- `--link-owner DIR` names one local compiler directory for registry Loaves whose C objects were recorded with a compiler this host does not have. Without it such a release stops and names the option. A published seed of 0.6.0-dev.16 or earlier takes no such directory when it recompiles registry Loaves whose pins moved. The release prints the compiler owner of each native library in the registry it ends with, inherited units included, and keeps the list in `native-link-owners.txt` beside its step logs.
 - `--keep-trees` keeps the work trees that a passing run otherwise removes after measuring them.
 
 The program exits `0` and prints `release receipt:` with the receipt's path when the release qualifies. It exits `1` when a phase refuses the release, and `2` when the arguments are wrong.

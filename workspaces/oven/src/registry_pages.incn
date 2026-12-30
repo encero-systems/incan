@@ -14,6 +14,7 @@ from observation import PROVEN_STAMP_PREFIX, Observation, ObservationClock, obse
 from registry_codec import Catalog, REGISTRY_PAGE_SCHEMA as PROFILE, decode, encode
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from registry_units import RegistryUnit, sole_library
+from registry_profile_selection import source_only
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value
 from pub::incan_platform.store import begin, commit, get, put
 from store_path_conversion import ClientStoreAdmission, snapshot
@@ -72,6 +73,8 @@ pub def admit_catalog(catalog: Catalog) -> Result[None, str]:
     mut paths: list[str] = []
     mut stamps: list[str] = []
     for index in range(len(catalog.units)):
+        if source_only(catalog.units[index]):
+            continue
         paths.append(catalog.units[index].directory)
         stamps.append(catalog.listings[index])
         artifact = match catalog.units[index].artifact:
@@ -136,6 +139,10 @@ pub model CompletionObservations:
     ) -> None:
         """Observe each directory before selecting artifacts from it, in closure row order."""
         for unit in units:
+            if source_only(unit):
+                self.listings.append("")
+                self.artifacts.append("")
+                continue
             directory = self.observed(unit.directory, clock)
             self.listings.append(directory)
             match artifact_path(unit):
@@ -157,6 +164,8 @@ pub def current(catalog: Catalog) -> bool:
     """Every directory and artifact still has its recorded generation; missing inputs invalidate the completion."""
     for index in range(len(catalog.units)):
         unit = catalog.units[index]
+        if source_only(unit):
+            continue
         if stamp(unit.directory) != catalog.listings[index] or artifact_stamp(unit) != catalog.artifacts[index]:
             return false
     return true

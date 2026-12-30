@@ -26,12 +26,10 @@ from relink import (
     prepare_compiler_home,
     readmit,
     refresh_compiler_home,
-    relink_arguments,
-    run,
-    seed_candidate_toolchain,
-    standard_context,
+    run, seed_candidate_toolchain, standard_context,
     withdraw_seed_providers,
 )
+from relink_options import relink_arguments
 from relink_home import RelinkCustody, RelinkTools, require_one_generation
 from relink_test_fixture import MANIFEST_HEAD, executable, manifest_path, write_manifest
 from relink_timing import relink_timing_lines, relink_timings
@@ -423,8 +421,10 @@ def test_a_home_the_relink_removes_builds_and_readmits_in_its_own_bakery() -> Re
     assert "INCAN_BAKERY" not in common_environment(standard_context(relink)?)
     # 2. The candidate's steps, the builder change keeping the rule.
     candidate = home.joinpath(CANDIDATE_HOME)
-    building = relink.in_candidate(candidate)
+    mut building = relink.in_candidate(candidate)
     assert building.built_by(root.joinpath("oven")).private_home
+    building.link_owner = "/owner"
+    assert standard_context(building.built_by(root.joinpath("oven")))?.link_owner == "/owner"
     expected = candidate.joinpath("bakery").0
     assert private_bakery(candidate).0 == expected
     assert common_environment(standard_context(building)?)["INCAN_BAKERY"] == expected
@@ -1206,10 +1206,10 @@ def test_a_relink_that_installs_its_driver_needs_standard() -> Result[None, str]
     match relink_arguments(["--release"], true):
         Ok(_) => assert false, "a relink installed its driver without --standard"
         Err(reason) => assert "needs --standard" in reason and "INCAN_DRIVER_INSTALL=0" in reason, reason
-    profile, standard = relink_arguments(["--release"], false)?
-    assert profile == "release" and not standard
-    profile_again, standard_again = relink_arguments(["--standard", "--release"], true)?
-    assert profile_again == "release" and standard_again
+    built = relink_arguments(["--release"], false)?
+    assert built.profile == "release" and not built.standard and built.link_owner == ""
+    installed = relink_arguments(["--standard", "--release"], true)?
+    assert installed.profile == "release" and installed.standard
     match relink_arguments(["--lowering"], false):
         Ok(_) => assert false, "an unknown option was read"
         Err(reason) => assert reason == "unknown option: --lowering", reason

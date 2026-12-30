@@ -59,6 +59,8 @@ pub model ReleaseRun:
     pub started: Instant
     pub trace: ReleaseTrace
     pub seed: ReleaseSeed = ReleaseSeed()
+    # The compiler owner directories every native step offers for C link facts.
+    pub link_owners: str = ""
     # The seed predates the typed compiler receipt (see `release_tool_protocols`).
     pub earlier_receipts: bool = false
     # The completed steps of an earlier invocation on the same output that this one continues after.

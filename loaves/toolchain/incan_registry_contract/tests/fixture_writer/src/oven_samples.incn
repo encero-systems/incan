@@ -3,7 +3,7 @@
 from fixture_checks import check
 from pub::records import (
     ClosureCompiler, ClosureDependency, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots, ClosureUnit,
-    OvenResolution, RecordCodec, ResolutionRoots, ResolutionUnit,
+    NativeOwner, OvenResolution, RecordCodec, ResolutionRoots, ResolutionUnit,
 )
 
 
@@ -15,6 +15,10 @@ pub def sample_unit() -> ClosureUnit:
         kind="proc-macro", profile="debug", target="fixture-host", name="fixture", crate_hash="hash",
         artifact="entries/fixture/artifacts/libfixture.dylib", refusal=None, features=["a", "b"],
         dependencies=[ClosureDependency(entry=digest("e"))],
+        native_owners=Some([
+            NativeOwner(library="first", recorded=digest("f"), substitute=None),
+            NativeOwner(library="second", recorded=digest("f"), substitute=Some(digest("0"))),
+        ]),
     )
 
 
@@ -47,6 +51,9 @@ pub def verify_oven(regenerate: bool) -> Result[None, str]:
     mut refused_unit = unit.clone()
     refused_unit.refusal = Some("reason")
     assert RecordCodec.one[ClosureUnit](RecordCodec.comic([refused_unit])?)?.refusal == Some("reason")
+    mut ownerless = unit.clone()
+    ownerless.native_owners = None
+    assert RecordCodec.one[ClosureUnit](RecordCodec.comic([ownerless])?)?.native_owners.is_none()
     assert RecordCodec.one[ClosureResult](RecordCodec.comic[ClosureResult]([])?).is_err()
     assert RecordCodec.one[ClosureUnit](RecordCodec.comic([unit, unit])?).is_err()
     assert RecordCodec.one[OvenResolution](RecordCodec.comic([resolution, resolution])?).is_err()

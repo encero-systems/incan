@@ -20,6 +20,7 @@ from pub::incan_platform.path_components import has_unnamed_component
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from pub::incan_platform.toolchain_location import generation_name
 from check_support import io_result, json_result, make_directory, write_stderr
+from link_owners import forget_link_owners, offered_link_owners
 from native_build import (
     NativeContext,
     StandardGeneration,
@@ -111,12 +112,18 @@ pub model Relink:
     pub candidate_tools: bool = false
     # The relink's candidate home, which it removes once committed: its steps build in its own Bakery.
     pub private_home: bool = false
+    # The one local compiler owner for C link facts whose recorded owner this host does not hold; empty names none.
+    pub link_owner: str = ""
 
     pub def compiler_home(self) -> Path:
         """Select the candidate's provider home for releases and the derived home for standalone relinks."""
         if self.use_candidate_home:
             return self.toolchain_home
         return self.toolchain_home.joinpath("compiler-build")
+
+    pub def evidence(self) -> Path:
+        """Where a home relink keeps its step logs, beside the driver's build log."""
+        return self.log.parent().joinpath("relink-standard")
 
     pub def built_by(self, builder: Path) -> Relink:
         """This relink with every later step run by `builder`."""
@@ -136,6 +143,7 @@ pub model Relink:
             seed_source=self.seed_source,
             install=self.install,
             private_home=self.private_home,
+            link_owner=self.link_owner,
         )
 
     pub def in_candidate(self, candidate: Path) -> Relink:
@@ -148,25 +156,6 @@ pub model Relink:
     pub def readmit_home(self, timings: Path = Path(""), step: str = "") -> Result[None, str]:
         """Re-admit this relink's home with its builder; a home the relink removes is re-admitted in its own Bakery."""
         return readmit(self.builder, self.toolchain_home, [], timings=timings, step=step, private=self.private_home)
-
-
-pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[str, bool], str]:
-    """Select the profile and require a complete home relink when installing."""
-    mut profile = "debug"
-    mut standard = false
-    for argument in arguments:
-        if argument == "--release":
-            profile = "release"
-        elif argument == "--standard":
-            standard = true
-        else:
-            return Err(f"unknown option: {argument}")
-    if installs and not standard:
-        return Err(
-            "a relink that installs its driver needs --standard: without it the home would keep an Oven and standard "
-            + "Loaves of another compiler; set INCAN_DRIVER_INSTALL=0 to build the driver only",
-        )
-    return Ok((profile, standard))
 
 
 pub def run_bootstrap(relink: Relink, helper: Path, rebuild_native: bool) -> Result[DriverBuild, str]:
@@ -188,6 +177,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
 
 def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[DriverBuild, str]:
     """Keep release cleanup bound to the live pair on success and refusal, including a failed handoff."""
+    forget_link_owners(relink.evidence())?
     mut custody = RelinkCustody(current=ReleaseResidents.build(Path(relink.builder), relink.compiler_home()))
     outcome = conduct_relink(relink, bootstrap, custody)
     return custody.finish(outcome, relink.use_candidate_home)
@@ -673,7 +663,7 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
     The native context of a standard relink: the relinked home and its builder, the lane's helper and evidence beside
     the relink log, and a release's default jobs. A lane machine is shared, so each step may take up to an hour.
     """
-    evidence = relink.log.parent().joinpath("relink-standard")
+    evidence = relink.evidence()
     make_directory(evidence)?
     return Ok(
         NativeContext(
@@ -688,6 +678,8 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
             memory=shared_memory(host_memory()),
             timeout_seconds=DEFAULT_STEP_TIMEOUT_SECONDS,
             private_home=relink.private_home,
+            link_owner=relink.link_owner,
+            link_owners=offered_link_owners()?,
         ),
     )
 

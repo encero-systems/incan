@@ -2,9 +2,10 @@
 
 from rust::std::fs import copy as copy_file
 from std.fs import Path
+from registry_profile_selection import producer_request
 from pub::incan_registry_contract import (
     ClosureDependency, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots, ClosureUnit,
-    RecordCodec,
+    NativeOwner, RecordCodec,
 )
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.path_components import names_no_entry
@@ -61,7 +62,11 @@ pub def publish_closure_result(
     scratch = io_result(TemporaryDirectory.try_new_with(".compile-closure-", "", Some(physical)))?
     private = scratch.path().joinpath("result")
     make_directory(private)?
-    write_result(private, inputs.options.profile, toolchain, completed, refused)?
+    mut profiles: Dict[str, str] = {}
+    for units in native.reuse.values():
+        for selected in units.values():
+            profiles[selected.unit.entry] = selected.unit.profile
+    write_result(private, inputs.options.profile, toolchain, completed, refused, profiles)?
     require_absent(output)?
     place(private, output)?
     _ = held
@@ -77,12 +82,19 @@ def require_absent(path: Path) -> Result[None, str]:
 
 def write_result(
     directory: Path, profile: str, toolchain: ClosureToolchain, result: CompletedClosure, refused: list[ClosureRefusal],
+    profiles: Dict[str, str],
 ) -> Result[None, str]:
     """Write typed closure and entry records beside the verified portable artifacts."""
     mut units: list[ClosureUnit] = []
     mut externs: list[ClosureExtern] = []
     for unit in result.units:
-        packed = write_unit(directory, unit, profile, toolchain.target)?
+        recorded = match unit.reused:
+            true => profiles.get(unit.unit)
+            false => None
+        if unit.reused and recorded is None:
+            return Err(f"{unit.unit}: reused registry producer has no recorded profile")
+        actual = producer_profile(profile, unit.binding.domain, recorded)
+        packed = write_unit(directory, unit, actual, toolchain.target)?
         units.append(packed.record)
         externs.append(ClosureExtern(unit=unit.unit, path=packed.artifact, payload_digest=unit.library.digest))
     by_lock = {lock.digest: lock.roots for lock in result.locks if len(lock.roots) > 0}
@@ -153,17 +165,22 @@ def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) ->
     mut compiled_for = unit.binding.target.clone()
     if compiled_for == "":
         compiled_for = target
-    mut built_as = profile.clone()
-    if unit.binding.domain == "host":
-        built_as = HOST_UNIT_PROFILE
     return ClosureUnit(
         entry=unit.unit, unit=unit.unit, payload_digest=unit.library.digest,
         loaf=source.loaf, version=source.version, registry=source.issuer,
         revision=source.revision, checksum=source.checksum, domain=unit.binding.domain,
-        kind=unit.kind, profile=built_as, target=compiled_for, name=unit.metadata_name,
+        kind=unit.kind, profile=profile, target=compiled_for, name=unit.metadata_name,
         crate_hash=unit.crate_hash, artifact=relative, refusal=None, features=unit.binding.features,
         dependencies=[ClosureDependency(entry=edge.unit) for edge in unit.edges],
+        native_owners=recorded_owners(unit.native_owners),
     )
+
+
+def recorded_owners(owners: list[NativeOwner]) -> Option[list[NativeOwner]]:
+    """The owners as a unit's record names them; none for a unit without C objects."""
+    if len(owners) == 0:
+        return None
+    return Some(owners)
 
 
 def refused_rows(result: CompletedClosure) -> list[ClosureRefusal]:
@@ -208,3 +225,10 @@ def plain_name(name: str) -> bool:
         if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.":
             return false
     return true
+
+
+pub def producer_profile(requested: str, domain: str, reused: Option[str] = None) -> str:
+    """The actual published producer profile: reused units retain theirs, while new host units use the host policy."""
+    if let Some(recorded) = reused:
+        return recorded
+    return producer_request(domain, HOST_UNIT_PROFILE)

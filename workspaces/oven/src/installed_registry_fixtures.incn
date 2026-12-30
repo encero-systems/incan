@@ -15,7 +15,7 @@ pub def fixture_unit(entry: str, artifact: str, dependencies: list[str] = []) ->
         entry=entry, unit="", payload_digest="", loaf=f"crates-io/{entry}", version="1.0.0", registry="", revision=0,
         checksum="", domain="target", kind="", profile="release", target="", name=entry, crate_hash="",
         artifact=artifact, refusal=None, features=[],
-        dependencies=[ClosureDependency(entry=dependency) for dependency in dependencies],
+        dependencies=[ClosureDependency(entry=dependency) for dependency in dependencies], native_owners=None,
     )
 
 

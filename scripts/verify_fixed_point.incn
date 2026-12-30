@@ -183,6 +183,7 @@ def build_generation(context: NativeContext, evidence: Path, builder: Path, gene
             stdlib=context.stdlib,
             profile="release",
             log=evidence.joinpath(f"{generation}-driver.log"),
+            link_owner=context.link_owner,
         ),
     )
     built = finish_traced_result(context.trace, span, result)?
@@ -201,6 +202,8 @@ def build_generation(context: NativeContext, evidence: Path, builder: Path, gene
         memory=context.memory,
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
+        link_owner=context.link_owner,
+        link_owners=context.link_owners,
     )
     readmit_build_home(successor, helper, f"{generation}-driver-readmit")?
     build_standard_packages(successor, helper, f"{generation}-", standard_profiles(StandardGeneration.Candidate))?

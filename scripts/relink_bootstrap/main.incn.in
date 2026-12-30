@@ -5,7 +5,8 @@ from rust::std::process import exit
 from std.environ import get_or
 from std.fs import Path
 from check_support import write_stderr
-from relink import Relink, relink_arguments, run_bootstrap
+from relink import Relink, run_bootstrap
+from relink_options import RelinkOptions, relink_arguments
 from relink_install_mode import DriverInstall, driver_install, installs
 from relink_home import remove_pair_home
 from relink_support_check import (
@@ -37,19 +38,19 @@ def main() -> Result[None, str]:
             Err(reason) =>
                 write_stderr(f"{reason}\n")
                 exit(2)
-            Ok((profile, standard)) =>
+            Ok(chosen) =>
                 if let Some(selected) = loaves:
-                    if standard:
+                    if chosen.standard:
                         write_stderr(f"{SUPPORT_OPTION} installs nothing, so it takes no --standard\n")
                         exit(2)
-                    return check_support(arguments, profile, selected)
-                return relink(arguments, profile, standard)
+                    return check_support(arguments, chosen, selected)
+                return relink(arguments, chosen)
     return run_native_support()
 
 
-def relink(arguments: list[str], profile: str, standard: bool) -> Result[None, str]:
+def relink(arguments: list[str], options: RelinkOptions) -> Result[None, str]:
     """Bind the parsed relink options to the source view and helper the launcher selected."""
-    selected, helper = selected_relink(arguments, profile, standard)?
+    selected, helper = selected_relink(arguments, options)?
     built = run_bootstrap(selected, helper, arguments[7] == "true")?
     if not installs()? and built.tools.provider_home is not None:
         return remove_pair_home(built.tools, Path(selected.builder))
@@ -61,19 +62,19 @@ def check_compiler(arguments: list[str], options: list[str]) -> Result[None, str
     Build this tree's driver and Oven as the Oven route does, then check the checkout's Loaves with them in a private
     home, installing nothing.
     """
-    profile, standard = relink_arguments(options, false)?
-    if standard:
+    chosen = relink_arguments(options, false)?
+    if chosen.standard:
         return Err(f"{CHECK_COMPILER_OPTION} installs nothing, so it takes no --standard")
     if driver_install()? != DriverInstall.Oven:
         return Err(f"{CHECK_COMPILER_OPTION} checks with the Oven route's builds: set INCAN_DRIVER_INSTALL=oven")
-    selected, helper = selected_relink(arguments, profile, false)?
+    selected, helper = selected_relink(arguments, chosen)?
     built = run_bootstrap(selected, helper, arguments[7] == "true")?
     return run_support_check(selected, compiler_support_helper(built)?, [], compiler=Some(built))
 
 
-def check_support(arguments: list[str], profile: str, loaves: list[str]) -> Result[None, str]:
+def check_support(arguments: list[str], options: RelinkOptions, loaves: list[str]) -> Result[None, str]:
     """Compile the checkout's support crates against the installation and run the named Loaves' Rust tests."""
-    selected, helper = selected_relink(arguments, profile, false)?
+    selected, helper = selected_relink(arguments, options)?
     return run_support_check(selected, helper, loaves)
 
 
@@ -88,10 +89,10 @@ def check_batch(arguments: list[str], options: list[str], batch: str) -> Result[
         return Err(f"{batch} needs {SINCE_OPTION} COMMIT")
     since_at = rest.index(SINCE_OPTION)
     since = rest[since_at + 1]
-    profile, standard = relink_arguments(rest[:since_at] + rest[since_at + 2:], false)?
-    if standard:
+    chosen = relink_arguments(rest[:since_at] + rest[since_at + 2:], false)?
+    if chosen.standard:
         return Err(f"{batch} installs nothing, so it takes no --standard")
-    selected, helper = selected_relink(arguments, profile, false)?
+    selected, helper = selected_relink(arguments, chosen)?
     if batch == CHECK_BEFORE_OPTION:
         check_manifests(selected.repo)?
     loaves = batch_loaves(selected.repo, since)?
@@ -99,7 +100,7 @@ def check_batch(arguments: list[str], options: list[str], batch: str) -> Result[
     return run_support_check(selected, helper, loaves, standard_checks=batch == CHECK_BEFORE_OPTION)
 
 
-def selected_relink(arguments: list[str], profile: str, standard: bool) -> Result[tuple[Relink, Path], str]:
+def selected_relink(arguments: list[str], options: RelinkOptions) -> Result[tuple[Relink, Path], str]:
     """The relink the launcher's arguments select, and this executable as its support helper."""
     repo = Path(arguments[2])
     bootstrap = Path(arguments[3]).joinpath("bootstrap")
@@ -110,11 +111,12 @@ def selected_relink(arguments: list[str], profile: str, standard: bool) -> Resul
         toolchain_home=Path(arguments[4]),
         builder=arguments[5],
         stdlib=get_or("SELFBUILD_STDLIB", repo.joinpath("loaves/stdlib").0),
-        profile=profile,
+        profile=options.profile,
         log=Path(get_or("INCAN_RELINK_LOG", bootstrap.joinpath("driver-build.log").0)),
         readmit=true,
-        standard=standard,
+        standard=options.standard,
         seed_source=arguments[6],
-        install=standard,
+        install=options.standard,
+        link_owner=options.link_owner,
     )
     return Ok((selected, Path(helper.to_string_lossy().into_owned())))

@@ -62,10 +62,12 @@ pub model NativeContext:
     pub seed_driver_home: str = ""
     # The selected seed predates typed native requests; its helper writes the earlier argument sidecar.
     pub earlier_native_arguments: bool = false
-    # A target other than the build host (RFC 163): native production writes that target's support, and the owner
-    # substitute for its link facts when no published artifact reproduces their recorded owner.
+    # A target other than the build host (RFC 163): native production writes that target's support.
     pub target: str = ""
+    # The operator's owner substitute for C link facts none of the offered owners proves.
     pub link_owner: str = ""
+    # The path list of owner directories offered for link facts, each proven under the fact (`link_owners`).
+    pub link_owners: str = ""
     # A home the relink makes for itself and removes when it ends (its private provider home, the `--support` home, its
     # candidate): every step in it builds in that home's own Bakery (see `private_bakery`).
     pub private_home: bool = false
@@ -96,6 +98,7 @@ pub model NativeContext:
             earlier_native_arguments=self.earlier_native_arguments,
             target=self.target,
             link_owner=self.link_owner,
+            link_owners=self.link_owners,
             private_home=self.private_home,
         )
 
@@ -345,6 +348,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         earlier_native_arguments=context.earlier_native_arguments,
         target=context.target,
         link_owner=context.link_owner,
+        link_owners=context.link_owners,
         private_home=context.private_home,
     )
 
@@ -874,8 +878,10 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         environment[name] = selection[name]
     if context.target != "":
         environment["INCAN_TARGET"] = context.target
-    if context.link_owner != "":
-        environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    # Always set, so only the named option selects a substitute: Oven reads the empty value as none.
+    environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    if context.link_owners != "":
+        environment["INCAN_OVEN_LINK_OWNERS"] = context.link_owners
     if context.private_home:
         environment["INCAN_BAKERY"] = private_bakery(context.home).0
     return environment

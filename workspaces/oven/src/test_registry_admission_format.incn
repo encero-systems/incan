@@ -2,9 +2,9 @@
 
 from rust::incan_std_testing import TestEnv
 from pub::incan_platform.error_text import io_result
-from pub::incan_registry_contract import ClosureExtern, RecordCodec, registry_document
-from files import json_text, make_directory, write
-from installed_registry_fixtures import fixture_closure, write_registry
+from pub::incan_registry_contract import ClosureExtern, InstalledRegistry, RecordCodec, registry_document
+from files import json_text, make_directory, read, write
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_registry
 from installed_registry_record import registry_links
 from rust_registry import read_registry_units
 from scratch import scratch_directory
@@ -14,7 +14,7 @@ pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestE
     """
     1. Write a typed empty registry with the production writer's exact model and codec, and read it.
     2. Refuse a missing record by its name, also when an earlier Oven's JSON document lies beside it, and a producer's
-       bare closure result.
+       bare closure result. A record in another toolchain's form names the remedy.
     3. Refuse a payload digest in any spelling no artifact's digest equals, naming the record, the unit and the field.
     """
     scratch = scratch_directory()?
@@ -33,6 +33,11 @@ pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestE
     match read_registry_units(absent, use_project_lock=false):
         Ok(_) => return Err("a registry without its typed record was read")
         Err(reason) => assert absent.0 in reason, reason
+    older = root.joinpath("older.comic")
+    write(older, read(closure)?.replace("refusal", "refused"))?
+    match read_registry_units(older, use_project_lock=false):
+        Ok(_) => return Err("a record in another toolchain's form was read")
+        Err(reason) => assert older.0 in reason and "relink or reinstall the toolchain" in reason, reason
     bare = root.joinpath("bare.comic")
     io_result(bare.write_bytes(RecordCodec.comic([empty.closure])?))?
     assert read_registry_units(bare, use_project_lock=false).is_err(), "a producer's result was read as a registry"

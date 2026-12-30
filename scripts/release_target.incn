@@ -17,6 +17,7 @@ from rust::std::process import exit
 from std.environ import args
 from std.fs import Path
 from check_support import io_result, write_stderr
+from link_owners import offered_link_owners, take_link_owner
 from native_build import NativeContext, StandardProfile, build_standard_packages
 from pub::incan_platform.toolchain_location import selected_generation
 from oven_test_program import host_memory, shared_memory
@@ -50,6 +51,7 @@ model TargetBuild:
             timeout_seconds=7200,
             target=self.target,
             link_owner=self.link_owner,
+            link_owners=offered_link_owners()?,
         ))
 
 
@@ -62,19 +64,14 @@ const OVEN: int = 3
 const HELPER: int = 4
 const OUTPUT: int = 5
 const TARGET: int = 6
-const OPTION: int = 7
-const OPTION_VALUE: int = 8
+const OPERANDS: int = 7
 
 
-def parse(arguments: list[str]) -> Result[TargetBuild, str]:
+def parse(given: list[str]) -> Result[TargetBuild, str]:
     """Read `STAGE SOURCE HOME OVEN HELPER OUT TARGET [--link-owner DIR]`; every input path but OUT must exist."""
-    if len(arguments) not in [OPTION, OPTION_VALUE + 1]:
+    arguments, owner = take_link_owner(given)?
+    if len(arguments) != OPERANDS:
         return Err(USAGE)
-    mut owner = ""
-    if len(arguments) > OPTION:
-        if arguments[OPTION] != "--link-owner":
-            return Err(f"unknown option `{arguments[OPTION]}`")
-        owner = arguments[OPTION_VALUE]
     if arguments[STAGE] != "standard":
         return Err(f"unknown stage `{arguments[STAGE]}`; stages: standard")
     for position in [SOURCE, HOME, OVEN, HELPER]:

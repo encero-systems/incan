@@ -150,6 +150,7 @@ from release_verification import (
 )
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from release_verifier_teardown import finish_installed_verifier
+from link_owners import offered_link_owners, optional_link_owner
 from relink import Relink, release_relink, withdraw_support_providers
 from relink_driver_build import DriverBuild, select_candidate_tools
 from release_tool_protocols import seed_writes_earlier_receipts, tool_protocol_changes
@@ -586,6 +587,7 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     continued = retained is None and options.output.exists()
     if continued and not has_step_records(options.output):
         return Err(f"output already exists: {options.output.0}")
+    link_owner, link_owners = (optional_link_owner(options.link_owner)?, offered_link_owners()?)
     seed_text = get_or("INCAN_HOME", "")
     if seed_text == "":
         return Err("INCAN_HOME must select the installed seed toolchain")
@@ -626,7 +628,9 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
         seed=seed,
         started=Instant.now(),
         trace=trace,
+        link_owners=link_owners,
     )
+    run.options.link_owner = link_owner
     if seed.source != "":
         run.options.seed_source = seed.source
     run.earlier_receipts = seed_writes_earlier_receipts(root, run.options.seed_source)?
@@ -708,6 +712,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
         log=run.paths.output.joinpath("driver-build.log"),
         trace_directory=run.paths.output.joinpath("trace").0,
         candidate_tools=needs_candidate_tools(run)?,
+        link_owner=run.options.link_owner,
     )
     driver_result = release_relink(relink)
     first = run.trace.finish_result(driver_span, driver_result)?
@@ -786,6 +791,7 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
             readmit=true,
             standard=true,
             helper_home=run.paths.home.0,
+            link_owner=run.options.link_owner,
         ),
     )
     run.trace.finish_result(span, result)?

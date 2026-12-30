@@ -22,7 +22,7 @@ pub from handoffs import (
 pub from pins import BakeToolchain, CToolchainRelease, LinuxImages
 pub from audit_feed import Envelope, FeedHead, FeedSegment, REASON_BYTES, SEGMENT_SIZE, SegmentSummary, Transition
 pub from c_sysroot import CSysroot, SysrootPackage
-pub from oven_unit import ClosureDependency, ClosureUnit
+pub from oven_unit import ClosureDependency, ClosureUnit, NativeOwner
 pub from oven_closure import (
     ClosureCompiler, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots,
 )

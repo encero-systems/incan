@@ -23,27 +23,27 @@ def serde_request(features: list[str]) -> RegistryDemand:
     )
 
 
-pub def test_a_request_the_anchored_entry_satisfies_takes_it_in_either_profile() -> Result[None, str]:
+pub def test_an_anchored_debug_producer_is_refused_for_both_consumer_profiles() -> Result[None, str]:
     """
-    The installed build links a debug serde that its closure qualifies for no mode; a narrower debug serde and a
-    release serde are qualified for both. The unit's own serde request, which the linked entry satisfies, takes the
-    linked entry in a debug and in a release selection instead of being refused for the conflict with it.
+    Neither consumer profile can replace a debug dependency under the installed native artifact, even when another
+    compatible release producer exists.
     """
     installed = serde("installed", "debug", ["alloc", "default", "derive", "std"], [])
     narrower = serde("narrower", "debug", ["default", "derive", "std"], both_modes())
     release = serde("release", "release", ["default", "derive", "std"], both_modes())
     registry = RegistryUnits(units=[installed, narrower, release], search=[], anchors=[("target", "installed")])
     request = serde_request(["derive"])
-    for profile in ["debug", "release"]:
-        selected = registry.select([request], profile)?
-        assert selected.bindings[request.key()] == "installed", f"{profile}: {selected.bindings}"
+    assert registry.select([request], "debug").is_err(), "debug consumer linked an unoptimized native anchor"
+    match registry.select([request], "release"):
+        Ok(_) => return Err("a release program linked an anchored debug registry producer")
+        Err(reason) => assert "profile release" in reason and "available profiles" in reason, reason
     return Ok(None)
 
 
 pub def test_a_request_the_anchored_entry_does_not_satisfy_is_still_refused_for_the_conflict() -> Result[None, str]:
     """A feature the linked entry lacks is not met by a second build of the same version: the conflict check stands."""
-    installed = serde("installed", "debug", ["default", "std"], [])
-    wider = serde("wider", "debug", ["default", "derive", "std"], both_modes())
+    installed = serde("installed", "release", ["default", "std"], [])
+    wider = serde("wider", "release", ["default", "derive", "std"], both_modes())
     registry = RegistryUnits(units=[installed, wider], search=[], anchors=[("target", "installed")])
     match registry.select([serde_request(["derive"])], "debug"):
         Ok(selected) => return Err(f"a second serde build was selected beside the anchored one: {selected.bindings}")
@@ -91,16 +91,19 @@ pub def test_a_host_request_takes_the_host_build_a_root_before_it_pinned() -> Re
 
 pub def test_a_failed_selection_names_the_deepest_root_that_stopped_it() -> Result[None, str]:
     """
-    The first root's release build conflicts with the installed pin and its debug build passes; the root after it has
-    no compiled build. The refusal names the later root, not the first root's conflict that its debug build got past.
+    One release producer of the first root conflicts with the installed pin and another passes; the root after it
+    has no compiled build. The refusal names the later root, not the earlier producer conflict.
     """
-    pinned = debug_unit("crates-io/xxx", "1.0.0", "xxx-pinned", "target", [], both_modes())
-    other = debug_unit("crates-io/xxx", "1.0.0", "xxx-other", "target", [], both_modes())
+    mut pinned = debug_unit("crates-io/xxx", "1.0.0", "xxx-pinned", "target", [], both_modes())
+    mut other = debug_unit("crates-io/xxx", "1.0.0", "xxx-other", "target", [], both_modes())
+    pinned.profile = "release"
+    other.profile = "release"
     mut release = debug_unit("crates-io/aaa", "1.0.0", "aaa-release", "target", ["xxx-other"], both_modes())
     release.profile = "release"
-    debug = debug_unit("crates-io/aaa", "1.0.0", "aaa-debug", "target", ["xxx-pinned"], both_modes())
+    mut compatible = debug_unit("crates-io/aaa", "1.0.0", "aaa-compatible", "target", ["xxx-pinned"], both_modes())
+    compatible.profile = "release"
     registry = RegistryUnits(
-        units=[pinned, other, release, debug], search=[], anchors=[("target", "xxx-pinned")],
+        units=[pinned, other, release, compatible], search=[], anchors=[("target", "xxx-pinned")],
     )
     first = RegistryDemand(
         selection=RegistrySelection(loaf="crates-io/aaa", requirement="1", features=[]), domain="target",

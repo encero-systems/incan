@@ -10,6 +10,7 @@ from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry, InstalledSelection
+from pub::incan_registry_contract.comic_schema import OTHER_REVISION
 from frozen_inputs import read as frozen_document
 from json_fields import required_items, required_text
 
@@ -33,12 +34,19 @@ def record_path(named: str, record: str) -> str:
 
 pub def read_installed_registry(path: Path) -> Result[InstalledRegistry, str]:
     """Decode and check one installed closure record, naming the file when it is missing, damaged or of another kind."""
-    return InstalledRegistry.read(record_bytes(path)?).map_err((reason) => f"{path.0}: {reason}")
+    return InstalledRegistry.read(record_bytes(path)?).map_err((reason) => record_refusal(path, reason))
 
 
 pub def read_installed_selection(path: Path) -> Result[InstalledSelection, str]:
     """Decode one installed record of producer choices, naming the file when it is missing or damaged."""
-    return InstalledSelection.read(record_bytes(path)?).map_err((reason) => f"{path.0}: {reason}")
+    return InstalledSelection.read(record_bytes(path)?).map_err((reason) => record_refusal(path, reason))
+
+
+def record_refusal(path: Path, reason: str) -> str:
+    """The refusal of one record; a record in another toolchain's form is replaced with its toolchain, not repaired."""
+    if reason == OTHER_REVISION:
+        return f"{path.0}: {reason}; another toolchain version wrote it: relink or reinstall the toolchain"
+    return f"{path.0}: {reason}"
 
 
 def record_bytes(path: Path) -> Result[bytes, str]:

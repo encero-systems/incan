@@ -11,7 +11,7 @@ from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, Regist
 from registry_declarations import declarations
 from registry_supply import declared_offers, offer_coverage, require_compiled_offers
 from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION
-from installed_registry_files import own_receipt, own_selection, write_registry
+from installed_registry_files import own_receipt, own_selection, unit_owners, write_registry
 from release_support import write_json
 from check_support import io_result, json_result, make_directory, required_items
 from release_git import command_text, require_commit
@@ -96,7 +96,7 @@ pub def prepare_seed_registry(
         fields["registry_lock"] = JsonValue.string(selection.0)
 
     # 3. Publish the checked closure before naming it from the candidate manifest.
-    write_registry(registry.joinpath("closure.json"), admitted)?
+    write_registry(registry.joinpath("closure.json"), admitted, unit_owners(source)?)?
     write_json(manifest, JsonValue.object(fields))?
     return Ok(admitted)
 
