@@ -15,6 +15,8 @@ from std.primitives.hash import sha256
 from std.tempfile import TemporaryDirectory
 from bakery_records import claim_file, staging_root
 from codegen import DARWIN_UUID_SALT
+from link_policy import PLAN_OUTPUT_ARGUMENT, records_final_link, records_target_host_link
+from link_recording_options import recorded_link_command
 from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
 from apple_sdk_receipt import SdkCapture, SdkReceipt, compiler_dependency_paths
 from compiler_plan_frames import stage_checked_ranges, stage_native_plan_frames
@@ -52,7 +54,7 @@ from retained_readings import installed_digest_observation
 from macro_compiler_support import link_tool_libraries, macro_host_linker, selected_reads, write_macro_receipt
 from rust_macro_inputs import MacroArtifacts
 from rust_macro_files import macro_receipt_name
-from target_selection import build_host, host_program, targets_apple
+from target_selection import build_host, cross_target, host_program, targets_apple
 from toolchain import Toolchain
 from unit_freshness import compiler_fingerprint, fingerprint
 
@@ -225,7 +227,7 @@ model Worker:
         if result.terminal.succeeded():
             mut sdk_receipt: Option[SdkReceipt] = None
             if let Some(capture) = sdk_capture:
-                link: Option[Path] = match handoff.library:
+                link: Option[Path] = match handoff.library or records_final_link(handoff.args):
                     true => None
                     false => Some(outputs.joinpath(SDK_LINK_REPORT))
                 verify_native_product(self.compile_report)?
@@ -549,7 +551,8 @@ def worker_grant(handoff: Handoff, toolchain: Toolchain, sdk_selection: Option[s
     mut executable = [toolchain.driver, rustc.0] + handoff.tools
     mut options: list[str] = []
     if not handoff.library:
-        if len(handoff.tools) == 0 or OS == "linux":
+        local_recording = records_final_link(handoff.args) and cross_target() == ""
+        if not records_target_host_link(handoff.args) and (len(handoff.tools) == 0 or local_recording or OS == "linux"):
             linker, selected = macro_host_linker(toolchain.sysroot)?
             executable.extend(linker)
             options = selected
@@ -575,6 +578,10 @@ def worker_grant(handoff: Handoff, toolchain: Toolchain, sdk_selection: Option[s
             return Err("the contained development compiler has no selected linker companion")
         executable.append(companion.0)
         options = []
+    if let Some(recording) = recorded_link_command(handoff.args, options)?:
+        executable.append(recording.program)
+        reads.extend(recording.reads)
+        options.extend(recording.options)
     reads.extend(link_tool_libraries(executable[2:]))
     mut carriers: list[tuple[str, str]] = []
     mut carrier_directories: list[str] = []
@@ -690,6 +697,9 @@ def launch_worker(
         options.append(f"--native-session={directory.0}")
         write.append(directory.0)
     options.extend(plan.linker_options + sdk_report_options(handoff, plan, outputs, compile_report))
+    if records_final_link(handoff.args):
+        destination = outputs.joinpath("products").joinpath(handoff.output.name())
+        options.append(f"-Clink-arg={PLAN_OUTPUT_ARGUMENT}{destination.0}")
     if OS == "macos" and targets_apple() and handoff.carriers == "" and not handoff.library:
         # ld retains object paths in the executable even when their bytes and UUID match.
         options.append(f"-Clink-arg=-Wl,-oso_prefix,{outputs.0}/")
@@ -716,7 +726,7 @@ def sdk_report_options(handoff: Handoff, plan: WorkerGrant, outputs: Path, compi
     if plan.sdk == "" or handoff.artifacts.authority.mode != MacroMode.Governed:
         return []
     mut options = [f"--emit=link,dep-info={compile_report.0}"]
-    if not handoff.library:
+    if not handoff.library and not records_final_link(handoff.args):
         link_report = outputs.joinpath(SDK_LINK_REPORT).0
         if handoff.carriers != "":
             options.extend(["-Clink-arg=-dependency_info", f"-Clink-arg={link_report}"])

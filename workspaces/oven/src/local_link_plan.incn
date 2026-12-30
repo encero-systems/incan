@@ -1,0 +1,143 @@
+"""Retain an available final link's exact argument order and platform paths as a local compile-only plan."""
+
+from std.fs import Path
+from std.encoding.hex import unhexlify
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::incan_platform.target_support import bare_name
+from files import read, read_bytes, remove
+from link_scope import link_environment
+from observation import file_digest
+from publication import publish_binary
+from target_selection import PLAN_SUFFIX, plan_inputs, selected_target
+
+const PLAN_KEY: str = "local-link-plan"
+
+
+pub model LocalLinkPlan:
+    """
+    One local link command. Arguments retain rustc's order; `input` entries name copied files beside the plan,
+    `output` entries name the ordinary program, and `argument` entries retain platform paths and options verbatim.
+    Unlike a target-host SDK plan, these platform paths belong to this installation and must remain available.
+    """
+
+    pub target: str
+    pub linker: str
+    pub platform: str
+    pub entries: list[str]
+    pub inputs: list[str]
+    pub environment: list[str] = []
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode one versioned command row, including every retained input's digest."""
+        return store_result(plan_row().encode(PLAN_KEY, [
+            Value.Text(self.target), Value.Text(self.linker), Value.Text(self.platform),
+            Value.List([Value.Text(entry) for entry in self.entries]),
+            Value.List([Value.Text(input) for input in self.inputs]),
+            Value.List([Value.Text(entry) for entry in self.environment]),
+        ]))
+
+
+pub def write_local_link_plan(
+    output: Path, linker: str, platform: str, companion: str = "",
+) -> Result[Path, str]:
+    """
+    1. Read the companion's ordered listing and verify every retained file.
+    2. Publish the command at the promised plan path, then remove the intermediate listing.
+    The link companion already copied ephemeral rustc objects while they existed. Platform directories stay named
+    verbatim: changing an SDK path or the order of its options would describe a different link.
+    """
+    directory = plan_inputs(output)
+    listing = directory.joinpath(".arguments")
+    mut entries: list[str] = []
+    mut inputs: list[str] = []
+    mut verified: set[str] = set()
+    mut outputs = 0
+    mut environment = link_environment()?
+    mut selected_linker = linker.clone()
+    # 1. Preserve every argument's position, including repeated libraries and platform options.
+    for line in read(listing)?.split("\n"):
+        if line == "":
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2 or parts[0] not in [
+            "input", "output", "argument", "linker", "environment", "environment-complete",
+        ]:
+            return Err(f"{listing.0}: malformed link listing entry `{line}`")
+        if parts[0] == "environment-complete":
+            environment = []
+            continue
+        if parts[0] == "environment":
+            encoded = unhexlify(parts[1]).map_err((error) => error.message())?
+            environment.append(encoded.decode("utf-8", "strict").map_err((error) => str(error))?)
+            continue
+        if parts[0] == "linker":
+            selected_linker = parts[1]
+            continue
+        if parts[0] == "argument":
+            if parts[1].startswith("--incan-link-input-store=") and companion != "":
+                selected_linker = companion
+            # These are compiler-owned reuse hints, not operands of the native link. Its copied inputs replace them.
+            if (
+                parts[1].startswith("--incan-admitted-objects=")
+                or parts[1].startswith("--incan-link-completed-objects=")
+            ):
+                continue
+        if parts[0] == "input":
+            if not bare_name(parts[1]):
+                return Err(f"link input `{parts[1]}` is not a plain file name")
+            if parts[1] not in verified:
+                path = directory.joinpath(parts[1])
+                digest = file_digest(path)?
+                inputs.append(f"{parts[1]}\t{digest}")
+                verified.add(parts[1])
+        if parts[0] == "output":
+            outputs += 1
+            name = output.name()
+            if not name.endswith(PLAN_SUFFIX):
+                return Err(f"compile-only output {name} has no {PLAN_SUFFIX} suffix")
+            entries.append("output\t" + name[:len(name) - len(PLAN_SUFFIX)])
+        else:
+            entries.append(line)
+    if outputs != 1 or len(inputs) == 0:
+        return Err(f"{listing.0}: a link plan requires one output and at least one input")
+    # 2. A completed plan is a command record, never an executable.
+    plan = LocalLinkPlan(
+        target=selected_target(), linker=selected_linker, platform=platform, entries=entries, inputs=inputs,
+        environment=environment,
+    )
+    publish_binary(output, plan.encode()?)?
+    remove(listing)?
+    return Ok(output)
+
+
+pub def read_local_link_plan(path: Path) -> Result[LocalLinkPlan, str]:
+    """Read a local command record without running its linker or interpreting its platform paths."""
+    cells = store_result(plan_row().decode(PLAN_KEY, read_bytes(path)?))?
+    return Ok(LocalLinkPlan(
+        target=text(cells[0])?, linker=text(cells[1])?, platform=text(cells[2])?,
+        entries=texts(cells[3])?, inputs=texts(cells[4])?, environment=texts(cells[5])?,
+    ))
+
+
+def plan_row() -> StoreRow:
+    """The versioned command record; ordered entries make inputs, options and output positions unambiguous."""
+    return StoreRow.define(b"lcllnk\x00", "incan.local-link-plan/1", [
+        ("target", "string"), ("linker", "string"), ("platform", "string"),
+        ("entries", "list<string>"), ("inputs", "list<string>"), ("environment", "list<string>"),
+    ])
+
+
+def text(value: Value) -> Result[str, str]:
+    """Read a required text cell, refusing an invalid command record."""
+    if let Value.Text(found) = value:
+        return Ok(found)
+    return Err("a local link plan has a non-text cell")
+
+
+def texts(value: Value) -> Result[list[str], str]:
+    """Read an ordered list of command or digest entries."""
+    if let Value.List(found) = value:
+        return Ok([text(entry)? for entry in found])
+    return Err("a local link plan has a non-list cell")

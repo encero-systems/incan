@@ -1282,8 +1282,8 @@ pub def test_source_name(unit: UnitDescription) -> str:
 pub def executable_view(project: Path, profile: str, directory: str, name: str) -> Path:
     """
     The ordinary derived output location of a named executable, independent of how its unit was obtained. The file
-    name is the selected target's program name (`<name>.exe` on Windows); a build that records the final link for
-    the target host (`--no-link`) places the link plan under that name with `.link-plan` added.
+    name is the selected target's program name (`<name>.exe` on Windows); a compile-only build (`--no-link`)
+    places the link plan under that name with `.link-plan` added for every target, including the host.
     """
     mut file = TargetNames(triple=selected_target()).executable(name)
     if compile_only():

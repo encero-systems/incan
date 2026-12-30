@@ -1,0 +1,47 @@
+"""Preserve the selected compile-only recorder when a governed native worker selects its final-link tools."""
+
+from std.fs import Path
+from core_process import issuing_oven
+from link_policy import RECORDED_LINKER_ARGUMENT, TARGET_HOST_LINK_ARGUMENT, records_final_link
+from shared_link import carrier_paths, library_witness
+
+
+pub model RecordedLinkCommand:
+    """The issuing Oven's prebuilt recorder, its loader files and the flags that keep it selected in the worker."""
+
+    pub program: str
+    pub reads: list[str]
+    pub options: list[str]
+
+
+pub def recorded_link_command(arguments: list[str], ordinary: list[str]) -> Result[Option[RecordedLinkCommand], str]:
+    """
+    1. Recognize an omitted carrier link, leaving ordinary host-tool and library links unchanged.
+    2. Keep the ordinary worker-selected linker as plan metadata and preserve the selected linker flavor.
+    3. Admit only the issuing Oven and its existing loader witness as the recorder's executable closure.
+    """
+    # 1. The native arguments carry the product selection even in a worker with no invocation environment.
+    if not records_final_link(arguments):
+        return Ok(None)
+    program = issuing_oven()?
+    mut options = [f"-Clinker={program}"]
+    # 2. Worker placement may select its own C driver; the plan records that choice, never the recorder itself.
+    for argument in arguments:
+        if argument.startswith("-Clinker-flavor="):
+            options.append(argument)
+        elif argument.startswith("linker-flavor="):
+            options.append("-C" + argument)
+    if (
+        f"-Clink-arg={TARGET_HOST_LINK_ARGUMENT}" in arguments
+        or f"link-arg={TARGET_HOST_LINK_ARGUMENT}" in arguments
+    ):
+        options.append(f"-Clink-arg={TARGET_HOST_LINK_ARGUMENT}")
+    for argument in ordinary:
+        if argument.startswith("-Clinker="):
+            options.append(f"-Clink-arg={RECORDED_LINKER_ARGUMENT}{argument[len('-Clinker='):]}")
+    # 3. A development Oven can load shared carriers; a release Oven needs only the already granted host runtime.
+    mut reads: list[str] = []
+    witness = library_witness(Path(program))
+    if witness.is_file():
+        reads = carrier_paths(witness)?
+    return Ok(Some(RecordedLinkCommand(program=program, reads=reads, options=options)))

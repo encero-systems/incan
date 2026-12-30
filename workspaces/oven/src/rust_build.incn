@@ -31,7 +31,9 @@ from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
-from target_link import ShippedHostUnit, cross_link, shipped_host_units, target_code_options
+from link_policy import RECORDED_LINKER_ARGUMENT
+from target_selection import compile_only
+from target_link import ShippedHostUnit, PLAN_ARGUMENT, cross_link, shipped_host_units, target_code_options
 from target_selection import (
     cross_target, host_program, output_profile, rustc_target_arguments, selected_target, toolchain_host,
     toolchain_linker,
@@ -315,6 +317,9 @@ pub model SelectedExecutableLink:
     pub inputs: list[str] = []
     pub observations: Dict[str, str] = {}
     pub refusal: str = ""
+    pub recorded: bool = false
+    pub linker: str = ""
+    pub platform: str = ""
 
     pub def require_current(self, name: str) -> Result[None, str]:
         """Reject a changed link selection before viewing or publishing the binary."""
@@ -325,7 +330,7 @@ pub model SelectedExecutableLink:
 
 
 pub def select_executable_link(
-    request: RustBuild, environment: Dict[str, str], libraries: Option[ToolchainLibraries],
+    request: RustBuild, environment: Dict[str, str], libraries: Option[ToolchainLibraries], host_domain: bool = false,
 ) -> Result[SelectedExecutableLink, str]:
     """
     Bind the system Apple compiler driver and the linker it invokes to the existing rustc executable build.
@@ -347,25 +352,49 @@ pub def select_executable_link(
                 local_identity, stamps = selected.runtime_identity()?
                 native = fingerprint([native, local_identity])?
                 observed = stamps
-    mut link = select_platform_link(compiler.0, sysroot, environment, native)?
+    mut link = select_platform_link(compiler.0, sysroot, environment, native, host_domain)?
     for path in observed.keys():
         link.observations[path] = observed[path]
+    if not host_domain and compile_only() and not link.recorded:
+        recorder = match cross_link()?:
+            Some(found) => found
+            None => return Err("a compile-only Rust carrier has no recorder")
+        replacement = ["-C", f"linker={recorder.recorder}", "-C", f"link-arg={PLAN_ARGUMENT}"]
+        mut linker = recorder.linker.clone()
+        for index in range(0, len(link.arguments), 2):
+            if link.arguments[index + 1].startswith("linker="):
+                linker = link.arguments[index + 1][len("linker="):]
+                link.arguments[index + 1] = replacement[1]
+        if replacement[1] not in link.arguments:
+            link.arguments += replacement[:2]
+        link.arguments += replacement[2:] + ["-C", f"link-arg={RECORDED_LINKER_ARGUMENT}{linker}"]
+        for index in range(0, len(recorder.arguments), 2):
+            if recorder.arguments[index + 1].startswith("linker-flavor="):
+                link.arguments += recorder.arguments[index:index + 2]
+        link.inputs += [tool.0 for tool in recorder.tools]
+        link.recorded = true
+        link.linker = linker
+        link.platform = recorder.platform
     return Ok(link)
 
 
 def select_platform_link(
-    compiler: str, sysroot: Path, environment: Dict[str, str], native: str,
+    compiler: str, sysroot: Path, environment: Dict[str, str], native: str, host_domain: bool,
 ) -> Result[SelectedExecutableLink, str]:
     """
     Frame the effective platform link, including the SDK and tools chosen by the Apple system driver, or the target's
     platform files and link tools in a cross build.
     """
-    if let Some(cross) = cross_link()?:
+    mut selected = None
+    if not host_domain and cross_target() != "":
+        selected = cross_link()?
+    if let Some(cross) = selected:
         tools = [tool.0 for tool in cross.tools]
         identity = link_tool_identity(fingerprint([native, cross.platform])?, tools)?
         return Ok(SelectedExecutableLink(
             environment=environment, identity=identity, arguments=cross.arguments, inputs=tools,
             observations=link_input_observations(tools)?,
+            recorded=cross.recorded, linker=cross.linker, platform=cross.platform,
         ))
     if OS != "macos":
         return host_toolchain_link(sysroot, environment, native)

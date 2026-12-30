@@ -59,6 +59,7 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
         mut native = compiled_arguments(
             unit.profile, key.codegen, unit.project_root, unit.kind in ["program", "test"],
             dependency_source_roots(unit), toolchain.sysroot, source_prefix=prefix,
+            host_tool=unit.vocabulary,
         )?
         if unit.open_native_callables:
             native.append("--open-native-callables")

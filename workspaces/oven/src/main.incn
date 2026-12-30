@@ -1,6 +1,8 @@
 """Dispatch Oven's public commands and report command syntax before accessing projects or the toolchain."""
 
 from compiler_reopened_peers import supply as supply_reopened_peers
+from link_recording import requested as requested_link, record as record_link
+from link_policy import TARGET_HOST_LINK_ARGUMENT
 from rust::std::env import args
 from rust::std::io import Write, stderr
 from rust::std::process import exit
@@ -138,9 +140,17 @@ const PROOFS_FLAG_OPERAND: int = 2
 
 def main() -> None:
     """Dispatch the CLI and drain observations on normal return; explicit exits drain at their own boundary."""
+    arguments = [argument for argument in args()]
+    match requested_link(arguments[1:]):
+        Err(reason) => fail(f"cannot record the final link: {reason}", 1)
+        Ok(Some(link)) =>
+            match record_link(link, TARGET_HOST_LINK_ARGUMENT in link):
+                Ok(_) => return
+                Err(reason) => fail(f"cannot record the final link: {reason}", 1)
+        Ok(None) => pass
     adopt_receipt_run()
     observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
-    command_line()
+    command_line(arguments)
     finish_command()
 
 
@@ -157,11 +167,11 @@ def finish_command() -> None:
     finish_trace()
 
 
-def command_line() -> None:
+def command_line(arguments: list[str]) -> None:
     """
     Dispatch the public CLI with syntax errors reported as exit status two.
 
-    1. Read the process arguments and require a command.
+    1. Require a command from the process arguments.
     2. Refuse a command only the other surface runs, then answer help before accessing projects, installations or
        transports.
     3. Execute the selected command.
@@ -170,9 +180,6 @@ def command_line() -> None:
     trace_boundary("command_entered")
     # 1. A missing command is a syntax error.
     surface = invoked()
-    mut arguments: list[str] = []
-    for argument in args():
-        arguments.append(argument)
     if len(arguments) < 2:
         fail(f"{surface}: a command is required", 2)
     command = arguments[1]

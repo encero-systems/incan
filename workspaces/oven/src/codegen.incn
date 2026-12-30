@@ -11,7 +11,7 @@ from pub::incan_platform.path_components import plain_spelling
 pub const SOURCE_PREFIX: str = "source"
 pub const TOOLCHAIN_PREFIX: str = "toolchain"
 pub const WORKSPACE_PREFIX: str = "workspace"
-pub const DARWIN_UUID_SALT: str = "incan.native.uuid/1"
+pub from link_policy import DARWIN_UUID_SALT
 
 # Rust symbol namespaces select this option from the caller of a resident request.
 pub const RUST_INCREMENTAL_SETTING: str = "INCAN_RUST_INCREMENTAL"
@@ -240,10 +240,12 @@ pub def compiled_arguments(
     dependencies: list[Tuple[str, str]] = [],
     sysroot: str = "",
     source_prefix: str = SOURCE_PREFIX,
+    host_tool: bool = false,
 ) -> Result[list[str], str]:
     """
     Use one effective unit profile and symbol identity for Oven and direct native source producers. A cross build
-    compiles for its target, and links an executable against the target's platform files.
+    compiles for its target, and links an executable against the target's platform files. A host tool remains an
+    executable when the selected carrier records its link instead.
     """
     mut arguments = driver_arguments(profile, executable) + ["--rustc-arg", "-C" + unit_metadata(identity)]
     for argument in remap_arguments(project, dependencies, sysroot, source_prefix)?:
@@ -254,7 +256,7 @@ pub def compiled_arguments(
         options = target_code_options(false)?
         for index in range(0, len(options), 2):
             arguments.extend(["--rustc-arg", options[index] + options[index + 1]])
-    if executable:
+    if executable and not host_tool:
         if let Some(link) = cross_link()?:
             for index in range(0, len(link.arguments), 2):
                 arguments.extend(["--rustc-arg", link.arguments[index] + link.arguments[index + 1]])

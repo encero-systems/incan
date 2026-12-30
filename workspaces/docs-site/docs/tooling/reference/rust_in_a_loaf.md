@@ -65,6 +65,10 @@ Production requirements use [`[dependencies]`](project_configuration.md#dependen
 
 Development requirements use `[envs.test.dependencies]`. The root's test overlay applies to its unit-test harness and test roles. An ordinary build omits it; a dependency's test overlay does not propagate to consumers. Build-script dependency roles (`[build-dependencies]` and `[rust.build-dependencies]`) are not supported in 0.6; their declarations are refused. A `build.rs` remains inert even when it contains valid Rust or is present alongside a Rust facet.
 
+## Lock selection and reuse
+
+`oven lock` records the selected graph in `oven.lock`. A Rust build leaves that file unchanged, or absent when no lock exists. `--locked` requires a current lock and refuses a changed feature selection with a request to run `oven lock`. Moving the complete project, including its lock and build view, preserves locked selection and reuse. Editing an unselected `Cargo.toml`, `Cargo.lock` or `build.rs` changes no Rust compilation input; editing the library source selects its corresponding compiled result. See the [lock file contract](lock_file.md).
+
 ## Rust tests
 
 `incan test` and `oven test` compile unit-test harnesses for the selected Rust library and binaries. They also select conventional integration harnesses at `tests/<name>.rs` and `tests/<name>/main.rs` beneath the Rust facet root (`rust.source.root`, or the project directory). Integration harness names are `<name>`; selecting both forms with the same name is refused. Each integration harness is a separate target-domain test crate linked to the production library. A procedural macro's production library compiles for the host, while its integration harness compiles for the target.
