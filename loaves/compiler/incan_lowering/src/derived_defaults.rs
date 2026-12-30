@@ -190,7 +190,7 @@ fn default_fields(
             &builder.intrinsics,
             "",
         )?;
-        if let Some(body) = crate::defaults::field_default_frame(&program.nominals, declaration, slot)?
+        if let Some(body) = program.take_field_supplier(table_position(owner), slot)?
             && let CallableParamDefault::Source(_) = body.params[slot].default
         {
             operands.push(evaluate_default(module, builder, body, slot, &ty, span, true)?);

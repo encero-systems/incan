@@ -11,6 +11,7 @@ use super::static_initial_operand;
 use crate::builtins::list_declaration;
 use crate::collections::{collection_arguments, collection_insert_declaration, empty_collection_declaration};
 use crate::computed_statics::{static_initializer_name, static_owner};
+use crate::declared_content::Taken;
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::layout_types::native_source_type;
 use crate::lists::list_element;
@@ -187,7 +188,9 @@ impl LiteralStatic {
         };
         let mut builder = synthetic_builder(program.clone(), frame);
         builder.new_block(&span);
-        let value = static_initial_operand(&mut builder, &declaration.initial, &ty, &span)?;
+        // The recipe names its own first value in its input.
+        let initial = Taken::own(declaration.initial.clone());
+        let value = static_initial_operand(&mut builder, &initial, &ty, &span)?;
         builder.emit(plan_assign(plan_place(0, &span), RvalueKind::Use(value), &span));
         builder.finish(TerminatorKind::Return, &span);
         let function = Function::new(name, Vec::new(), ty, builder.locals, builder.blocks, span);

@@ -11,6 +11,7 @@ use incan_semantics_core::executable_representation::ExecutableDiagnosticFacts;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::body_index::{BodyIndex, empty_body_index};
+use crate::declared_content::ContentLedger;
 use crate::decorator_caches::DecoratorDeclaration;
 use crate::module_initializers::ModuleInitializers;
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
@@ -102,6 +103,8 @@ pub struct ProgramContext {
     pub(crate) test_unit: bool,
     /// The test entries of a test unit, which install the panic hook as a program's entry does.
     pub collected_tests: Arc<CollectedTests>,
+    /// What the frame being lowered with this context has taken from other declarations.
+    pub(crate) declared: ContentLedger,
 }
 
 /// Share the storage roster across frames without copying any computed initializer statements.
@@ -161,6 +164,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         dependency_diagnostics: Arc::default(),
         test_unit: false,
         collected_tests: Arc::default(),
+        declared: ContentLedger::default(),
     }
 }
 

@@ -16,6 +16,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::wire_digest::WireDigest;
 
 use super::headers::{DeclaredFrame, DeclaredFunction, FrameHeader, distinct_calls};
+use crate::declared_content::DeclaredContent;
 use crate::positioned_read::read_exact_at;
 use crate::trace_channel::frame_body;
 
@@ -268,6 +269,7 @@ impl StagedProducts {
         function: &Function,
         externals: Vec<ExternalFunction>,
         helpers: &[Function],
+        taken: &DeclaredContent,
     ) -> Result<DeclaredFrame, String> {
         let mut declared = |function: &Function, externals: &[ExternalFunction]| {
             Ok::<_, String>(DeclaredFunction {
@@ -282,6 +284,7 @@ impl StagedProducts {
                 .map(|helper| declared(helper, &[]))
                 .collect::<Result<_, _>>()?,
             externals: distinct_calls(externals)?,
+            taken: taken.input()?,
         })
     }
 
@@ -743,7 +746,8 @@ mod cell_tests {
             (counts.functions_encoded, counts.rows_read, counts.rows_checked),
             (0, group_count * 2 + 1, group_count * 2 + 1)
         );
-        assert!(super::DeclaredFrame::retained(&owner, Vec::new(), &helpers, Some(groups[0][..1].to_vec())).is_err());
+        let partial = Some(groups[0][..1].to_vec());
+        assert!(super::DeclaredFrame::retained(&owner, Vec::new(), &helpers, partial, &Default::default()).is_err());
         Ok(())
     }
 

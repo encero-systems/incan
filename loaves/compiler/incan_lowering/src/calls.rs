@@ -528,6 +528,7 @@ pub(crate) fn ordered_arguments(
             body,
             parameter_offset: 0,
             owned: false,
+            partial: None,
         };
         return default_arguments(module, builder, binding, elements, &types, &call, span);
     }

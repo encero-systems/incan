@@ -388,7 +388,8 @@ impl SettledFrames {
                     keyed.refuse(&demand, &function.name)?;
                 }
                 enqueue_instances(&mut self.requests, &mut requests.instances);
-                return DeclaredFrame::retained(&function, externals, &helpers, record).map_err(Into::into);
+                return DeclaredFrame::retained(&function, externals, &helpers, record, &requests.taken)
+                    .map_err(Into::into);
             }
         }
         let demand = match (&self.keyed, callable) {
@@ -406,7 +407,7 @@ impl SettledFrames {
         };
         let (frame, whole, mut requests, encoded) = match held {
             Some(((function, externals, requests, helpers), record)) => {
-                let frame = DeclaredFrame::retained(&function, externals, &helpers, Some(record))?;
+                let frame = DeclaredFrame::retained(&function, externals, &helpers, Some(record), &requests.taken)?;
                 let encoded = key.is_some().then(|| requests.encode(scope.context, scope.program));
                 // Only a callable's header is settled from publication later, so an instance's header keeps it whole.
                 (frame, instance.map(|_| (function, helpers)), requests, encoded)
@@ -432,7 +433,9 @@ impl SettledFrames {
                     keyed.publish_instance(scope, unit.intrinsics, named, &product)?;
                 }
                 let (function, externals, requests, helpers) = product;
-                let frame = self.staged.stage_frame(&function, externals, &helpers)?;
+                let frame = self
+                    .staged
+                    .stage_frame(&function, externals, &helpers, &requests.taken)?;
                 let whole = !published || instance.is_some();
                 (frame, whole.then_some((function, helpers)), requests, encoded)
             }

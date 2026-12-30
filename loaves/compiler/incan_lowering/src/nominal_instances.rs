@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitImplementation, TraitTypeArgument,
+    Body, BodyIrModule, EnumDeclaration, NominalDeclaration, SharedIdentities, TraitImplementation, TraitTypeArgument,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -14,7 +14,7 @@ use crate::class_inheritance::specialize_classes;
 use crate::constructor_fields::ConstructorFields;
 use crate::enum_instances::EnumLayouts;
 use crate::native_type_identity::{
-    ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
+    ConstructorIndex, argument_identities, argument_sources, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
     MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
@@ -33,7 +33,7 @@ pub struct NominalInstance {
     pub declaration: NominalDeclaration,
     pub arguments: Arc<[IncanType]>,
     pub ancestors: Vec<String>,
-    /// A native owner's source argument carriers by checked identity; empty for a source owner.
+    /// Checked source argument carrier bindings introduced by this application, for source and native owners.
     pub argument_identities: BTreeMap<String, CanonicalSymbolId>,
 }
 
@@ -42,6 +42,8 @@ pub struct NominalInstance {
 struct NominalInstances {
     ordered: Vec<NominalInstance>,
     arguments: HashMap<CanonicalSymbolId, HashSet<Arc<[IncanType]>>>,
+    /// Shared unit argument authority, released by this worklist after discovery.
+    identities: Arc<BTreeMap<String, CanonicalSymbolId>>,
 }
 
 impl NominalInstances {
@@ -87,7 +89,10 @@ pub fn retain_frame_nominals(
     body: &Body,
     retained_instances: &mut Vec<NominalInstance>,
 ) -> Result<Vec<NominalDeclaration>, String> {
-    let mut instances = NominalInstances::default();
+    let mut instances = NominalInstances {
+        identities: argument_sources(constructors, templates)?,
+        ..Default::default()
+    };
     for local in &body.locals {
         collect_nominal_type(constructors, templates, &local.ty, &mut instances, &[])?;
     }
@@ -145,7 +150,10 @@ pub(crate) fn specialize_nominals_with_instances(
     signatures: &mut NominalSignatures,
     recorded: &RecordedLayouts,
 ) -> Result<Vec<NominalInstance>, String> {
-    let mut instances = NominalInstances::default();
+    let mut instances = NominalInstances {
+        identities: argument_sources(constructors, module)?,
+        ..Default::default()
+    };
     let mut selected: Vec<SelectedMember> = Vec::new();
     let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
     // A closed enum named only inside an instantiated generic frame has no layout among the module's own uses yet. Its
@@ -858,11 +866,7 @@ fn retain_nominal_instance(
             declaration.name
         ));
     }
-    let identities = if native_owner(declaration) {
-        argument_identities(declarations, &arguments)
-    } else {
-        BTreeMap::new()
-    };
+    let identities = argument_identities(&instances.identities, &arguments);
     let arguments = match arguments {
         Cow::Borrowed(arguments) => Arc::from(arguments),
         Cow::Owned(arguments) => Arc::from(arguments),
@@ -893,12 +897,7 @@ pub fn close_layout(instance: &NominalInstance) -> Result<NominalDeclaration, St
         }
     }
     result.native_type_arguments = instance.arguments.to_vec();
-    if !instance.argument_identities.is_empty() {
-        let identities = std::sync::Arc::make_mut(&mut result.named_type_identities).make_mut();
-        for (key, identity) in &instance.argument_identities {
-            identities.entry(key.clone()).or_insert_with(|| identity.clone());
-        }
-    }
+    bind_argument_identities(&mut result.named_type_identities, &instance.argument_identities)?;
     if instance.arguments.is_empty() && !template.type_parameters.is_empty() && opaque_rust_template(template) {
         result.type_parameters.clear();
         result.type_parameter_count = 0;
@@ -975,9 +974,40 @@ fn admitted_owner(declaration: &NominalDeclaration) -> bool {
         || declaration.canonical.kind == SemanticSourceTargetKind::Newtype
 }
 
+/// Join only authenticated application bindings into a closed layout or its independent deferred-body scope.
+/// Already complete scopes remain shared. Checked scopes retain their immutable dependency base and add only missing
+/// local overlay bindings; native-extended scopes follow `IdentityScope::insert`'s effective-content contract.
+/// Executable payloads are not copied for this extension.
+/// Conflicting checked bindings are refused before mutation rather than overriding the template's authority.
+fn bind_argument_identities(
+    scope: &mut SharedIdentities,
+    arguments: &BTreeMap<String, CanonicalSymbolId>,
+) -> Result<(), String> {
+    let mut missing = false;
+    for (name, identity) in arguments {
+        match scope.get(name) {
+            Some(known) if known != identity => {
+                return Err("closed nominal argument has conflicting checked identity".into());
+            }
+            Some(_) => {}
+            None => missing = true,
+        }
+    }
+    if missing {
+        let scope = Arc::make_mut(scope);
+        for (name, identity) in arguments {
+            if !scope.contains_key(name) {
+                scope.insert(name.clone(), identity.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Close receiver and field-dependent frame types while leaving the method's own parameters open for scheduling.
 pub fn close_owner_body(body: &Body, instance: &NominalInstance) -> Result<Body, String> {
     let mut closed = close_owner_body_at(body, &instance.declaration.type_parameters, &instance.arguments)?;
+    bind_argument_identities(&mut closed.named_type_identities, &instance.argument_identities)?;
     closed.bind_declaring_receiver_signature();
     Ok(closed)
 }

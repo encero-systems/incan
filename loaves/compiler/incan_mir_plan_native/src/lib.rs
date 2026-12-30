@@ -62,6 +62,10 @@ pub use plan::{
 pub use positions::{PositionChange, WirePositions};
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
 pub use records::frame_headers::{encode_frame_headers, read_frame_headers};
+pub use records::frame_requests::{
+    DeclaredContentRecord, DeclaredContentSupplierRecord, FrameRequestRecord, decode_declared_content,
+    decode_frame_request, encode_declared_content_native, encode_declared_content_supplier,
+};
 pub use records::function::{
     NamedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, borrowed_product_nominals,
     decode_frames, decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_borrowed_product,
@@ -75,9 +79,10 @@ pub use records::interface_parts::{
     valid_interface_digest,
 };
 pub use records::layout::{
-    CallableDefaultInstanceRecord, CallableDefaultSourceRecord, decode_callable_default_instance, decode_enums,
-    decode_instance_request, decode_models, decode_zip_carriers, encode_callable_default_instance,
-    encode_checked_layout, encode_enums, encode_instance_request, encode_models, encode_zip_carriers,
+    CallableDefaultInstanceRecord, CallableDefaultSourceRecord, decode_callable_default_instance,
+    decode_checked_layout, decode_enums, decode_instance_request, decode_models, decode_zip_carriers,
+    encode_callable_default_instance, encode_checked_layout, encode_enums, encode_instance_request, encode_models,
+    encode_zip_carriers,
 };
 pub use records::lowering_events::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, AdmittedModule, AdmittedPlacement, EventPosition,

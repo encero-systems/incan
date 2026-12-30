@@ -1,0 +1,558 @@
+"""A caller whose own text never changes follows an edit of everything it takes from another declaration."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.names import folder_name
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from native_references import native_anchors, native_search
+from rust_caller_receipt import STANDARD_CALLER_CRATE, STANDARD_CALLER_LOAF
+from scratch import scratch_directory
+
+const DECLARATIONS: str = """from std.reflection import (
+    DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo,
+)
+
+pub const DEFAULT_INCREMENT: int = CONTENT
+
+
+pub def shifted(value: int, by: int = CONTENT) -> int:
+    return value + by
+
+
+pub def listed(names: list[str] = ["TEXT", "x"]) -> str:
+    return names[0]
+
+
+pub def generic[T](item: T, by: int = CONTENT) -> int:
+    return 100 + by
+
+
+pub def greeting(note: str = "TEXT") -> str:
+    return note
+
+
+pub def chained(by: int = shifted(0)) -> int:
+    return 100 + by
+
+
+def preserve[F](function: F) -> F:
+    return function
+
+
+@preserve
+pub def decorated(by: int = CONTENT) -> int:
+    return 100 + by
+
+
+pub def named_default(by: int = DEFAULT_INCREMENT) -> int:
+    return 100 + by
+
+
+def called_body() -> int:
+    return BODY_VALUE
+
+
+pub def body_default(by: int = called_body()) -> int:
+    return 100 + by
+
+
+pub via_default = partial shifted(value=100)
+pub fixed = partial shifted(by=CONTENT)
+
+
+pub trait Adds:
+    def raise_by(self, by: int = CONTENT) -> int:
+        return 100 + by
+
+
+@derive(Default)
+pub model Conf:
+    pub first: int = CONTENT
+    pub second: intSECOND
+
+    pub def raised(self, by: int = CONTENT) -> int:
+        return self.second + 100 + by
+
+    hundred = partial raised(by=PRESET_VALUE)
+    fifty = partial raised(by=50)
+
+    pub def combined(self, amount: int, by: int = CONTENT) -> int:
+        return amount + by
+
+    residual = partial combined(amount=100)
+
+
+pub def member_preset() -> int:
+    return Conf(first=0, second=0).hundred()
+
+
+pub def member_residual() -> int:
+    return Conf(first=0, second=0).residual()
+
+
+pub def member_second_preset() -> int:
+    return Conf(first=0, second=0).fifty()
+
+
+pub model Box[T]:
+    pub value: T
+
+    pub def lifted(self, by: int = CONTENT) -> int:
+        return 100 + by
+
+
+pub model Filled[T]:
+    "An optional generic payload and an independently changing integer default."
+
+    pub payload: Option[T] = None
+    pub filled: int = CONTENT
+
+
+pub def modeled(config: Conf = Conf(second=0)) -> int:
+    return 100 + config.first
+
+
+pub model Adopter with Adds:
+    pub first: int
+
+
+pub class Parent:
+    pub first: int = CONTENT
+
+
+pub class Child extends Parent:
+    pub second: int = 0
+
+
+pub enum Level(int):
+    Low = CONTENT
+    High = 1000
+
+
+pub enum Tone(str):
+    Soft = "TEXT"
+    Loud = "loud"
+
+
+@derive(Validate)
+pub model Guarded:
+    pub needed: int
+    pub filled: int = CONTENT
+
+    def validate(self) -> Result[Guarded, str]:
+        return Ok(self)
+
+
+pub model Restored:
+    pub value: int = CONTENT
+
+
+pub type CodecLimit = newtype int[ge=CONTENT]
+
+
+pub def restore_default() -> Result[int, str]:
+    mut source = SparseCodec()
+    value = Restored.__reconstruct__[str, SparseCodec](source)?
+    return Ok(value.value)
+
+
+pub def restore_bounded() -> bool:
+    mut source = SparseCodec()
+    return CodecLimit.__reconstruct__[str, SparseCodec](source).is_ok()
+
+
+class SparseCodec with Source[str]:
+    "A deterministic codec for integer 2 or an empty field record; every other stored kind is refused."
+
+    def integer(mut self) -> Result[i128, str]:
+        return Ok(2)
+
+    def begin_model(mut self, shape: ShapeInfo) -> Result[None, str]:
+        return Ok(None)
+
+    def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], str]:
+        return Ok(None)
+
+    def end_model(mut self) -> Result[None, str]:
+        return Ok(None)
+
+    def takes_default(self, info: FieldInfo) -> bool:
+        return true
+
+    def bool(mut self) -> Result[bool, str]:
+        return Err("unsupported bool")
+
+    def str(mut self) -> Result[str, str]:
+        return Err("unsupported text")
+
+    def bytes(mut self) -> Result[bytes, str]:
+        return Err("unsupported bytes")
+
+    def unsigned(mut self) -> Result[u128, str]:
+        return Err("unsupported unsigned")
+
+    def float(mut self) -> Result[f64, str]:
+        return Err("unsupported float")
+
+    def decimal(mut self) -> Result[DecimalValue, str]:
+        return Err("unsupported decimal")
+
+    def none(mut self) -> Result[None, str]:
+        return Err("unsupported None")
+
+    def some[V with Reconstruct](mut self) -> Result[Option[V], str]:
+        return Err("unsupported optional")
+
+    def begin_sequence(mut self, kind: SequenceKind) -> Result[None, str]:
+        return Err("unsupported sequence")
+
+    def element[V with Reconstruct](mut self) -> Result[Option[V], str]:
+        return Err("unsupported element")
+
+    def end_sequence(mut self) -> Result[None, str]:
+        return Err("unsupported sequence end")
+
+    def begin_dict(mut self) -> Result[None, str]:
+        return Err("unsupported dict")
+
+    def entry[K with Reconstruct, V with Reconstruct](mut self) -> Result[Option[tuple[K, V]], str]:
+        return Err("unsupported entry")
+
+    def end_dict(mut self) -> Result[None, str]:
+        return Err("unsupported dict end")
+
+    def begin_variant(mut self, shape: ShapeInfo) -> Result[VariantInfo, str]:
+        return Err("unsupported variant")
+
+    def end_variant(mut self) -> Result[None, str]:
+        return Err("unsupported variant end")
+
+    def member(mut self) -> Result[FrozenStr, str]:
+        return Err("unsupported union")
+
+    def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, str]:
+        return Err("unsupported reference")
+
+    def missing(mut self, info: FieldInfo) -> str:
+        return "missing " + str(info.name)
+
+    def invalid(mut self, error: ValidationError) -> str:
+        return str(error)
+
+    def collects(self) -> bool:
+        return false
+
+    def collected(self) -> Option[str]:
+        return None
+
+    def malformed(mut self, reason: str) -> str:
+        return reason
+
+    def numeric_range(mut self, requested_type: FrozenStr) -> str:
+        return "numeric range " + str(requested_type)
+
+    def shape_mismatch(mut self, expected: FrozenStr, actual: FrozenStr) -> str:
+        return "shape " + str(expected) + " / " + str(actual)
+
+
+pub static counter: int = CONTENT
+"""
+const USES: str = """
+enum ConsumerChoice:
+    "An argument declared by the consumer, outside the generic producer's checked scope."
+    Ready
+
+
+def consumer_enum_fields() -> int:
+    "Keep plain and nested consumer enum defaults bound across every producer edit."
+    plain: Filled[ConsumerChoice] = Filled[ConsumerChoice]()
+    nested: Filled[list[ConsumerChoice]] = Filled[list[ConsumerChoice]]()
+    if plain.payload is None and nested.payload is None:
+        return 1
+    return 0
+
+
+def omitted() -> int:
+    return shifted(100)
+
+
+def supplied() -> int:
+    return shifted(100, 7)
+
+
+def text() -> str:
+    return listed()
+
+
+def method() -> int:
+    return Conf(first=0, second=0).raised()
+
+
+def preset() -> int:
+    return member_preset()
+
+
+def adopted() -> int:
+    return Adopter(first=0).raise_by()
+
+
+def field() -> int:
+    return Conf(second=0).first
+
+
+def inherited() -> int:
+    return Child().first
+
+
+def derived() -> int:
+    return Conf.default().second
+
+
+def number() -> int:
+    return Level.Low.value()
+
+
+def selected() -> bool:
+    return Level.from_value(2).is_some()
+
+
+def word() -> str:
+    return Tone.Soft.value()
+
+
+def first() -> int:
+    return counter
+
+
+def generic_call() -> int:
+    return generic(0)
+
+
+def generic_method() -> int:
+    return Box(value=0).lifted()
+
+
+def generic_fields() -> int:
+    "Construct a model with a nominal type argument and both fields omitted."
+    value: Filled[Conf] = Filled[Conf]()
+    return value.filled
+
+
+def residual_call() -> int:
+    return member_residual()
+
+
+def partial_default() -> int:
+    return via_default()
+
+
+def partial_preset() -> int:
+    return fixed(100)
+
+
+def displayed() -> str:
+    return f"{Level.Low} {Tone.Soft}"
+
+
+def decorated_call() -> int:
+    return decorated()
+
+
+def named_call() -> int:
+    return named_default()
+
+
+def body_call() -> int:
+    return body_default()
+
+
+def validated() -> Result[int, str]:
+    value = Guarded.new(7)?
+    return Ok(value.filled)
+
+
+def main() -> Result[None, str]:
+    println(f"{omitted()} {supplied()} {text()} {method()} {preset()} {adopted()}")
+    println(f"{field()} {inherited()} {derived()} {number()} {selected()} {word()} {first()}")
+    println(f"{generic_call()} {generic_method()} {greeting()} {chained()} {modeled()} {generic_fields()}")
+    println(consumer_enum_fields())
+    println(f"{residual_call()} {partial_default()} {partial_preset()} {displayed()}")
+    println(f"{decorated_call()} {named_call()} {body_call()} {member_second_preset()}")
+    println(f"{restore_default()?} {restore_bounded()} {validated()?}")
+    return Ok(None)
+"""
+const IMPORTED: str = (
+    "Adds, Adopter, Box, Child, Conf, Filled, Guarded, Level, Tone, body_default, chained, counter, decorated, fixed, "
+    + "generic, greeting, listed, member_preset, member_residual, member_second_preset, modeled, named_default, "
+    + "restore_bounded, restore_default, shifted, via_default"
+)
+const PROJECT: str = "[project]\nname = \"NAME\"\nversion = \"1.0.0\"\n"
+const SCRIPT: str = "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+
+
+pub def test_a_caller_follows_content_of_its_own_module() -> Result[None, str]:
+    """The declarations stand in the entry module, above the callers."""
+    return follow_edits("own", "src/main.incn", "", "")
+
+
+pub def test_a_caller_follows_content_of_another_module() -> Result[None, str]:
+    """The declarations stand in a module that the entry module imports."""
+    return follow_edits("other", "src/facts.incn", f"from facts import {IMPORTED}\n\n", "")
+
+
+pub def test_a_caller_follows_content_of_a_dependency() -> Result[None, str]:
+    """The declarations stand in another Loaf of the same workspace, whose edits reach the program directly."""
+    return follow_edits("loaf", "../facts/src/lib.incn", f"from pub::facts import {IMPORTED}\n\n", "facts")
+
+
+def follow_edits(name: str, declared: str, imports: str, dependency: str) -> Result[None, str]:
+    """
+    1. Place identical warm and independently fresh projects, each with its own Bakery.
+    2. Compare the edited warm program with the fresh program at content 2.
+    3. Stop both engines before reporting a failed run or cleanup.
+    """
+    # 1. Explicit projects and stores keep the fresh run independent of warm native artifacts.
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath(name)
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    providers = standard_native_providers()?
+    warm = place_project(binary, root.joinpath("warm"), declared, imports, dependency, providers)?
+    fresh = place_project(binary, root.joinpath("fresh"), declared, imports, dependency, providers)?
+    # 2. Warm edits and the independently fresh comparison share exact source and output expectations.
+    outcome = warm.follow_edits(fresh)
+    # 3. Both stops are attempted even when the run or the first stop fails.
+    stopped_warm = stop_example_engine(binary, warm.store)
+    stopped_fresh = stop_example_engine(binary, fresh.store)
+    outcome?
+    stopped_warm?
+    return stopped_fresh
+
+
+def standard_native_providers() -> Result[list[Path], str]:
+    """Read the selected standard caller's native input roots once, retaining only this toolchain's Bakery layouts."""
+    anchors = native_anchors()?
+    libraries = Path(anchors.bakery).joinpath("libraries")
+    mut roots: set[str] = set()
+    for profile in ["debug", "release"]:
+        closure = Path(anchors.toolchain).joinpath("loaves").joinpath(STANDARD_CALLER_LOAF).joinpath(profile)
+            .joinpath(f"{STANDARD_CALLER_CRATE}.native.json")
+        for directory in native_search(closure)?:
+            provider = Path(directory)
+            if provider.parent().0 == libraries.0:
+                roots.add(provider.0)
+    return Ok([Path(root) for root in sorted([root for root in roots])])
+
+
+def borrow_native_providers(store: Path, providers: list[Path]) -> Result[None, str]:
+    """
+    Name immutable toolchain inputs under a fixture's private Bakery before its first run.
+
+    The installed toolchain owns these providers until both fixture engines stop. The shared input list contains
+    only declared native library layouts; each fixture retains its own program products and native outputs.
+    """
+    if len(providers) > 0:
+        make_directory(store.joinpath("libraries"))?
+    for provider in providers:
+        folder_name(provider.0, store.joinpath("libraries").joinpath(provider.name()).0)?
+    return Ok(None)
+
+
+def place_project(
+    binary: str, root: Path, declared: str, imports: str, dependency: str, providers: list[Path],
+) -> Result[EditProject, str]:
+    """Place one source-identical fixture and return the owner of its program, declarations and private Bakery."""
+    program = root.joinpath("program")
+    make_directory(program.joinpath("src"))?
+    mut manifest = PROJECT.replace("NAME", "program") + SCRIPT
+    if dependency != "":
+        make_directory(root.joinpath(f"{dependency}/src"))?
+        write(root.joinpath(f"{dependency}/loaf.toml"), PROJECT.replace("NAME", dependency))?
+        write(root.joinpath("loaf.toml"), f"[workspace]\nmembers = [\"{dependency}\", \"program\"]\n")?
+        manifest += f"\n[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n"
+    write(program.joinpath("loaf.toml"), manifest)?
+    if imports != "":
+        write(program.joinpath("src/main.incn"), imports + USES)?
+    store = root.joinpath("bakery")
+    borrow_native_providers(store, providers)?
+    return Ok(EditProject(
+        binary=binary,
+        program=program,
+        declared=program.joinpath(declared),
+        imports=imports,
+        store=store,
+    ))
+
+
+model EditProject:
+    """One fixture's explicit paths and compiler, shared by every run of its declarations."""
+
+    binary: str
+    program: Path
+    declared: Path
+    imports: str
+    store: Path
+
+    def follow_edits(self, fresh: EditProject) -> Result[None, str]:
+        """
+        1. Build content 1, isolate one preset and called-body edit, then retain the edited content-2 output.
+        2. Continue through contents 3, 40 and 1 again in the same warm Bakery.
+        3. Compare content 2 in the independently fresh fixture with the retained warm output.
+        """
+        # 1. Isolate preset identity and runtime callee edits before changing the other declarations.
+        _ = self.run_content(1, 11, 1)?
+        _ = self.run_content(1, 21, 1)?
+        _ = self.run_content(1, 21, 2)?
+        edited = self.run_content(2, 12, 2)?
+        # 2. Further edits and the return to the original content retain the same Bakery.
+        for content in [3, 40, 1]:
+            _ = self.run_content(content, content + 10, content)?
+        # 3. A different project and Bakery have no native output from the warm builds.
+        independent = fresh.run_content(2, 12, 2)?
+        if independent != edited:
+            return Err(f"fresh content 2 printed {independent}, edited warm printed {edited}")
+        return Ok(None)
+
+    def run_content(self, content: int, preset: int, body: int) -> Result[str, str]:
+        """Edit only the declarations, run this fixture and return its verified output; a failure remains a Result."""
+        source, expected = content_fixture(content, preset, body)
+        if self.imports == "":
+            write(self.declared, source + USES)?
+        else:
+            write(self.declared, source)?
+        ran = Command.new(self.binary).args(["run", "src/main.incn"]).current_dir(self.program.0)
+            .env("INCAN_BAKERY", self.store.0).output()
+            .map_err((error) => str(error))?
+        stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
+        stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+        label = f"content {content}, preset {preset}, called body {body}"
+        if not ran.status.success():
+            return Err(f"{label}: {stdout}{stderr}")
+        actual = stdout.strip()
+        if actual != expected:
+            return Err(f"{label} printed {actual}, not {expected}")
+        return Ok(actual)
+
+
+def content_fixture(content: int, preset: int, body: int) -> tuple[str, str]:
+    """Render the declarations and exact output expected by both warm and independently fresh runs."""
+    second, derived = second_field_default(content)
+    base = DECLARATIONS.replace("CONTENT", str(content)).replace("TEXT", f"t{content}").replace("SECOND", second)
+    source = base.replace("PRESET_VALUE", str(preset)).replace("BODY_VALUE", str(body))
+    raised = content + 100
+    called = f"{raised} 107 t{content} {raised} {preset + 100} {raised}"
+    read = f"{content} {content} {derived} {content} {content == 2} t{content} {content}"
+    generics = f"{raised} {raised} t{content} {raised} {raised} {content}"
+    partials = f"{raised} {raised} {raised} {content} t{content}"
+    functions = f"{raised} {raised} {body + 100} 150"
+    codecs = f"{content} {content <= 2} {content}"
+    return (source, f"{called}\n{read}\n{generics}\n1\n{partials}\n{functions}\n{codecs}")
+
+
+def second_field_default(content: int) -> tuple[str, int]:
+    """An even content gives the second field a source default; otherwise its derived default is zero."""
+    if content % 2 == 0:
+        return (f" = {content + 4}", content + 4)
+    return ("", 0)

@@ -41,7 +41,7 @@ use crate::trace_channel::frame_header;
 /// The directory of a unit's stored headers, beside the incremental state they were stored with.
 const HEADERS: &str = "frame-headers";
 /// Separates a header's key from every other use of a frame's checked input.
-const HEADER_KEY: &str = "incan.native-frame-header/2";
+const HEADER_KEY: &str = "incan.native-frame-header/3";
 /// How a row names a whole product, which rustc can read, and a declaration, whose product publication holds.
 const WHOLE: &str = "product";
 const DECLARED: &str = "declaration";

@@ -27,7 +27,8 @@ pub(crate) struct Header {
     mutable: bool,
     ordinary: Vec<CallableParam>,
     result: IncanType,
-    default_locals: Vec<IncanType>,
+    /// The declaration that evaluates the defaults, for a method that has any.
+    defaults: Option<crate::declared_content::HeldDefaults>,
     admitted: bool,
 }
 
@@ -47,14 +48,10 @@ impl Header {
             && ordinary
                 .iter()
                 .all(|parameter| parameter.kind == IncanCallableParamKind::Normal);
-        let default_locals = if ordinary
+        let defaults = ordinary
             .iter()
             .any(|slot| !matches!(slot.default, CallableParamDefault::Required))
-        {
-            body.locals.iter().map(|local| local.ty.clone()).collect()
-        } else {
-            Vec::new()
-        };
+            .then(|| crate::declared_content::HeldDefaults::new(body));
         Self {
             names: declaration
                 .parameters
@@ -65,7 +62,7 @@ impl Header {
             mutable: receiver.unwrap_or_default(),
             ordinary: ordinary.to_vec(),
             result: body.return_type.clone(),
-            default_locals,
+            defaults,
             admitted,
         }
     }
@@ -166,8 +163,8 @@ pub(crate) fn lower_open_method_call(
             &arguments[1..],
             &types,
             &header.ordinary,
+            header.defaults.as_ref(),
             span,
-            &header.default_locals,
             |builder, ty| native_type(builder, &header.close(&receiver, &semantic, ty)?),
         )?
     } else {

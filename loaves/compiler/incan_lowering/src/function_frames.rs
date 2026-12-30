@@ -17,6 +17,7 @@ use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
 use crate::closures::{function_pointer_storage, return_representation, validate_callable_representation};
 use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
+use crate::declared_content::DeclaredContent;
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
@@ -56,6 +57,8 @@ pub struct FrameRequests {
     /// The carriers its generated callbacks return. Only the frame's own lowering selects those callbacks, so no
     /// declaration of the unit has to name their carriers.
     pub carriers: Vec<IncanType>,
+    /// The content of other declarations it holds, which has to be current for the product to serve.
+    pub taken: DeclaredContent,
 }
 
 /// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
@@ -654,6 +657,7 @@ fn emit_frame_body(
     let requests = FrameRequests {
         instances: std::mem::take(&mut builder.instances),
         carriers: std::mem::take(&mut builder.callback_carriers),
+        taken: DeclaredContent::settle(module, &builder.program)?,
     };
     let externals = std::mem::take(&mut builder.externals);
     Ok((function, externals, requests, std::mem::take(&mut builder.synthesized)))
@@ -840,7 +844,7 @@ fn body_builder(
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
     Ok(Builder {
-        program: program.clone(),
+        program: program.lowering_frame(),
         locals,
         parameter_count: plan_index(abi.parameters.len()),
         blocks: Vec::new(),

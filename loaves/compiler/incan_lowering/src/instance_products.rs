@@ -10,9 +10,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::record_types::CheckedType;
 use incan_mir_plan_native::{
-    CHECKED_MEMBER_INSTANCE, CallableDefaultInstanceRecord, ExternalFunction, Function, NominalReference, UnitNominals,
-    decode_callable_default_instance, decode_instance_request, encode_callable_default_instance,
-    encode_instance_request,
+    CHECKED_MEMBER_INSTANCE, CallableDefaultInstanceRecord, ExternalFunction, FrameRequestRecord, Function,
+    NominalReference, UnitNominals, decode_frame_request, encode_callable_default_instance, encode_instance_request,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -42,7 +41,7 @@ use crate::trace_channel::frame_product;
 use crate::type_parameters::{Instance, request_instance_with_defaults};
 
 /// Separates a closed instance's request identity from its generic body's checked witness in the product key.
-const INSTANCE_FUNCTION: &str = "incan.instance-function/2";
+const INSTANCE_FUNCTION: &str = "incan.instance-function/3";
 /// A checker-qualified member name and exact closed receiver frame in a generic request.
 const MEMBER_REQUEST: &str = "incan.member-instance-request/1:";
 /// An already authenticated dependency's exact member and checked receiver.
@@ -115,7 +114,7 @@ pub fn request_identity(request: &Instance) -> Result<Vec<u8>, String> {
 }
 
 impl FrameRequests {
-    /// Encode everything a product asks of its unit, its instances first.
+    /// Encode everything a product asks of its unit: its instances, its carriers, then the declared content it holds.
     pub(crate) fn encode(&self, context: &BodyIrModule, program: &ProgramContext) -> Result<Vec<Vec<u8>>, String> {
         let mut rows = encode_requests(&self.instances, context, program)?;
         for carrier in &self.carriers {
@@ -126,17 +125,19 @@ impl FrameRequests {
                 false,
             )?);
         }
+        rows.extend(self.taken.encode()?);
         Ok(rows)
     }
 
-    /// Read what a stored product asks of its unit. An instance the unit no longer has refuses them all.
+    /// Read what a stored product asks of its unit. An instance the unit no longer has, or content of a declaration
+    /// that has changed since, refuses them all.
     pub(crate) fn restore(encoded: &[Vec<u8>], context: &BodyIrModule, program: &ProgramContext) -> Option<Self> {
         read_requests(encoded, context, Some(program))
     }
 }
 
 /// Give a type its checked form, or refuse one that wouldn't return as itself.
-fn checked_argument(native: &IncanType) -> Result<CheckedType, String> {
+pub(crate) fn checked_argument(native: &IncanType) -> Result<CheckedType, String> {
     let argument = checked_type(native, "", "");
     if !checked_type_matches_native(&argument, native)? {
         return Err("generic instance argument differs from its native checked type".into());
@@ -340,10 +341,24 @@ fn read_requests(
 ) -> Option<FrameRequests> {
     let mut restored = FrameRequests::default();
     for row in encoded {
-        let (declaration, authored, slots, original, defaults) = match decode_instance_request(row) {
-            Ok((declaration, authored, slots, original)) => (declaration, authored, slots, original, Vec::new()),
-            Err(_) => {
-                let record = decode_callable_default_instance(row).ok()?;
+        let (declaration, authored, slots, original, defaults) = match decode_frame_request(row).ok()? {
+            FrameRequestRecord::DeclaredContent(content) => {
+                restored.taken.restore_row(content, context, program?)?;
+                continue;
+            }
+            FrameRequestRecord::Instance {
+                declaration,
+                arguments,
+                owned_callable_slots,
+                original_callable,
+            } => (
+                declaration,
+                arguments,
+                owned_callable_slots,
+                original_callable,
+                Vec::new(),
+            ),
+            FrameRequestRecord::CallableDefault(record) => {
                 let defaults = record
                     .default_sources
                     .into_iter()
@@ -397,7 +412,7 @@ fn read_requests(
         }
         request_instance_with_defaults(&mut restored.instances, body, arguments, slots, original, defaults);
     }
-    Some(restored)
+    restored.taken.complete().then_some(restored)
 }
 
 /// Read a closed instance's product when its generic body and request identity are unchanged, and report the reuse.

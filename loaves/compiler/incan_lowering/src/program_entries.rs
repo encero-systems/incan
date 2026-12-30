@@ -55,6 +55,10 @@ pub(crate) mod modules;
 
 use modules::{ModuleContext, ModuleEffects, ModuleReuse, OrdinaryModule};
 
+/// Why a product that no longer finds what it asks of its unit is not reused.
+const REQUESTS_CHANGED: &str =
+    "a generic instance it requests is gone, or a declaration whose content it holds has changed";
+
 /// Emitted frames in the immutable checked body inventory, indexed without retaining executable snapshots.
 #[derive(Clone, Debug, Default)]
 pub struct EmittedFrames {
@@ -589,7 +593,7 @@ fn lower_ordinary_frame(
                     frame_product("reused", "ordinary", &frame_label(body));
                     return Ok((function.into(), runtime, requests, frames, None));
                 }
-                Cow::Borrowed("a generic instance it requests is gone")
+                Cow::Borrowed(REQUESTS_CHANGED)
             }
             Err(reason) => reason,
         };
@@ -922,7 +926,7 @@ fn restore_admitted(
         return Admission::Missed("its product does not restore at the resolved declarations");
     };
     let Some(requests) = restore_requests(encoded, context, Some(program)) else {
-        return Admission::Missed("a generic instance it requests is gone");
+        return Admission::Missed(REQUESTS_CHANGED);
     };
     let references: Vec<_> = resolved.iter().map(event_reference).collect();
     let moved =
@@ -933,7 +937,7 @@ fn restore_admitted(
         Err(reason) => return Admission::Missed(reason),
     };
     admission.report_product(&payload, &restored.slot, &restored.frames, &references);
-    if admission.seeding && !moved && restored.slot.future_callee.is_none() && requests.is_empty() {
+    if admission.seeding && !moved && restored.slot.future_callee.is_none() && encoded.is_empty() {
         let key = (inputs.digest(), current_identity.clone(), span.column);
         let lending = restored
             .frames
