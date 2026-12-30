@@ -1,0 +1,47 @@
+"""The compiler build request, its reported pair and the tools that read that pair."""
+
+from std.fs import Path
+from host_programs import program_name
+from relink_home import RelinkTools
+from check_support import io_result
+
+
+pub model DriverBuild:
+    """The executable and development companion selected by one ordinary driver build."""
+
+    pub executable: Path
+    pub companion: Path
+    pub compiler_home: Path
+    pub project: Path = Path("")
+    pub profile: str = "release"
+    # The candidate's Oven and support reader, when the relink built them before installing the driver.
+    pub tools: RelinkTools = RelinkTools()
+
+
+pub def selected_driver_build(
+    output: str, compiler_home: Path = Path(""), project: Path = Path(""), profile: str = "release",
+) -> Result[DriverBuild, str]:
+    """Read the driver and linker paths the ordinary Rust build reports for this invocation."""
+    binaries = [Path(line[8:]) for line in output.split("\n") if line.startswith("binary: ")]
+    drivers = [path for path in binaries if path.name() == program_name("incan-rustc-driver")]
+    linkers = [path for path in binaries if path.name() == program_name("incan-link")]
+    if len(drivers) != 1 or len(linkers) != 1:
+        return Err("driver build must report one incan-rustc-driver and one incan-link")
+    for binary in [drivers[0], linkers[0]]:
+        if not binary.is_file():
+            return Err(f"driver build reported a missing binary: {binary.0}")
+    return Ok(DriverBuild(
+        executable=drivers[0], companion=linkers[0], compiler_home=compiler_home, project=project, profile=profile,
+    ))
+
+pub def select_candidate_tools(seed_oven: Path, helper: Path, built: DriverBuild) -> Result[Path, str]:
+    """
+    The conductor of every candidate step: the candidate's Oven when the relink built one, else the seed's. The
+    candidate's support reader replaces the seed's at the lane's helper path, which the source closure no longer reads.
+    """
+    match built.tools.conductor:
+        None => return Ok(seed_oven)
+        Some(conductor) =>
+            if let Some(support) = built.tools.support:
+                _ = io_result(support.copy(helper, true, true))?
+            return Ok(conductor)

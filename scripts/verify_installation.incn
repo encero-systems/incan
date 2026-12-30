@@ -955,6 +955,9 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     driver = installed_path(toolchain, json_text(manifest, "driver")?)
     sysroot = installed_path(toolchain, json_text(manifest, "sysroot")?)
+    memory = toolchain.joinpath("compile-memory.crumb")
+    if memory.is_file():
+        write(evidence.joinpath("compile-memory.sha256"), f"{digest(memory)?}  compile-memory.crumb\n")?
 
     helper_source = installation.root.joinpath("workspaces/oven/src/toolchain_native.incn")
     # The helper's dependencies are release units the shipped Oven build compiled; the builder's bakery holds them.

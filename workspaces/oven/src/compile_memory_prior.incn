@@ -1,0 +1,177 @@
+"""Portable starting widths from real unit builds; measurements never promise bytes for another source tree."""
+
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::internal_models.graph_crumb_fields import integer as integer_value, number, text
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store.record_rows import StoreRow
+from build_state import read_build_state
+from files import make_directory
+from publication import publish_binary
+from native_receipt_records import NativeUnitReceipt
+from unit_freshness import fingerprint
+
+pub const COMPILE_MEMORY_MEMBER: str = "compile-memory.crumb"
+pub const COMPILE_PRIOR_PREFIX: str = "compile-prior-"
+
+
+pub model CompilePrior:
+    """One measured unit configuration; source changes may reuse its width but never its peak as a reservation."""
+
+    pub unit: str
+    pub profile: str
+    pub target: str
+    pub jobs: int
+    pub peak_bytes: int
+    pub producer_artifact: str = ""
+    pub producer_directory: str = ""
+
+    pub def key(self) -> str:
+        """Bind the complete portable configuration without any builder path or source-content claim."""
+        return f"{self.unit}\n{self.profile}\n{self.target}"
+
+    pub def cells(self) -> list[Value]:
+        """Keep every measured fact in its declared typed field."""
+        return [
+            Value.Text(self.unit), Value.Text(self.profile), Value.Text(self.target),
+            integer_value(self.jobs), integer_value(self.peak_bytes), Value.Text(self.producer_artifact),
+            Value.Text(self.producer_directory),
+        ]
+
+    pub def binding(self) -> tuple[str, str]:
+        """Keep the canonical facet slot and artifact together; archive filenames alone omit package versions."""
+        return (self.producer_directory, self.producer_artifact)
+
+    pub def record(self, row: StoreRow, key: str) -> Result[Value, str]:
+        """Validate the observation before nesting it in the installed record."""
+        self.validate()?
+        return store_result(row.record(key, self.cells()))
+
+    pub def write(self, path: Path) -> Result[None, str]:
+        """Replace this configuration's bounded build-side row after a successful observed compile."""
+        self.validate()?
+        make_directory(path.parent())?
+        return publish_binary(path, store_result(prior_row().encode(path.name(), self.cells()))?)
+
+    pub def validate(self) -> Result[None, str]:
+        """Refuse decoded facts that could invent or bypass a measured width."""
+        if self.unit == "" or self.profile == "" or self.target == "" or self.jobs <= 0 or self.peak_bytes <= 0:
+            return Err("invalid unit compile memory prior")
+        for component in [self.producer_directory, self.producer_artifact]:
+            if component == "" or "/" in component or "\\" in component:
+                return Err("a compile memory prior needs its measured archive's portable filename")
+        return Ok(None)
+
+
+pub model CompilePriors:
+    """One installation's decoded starting widths, shared by all units and worker-width selections of a request."""
+
+    pub units: Dict[str, CompilePrior] = {}
+
+    @staticmethod
+    pub def read(path: Path) -> Result[CompilePriors, str]:
+        """Read optional guidance once; an absent, unreadable or earlier form supplies no starting width."""
+        restored = match read_build_state(path, (data) => decode_priors(path.name(), data)):
+            Ok(found) => found
+            Err(_) => None
+        match restored:
+            Some(found) => return Ok(found)
+            None => return Ok(CompilePriors())
+
+    pub def write(self, path: Path) -> Result[None, str]:
+        """Publish the complete current set as one record, with deterministic configuration order."""
+        row = prior_row()
+        entries = [self.units[key].record(row, path.name())? for key in sorted(self.units.keys())]
+        data = store_result(priors_row(row).encode(path.name(), [Value.List(entries)], [row]))?
+        make_directory(path.parent())?
+        return publish_binary(path, data)
+
+    pub def find(self, unit: str, profile: str, target: str) -> Option[CompilePrior]:
+        """Look up only the identical package configuration, profile and effective target."""
+        return self.units.get(f"{unit}\n{profile}\n{target}")
+
+
+def prior_row() -> StoreRow:
+    """The portable observation has no local-home context, serialized text object or redundant field names."""
+    return StoreRow.define(b"rupri2\x00", "incan.rust-unit-compile-prior/2", [
+        ("unit", "string"), ("profile", "string"), ("target", "string"),
+        ("jobs", "i64"), ("peak_bytes", "i64"), ("producer_artifact", "string"),
+        ("producer_directory", "string"),
+    ])
+
+
+def priors_row(row: StoreRow) -> StoreRow:
+    """One installed typed record contains only typed observations."""
+    return StoreRow.define(b"rupts2\x00", "incan.toolchain-compile-memory/2", [
+        ("units", "list<" + row.selector() + ">"),
+    ])
+
+
+def decoded_prior(cells: list[Value]) -> Result[CompilePrior, str]:
+    """Validate one typed observation before it may narrow work."""
+    prior = CompilePrior(
+        unit=text(cells[0])?, profile=text(cells[1])?, target=text(cells[2])?,
+        jobs=number(cells[3])?, peak_bytes=number(cells[4])?, producer_artifact=text(cells[5])?,
+        producer_directory=text(cells[6])?,
+    )
+    prior.validate()?
+    return Ok(prior)
+
+
+def decode_priors(key: str, data: bytes) -> Result[CompilePriors, str]:
+    """Reject unreadable and duplicate configuration rows as a whole; never partly use another stored form."""
+    row = prior_row()
+    cells = store_result(priors_row(row).decode(key, data, [row]))?
+    if let Value.List(entries) = cells[0]:
+        mut priors = CompilePriors()
+        for entry in entries:
+            prior = decoded_prior(store_result(row.cells(key, entry))?)?
+            identity = prior.key()
+            if identity in priors.units:
+                return Err("duplicate unit compile memory prior")
+            priors.units[identity] = prior
+        return Ok(priors)
+    return Err("invalid toolchain compile memory record")
+
+
+pub def build_prior_path(output: Path, key: str, profile: str, artifact: str) -> Result[Path, str]:
+    """Locate a local observation by the exact completed binding; no export scans old configuration slots."""
+    identity = fingerprint([key, profile, artifact])?
+    return Ok(output.joinpath(f"{COMPILE_PRIOR_PREFIX}{identity}.crumb"))
+
+
+pub def export_compile_memory(output: Path, profile: str, destination: Path) -> Result[None, str]:
+    """
+    Ship observations only for the completed build's live native bindings, without reading output or Bakery history.
+
+    1. Read the current binding roster once, without decoding its caller plan or registry payloads.
+    2. Visit its bindings once and read each selected local observation once.
+    3. Keep inherited observations for still-selected bindings that have no new measurement, then publish the set.
+    """
+    # 1. An older builder without the current roster cannot establish a new set; keep its inherited optional record.
+    restored = read_build_state(output.joinpath("units.crumb"), (data) => NativeUnitReceipt.decode_units(data))?
+    bindings = match restored:
+        Some(found) => found
+        None => return Ok(None)
+    # 2. Exact current bindings select slots directly; removed units and old configurations are never visited.
+    mut live: set[tuple[str, str]] = set()
+    mut priors = CompilePriors()
+    row = prior_row()
+    for binding in bindings:
+        archive = Path(binding.artifact).name()
+        binding_slot = (Path(binding.directory).name(), archive)
+        live.add(binding_slot)
+        path = build_prior_path(output, binding.key, profile, binding.artifact)?
+        stored = read_build_state(path, (data) => store_result(row.decode(path.name(), data)))?
+        if let Some(cells) = stored:
+            prior = decoded_prior(cells)?
+            if prior.profile != profile or prior.binding() != binding_slot:
+                return Err("a local compile memory observation differs from its selected binding")
+            priors.units[prior.key()] = prior
+    # 3. Only small row metadata is retained; no native archive payload is read or copied.
+    inherited = CompilePriors.read(destination)?
+    for key in inherited.units.keys():
+        prior = inherited.units[key].clone()
+        if prior.profile == profile and prior.binding() in live and key not in priors.units:
+            priors.units[key] = prior
+    return priors.write(destination)

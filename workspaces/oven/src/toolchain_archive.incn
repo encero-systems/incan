@@ -80,6 +80,7 @@ from pub::incan_platform.archive_entries import verify_written
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
+from compile_memory_prior import COMPILE_MEMORY_MEMBER
 from error_text import intake_result, json_result
 from source_identity_inputs import LIBRARY_SOURCES, OVEN_SOURCE
 from pub::incan_platform.error_text import io_result
@@ -273,6 +274,9 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     if toolchain.captured_source_checks:
         description = replaced(description, "captured_source_checks", JsonValue.bool(true))?
     write_json(stage.joinpath("toolchain.json"), description)?
+    memory = directory.joinpath(COMPILE_MEMORY_MEMBER)
+    if memory.is_file():
+        link_file(memory, stage.joinpath(COMPILE_MEMORY_MEMBER))?
     # The release signer the installation carries travels inside the archive (DD-0016).
     _ = ship(directory, stage)?
     # 5. Published equivalents become tar hardlinks while their individual receipts travel with both profiles.

@@ -1,7 +1,7 @@
 """The `--support` form reports each Loaf's test outcomes from the console lines of its `incan test` report."""
 
 from relink_support_check import compiler_support_helper, outcome_counts, support_profiles
-from relink import DriverBuild
+from relink_driver_build import DriverBuild
 from relink_home import RelinkTools
 from std.fs import Path
 from native_build import StandardProfile

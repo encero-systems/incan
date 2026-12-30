@@ -1,7 +1,8 @@
 """Rust facets use their test dependencies and report both passing and failing unit tests."""
 
 from rust::incan_semantics_core::generated_names import component
-from core_process import issuing_oven
+from core_process import issuing_oven, capture_compiler
+from native_jobs import apply_request_jobs, set_unit_job_limit, close_request_jobs
 from pub::incan_platform.children import join_search_path, split_search_path
 
 from std.fs import Path
@@ -30,15 +31,17 @@ from rust_testing import build_rust_tests
 from rust_manifest import rust_facet
 from rust_test_source_fixtures import verify_conventional_test_units, verify_test_source_selection
 from loaf_local_graph import LocalEdge, LocalFacet
-from rust_activation import DependencyDomain
+from rust_activation import ActivationPurpose, DependencyDomain
 from rust_units import build_rust
-from rust_build import RustBuild, facet_slot, ordered, rust_output, rust_library_view
+from rust_build import BuiltUnit, RustBuild, facet_slot, ordered, rust_output, rust_library_view
+from native_receipt_records import NativeUnitReceipt
 from rust_manifest import rust_facet
 from rust_registry import read_registry_units
 from rust_scheduler import RustUnitSchedule, RustWorkerProgram
 from rust_compile_memory import (
     CompileMemory, CompileObservation, SerialSampler, UnitMemoryStore,
-    UNKNOWN_DEBUG_BYTES, UNKNOWN_RELEASE_BYTES, UNIT_COMPILE_BYTES, default_reservation,
+    UNKNOWN_DEBUG_BYTES, UNKNOWN_RELEASE_BYTES, UNIT_COMPILE_BYTES, MEMORY_ROW_ID, MEMORY_SHAPE,
+    default_reservation, portable_unit,
 )
 from pub::incan_platform.probes import TreeUsage
 from rust_target import decoded
@@ -51,8 +54,13 @@ from unit_rust import compile_incan_library
 from rust::std::env::consts import OS
 from rust::std::process import Command
 from rust::std::fs import File
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store.record_rows import StoreRow
+from std.primitives.crumb.values import Value
 from source_graph_records import encode_imports
+from archive_member_ranges import member_ranges
+from rust::std::sync import Arc
+from compile_memory_prior import CompilePrior, CompilePriors, COMPILE_MEMORY_MEMBER, build_prior_path, export_compile_memory
 
 
 pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Result[None, str]:
@@ -373,6 +381,9 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     write(Path(unknown.project).joinpath("main.rs"), "fn main() {}\n")?
     verify_target_source_reservation(root.joinpath("sized"), memory)?
     verify_unit_codegen_budget(root.joinpath("job-budget"), memory)?
+    verify_installed_compile_prior(root.joinpath("installed-prior"), memory)?
+    verify_host_prior_target(root.joinpath("host-target"), memory)?
+    verify_codegen_width_bytes(root.joinpath("width-bytes"))?
     # 1. Reservations use the last compile's process-tree peak with a 25 percent margin.
     memory.record(frontend, CompileMemory(peak_bytes=9 * 1073741824, elapsed_ms=1200))?
     memory.record(companion, CompileMemory(peak_bytes=2 * 1073741824, elapsed_ms=100))?
@@ -449,7 +460,18 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     encoded = read_bytes(memory.path(frontend))?
     make_directory(Path(frontend.project))?
     wrong_kind = encode_imports("other record", [])?
-    for damaged in [b"not a compile memory row", encoded[:12], b"rumem1\x00" + encoded[7:], wrong_kind]:
+    # The earlier form may carry a scheduler share misrecorded as a lasting memory cap.
+    earlier_row = StoreRow.define(b"rumem2\x00", "incan.rust-unit-compile-memory/2", [
+        ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
+        ("jobs", "i64"), ("limit_jobs", "i64"),
+    ])
+    current_row = StoreRow.define(MEMORY_ROW_ID, MEMORY_SHAPE, [
+        ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
+        ("jobs", "i64"), ("limit_jobs", "i64"),
+    ])
+    cells = store_result(current_row.decode("current", encoded))?
+    earlier = store_result(earlier_row.encode("earlier", cells))?
+    for damaged in [b"not a compile memory row", encoded[:12], earlier, wrong_kind]:
         io_result(memory.path(frontend).write_bytes(damaged))?
         assert memory.read(frontend)? is None
         assert memory.reservation(frontend)? == UNKNOWN_RELEASE_BYTES
@@ -492,6 +514,185 @@ def verify_unit_codegen_budget(root: Path, context: UnitMemoryStore) -> Result[N
     narrow.record(below, CompileMemory(peak_bytes=1073741824, elapsed_ms=30))?
     assert wide.plan(below)?.jobs == 18
     assert wide.plan(below)?.reservation_bytes == UNKNOWN_RELEASE_BYTES
+    return Ok(None)
+
+
+def verify_installed_compile_prior(root: Path, context: UnitMemoryStore) -> Result[None, str]:
+    """An installed observation survives relocation, narrows only matching work and never lends reservation bytes."""
+    make_directory(root)?
+    facet = scheduling_facet(root.joinpath("source").0)
+    observed = context.for_width(18)
+    archive = root.joinpath("libmeasured.rlib").0
+    observed.record(facet, CompileMemory(peak_bytes=UNIT_COMPILE_BYTES + 1073741824, elapsed_ms=30), artifact=archive)?
+    receipt = NativeUnitReceipt.retain({facet.key(): BuiltUnit(crate_name="measured", artifact=archive, directory=root.0)})?
+    io_result(observed.output.joinpath("units.crumb").write_bytes(receipt.encode()?))?
+    # An obsolete slot that cannot even be read must not be visited by the export.
+    make_directory(observed.output.joinpath("compile-prior-unused.crumb"))?
+    installed = root.joinpath(COMPILE_MEMORY_MEMBER)
+    export_compile_memory(observed.output, context.profile, installed)?
+    priors = CompilePriors.read(installed)?
+    prior = priors.find(portable_unit(facet)?, context.profile, context.target)
+    assert prior is not None, "the compiler build's measured unit was not exported"
+    # Versions can share archive filenames; only the live facet directory may retain an inherited observation.
+    mut carried = priors.clone()
+    removed = CompilePrior(
+        unit="removed", profile=context.profile, target=context.target, jobs=1, peak_bytes=17,
+        producer_artifact=Path(archive).name(), producer_directory="removed-facet-slot",
+    )
+    carried.units[removed.key()] = removed
+    carried.write(installed)?
+    export_compile_memory(observed.output, context.profile, installed)?
+    assert len(CompilePriors.read(installed)?.units) == 1, "a removed facet survived beside a new local observation"
+    carried.write(installed)?
+    local_observation = build_prior_path(observed.output, facet.key(), context.profile, archive)?
+    io_result(local_observation.unlink())?
+    export_compile_memory(observed.output, context.profile, installed)?
+    assert len(CompilePriors.read(installed)?.units) == 1, "an export kept removed units or lost a cached binding"
+    assert len(CompilePriors.read(root.joinpath("seed-without-record"))?.units) == 0
+    assert len(CompilePriors.read(root)?.units) == 0, "an unreadable optional prior refused the build"
+    dangling = root.joinpath("retired-prior.crumb")
+    io_result(dangling.symlink_to(root.joinpath("retired-generation/compile-memory.crumb")))?
+    assert len(CompilePriors.read(dangling)?.units) == 0, "an optional dangling prior refused the build"
+    mut fresh = context.for_width(18)
+    fresh.output = root.joinpath("fresh-output")
+    fresh.priors = Arc.new(priors)
+    mut moved = facet.clone()
+    moved.project = root.joinpath("another-checkout").0
+    selected = fresh.plan(moved, false)?
+    assert selected.jobs == 4 and selected.limit_jobs == 4 and selected.installed_prior
+    assert selected.reservation_bytes == 0, "a portable observation promised bytes for changed source"
+    mut other = moved.clone()
+    other.package = "another_package"
+    assert fresh.plan(other, false)?.jobs == 18
+    other = moved.clone()
+    other.version = "2.0.0"
+    assert fresh.plan(other, false)?.jobs == 18
+    other = moved.clone()
+    other.features = ["different"]
+    assert fresh.plan(other, false)?.jobs == 18
+    other = moved.clone()
+    other.domain = DependencyDomain.Host
+    assert fresh.plan(other, false)?.jobs == 18
+    other = moved.clone()
+    other.purpose = ActivationPurpose.Test
+    assert fresh.plan(other, false)?.jobs == 18
+    for field in ["profile", "target"]:
+        mut different = fresh.clone()
+        if field == "profile":
+            different.profile = "debug"
+        else:
+            different.target = "other target"
+        assert different.plan(moved, false)?.jobs == 18
+    fresh.record(moved, CompileMemory(peak_bytes=1073741824, elapsed_ms=30))?
+    local = fresh.plan(moved, false)?
+    assert local.jobs == 18 and not local.installed_prior, "the installed prior overrode the unit's own row"
+    # A scheduler share from a small installed peak must not become a lasting memory cap.
+    narrow_prior = CompilePrior(
+        unit=portable_unit(moved)?, profile=context.profile, target=context.target,
+        jobs=1, peak_bytes=536870912, producer_artifact="libnarrow.rlib",
+    )
+    mut uncapped = context.for_width(18)
+    uncapped.output = root.joinpath("uncapped-output")
+    uncapped.priors = Arc.new(CompilePriors(units={narrow_prior.key(): narrow_prior}))
+    first = uncapped.plan(moved, false)?
+    assert first.installed_prior and first.limit_jobs == 0, "an under-budget prior became a memory cap"
+    # Match the product: record the actual worker width with the plan's carried memory limit.
+    uncapped.for_width(first.jobs).record(
+        moved, CompileMemory(peak_bytes=536870912, elapsed_ms=30), first.limit_jobs,
+    )?
+    second = uncapped.plan(moved, false)?
+    assert second.jobs == 18 and second.limit_jobs == 0 and not second.installed_prior
+    invalid = CompilePrior(
+        unit="invalid", profile="release", target="target", jobs=0, peak_bytes=17, producer_artifact="invalid.rlib",
+        producer_directory="valid-facet-slot",
+    )
+    assert invalid.write(root.joinpath("invalid.crumb")).is_err()
+    assert CompilePriors(units={"invalid": invalid}).write(root.joinpath("invalid-set.crumb")).is_err()
+    earlier_unit = StoreRow.define(b"rupri1\x00", "incan.rust-unit-compile-prior/1", [
+        ("unit", "string"), ("profile", "string"), ("target", "string"),
+        ("jobs", "i64"), ("peak_bytes", "i64"), ("producer_artifact", "string"),
+    ])
+    earlier_row = StoreRow.define(b"rupts1\x00", "incan.toolchain-compile-memory/1", [
+        ("units", "list<" + earlier_unit.selector() + ">"),
+    ])
+    old_unit = store_result(earlier_unit.record("earlier", removed.cells()[:6]))?
+    earlier = store_result(earlier_row.encode("earlier", [Value.List([old_unit])], [earlier_unit]))?
+    encoded = read_bytes(installed)?
+    for unreadable in [b"unreadable representation", encoded[:12], earlier]:
+        io_result(installed.write_bytes(unreadable))?
+        assert len(CompilePriors.read(installed)?.units) == 0, "an earlier form supplied a prior"
+    return Ok(None)
+
+
+def verify_host_prior_target(root: Path, context: UnitMemoryStore) -> Result[None, str]:
+    """Host-domain priors and own rows follow the producing toolchain host, without invalidating ordinary host rows."""
+    mut facet = scheduling_facet(root.0)
+    facet.domain = DependencyDomain.Host
+    mut shipping = context.for_width(18)
+    shipping.output = root.joinpath("records")
+    shipping.target = "build-host\nselected-target"
+    shipping.host_target = "shipping-host"
+    prior = CompilePrior(
+        unit=portable_unit(facet)?, profile=shipping.profile, target="shipping-host", jobs=18,
+        peak_bytes=UNIT_COMPILE_BYTES + 1073741824,
+        producer_artifact="libhost.rlib", producer_directory="host-facet-slot",
+    )
+    shipping.priors = Arc.new(CompilePriors(units={prior.key(): prior}))
+    assert shipping.plan(facet, false)?.jobs == 4
+    shipping.record(facet, CompileMemory(peak_bytes=UNIT_COMPILE_BYTES + 1073741824, elapsed_ms=30))?
+    mut another = shipping.clone()
+    another.host_target = "another-host"
+    assert another.plan(facet, false)?.jobs == 18, "a different effective host reused the measurement"
+    mut ordinary = shipping.clone()
+    ordinary.host_target = ""
+    ordinary.record(facet, CompileMemory(peak_bytes=17, elapsed_ms=30))?
+    ordinary.host_target = "build-host"
+    assert ordinary.read(facet)? == Some(CompileMemory(peak_bytes=17, elapsed_ms=30))
+    return Ok(None)
+
+
+def verify_codegen_width_bytes(root: Path) -> Result[None, str]:
+    """The same small multi-partition unit publishes byte-identical archives and facts at default and one-job widths."""
+    make_directory(root)?
+    mut modules: list[str] = []
+    for index in range(16):
+        steps = " ".join([
+            f"x = x.wrapping_mul({index * 2 + step * 2 + 3}).rotate_left({step % 63 + 1});"
+            for step in range(128)
+        ])
+        modules.append(f"pub mod part{index} {{ #[inline(never)] pub fn value(mut x: u64) -> u64 {{ {steps} x }} }}")
+    write(root.joinpath("lib.rs"), "\n".join(modules))?
+    toolchain = load_toolchain()?
+    graph = root.joinpath("width_probe.incngraph")
+    mut expected: list[bytes] = []
+    for width in [0, 1]:
+        previous = set_unit_job_limit(width)?
+        mut command = Command.new(toolchain.driver)
+        command.args([
+            "--rust-compile-codegraph", graph.0, root.0, "--sysroot", toolchain.sysroot,
+            "--crate-name", "width_probe", "--crate-type", "rlib", "--edition=2024",
+            "-Copt-level=3", "-Ccodegen-units=16", "--out-dir", root.0, root.joinpath("lib.rs").0,
+        ]).current_dir(root.0)
+        apply_request_jobs(command)
+        outcome = capture_compiler(command).map_err((error) => str(error))
+        _ = set_unit_job_limit(previous)?
+        compiled = outcome?
+        assert compiled.terminal.succeeded(), decoded(compiled.stderr)
+        archive = read_bytes(root.joinpath("libwidth_probe.rlib"))?
+        darwin = archive[8:11] == b"#1/"
+        assert len(member_ranges(archive, darwin)?) > 3, "the width probe merged to a single codegen object"
+        mut artifacts = [archive, read_bytes(graph)?]
+        sidecars = sorted([
+            entry.0 for entry in io_result(root.iterdir())?
+            if entry.suffix() in [".incnfacts", ".incnlib", ".incnrecords"]
+        ])
+        assert len(sidecars) == 3, "the width probe omitted a facts artifact"
+        artifacts.extend([read_bytes(Path(path))? for path in sidecars])
+        if width == 0:
+            expected = artifacts
+        else:
+            assert artifacts == expected, "job width changed a partitioned unit's publication bytes"
+    close_request_jobs()
     return Ok(None)
 
 

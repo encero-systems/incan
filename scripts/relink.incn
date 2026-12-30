@@ -29,7 +29,7 @@ from native_build import (
     driver_selection_environment,
     private_bakery,
     publish_support,
-    readmit_build_home,
+    readmit_build_home, stage_compile_memory,
     require_unique_runtime_root,
     share_seed_generations,
     share_seed_tree,
@@ -49,6 +49,7 @@ from relink_home import (
     install_release_archive, pack_release_home,
     place_tool, publish_candidate_registry, remove_pair_home, require_one_generation, stopped_before_commit,
 )
+from relink_driver_build import DriverBuild, selected_driver_build
 from relink_install_mode import DriverInstall, driver_install, installs
 from relink_bootstrap_check import BootstrapDriver, checked_bootstrap
 from relink_driver_identity import driver_unit_schema, paired_driver_suffix
@@ -146,16 +147,6 @@ pub model Relink:
     pub def readmit_home(self, timings: Path = Path(""), step: str = "") -> Result[None, str]:
         """Re-admit this relink's home with its builder; a home the relink removes is re-admitted in its own Bakery."""
         return readmit(self.builder, self.toolchain_home, [], timings=timings, step=step, private=self.private_home)
-
-
-pub model DriverBuild:
-    """The executable and development companion selected by one ordinary driver build."""
-
-    pub executable: Path
-    pub companion: Path
-    pub compiler_home: Path
-    # The candidate's Oven and support reader, when the relink built them before installing the driver.
-    pub tools: RelinkTools = RelinkTools()
 
 
 pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[str, bool], str]:
@@ -571,6 +562,8 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     record_oven_source(context, identity)?
     record_installed_source(context.toolchain_directory(), clean_commit(building.repo)?)?
     build_rust_std_dispatch(building.repo, toolchain)?
+    if let Some(helper) = relinked.built.tools.support:
+        stage_compile_memory(context, helper, relinked.built.project, relinked.built.profile)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive, seed_home)?
     install_release_archive(
@@ -666,6 +659,7 @@ pub def seed_candidate_toolchain(seed: Path, candidate: Path, private: bool = fa
     if closure != "":
         named = absolute(closure, seed.0)
         link_seed_entries(Path(named), candidate.joinpath("registry"), receipt=private)?
+    _ = share_tree(seed.joinpath("compile-memory.crumb"), candidate.joinpath("compile-memory.crumb"))?
     share_seed_tree(seed, candidate, "loaves")?
     share_seed_generations(seed, candidate, "native")?
     return Ok(version)
@@ -773,8 +767,11 @@ pub def prepare_compiler_home(installed_home: Path, compiler_home: Path) -> Resu
     # relative to the toolchain directory, so the compiler home selects the installed trees rather than a copy.
     nested = compiler.parent().0 == installed.0
     mut trees_changed = false
-    for tree in ["loaves", "native", "registry"]:
-        changed = bind_compiler_tree(installed, selected.joinpath(tree), destination.joinpath(tree), nested, pending)?
+    for tree in ["loaves", "native", "registry", "compile-memory.crumb"]:
+        changed = bind_compiler_tree(
+            installed, selected.joinpath(tree), destination.joinpath(tree), nested, pending,
+            optional=tree == "compile-memory.crumb",
+        )?
         trees_changed = trees_changed or changed
     manifest = read_manifest(selected)?
     bind_compiler_version(destination, manifest)?
@@ -850,14 +847,20 @@ def share_tree(
 
 
 def bind_compiler_tree(
-    home: Path, source: Path, link: Path, nested: bool, pending: Option[Path],
+    home: Path, source: Path, link: Path, nested: bool, pending: Option[Path], optional: bool = false,
 ) -> Result[bool, str]:
-    """Follow the installed generation and rebind a compiler-home link even after the earlier target was retired."""
-    if not source.exists():
-        return Ok(false)
+    """Follow the installed generation, removing only owned aliases when an optional member is absent."""
     prefix = match nested:
         true => "../../../toolchains/"
         false => home.joinpath("toolchains").0 + "/"
+    if not source.exists():
+        if optional:
+            if let Ok(previous) = read_link(link.0):
+                if compiler_tree_link(str(previous.to_string_lossy()), prefix, source.name()):
+                    request_readmission(pending)?
+                    io_result(link.unlink())?
+                    return Ok(true)
+        return Ok(false)
     target = Path(prefix).joinpath(source.parent().name()).joinpath(source.name())
     if let Ok(previous) = read_link(link.0):
         prior = str(previous.to_string_lossy())
@@ -1055,26 +1058,14 @@ def build_driver(
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
     replace_text(log, stdout + stderr)?
     if output.status.success():
-        return selected_driver_build(stdout, compiler_home).map_err((error) => f"{error}; log: {log.0}")
+        return selected_driver_build(stdout, compiler_home, relink.repo.joinpath(str(DRIVER_LOAF)), relink.profile)
+            .map_err((error) => f"{error}; log: {log.0}")
     lines = (stdout + stderr).split("\n")
     mut first = 0
     if len(lines) > 40:
         first = len(lines) - 40
     write_stderr("\n".join(lines[first:]) + "\n")
     return Err(f"driver build failed; log: {log.0}")
-
-
-pub def selected_driver_build(output: str, compiler_home: Path = Path("")) -> Result[DriverBuild, str]:
-    """Read the driver and linker paths the ordinary Rust build reports for this invocation."""
-    binaries = [Path(line[8:]) for line in output.split("\n") if line.startswith("binary: ")]
-    drivers = [path for path in binaries if path.name() == program_name("incan-rustc-driver")]
-    linkers = [path for path in binaries if path.name() == program_name("incan-link")]
-    if len(drivers) != 1 or len(linkers) != 1:
-        return Err("driver build must report one incan-rustc-driver and one incan-link")
-    for binary in [drivers[0], linkers[0]]:
-        if not binary.is_file():
-            return Err(f"driver build reported a missing binary: {binary.0}")
-    return Ok(DriverBuild(executable=drivers[0], companion=linkers[0], compiler_home=compiler_home))
 
 
 pub trait RustRecordExtractor:
