@@ -9,8 +9,8 @@ relink of its own installed home; `oven_handoff` decides the form from the condu
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import ClosureResult, ClosureUnit, OvenResolution, RecordCodec
-from pub::incan_registry_contract.comic_schema import OTHER_REVISION
 from check_support import io_result
+from installed_registry_files import other_contract_remedy
 from registry_checksums import is_sha256
 from release_git import command_text
 
@@ -53,17 +53,6 @@ pub def read_closure(path: Path) -> Result[ClosureResult, str]:
     """
     return RecordCodec.one[ClosureResult](io_result(path.read_bytes())?)
         .map_err((reason) => f"{path.0}: {reason}{other_contract_remedy(reason)}")
-
-
-pub def other_contract_remedy(reason: str) -> str:
-    """
-    What to start from when an Oven and this tree declare the registry's records differently, else nothing. The Oven of
-    an earlier home says so of a record these scripts wrote, and these scripts of one that Oven wrote.
-    """
-    if OTHER_REVISION not in reason:
-        return ""
-    return ("; the home's Oven has another revision of this tree's registry contract: start from a clone of a home of "
-        + "the toolchain BUILD_TOOLCHAIN names, or from a home relinked with this contract")
 
 
 pub def reused_roots(resolution: OvenResolution) -> Result[Dict[str, list[str]], str]:

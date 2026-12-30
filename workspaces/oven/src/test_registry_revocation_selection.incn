@@ -425,10 +425,13 @@ pub def test_a_source_lock_refuses_a_withdrawn_version_it_records_or_links() -> 
     return Ok(None)
 
 
-def revoking_feed(mut env: BorrowedMut[TestEnv], root: Path, now: int) -> Result[FeedFixture, str]:
+def revoking_feed(
+    mut env: BorrowedMut[TestEnv], root: Path, now: int, kind: WireRevocationKind = WireRevocationKind.Artifact,
+    target: str = REVOKED,
+) -> Result[FeedFixture, str]:
     """
-    A fresh home below `root`, and a feed that revokes the archive `REVOKED`. Selection reads the machine's clock, so
-    the feed is signed `now`; the fixture's transition is dated later than that.
+    A fresh home below `root`, and a feed that revokes `target`, the archive `REVOKED` unless named. Selection reads
+    the machine's clock, so the feed is signed `now`; the fixture's transition is dated later than that.
     """
     home = root.joinpath("home")
     make_directory(home)?
@@ -436,9 +439,58 @@ def revoking_feed(mut env: BorrowedMut[TestEnv], root: Path, now: int) -> Result
     mut fixture = FeedFixture.create(root.joinpath("feed"))?
     fixture.transition = None
     mut events = fixture.events.clone()
-    events[3] = fixture.revocation(4, WireRevocationKind.Artifact, REVOKED)?
+    events[3] = fixture.revocation(4, kind, target)?
     _ = fixture.publish(events, now)?
     return Ok(fixture)
+
+
+pub def test_a_revoked_publisher_withdraws_the_source_rows_that_name_it(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A source row that names the revoked publisher is refused before a build compiles it, and a compiled unit that
+       names it is passed over for another publisher's version.
+    2. A unit of another publisher, of none, and of another registry with the same publisher stay selectable.
+    """
+    scratch = scratch_directory()?
+    now = now_seconds()
+    fixture = revoking_feed(env, scratch.path(), now, WireRevocationKind.Publisher, ADOPTER)?
+    issuer = "sha256:" + fixture.root.registry
+    other = "sha256:" + "".join(list.repeat("3", 64))
+    archive = scratch.path().joinpath("source-only.loaf")
+    write(archive, "never opened\n")?
+    mut source_row = published_by("example/source", "1.0.0", issuer, ADOPTER)
+    source_row.profile = ""
+    source_row.source_archive = archive.0
+    writer = unit("crates-io/ar_archive_writer", "0.5.3", issuer, WRITER)
+    installed = RegistryUnits(units=[
+        writer, source_row, published_by("example/widget", "1.0.0", issuer, "another/repository maintainers"),
+        published_by("example/widget", "1.1.0", issuer, ADOPTER), unit("example/unnamed", "1.0.0", issuer, KEPT),
+        published_by("other/widget", "1.0.0", other, ADOPTER),
+    ], search=[], installation_bindings=[("target", writer.entry)])
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now)?
+    selected = project_registry(installed, "", ManifestReader(), false)?
+    # 1. The refusal names the publisher, not the archive.
+    revocation = f"publisher {ADOPTER} is revoked by registry {issuer} at feed sequence 4: fixture removal"
+    match selected.select([demand("example/source", "^1")]):
+        Ok(_) => return Err("a build selected the source of a revoked publisher")
+        Err(reason) => assert f"example/source 1.0.0: {revocation}" in reason, reason
+    newer = selected.select([demand("example/widget", "^1")])?
+    assert [unit.version for unit in newer.units] == ["1.0.0"]
+    # A recorded entry the closure no longer has is judged by the publisher of its version's remaining row.
+    mut sourced = recorded_lock([published_by("example/source", "1.0.0", issuer, ADOPTER)])
+    for index in range(len(sourced.loaves)):
+        if sourced.loaves[index].name == "example/source":
+            sourced.loaves[index].entry = "sha256:an entry of another installation"
+    refused_naming(retained_bindings(sourced, [requesting("example/source")], selected, []), revocation)?
+    # 2. Only the issuer's own rows that name the publisher are withdrawn.
+    assert selected.select([demand("example/unnamed", "^1"), demand("other/widget", "^1")]).is_ok()
+    return Ok(None)
+
+
+def published_by(loaf: str, version: str, registry: str, publisher: str) -> RegistryUnit:
+    """A resident unit whose installed row names its publisher."""
+    mut named = unit(loaf, version, registry, KEPT)
+    named.publisher = publisher
+    return named
 
 
 pub def test_a_source_lock_and_a_closure_refuse_a_revoked_archive_or_publisher() -> Result[None, str]:

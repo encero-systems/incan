@@ -6,7 +6,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, read, write
 from fixture_programs import fixture_program
-from installed_registry_files import write_registry
+from installed_registry_files import TypedFacts, write_registry
 from link_owners import (
     LINK_OWNER_EVIDENCE, developer_directory, forget_link_owners, named_owner_refusal, owner_list, record_link_owners,
     take_link_owner,
@@ -68,7 +68,7 @@ def test_a_registry_without_native_owners_leaves_no_evidence() -> Result[None, s
     evidence = root.joinpath(LINK_OWNER_EVIDENCE)
     closure = root.joinpath("closure.json")
     document = "{\"schema\":\"incan.oven.closure/1\",\"units\":[],\"externs\":{}}"
-    write_registry(closure, json_result(JsonValue.parse(document))?, {})?
+    write_registry(closure, json_result(JsonValue.parse(document))?, TypedFacts())?
     write(evidence, "native link crates-io/ring 0.17.14 ring_core: recorded owner sha256:aa\n")?
     record_link_owners(closure, root)?
     assert not evidence.exists()

@@ -2,19 +2,21 @@
 
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_registry_contract import RegistryRequest
+from std.primitives.reflection import ShapeInfo
+from pub::incan_registry_contract import FileStatement, RecordTypeReader, RegistryRequest
 from registry_index_reader import IndexPackage, IndexReader, IndexRow
 from check_support import io_result, json_result, read, required_items, write
 from native_build import NativeContext
 from release_archive_writer import ArchiveUnit, archive_unit, read_index_root, stage_registry_index
 from release_helpers import manifest_string, read_json
-from release_support import write_json
+from release_support import digest, write_json
 from release_registry_records import read_resolution
 
 # Below a release's lane: the staged index's folder, the index itself and the target source plan that names it.
 pub const STAGED_SUPPLY: str = "registry-release-supply"
 pub const STAGED_INDEX: str = "index"
 pub const STAGED_PLAN: str = "target-sources.json"
+const STATEMENT_SUFFIX: str = ".statement"
 
 
 pub model RegistryIndex:
@@ -47,6 +49,14 @@ pub model RegistryIndex:
                     return Err(f"{unit.loaf} {unit.version}: the issued lock source differs from its release pin")
                 units.append(unit)
         return Ok(units)
+
+    pub def publishers(self) -> Result[Dict[tuple[str, str, int], str], str]:
+        """The publisher the index records for each version and revision of the pinned packages."""
+        mut named: Dict[tuple[str, str, int], str] = {}
+        for loaf in self.packages.keys():
+            for record in self.packages[loaf].records:
+                named[(loaf, record.version()?, record.revision()?)] = record.publisher()
+        return Ok(named)
 
     pub def refuse_stale_pins(self) -> Result[None, str]:
         """
@@ -146,9 +156,41 @@ pub def prepare_index(context: NativeContext, root: Path, pins: JsonValue) -> Re
         context, root, issuer, manifest_string(snapshot, "index_commit")?, manifest_string(snapshot, "index_tree")?,
         pinned.members()?, "registry-supply",
     )?
+    refuse_unsigned_files(root.joinpath(STAGED_INDEX))?
     index, sources = pinned.select(root.joinpath(STAGED_INDEX), issuer, admitted_root)?
     write_json(root.joinpath(STAGED_PLAN), sources)?
     return Ok(index)
+
+
+pub def refuse_unsigned_files(projection: Path) -> Result[None, str]:
+    """
+    Compare every staged file that has a signed statement beside it with the digest the statement names, before any
+    build. The registry commits an event's files first and their statements in the next commit, so a pin of the first
+    commit holds files no Oven accepts. Oven verifies the signatures themselves.
+    """
+    reader = RecordTypeReader.create([ShapeInfo.of[FileStatement]()])?
+    mut stale: list[str] = []
+    mut folders = [projection]
+    while len(folders) > 0:
+        folder = folders.pop()
+        for entry in io_result(folder.iterdir())?:
+            if entry.is_dir():
+                folders.append(entry)
+            elif entry.name().endswith(STATEMENT_SUFFIX):
+                signed = Path(entry.0[:len(entry.0) - len(STATEMENT_SUFFIX)])
+                statements = reader.read[FileStatement](io_result(entry.read_bytes())?).map_err(
+                    (reason) => f"{entry.0}: {reason}",
+                )?
+                if len(statements) != 1 or not signed.is_file() or digest(signed)? != statements[0].payload_sha256:
+                    stale.append(signed.0[len(projection.0) + 1:])
+    if len(stale) > 0:
+        return Err(
+            "the pinned registry index holds files that differ from their signed statements:\n  "
+                + "\n  ".join(sorted(stale))
+                + "\n  = help: pin the commit in which the registry signed these files, the one after the commit that "
+                + "changed them",
+        )
+    return Ok(None)
 
 
 pub def reopen_index(root: Path, pins: JsonValue) -> Result[RegistryIndex, str]:

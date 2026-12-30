@@ -11,11 +11,12 @@ from registry_checksums import PreparedRegistrySupply
 from relink_registry import registry_publication_context
 from release_registry_supply import publish_registry_supply
 from release_helpers import read_json
-from release_support import write_json
-from release_registry_index import RegistryIndex, RegistryIndexPins, enroll_index, reopen_index
+from release_support import digest, write_json
+from release_registry_index import RegistryIndex, RegistryIndexPins, enroll_index, refuse_unsigned_files, reopen_index
 from release_archive_writer import ArchiveUnit, ArchiveWriterPlan, read_index_root, require_index_members
 from pub::incan_registry_contract import (
-    AdoptedProvenance, IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RegistryRequest, RegistryRoot,
+    AdoptedProvenance, FileStatement, IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RecordCodec,
+    RegistryRequest, RegistryRoot, StatementKind,
 )
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 
@@ -109,6 +110,41 @@ def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refuse
     reopened = reopen_index(continued.root.parent(), policy)?
     reopened.refuse_stale_pins()?
     assert reopened.root_key == "fixture-key"
+    return Ok(None)
+
+
+def test_a_pinned_commit_whose_files_were_not_signed_again_is_refused() -> Result[None, str]:
+    """
+    1. Files that match the statements beside them pass, and a file without a statement is left to its reader.
+    2. A page and a manifest that changed after they were signed are both named, with the commit to pin instead.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    index = staged(scratch.path().joinpath("index"), pin(ISSUED, "1"))?
+    page = index.root.joinpath("index/crates-io/tower")
+    manifest = index.root.joinpath("crates-io/tower/0.5.3/loaf.toml")
+    make_directory(manifest.parent())?
+    write(manifest, "[project]\n")?
+    # 1. The root record has no statement; its identity is pinned.
+    sign(page, StatementKind.Index)?
+    sign(manifest, StatementKind.Manifest)?
+    refuse_unsigned_files(index.root)?
+    # 2. A content commit changes both and leaves the statements for the next commit.
+    write(page, read(page)? + "\n")?
+    write(manifest, "[project]\nname = \"tower\"\n")?
+    match refuse_unsigned_files(index.root):
+        Ok(_) => return Err("an index with files its registry has not signed was accepted")
+        Err(message) =>
+            assert "\n  crates-io/tower/0.5.3/loaf.toml\n  index/crates-io/tower\n" in message, message
+            assert "pin the commit in which the registry signed" in message, message
+    return Ok(None)
+
+
+def sign(path: Path, kind: StatementKind) -> Result[None, str]:
+    """Write the statement of the file's present bytes beside it; only the digest matters to the release scripts."""
+    statement = FileStatement(
+        registry="issuer", key="key", kind=kind, sequence=1, payload_sha256=digest(path)?, signature="",
+    )
+    io_result(Path(f"{path.0}.statement").write_bytes(RecordCodec.comic[FileStatement]([statement])?))?
     return Ok(None)
 
 

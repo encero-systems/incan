@@ -4,7 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result
-from installed_registry_files import unit_owners, write_registry, write_selection
+from installed_registry_files import typed_facts, write_registry, write_selection
 from native_build import NativeContext
 from registry_checksums import (
     PreparedRegistrySupply, checksummed_closure, prepare_seed_registry, read_registry_supply, seed_registry_pins,
@@ -100,7 +100,7 @@ pub def prepare_tree_registry(
     if host_only:
         stage = host_registry(stage)?
         closure = toolchain.joinpath("registry/closure.json")
-        write_registry(closure, stage, unit_owners(closure)?)?
+        write_registry(closure, stage, typed_facts(closure)?)?
         retain_host_selection(toolchain)?
     return registry_pin_transition(stage, supply.pins)
 

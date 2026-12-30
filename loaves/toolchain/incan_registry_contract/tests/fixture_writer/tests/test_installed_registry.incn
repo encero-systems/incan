@@ -24,12 +24,13 @@ pub def test_an_installed_registry_round_trips_and_refuses_unmatched_facts() -> 
             units=[unit], externs=[ClosureExtern(unit=unit.entry, path=unit.artifact,
                 payload_digest=unit.payload_digest)], refused=[], release_roots=None),
         facts=[InstalledUnit(entry=unit.entry, modes=Some(["lowest", "newest"]), source="sources/one.loaf",
-            recorded=true)],
+            recorded=true, publisher="example/one maintainers")],
         offers=Some([RegistryOffer(request=request, version=unit.version, defines_default=true)]),
     )
     decoded = InstalledRegistry.read(installed.comic()?)?
     assert decoded.closure.units[0].entry == unit.entry and decoded.closure.externs[0].path == unit.artifact
     assert decoded.facts[0].modes == Some(["lowest", "newest"]) and decoded.facts[0].source == "sources/one.loaf"
+    assert decoded.facts[0].publisher == "example/one maintainers"
     offers = match decoded.offers:
         Some(rows) => rows
         None => return Err("the declared offers were lost")

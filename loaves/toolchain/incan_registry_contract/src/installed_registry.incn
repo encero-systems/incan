@@ -21,6 +21,9 @@ pub model InstalledUnit:
     pub source: str
     # Whether the producer recorded the unit's dependency edges. An older unit's edges are read from its library.
     pub recorded: bool
+    # The identity the issuing registry's index records as the publisher of the unit's version, which a publisher
+    # revocation names; empty for a unit no registry issued. A release refuses an issued unit without it.
+    pub publisher: str
 
 
 pub model InstalledRegistry:
