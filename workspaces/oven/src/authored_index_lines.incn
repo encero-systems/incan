@@ -7,7 +7,7 @@ counts only when an authored line records the identity that published it.
 """
 
 from observation import now_seconds
-from registry_checkpoint import require_recent
+from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS, require_recent
 from registry_feed import VerifiedAudit
 from registry_index_reader import IndexPackage, IndexRow
 from registry_revocation import RevocationKind, VerifiedRevocation, require_not_revoked
@@ -27,6 +27,7 @@ pub model AuthoredVersion:
 
 pub def require_authored(
     package: IndexPackage, version: AuthoredVersion, audit: VerifiedAudit, fresh: bool,
+    max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
 ) -> Result[None, str]:
     """
     Refuse a selected authored version that its package's verified index file does not offer.
@@ -38,7 +39,7 @@ pub def require_authored(
     label = f"{version.loaf} {version.version}"
     # 1. The feed itself was verified when the index was selected.
     if fresh:
-        require_recent(audit.checkpoint, now_seconds()).map_err((reason) => f"{label}: {reason}")?
+        require_recent(audit.checkpoint, now_seconds(), max_age_seconds).map_err((reason) => f"{label}: {reason}")?
     # 2. The line must state what the lock records for an authored version.
     line = authored_line(package, version, label)?
     return require_trusted(line.publisher(), version.checksum, audit.revocations, label)

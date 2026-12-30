@@ -23,6 +23,7 @@ pub def test_an_operator_index_is_read_under_its_pinned_feed(mut env: TestEnv) -
     1. An index whose registry no configuration pins is refused, naming what to register.
     2. Once the operator pins its root, the projection's feed is verified offline, with no age bound.
     3. A feed that does not verify, or one older than the home has seen, is refused rather than read unsigned.
+    4. An age bound the operator states applies to the projection too, and its refusal names the setting.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -60,6 +61,14 @@ pub def test_an_operator_index_is_read_under_its_pinned_feed(mut env: TestEnv) -
         Err(reason) => assert "registry feed does not verify" in reason, reason
     _ = fixture.publish(fixture.events, fixture.now)?
     assert selected_operator_index(index.0, empty, Some(fixture.now)).is_ok()
+    # 4. Without the setting the same copy is accepted a month later.
+    day = 86400
+    assert selected_operator_index(index.0, empty, Some(fixture.now + 30 * day)).is_ok()
+    write(home.joinpath("config.toml"), config + "checkpoint-max-age = \"2d\"\n")?
+    assert selected_operator_index(index.0, empty, Some(fixture.now + day)).is_ok()
+    match selected_operator_index(index.0, empty, Some(fixture.now + 3 * day)):
+        Ok(_) => return Err("a projection older than the operator's bound was admitted")
+        Err(reason) => assert "`checkpoint-max-age` in " in reason and "72 hours old" in reason, reason
     return Ok(None)
 
 

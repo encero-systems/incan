@@ -5,7 +5,7 @@ A revocation compares by exact text, so an entry in another spelling would match
 The feed reader therefore refuses a publisher or artifact entry that has none of these forms.
 """
 
-const WORKFLOW_HOST: str = "https://github.com/"
+pub const WORKFLOW_HOST: str = "https://github.com/"
 # Where OWNER/REPOSITORY/.github/workflows/FILE has its fixed components.
 const WORKFLOW_PARTS: int = 5
 const REF_PREFIX: str = "refs/"

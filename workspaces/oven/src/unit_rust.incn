@@ -74,6 +74,7 @@ from unit import CheckedProductRefusal, UnitDescription, UnitLoaf, describe
 from observation import reasoning_traced, trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
+from installed_revocations import RevokedEntries
 from native_references import closure_reference, native_anchors
 from native_library_request import NATIVE_LIBRARY_INPUTS, native_library_request
 from loaf.unit_compiler import (
@@ -878,6 +879,7 @@ pub def prepare_linked_inputs(
     toolchain_crates = [native.name for native in toolchain.externs]
     mut directories = [directory for directory in unit.search if directory not in indexed]
     loaves = unit.loaves.clone()
+    revoked = RevokedEntries.installed(toolchain)?
     for loaf in loaves:
         # Trust preparation retains the Loaf in the description so the caller can see the refusal.
         if loaf.name in unit.not_prepared_loaves:
@@ -885,7 +887,7 @@ pub def prepare_linked_inputs(
         # Checking-only exports supply a manifest, never a claim to an executable native artifact.
         if loaf.name in checking_interfaces and not available(loaf.native_library()):
             continue
-        linked, searched = link_loaf(unit, loaf, toolchain_crates, toolchain.native_closures)?
+        linked, searched = link_loaf(unit, loaf, toolchain_crates, toolchain.native_closures, revoked)?
         unit = linked
         for directory in searched:
             if directory not in indexed:
@@ -985,6 +987,7 @@ def link_loaf(
     loaf: UnitLoaf,
     toolchain_crates: list[str],
     readings: NativeClosureInput,
+    revoked: RevokedEntries,
 ) -> Result[tuple[UnitDescription, list[str]], str]:
     """
     The unit linking one of its Loaves, with its library and macro crates bound, and the directories to search for it:
@@ -1005,6 +1008,7 @@ def link_loaf(
     if not available(closure):
         return Ok((unit, [loaf.dir]))
     document = readings.read(closure)?
+    revoked.require_unrevoked(loaf, closure, document)?
     exposed = expose_macro_crates(unit, closure, document, toolchain_crates)?
     return Ok((exposed, [loaf.dir] + closure_search(closure, document)?))
 

@@ -33,7 +33,7 @@ Oven prepares the active path libraries before the consumer. Their artifacts liv
 oven add crates-io/regex
 ```
 
-`oven add` writes the dependency line with the newest version the installed registry publishes, then locks the project. Name the Loaf in full. `oven add regex` doesn't pick one: it lists every published Loaf named `regex` for you to choose from. You can also write the line yourself:
+`oven add` writes the dependency line with the newest version the registry publishes, then locks the project. Name the Loaf in full. `oven add regex` doesn't pick one: it lists every published Loaf named `regex` for you to choose from. You can also write the line yourself:
 
 ```toml
 [dependencies]
@@ -46,7 +46,24 @@ Use a versionless source import when the manifest declares the dependency:
 from rust::regex import Regex
 ```
 
-The dependency key `regex` is the `rust::regex` import name. The `loaf` field is the package identity; any syntactically valid scope is accepted at intake. The declared requirement must match the installed registry's available unit, including its features. An absent unit is an explicit error; adding a version does not download source or invoke another package manager. For a single source, inline requirements use `@ "VERSION"` and `with ["FEATURE"]`; they do not provision missing artifacts.
+The dependency key `regex` is the `rust::regex` import name. The `loaf` field is the package identity; any syntactically valid scope is accepted at intake. To build, the declared requirement must match a unit your toolchain ships, including its features. An absent unit is an explicit error; adding a version does not download source or invoke another package manager. For a single source, inline requirements use `@ "VERSION"` and `with ["FEATURE"]`; they do not provision missing artifacts.
+
+## Add a Loaf from a registered registry
+
+Your toolchain brings its own compiled Loaves. For any other Loaf, register the registry that publishes it in `config.toml` in your Incan home, with the root key its operator gives you:
+
+```toml
+[registries.acme]
+kind = "loaf"
+trust = "require-signature"
+id = "sha256:<digest of the root key's 32 raw bytes>"
+root-keys = ["ed25519:<base64 public key>"]
+endpoints = ["https://loaves.acme.example"]
+```
+
+Then `oven add acme/widgets` and `oven update` read that registry's signed index over HTTPS, and the lock records the source they select. These commands ask only registries you registered. One registry must publish every registry Loaf the project names, so `crates-io/regex` beside `acme/widgets` works only when `acme` publishes both. If your project is already locked from the toolchain's Loaves and `acme` isn't where they came from, the command stops and names the Loaf; remove `oven.lock` to select every version from `acme`.
+
+This toolchain locks and audits such a project but doesn't build it yet: `oven build`, `run`, `test`, `check` and `publish` refuse a Loaf the toolchain hasn't compiled. The [CLI reference](../reference/cli_reference.md#storage-policy) lists every key.
 
 ## Select optional behavior
 
@@ -83,6 +100,16 @@ oven update crates-io/regex
 `oven update` moves the requirement to the newest published version it already admits, so a requirement of `1` can rise to a later `1.x.y` but never to `2`. Then it locks the project again. Every other dependency keeps its locked version.
 
 The name also selects other dependencies. A Git dependency's key resolves its tag or branch again, and the name of a local Loaf outside the workspace admits the current files of its directory, which is how edits to that Loaf reach your project. Neither changes `loaf.toml`; the lock records the new commit or digest. Without a name, `oven update` does all of this: it raises every registry requirement, resolves every Git dependency again and admits every such local Loaf again. The [CLI reference](../reference/cli_reference.md#oven-update) specifies the command.
+
+## Check the lock for withdrawn packages
+
+A registry can withdraw a version after you locked it: revoke it, publish an advisory against it, or record that its publisher yanked it. Ask for all of them:
+
+```bash
+oven audit
+```
+
+It exits `1` when a locked package is revoked or vulnerable, so a CI job can run it as its own step. Add `--deny yanked` to fail on yanked versions too. `oven update` moves the lock off every revoked version; `oven update NAME` does so for one Loaf that `loaf.toml` names and what it links. See [`oven audit`](../reference/cli_reference.md#oven-audit).
 
 ## Inspect the selection
 

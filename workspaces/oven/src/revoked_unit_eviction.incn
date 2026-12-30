@@ -1,0 +1,108 @@
+"""
+Remove the Bakery units a signed artifact revocation names, and those that link them, when a home first verifies it
+(RFC 125). A revoked source archive names no unit: what was built from one, and any unit in a bakery this home first
+uses later, is refused where it is selected or linked.
+"""
+
+from std.fs import Path
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import (
+    PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, delete, get, keys_with_prefix,
+)
+from bakery_records import UnitVariant, name_key, record_key, stored_unit_variants
+from registry_revocation import RevocationKind, VerifiedRevocation
+from store_path_conversion import store_path
+from store_selection_records import read_binding
+
+
+pub def revoked_artifacts(revocations: Borrowed[list[VerifiedRevocation]], after: int) -> set[str]:
+    """The bare digests of the artifacts these events revoke past the feed position a home already acted on."""
+    mut digests: set[str] = set()
+    for event in revocations:
+        if event.kind == RevocationKind.Artifact and event.sequence > after:
+            digests.add(bare(event.target))
+    return digests
+
+
+pub def evict(store: Path, digests: set[str]) -> Result[None, str]:
+    """Remove the revoked units from a bakery other than the one that keeps the observation, in its own publication."""
+    if len(digests) == 0:
+        return Ok(None)
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))))?
+    current = store_result(order.home())?
+    transaction = without_revoked_units(current, begin(current), digests)?
+    if len(transaction.writes) == 0:
+        order.release()
+        return Ok(None)
+    _ = store_result(order.commit([transaction]))?
+    return Ok(None)
+
+
+pub def without_revoked_units(
+    current: Snapshot, transaction: Transaction, digests: set[str],
+) -> Result[Transaction, str]:
+    """
+    `transaction` with every unit removed that a revoked artifact is, holds or is linked by.
+
+    Payload files stay until a collection finds no running program that uses them.
+
+    1. Find the units that `digests` name by identity or by one of their files.
+    2. Add the units that reach one of those, directly or through others.
+    3. Remove their records, and the names that select one of them.
+    """
+    if len(digests) == 0:
+        return Ok(transaction)
+    # 1. The inventory is read only when a home learns of a revocation it had not acted on.
+    mut readers: Dict[str, list[str]] = {}
+    mut pending: list[str] = []
+    prefix = record_key("")
+    for key in store_result(keys_with_prefix(current, prefix))?:
+        identity = key[len(prefix):]
+        # A unit whose stored record cannot be read is never served, so it needs no removal here.
+        variants = match store_result(get(current, key))?:
+            Some(value) => stored_unit_variants(value).unwrap_or([])
+            None => []
+        if named(identity, variants, digests):
+            pending.append(identity)
+        for variant in variants:
+            for reached in variant.fact.reaches:
+                if reached not in readers:
+                    readers[reached] = []
+                readers[reached].append(identity)
+    # 2. A unit that links a revoked one carries its code.
+    mut evicted: set[str] = set()
+    while len(pending) > 0:
+        identity = pending.pop()
+        if identity not in evicted:
+            evicted.add(identity)
+            pending.extend(readers.get(identity).unwrap_or([]))
+    if len(evicted) == 0:
+        return Ok(transaction)
+    # 3. A name another unit has taken since keeps selecting that unit.
+    mut next = transaction.clone()
+    for identity in sorted([unit for unit in evicted]):
+        next = delete(next, record_key(identity))
+    for key in store_result(keys_with_prefix(current, name_key("")))?:
+        if let Some(value) = store_result(get(current, key))?:
+            if let Ok(identity) = read_binding(key, value):
+                if identity in evicted:
+                    next = delete(next, key)
+    return Ok(next)
+
+
+def named(identity: str, variants: Borrowed[list[UnitVariant]], digests: Borrowed[set[str]]) -> bool:
+    """Whether a revoked artifact is this unit or one of the files it holds."""
+    if bare(identity) in digests:
+        return true
+    for variant in variants:
+        for file in variant.fact.files:
+            if bare(file.digest) in digests:
+                return true
+    return false
+
+
+def bare(digest: str) -> str:
+    """A digest without its `sha256:` prefix, the form in which a unit's files are recorded."""
+    if digest.startswith("sha256:"):
+        return digest[len("sha256:"):]
+    return digest

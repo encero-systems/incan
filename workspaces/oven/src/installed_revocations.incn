@@ -1,0 +1,57 @@
+"""
+Revoked units inside an already compiled library (RFC 125).
+
+A library that was compiled elsewhere names the registry units it was compiled against in its native closure. Nothing
+selects those units again when a program links the library, so the link is where a revoked one is refused.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from intake import ManifestReader
+from native_closure_input import native_binding_pairs
+from native_references import closure_reference, closure_search, native_anchors
+from registry_revocation_record import recorded_revocations
+from registry_revocation_selection import another_version
+from rust_registry import read_registry_units
+from toolchain_types import Toolchain
+from unit import UnitLoaf
+from unit_publication import registry_entry_location
+
+
+pub model RevokedEntries:
+    """The installed registry units a revocation names or that link one, by unit identity, each with its refusal."""
+
+    pub refusals: Dict[str, str] = {}
+
+    @staticmethod
+    pub def installed(toolchain: Toolchain) -> Result[RevokedEntries, str]:
+        """
+        The refused units of the installation's registry. The registry is read only in a home that has verified a
+        revocation; any other home reads one key range of its Bakery's index.
+        """
+        if toolchain.registry_units == "" or recorded_revocations()? == "":
+            return Ok(RevokedEntries())
+        mut refusals: Dict[str, str] = {}
+        registry = read_registry_units(Path(toolchain.registry_units), "", ManifestReader(), false)?
+        for unit in registry.units:
+            if unit.revoked:
+                refusals[unit.entry] = unit.refusal.replace(another_version(unit.loaf), "")
+        return Ok(RevokedEntries(refusals=refusals))
+
+    pub def require_unrevoked(self, loaf: UnitLoaf, closure: Path, document: JsonValue) -> Result[None, str]:
+        """Refuse the library of `loaf` when the native closure `document` read from `closure` holds a refused unit."""
+        if len(self.refusals) == 0:
+            return Ok(None)
+        anchors = native_anchors()?
+        mut held = [Path(directory).joinpath("artifact") for directory in closure_search(closure, document)?]
+        for kind in ["externs", "macro_externs"]:
+            for _, reference in native_binding_pairs(document, kind, closure.0)?:
+                held.append(Path(closure_reference(closure.parent(), reference, anchors)?))
+        for artifact in held:
+            if let Some((_store, entry)) = registry_entry_location(artifact):
+                if let Some(refusal) = self.refusals.get(entry):
+                    mut remedy = f"use a release of {loaf.name} compiled without it"
+                    if loaf.standard:
+                        remedy = "install a toolchain release compiled without it"
+                    return Err(f"the compiled library of {loaf.name} links {refusal}; {remedy}")
+        return Ok(None)

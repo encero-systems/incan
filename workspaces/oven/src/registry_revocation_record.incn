@@ -1,0 +1,52 @@
+"""
+What a home remembers of the revocations it has verified, small enough for every command to compare.
+
+Each observed registry that has revoked anything keeps one row beside its observation, whose value changes exactly when
+its revocations do. A settled lock and a captured build name these rows among their inputs, so a revocation the home
+has just learned of makes the next command select again, and an unchanged program that links a revoked unit is refused
+instead of being served from what was built before. A home that has verified no revocation keeps no row and its builds
+name none.
+"""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Transaction, put, revisions_with_prefix
+from home_paths import installation_catalog
+from registry_revocation import VerifiedRevocation
+from store_path_conversion import snapshot
+
+const REVOCATIONS: str = "incan.oven.registry-revocations/1"
+
+
+pub def with_revocation_row(
+    transaction: Transaction, registry: str, revocations: Borrowed[list[VerifiedRevocation]],
+) -> Transaction:
+    """`transaction` with the registry's row for these revocations, which are permanent, so no row is ever removed."""
+    if len(revocations) == 0:
+        return transaction
+    lines = [f"{event.kind.value()}\t{event.sequence}\t{event.target}\n" for event in revocations]
+    return put(transaction, f"{REVOCATIONS}:{registry}", sha256.digest("".join(lines).encode("utf-8")))
+
+
+pub def recorded_revocations() -> Result[str, str]:
+    """The identity of every revocation this home has verified; empty when it has verified none."""
+    return revocations_in(installation_catalog()?)
+
+
+pub def revocation_pins() -> Result[list[str], str]:
+    """The revocations this home has verified, as an input of every build, so a new one makes each select again."""
+    recorded = recorded_revocations()?
+    if recorded == "":
+        return Ok([])
+    return Ok([f"revocations:{recorded}"])
+
+
+pub def revocations_in(store: Path) -> Result[str, str]:
+    """The identity of every revocation recorded in `store`, read from the index pages of these rows alone."""
+    view = store_result(snapshot(store))?
+    revisions = store_result(revisions_with_prefix(view, f"{REVOCATIONS}:"))?
+    if len(revisions) == 0:
+        return Ok("")
+    return Ok("sha256:" + hexlify(sha256.digest("\n".join(revisions).encode("utf-8"))))

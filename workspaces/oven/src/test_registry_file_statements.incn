@@ -21,7 +21,8 @@ from scratch import scratch_directory
 pub def test_a_file_statement_signs_the_path_it_was_fetched_at() -> Result[None, str]:
     """A statement authenticates manifest bytes and a typed closure at their signed paths, refusing other paths."""
     scratch = scratch_directory()?
-    fixture = FeedFixture.create(scratch.path())?
+    mut fixture = FeedFixture.create(scratch.path())?
+    fixture.before_revocation()?
     reader = FeedReader(root=fixture.root)
     audit = reader.read(fixture.directory, None, fixture.now)?
     # No unit is claimed here; the extra payload exercises the typed transport bytes.
@@ -42,10 +43,48 @@ pub def test_a_file_statement_signs_the_path_it_was_fetched_at() -> Result[None,
     return Ok(None)
 
 
+pub def test_a_key_the_root_revoked_vouches_for_no_file() -> Result[None, str]:
+    """
+    A statement carries no proof of when it was signed, so a revoked key's statement counts at no position.
+
+    1. The online key's statement at sequence 2 is admitted until the root revokes that key at sequence 6, for a home
+       that reads the feed anew and for one that advances its observation.
+    2. The replacement key's statement of the same file is admitted, and the revoked key's logged events stay valid.
+    """
+    scratch = scratch_directory()?
+    mut fixture = FeedFixture.create(scratch.path())?
+    all = fixture.events.clone()
+    fixture.before_revocation()?
+    reader = FeedReader(root=fixture.root)
+    page = b"index page bytes"
+    # 1. The fixture's events do not name this package, so no staleness rule decides.
+    files = [
+        ("index", FileKind.Index, "index/other/loaf"), ("manifest", FileKind.Manifest, "other/loaf/1.0.0/loaf.toml"),
+    ]
+    before = reader.read(fixture.directory, None, fixture.now)?
+    _ = fixture.publish(all, fixture.now)?
+    for audit in [
+        reader.read(fixture.directory, None, fixture.now)?,
+        reader.read(fixture.directory, Some(before.observation), fixture.now)?,
+    ]:
+        for kind, selected, path in files:
+            data = signed(fixture, fixture.online, kind, path, 2, page)?
+            assert reader.file_statement(before, data, page, selected, path).is_ok()
+            match reader.file_statement(audit, data, page, selected, path):
+                Ok(_) => return Err(f"a revoked key vouched for {path}")
+                Err(reason) => assert "revoked its signing key" in reason and "fixture rotation" in reason, reason
+            # 2. The replacement key is delegated at sequence 5.
+            again = signed(fixture, fixture.replacement, kind, path, 5, page)?
+            assert reader.file_statement(audit, again, page, selected, path).is_ok()
+        assert len(audit.advisories) == 1 and len(audit.revocations) == 1
+    return Ok(None)
+
+
 pub def test_an_index_signed_before_its_package_changed_is_refused() -> Result[None, str]:
     """An index from before a yank, served against a later checkpoint, is stale; a manifest keeps its statement."""
     scratch = scratch_directory()?
-    fixture = FeedFixture.create(scratch.path())?
+    mut fixture = FeedFixture.create(scratch.path())?
+    fixture.before_revocation()?
     reader = FeedReader(root=fixture.root)
     # The fixture yanks example/loaf 1.2.3 at sequence 2 and publishes an advisory about it at sequence 3.
     audit = reader.read(fixture.directory, None, fixture.now)?

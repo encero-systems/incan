@@ -18,6 +18,7 @@ from library_facts_inspection import FACTS_USAGE
 from feature_inspection import FEATURES_USAGE, features_help
 from publish_command import PUBLISH_USAGE
 from yank_command import YANK_USAGE
+from registry_audit_command import AUDIT_USAGE
 
 # The project commands both surfaces run follow the invoked surface's name.
 const RUN_OPERANDS: str = "run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]"
@@ -78,6 +79,7 @@ pub def usage(surface: str) -> str:
                 TRUST_USAGE,
                 PUBLISH_USAGE,
                 YANK_USAGE,
+                AUDIT_USAGE,
                 NEW_USAGE,
                 INIT_USAGE,
                 VERSION_USAGE,
@@ -160,25 +162,8 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
         )
     elif command == "trust" and requested(arguments):
         return Some(render(TRUST_USAGE, [], "oven trust add publisher acme"))
-    elif command == "publish" and requested(arguments, ["--closure", "--output", "--mirror"]):
-        return Some(
-            publication_help(
-                PUBLISH_USAGE,
-                [
-                    "--closure DIR   Release the units `oven compile-closure` compiled from this source Loaf with it.",
-                    "--output DIR    Write the release assets below DIR (default target/publication).",
-                ],
-                "oven publish --mirror ../mirror",
-            ),
-        )
-    elif command == "yank" and requested(arguments, ["--reason", "--output", "--mirror"]):
-        return Some(
-            publication_help(
-                YANK_USAGE,
-                ["--output DIR    Write the release assets below DIR (default the current directory)."],
-                'oven yank acme/widgets 0.4.0 --reason "panics on empty input"',
-            ),
-        )
+    elif command in ["publish", "yank", "audit"]:
+        return registry_help(command, arguments)
     elif (
         command == "bakery"
         and len(arguments) > 0
@@ -218,20 +203,7 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
     elif command in ["--version", "version"] and requested(arguments):
         return Some(render(f"{surface} --version", [], f"{surface} --version"))
     elif command == "interop" and nested_help(arguments, "stage", ["--target", "--adapter", "--output"]):
-        return Some(
-            render(
-                INTEROP_USAGE,
-                [
-                    "  --target TRIPLE        A target the project declares in [[interop.c.targets]].",
-                    "  --adapter android|ios  The fixed layout: jniLibs/arm64-v8a or Frameworks.",
-                    "  --output PATH          A new directory; an existing one is never replaced.",
-                    "  --locked               Refuse a missing or stale oven.lock instead of refreshing it.",
-                    "  --format text|json     The report: lines of text, or 0.5.1's JSON report.",
-                    "  --project PATH         0.5.1's spelling of PATH.",
-                ],
-                "oven interop stage --target aarch64-linux-android --adapter android --output staged",
-            ),
-        )
+        return Some(interop_help())
     elif command == "owner" and nested_help(arguments, "stop"):
         return Some(render(OWNER_USAGE, [], "oven owner stop"))
     elif command == "inspect":
@@ -264,6 +236,58 @@ def inspection_help(surface: str, arguments: list[str]) -> Option[str]:
                 "oven inspect run ID --proofs",
                 [],
                 "oven inspect run 0123456789abcdef0123456789abcdef --proofs",
+            ),
+        )
+    return None
+
+
+def interop_help() -> str:
+    """Help for staging a project's declared native artifacts in a platform layout."""
+    return render(
+        INTEROP_USAGE,
+        [
+            "  --target TRIPLE        A target the project declares in [[interop.c.targets]].",
+            "  --adapter android|ios  The fixed layout: jniLibs/arm64-v8a or Frameworks.",
+            "  --output PATH          A new directory; an existing one is never replaced.",
+            "  --locked               Refuse a missing or stale oven.lock instead of refreshing it.",
+            "  --format text|json     The report: lines of text, or 0.5.1's JSON report.",
+            "  --project PATH         0.5.1's spelling of PATH.",
+        ],
+        "oven interop stage --target aarch64-linux-android --adapter android --output staged",
+    )
+
+
+def registry_help(command: str, arguments: list[str]) -> Option[str]:
+    """Answer help for the commands that write a registry's records or read them for a project."""
+    if command == "publish" and requested(arguments, ["--closure", "--output", "--mirror"]):
+        return Some(
+            publication_help(
+                PUBLISH_USAGE,
+                [
+                    "--closure DIR   Release the units `oven compile-closure` compiled from this source Loaf with it.",
+                    "--output DIR    Write the release assets below DIR (default target/publication).",
+                ],
+                "oven publish --mirror ../mirror",
+            ),
+        )
+    elif command == "yank" and requested(arguments, ["--reason", "--output", "--mirror"]):
+        return Some(
+            publication_help(
+                YANK_USAGE,
+                ["--output DIR    Write the release assets below DIR (default the current directory)."],
+                'oven yank acme/widgets 0.4.0 --reason "panics on empty input"',
+            ),
+        )
+    elif command == "audit" and requested(arguments, ["--project", "--deny"]):
+        return Some(
+            render(
+                AUDIT_USAGE,
+                [
+                    "  --offline       Use the registry feeds this home has already verified; fetch nothing.",
+                    "  --deny STATE    Fail on `yanked` or `unknown` packages too; repeat it for both.",
+                    "  --project PATH  The project at or above PATH (default the current directory).",
+                ],
+                "oven audit",
             ),
         )
     return None

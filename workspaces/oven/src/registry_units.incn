@@ -318,6 +318,10 @@ def candidate_groups(
     locked = [unit for unit in units if (demand.domain, unit.identity()) in recorded and unit.loaf == loaf]
     if len(locked) > 0:
         compatible = [unit for unit in locked if restricted.qualifies(unit)?]
+        for unit in compatible:
+            # Another recorded version is no substitute: only an update or a change of mode moves a withdrawn one.
+            if unit.revoked:
+                return Err(recorded_refusal(unit.refusal))
         if len(compatible) > 0:
             # Prefer the required producer profile without overriding exact native producer anchors.
             matching = [unit for unit in compatible if unit.profile == desired]
@@ -338,27 +342,26 @@ def candidate_groups(
     ]
     if len(bound) > 0:
         return Ok([bound])
-    mut candidates: list[RegistryUnit] = []
     root_mode = demand_mode(mode, demand.direct)
     dependency_mode = demand_mode(mode, false)
     # Revocation removes a version before graph-mode qualification: even a producer qualified for no mode is revoked.
-    qualified = [unit for unit in units if restricted.qualifies(unit)?]
-    available = [unit for unit in qualified if not unit.revoked]
-    revoked = [unit for unit in qualified if unit.revoked]
-    remaining = set([unit.version for unit in available])
-    declared_version = restricted.selected_version(
-        root_mode, [unit.version for unit in revoked if unit.version not in remaining],
-    )?
-    for domain in [demand.domain, "host", "target"]:
-        candidates = [
-            unit for unit in available if unit.domain == domain
-            and (declared_version is None or declared_version == Some(unit.version))
-            and realizes_mode(unit, dependency_mode)
-        ]
-        if len(candidates) > 0:
-            break
-    if len(candidates) == 0 and len(revoked) > 0:
-        return Err(mode_candidates(revoked, root_mode)?[0].refusal)
+    qualified = [
+        unit for unit in units if restricted.qualifies(unit)? and (unit.revoked or realizes_mode(unit, dependency_mode))
+    ]
+    # The domain is settled before a revoked unit leaves the choice: a target unit is never replaced by a host unit.
+    versions = sorted(list(set([unit.version for unit in qualified if unit.revoked])))
+    withdrawn = [
+        version for version in versions
+        if len(offered(serving([unit for unit in qualified if unit.version == version], demand.domain))) == 0
+    ]
+    declared_version = restricted.selected_version(root_mode, withdrawn)?
+    served = serving(
+        [unit for unit in qualified if declared_version is None or declared_version == Some(unit.version)],
+        demand.domain,
+    )
+    mut candidates = offered(served)
+    if len(candidates) == 0 and len(served) > 0:
+        return Err(mode_candidates(served, root_mode)?[0].refusal)
     if len(candidates) == 0:
         selected = demand.selection
         published = [unit for unit in units if unit.loaf == selected.loaf]
@@ -376,6 +379,25 @@ def candidate_groups(
     if len(preferred) > 0:
         groups = profile_groups(preferred, desired)
     return Ok(groups + profile_groups(candidates, desired))
+
+
+pub def recorded_refusal(refusal: str) -> str:
+    """The refusal of a withdrawn version the lock records, with what moves the lock off it."""
+    return f"{refusal}; the lock records it, and `oven update` selects another version"
+
+
+def serving(units: list[RegistryUnit], domain: str) -> list[RegistryUnit]:
+    """The units of the first domain that has any: the request's own, then a host tool's, then the target's."""
+    for candidate in [domain, "host", "target"]:
+        found = [unit for unit in units if unit.domain == candidate]
+        if len(found) > 0:
+            return found
+    return []
+
+
+def offered(units: list[RegistryUnit]) -> list[RegistryUnit]:
+    """The units no signed revocation withdraws from a new selection."""
+    return [unit for unit in units if not unit.revoked]
 
 
 def pins_unit(pinned: Dict[str, str], unit: RegistryUnit, domain: str) -> bool:

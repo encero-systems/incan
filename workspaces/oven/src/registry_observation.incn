@@ -1,13 +1,15 @@
 """Home-owned monotonic observation of authenticated segmented RFC 125 registry feeds."""
 
 from std.fs import Path
-from pub::incan_platform.store import Snapshot, begin, commit, get, put
-from home_paths import installation_catalog, written_installation_catalog
+from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, get, put
+from home_paths import bakery, installation_catalog, written_installation_catalog
 from registry_feed import FeedObservation, FeedReader, VerifiedAudit
 from registry_observation_record import ObservationRecord
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
+from registry_revocation_record import with_revocation_row
 from registry_trust import Key, KeyKind, Root, pin
-from store_path_conversion import claim, snapshot
+from revoked_unit_eviction import evict, revoked_artifacts, without_revoked_units
+from store_path_conversion import claim, snapshot, store_path
 from pub::incan_platform.error_text import store_result
 
 # An observation stored under an earlier key is never used: the first read under this key walks the feed again. Only
@@ -26,18 +28,23 @@ pub def observe_audit(
     root: Root, directory: Path, now: int, max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
 ) -> Result[VerifiedAudit, str]:
     """Verify a served-base mirror and durably retain its typed observation in the home-owned Bakery."""
-    return retain_audit(written_installation_catalog()?, root, directory, now, max_age_seconds)
+    return retain_audit(
+        written_installation_catalog()?, root, directory, now, max_age_seconds, work=Some(bakery()?),
+    )
 
 
 pub def retain_audit(
     store: Path, root: Root, directory: Path, now: int, max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
-    online: bool = true, floor: int = 0,
+    online: bool = true, floor: int = 0, work: Option[Path] = None,
 ) -> Result[VerifiedAudit, str]:
     """
+    Verify and keep a served feed. `work` is the bakery builds use, which an operator may have placed elsewhere.
+
     1. Hold the pinned registry's claim while opening its latest authenticated local snapshot.
     2. Verify only the required feed segments against that durable prefix, the freshness policy when online, and,
        when this home has no observation yet, the toolchain's floor and the length its earlier-form records prove.
-    3. Publish one typed observation atomically; any refusal leaves the prior snapshot untouched.
+    3. Remove the units that newly learned revocations name, in the publication that records the observation; any
+       refusal leaves the prior snapshot untouched.
     """
     # 1. A response fetched earlier must compare with the newest committed observation.
     key = observation_key(root)
@@ -54,7 +61,21 @@ pub def retain_audit(
                 + "another mirror")
     # 3. The Bakery authenticates this verified projection on every subsequent read.
     encoded = ObservationRecord.write(checked.observation)?
-    store_result(commit(put(put(begin(view), key, encoded), root_key(root.registry), root.key.material)))?
+    # Events are numbered from one, so an observation of some length covers the event with that number.
+    mut acted = 0
+    if let Some(prior) = saved:
+        if let Some(checkpoint) = prior.head.checkpoint:
+            acted = checkpoint.length
+    revoked = revoked_artifacts(checked.revocations, acted)
+    if let Some(elsewhere) = work:
+        # Removed there first: an interruption before the observation is kept repeats this instead of skipping it.
+        if elsewhere.0 != store.0:
+            evict(elsewhere, revoked)?
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))))?
+    current = store_result(order.home())?
+    observed = put(put(begin(current), key, encoded), root_key(root.registry), root.key.material)
+    recorded = with_revocation_row(observed, root.registry, checked.revocations)
+    _ = store_result(order.commit([without_revoked_units(current, recorded, revoked)?]))?
     return Ok(checked)
 
 
@@ -91,6 +112,15 @@ pub def observed_registries(store: Path, registries: list[str], now: int) -> Res
             if let Some(saved) = observation(view, observation_key(root))?:
                 audits.append(FeedReader(root=root).retained(saved, now)?)
     return Ok(audits)
+
+
+pub def observed_length(root: Root) -> Result[int, str]:
+    """How many envelopes of the registry's feed this home has verified; zero before its first observation."""
+    view = store_result(snapshot(installation_catalog()?))?
+    if let Some(saved) = observation(view, observation_key(root))?:
+        if let Some(checkpoint) = saved.head.checkpoint:
+            return Ok(checkpoint.length)
+    return Ok(0)
 
 
 def observation(view: Snapshot, key: str) -> Result[Option[FeedObservation], str]:

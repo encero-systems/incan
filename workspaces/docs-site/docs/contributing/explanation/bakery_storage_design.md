@@ -473,7 +473,7 @@ When Oven publishes an editable payload view, a same-filesystem witness must fol
 
 What holds today, against the architecture's [BE-01](build_engine_architecture.md#key-decisions):
 
-- **Binding.** A home binds the bakery its configuration selects (`[storage] root`, else `bakery` in the home) through `<home>/bakery.view` (`incan.store-view/1`: store id, locator, home view key). `run`, `test` and `build` bind it before building. A home's first build draws the key `home-<128 bits of OS entropy>`, makes the view's root durable under a claim, and only then publishes the descriptor; later builds read it.
+- **Binding.** A home binds the bakery its configuration selects (`[storage] root`, else `bakery` in the home) through `<home>/bakery.view` (`incan.store-view/1`: store id, locator, home view key). That is the name for store generation 4; a later generation `N` uses `bakery-gN.view`. `run`, `test` and `build` bind it before building. A home's first build draws the key `home-<128 bits of OS entropy>`, makes the view's root durable under a claim, and only then publishes the descriptor; later builds read it.
 - **Relocation and copies.** A descriptor that names the store keeps its view when the store is found at another locator, and is rewritten with that locator. Copying or moving a descriptor never forks a view. A descriptor that names another store is refused, never replaced.
 - **Invocation overrides.** A bakery that `INCAN_BAKERY` selects serves one invocation and binds no view. Such an invocation uses the store's shared `home` view and names records-engine project views from the home's path.
 - **Sharing.** Homes share a bakery only by configuring the same `[storage] root`. A new home's default is its own bakery.

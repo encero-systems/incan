@@ -97,6 +97,12 @@ pub class FeedFixture:
         _ = fixture.publish(fixture.events, fixture.now)?
         return Ok(fixture)
 
+    pub def before_revocation(mut self) -> Result[None, str]:
+        """Serve the feed without its last envelope, which revokes the online key that signs the file statements."""
+        self.events = self.events[:5]
+        _ = self.publish(self.events, self.now)?
+        return Ok(None)
+
     pub def encoded_root(self) -> Result[str, str]:
         """The root key as operator configuration and a projection's root record spell it, `ed25519:` and base64 DER."""
         header = encoding_result(unhexlify("302a300506032b6570032100"))?
@@ -212,7 +218,8 @@ pub def signed_index(index: Path) -> Result[tuple[FeedFixture, IndexTrust], str]
     Serve a test-key registry feed at `index`, verified as a selected projection's feed is; its files are signed with
     `sign_file`. The issuer a test names is its own: no fixture signs for a real registry.
     """
-    fixture = FeedFixture.create(index)?
+    mut fixture = FeedFixture.create(index)?
+    fixture.before_revocation()?
     reader = FeedReader(root=fixture.root)
     audit = reader.read(index, None, fixture.now, online=false)?
     return Ok((fixture, IndexTrust(reader=reader, audit=audit)))

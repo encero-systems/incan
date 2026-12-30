@@ -1,0 +1,59 @@
+"""
+The bound an operator states on the age of a registry's checkpoint, applied on every route that selects from it.
+
+RFC 125 leaves offline use without an age bound by default: a lock and the units a home holds stay usable however old
+the home's last fetch is. An operator who writes `checkpoint-max-age` asks for more, so their bound applies offline too.
+"""
+
+from registry_checkpoint import Checkpoint, require_recent
+from registry_configuration import RegistryConfiguration, operator_registries
+from registry_feed import VerifiedAudit
+
+
+pub def stated_bounds() -> Result[Dict[str, RegistryConfiguration], str]:
+    """
+    The registrations that state a bound, by registry id, `sha256:` included; the shorter bound when two aliases name
+    one registry. A bound can only refuse, so a registration needs no project to be checked against here.
+    """
+    mut bounds: Dict[str, RegistryConfiguration] = {}
+    for registration in operator_registries()?:
+        if not registration.max_age_stated:
+            continue
+        id = f"sha256:{registration.root.registry}"
+        match bounds.get(id):
+            Some(kept) =>
+                if kept.max_age_seconds > registration.max_age_seconds:
+                    bounds[id] = registration
+            None => bounds[id] = registration
+    return Ok(bounds)
+
+
+pub def require_within_bounds(registries: list[str], audits: list[VerifiedAudit], now: int) -> Result[None, str]:
+    """Hold each of `registries`, given by id, to the bound its registration states, by this home's `audits`."""
+    bounds = stated_bounds()?
+    for registry in registries:
+        if let Some(registration) = bounds.get(registry):
+            mut checkpoint: Option[Checkpoint] = None
+            for audit in audits:
+                if f"sha256:{audit.registry}" == registry:
+                    checkpoint = Some(audit.checkpoint)
+            require_within_bound(registration, checkpoint, now)?
+    return Ok(None)
+
+
+pub def require_within_bound(
+    registration: RegistryConfiguration, checkpoint: Option[Checkpoint], now: int,
+) -> Result[None, str]:
+    """
+    Refuse a registry whose verified checkpoint is older than the operator's bound, or that this home has never read,
+    since nothing then shows how old its copy is.
+    """
+    subject = f"registry {registration.alias} (sha256:{registration.root.registry})"
+    remedy = f"`checkpoint-max-age` in {registration.source}; run `oven audit` to fetch the registry's feed"
+    match checkpoint:
+        None => return Err(f"{subject}: this home has not verified a feed of it, as required by {remedy}")
+        Some(value) =>
+            return require_recent(value, now, registration.max_age_seconds).map_err(
+                (_) => f"{subject}: its verified checkpoint is {(now - value.timestamp) // 3600} hours old, older than "
+                    + f"allowed by {remedy}",
+            )

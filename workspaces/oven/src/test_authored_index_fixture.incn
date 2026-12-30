@@ -13,7 +13,7 @@ from registry_feed import FeedReader
 from test_registry_feed_fixtures import FeedFixture, sign_file
 from registry_feed_lines import FeedTransition
 
-# The fixture feed holds six envelopes; its online signing key is in force through the fifth.
+# The fixture feed holds five envelopes, and its online signing key is in force through the last.
 const SIGNED_AT: int = 5
 # The envelope a case replaces with its own revocation: position 3, sequence 4.
 const REVOCATION: int = 3
@@ -43,6 +43,7 @@ pub class AuthoredRegistry:
         transition.signature = Some(feed.online.sign(preimage)?)
         feed.transition = Some(transition)
         feed.events[REVOCATION] = feed.revocation(REVOCATION + 1, target=UNRELATED_ARCHIVE)?
+        feed.events = feed.events[:SIGNED_AT]
         _ = feed.publish(feed.events, now)?
         spki = b64encode(read_bytes(root.joinpath("root.der"))?)
         document = root.joinpath(ROOT_FILE)

@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from loaf_local_graph import IssuedSourceCandidate, IssuedSourceSelection, LocalDemand
+from registry_units import recorded_refusal
 from rust_activation import version_matches
 from rust_source import RustDependencyDeclaration
 from semver_req import compare_version_order, parse_version
@@ -12,9 +13,10 @@ pub def source_for(
     selection: IssuedSourceSelection, parent: LocalDemand, edge: RustDependencyDeclaration, _features: list[str], _defaults: bool,
 ) -> Result[Path, str]:
     """
-    Choose from the enrolled issuer's compatible source versions before ordinary feature activation. A refused version
-    is passed over; when no other satisfies the requirement, or the refused version is the one the lock records for it,
-    the error names its refusal.
+    Choose from the enrolled issuer's compatible source versions before ordinary feature activation. A version the lock
+    records is kept while it satisfies the requirement; the mode decides among the rest. A refused version is passed
+    over; when no other satisfies the requirement, or the refused version is the one the lock records for it, the
+    error names its refusal.
     """
     requirement = match edge.version_requirement:
         Some(stated) => stated
@@ -23,7 +25,6 @@ pub def source_for(
     mut versions: set[str] = set()
     mut refused = ""
     mut locked_refusal = ""
-    mut locked = false
     mode = selection.mode
     lowest = mode == "lowest" or (mode == "lowest-direct" and parent.project == selection.project)
     for candidate in selection.candidates:
@@ -39,16 +40,19 @@ pub def source_for(
             if candidate.recorded:
                 locked_refusal = candidate.refusal
             continue
-        locked = locked or candidate.recorded
         match selected:
             Some(previous) =>
                 order = compare_version_order(parse_version(candidate.version)?, parse_version(previous.version)?)
-                if (lowest and order < 0) or (not lowest and order > 0):
+                preferred = (lowest and order < 0) or (not lowest and order > 0)
+                if candidate.recorded != previous.recorded:
+                    if candidate.recorded:
+                        selected = Some(candidate)
+                elif preferred:
                     selected = Some(candidate)
             None =>
                 selected = Some(candidate)
-    if locked_refusal != "" and not locked:
-        return Err(f"{parent.project}: the lock records a refused version of {edge.package}: {locked_refusal}")
+    if locked_refusal != "":
+        return Err(f"{parent.project}: {recorded_refusal(locked_refusal)}")
     match selected:
         Some(found) => return Ok(found.root)
         None => return Err(f"{parent.project}: no admitted source of {edge.package} satisfies {requirement}{refused}")

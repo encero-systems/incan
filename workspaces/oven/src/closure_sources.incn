@@ -12,6 +12,7 @@ from pub::incan_registry_contract import IndexVersion, PackageIndex, RecordTypeR
 from pub::incan_registry_contract.statement import StatementKind as FileKind
 from authored_index_lines import AUTHORED_REVISION, AuthoredVersion, require_authored
 from files import read
+from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
 from registry_feed import FeedReader, STATEMENT_BYTES, VerifiedAudit, bounded_read
 from registry_index_reader import IndexPackage, IndexRow
 from registry_revocation import RevocationKind, require_not_revoked
@@ -54,6 +55,8 @@ pub model IndexTrust:
 
     pub reader: FeedReader
     pub audit: VerifiedAudit
+    # How old the checkpoint may be for a new selection of an authored version.
+    pub max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS
 
 
 pub model SourceIndex:
@@ -63,22 +66,37 @@ pub model SourceIndex:
     pub root: Path
     pub trust: IndexTrust
     pub allow_legacy: bool = false
+    # Why this command does not select a version the index offers, by `LockedSource.key`; empty for a release.
+    pub declined: Dict[str, str] = {}
 
     pub def permits(self, authority: str) -> bool:
         """Allow the historical alias only for the admitted canonical registry."""
         return authority == self.issuer or (self.allow_legacy and authority == "loaves.pub")
 
     pub def refusal(self, source: LockedSource, row: IndexRow) -> str:
-        """Why `source` cannot be selected: the verified feed revokes its archive or its publisher; else empty."""
-        for kind, target in [
-            (RevocationKind.Artifact, source.checksum), (RevocationKind.Publisher, row.publisher()),
-        ]:
-            match require_not_revoked(kind, target, self.trust.audit.revocations):
-                Ok(_) => pass
-                Err(reason) =>
-                    return (f"{source.loaf} {source.version}: {reason} (registry {self.issuer}); "
-                        + f"lock another version of {source.loaf}")
-        return ""
+        """
+        Why `source` cannot be selected: the verified feed revokes its archive or its publisher, or the command
+        declined it; else empty.
+        """
+        archive = self.archive_refusal(source)
+        if archive != "":
+            return archive
+        publisher = self.target_refusal(source, RevocationKind.Publisher, row.publisher())
+        if publisher != "":
+            return publisher
+        return self.declined.get(source.key()).unwrap_or("")
+
+    pub def archive_refusal(self, source: LockedSource) -> str:
+        """Why `source` cannot be selected by its recorded archive alone, for one the index may no longer list."""
+        return self.target_refusal(source, RevocationKind.Artifact, source.checksum)
+
+    def target_refusal(self, source: LockedSource, kind: RevocationKind, target: str) -> str:
+        """The refusal of `source` when the verified feed revokes `target`; else empty."""
+        match require_not_revoked(kind, target, self.trust.audit.revocations):
+            Ok(_) => return ""
+            Err(reason) =>
+                return (f"{source.loaf} {source.version}: {reason} (registry {self.issuer}); "
+                    + f"lock another version of {source.loaf}")
 
     pub def verified(self, parts: list[str], kind: FileKind, limit: int) -> Result[bytes, str]:
         """
@@ -244,7 +262,7 @@ pub def stage_issued_manifests(
     return Ok(staged)
 
 
-def issued_source_pins(previous: Option[OvenLock]) -> Result[Dict[str, LockedSource], str]:
+pub def issued_source_pins(previous: Option[OvenLock]) -> Result[Dict[str, LockedSource], str]:
     """
     Index exact issued tuples from the existing lock, refusing conflicting pins across native domains. A registry entry
     that names no admissible source is refused, never dropped for a fresh selection; a shipped entry may name none.
@@ -371,7 +389,7 @@ pub def admitted_index(
     for source in sources:
         if source.revision == AUTHORED_REVISION:
             version = AuthoredVersion(loaf=source.loaf, version=source.version, checksum=source.checksum)
-            require_authored(admitted[source.loaf], version, index.trust.audit, fresh)?
+            require_authored(admitted[source.loaf], version, index.trust.audit, fresh, index.trust.max_age_seconds)?
     return Ok(admitted)
 
 
@@ -502,7 +520,7 @@ def copy_bytes(source: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def safe_component(value: str) -> bool:
+pub def safe_component(value: str) -> bool:
     """Whether a value is one portable path component of letters, digits, `-`, `_`, `.` and `+`."""
     if names_no_entry(value):
         return false

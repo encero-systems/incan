@@ -3,8 +3,10 @@
 from std.fs import Path
 from closure_legacy_selection import installed_selection
 from closure_sources import IndexTrust, SourceIndex
-from home_paths import written_installation_catalog
+from home_paths import bakery, written_installation_catalog
 from observation import now_seconds
+from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
+from registry_freshness import require_within_bound, stated_bounds
 from registry_index_reader import IndexReader, index_root_member
 from registry_default import installed_archive_writers
 from registry_configuration import configured_registries, configured_root
@@ -48,12 +50,18 @@ def index_trust(root: Path, pinned: Root, now: int) -> Result[IndexTrust, str]:
     """
     Verify the projection's feed under the pinned root, offline, against this home's observation of the registry.
 
-    A projection is a fixed copy, so no age bound applies; a feed older than what this home has already verified is
-    refused as a rollback.
+    A projection is a fixed copy, so an age bound applies only when the operator's registration states one; a feed
+    older than what this home has already verified is refused as a rollback.
     """
-    audit = retain_audit(written_installation_catalog()?, pinned, root, now, online=false)
+    mut max_age_seconds = DEFAULT_MAX_AGE_SECONDS
+    audit = retain_audit(
+        written_installation_catalog()?, pinned, root, now, online=false, work=Some(bakery()?),
+    )
         .map_err((reason) => f"{root.0}: the index's registry feed does not verify: {reason}")?
-    return Ok(IndexTrust(reader=FeedReader(root=pinned), audit=audit))
+    if let Some(registration) = stated_bounds()?.get(f"sha256:{pinned.registry}"):
+        require_within_bound(registration, Some(audit.checkpoint), now).map_err((reason) => f"{root.0}: {reason}")?
+        max_age_seconds = registration.max_age_seconds
+    return Ok(IndexTrust(reader=FeedReader(root=pinned), audit=audit, max_age_seconds=max_age_seconds))
 
 
 def installed_loaves_pub(issuer: str, admitted: RegistryUnits) -> Result[bool, str]:

@@ -40,7 +40,10 @@ pub model RegistryDependency:
 
 
 model Raise:
-    """One requirement's planned raise: its new text, or why it stays; both empty when it is already current."""
+    """
+    One requirement's planned raise: its new text, and why it stays or is not raised further; both empty when it is
+    already current.
+    """
 
     requirement: str = ""
     reason: str = ""
@@ -114,12 +117,14 @@ pub def plan_update(name: str, text: str, manifest: str, units: list[RegistryUni
     mut report: list[str] = []
     for dependency in selected:
         planned = raised(dependency, units)?
-        if planned.reason != "":
+        if planned.reason != "" and planned.requirement == "":
             report.append(f"{dependency.loaf} {dependency.requirement}: kept, {planned.reason}")
         elif planned.requirement != "":
             changed = replaced_requirement(changed, manifest, dependency, planned.requirement)?
             read_back(changed, manifest, dependency.key, dependency.loaf, planned.requirement)?
             report.append(f"{dependency.loaf} {dependency.requirement} → {planned.requirement}")
+            if planned.reason != "":
+                report.append(f"{dependency.loaf} {planned.requirement}: not raised further, {planned.reason}")
     if len(report) == 0:
         report.append("nothing to raise")
     return Ok(ManifestChange(text=changed, report=report))
@@ -206,6 +211,21 @@ def refused_version(units: list[RegistryUnit], loaf: str, requirement: str) -> R
     return Ok("")
 
 
+def refused_newer(units: list[RegistryUnit], dependency: RegistryDependency, newest: Version) -> Result[str, str]:
+    """Why the newest version `dependency` admits above `newest` is refused; empty when there is none above it."""
+    wanted = parse_requirement(dependency.requirement)?
+    mut above = newest.clone()
+    mut refusal = ""
+    for unit in units:
+        if unit.loaf != dependency.loaf or unit.refusal == "":
+            continue
+        version = parse_version(unit.version)?
+        if requirement_matches(wanted, version) and compare_versions(version, above) > 0:
+            above = version
+            refusal = unit.refusal
+    return Ok(refusal)
+
+
 pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryDependency], str]:
     """The `[dependencies]` entries that name a Loaf with a version requirement and no path, by key."""
     mut found: list[RegistryDependency] = []
@@ -219,6 +239,19 @@ pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryD
             .as_str()
             .map_err((_) => f"{manifest}: `dependencies.{key}.version` must be a string")?
         found.append(RegistryDependency(key=key, loaf=loaf, requirement=requirement))
+    return Ok(found)
+
+
+pub def unconditional_dependencies(text: str, manifest: str) -> Result[list[RegistryDependency], str]:
+    """The registry dependencies of `[dependencies]` that every feature and target selects."""
+    entries = dependency_tables(text, manifest)?
+    mut found: list[RegistryDependency] = []
+    for dependency in registry_dependencies(text, manifest)?:
+        optional = match entries[dependency.key].get("optional"):
+            Some(value) => value.as_bool().unwrap_or(false)
+            None => false
+        if not optional and "target" not in entries[dependency.key]:
+            found.append(dependency)
     return Ok(found)
 
 
@@ -335,8 +368,9 @@ def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[
                 return Ok(Raise(reason=refused))
             return Ok(Raise(reason="no published version satisfies it"))
         Some(newest) =>
+            declined = refused_newer(units, dependency, newest)?
             if compare_versions(newest, named_version(comparator)) <= 0:
-                return Ok(Raise())
+                return Ok(Raise(reason=declined))
             target = Comparator(
                 operator=comparator.operator,
                 parts=[newest.major, newest.minor, newest.patch],
@@ -346,7 +380,7 @@ def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[
                 return Ok(Raise(reason=f"raising it to {version_text(newest)} would lower its upper bound"))
             mut members = dependency.requirement.split(",")
             members[bounds[0]] = respelled(members[bounds[0]], version_text(newest))
-            return Ok(Raise(requirement=",".join(members)))
+            return Ok(Raise(requirement=",".join(members), reason=declined))
 
 
 def upper_prefix(comparator: Comparator) -> list[str]:
