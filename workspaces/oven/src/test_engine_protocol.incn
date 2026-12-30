@@ -51,7 +51,7 @@ from engine_messages import (
     Submit,
     Accepted,
     Captured,
-    Event,
+    EngineEvent,
     Complete,
     Drain,
     Stop,

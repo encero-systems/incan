@@ -142,8 +142,8 @@ pub class GitSourceSelection with VersionLookup:
             _ = self.manifest(member)?
             _ = self.ancestors(member)?
         documents = {
-            self.root.joinpath(path).parent().0: VersionDocument(parsed=snapshot.parsed)
-            for path, snapshot in self.snapshots.items()
+            self.root.joinpath(path).parent().0: VersionDocument(parsed=self.snapshots[path].parsed)
+            for path in self.snapshots.keys()
         }
         chosen = selected_loaf(self.root, request, Some(self.names), documents)?
         # 2. A manifest and its dependency paths are evaluated once, even in a diamond or cycle.

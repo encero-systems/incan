@@ -91,6 +91,16 @@ const SEED_BUILT_PROGRAMS: FrozenList[str] = [
 ]
 
 
+pub def seed_script_entries() -> list[str]:
+    """Every entry `--seed-scripts check` takes: the public entries, the seed-built programs and the checks."""
+    return [str(RELEASE_ENTRY), str(OVEN_TESTS_ENTRY)] + seed_built_programs() + [str(entry) for entry in CHECK_ENTRIES]
+
+
+def seed_built_programs() -> list[str]:
+    """The entries of the programs every projection carries beside the scripts."""
+    return [str(entry) for entry in SEED_BUILT_PROGRAMS]
+
+
 pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
     """Run or check a release entry or a repository check with the seed's Platform and shipped standard Loaves."""
     started = Instant.now()
@@ -110,7 +120,7 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     home = location.helper_home.clone()
     platform = installed_platform(home)?
     project = location.lane.joinpath("seed-script-source")
-    prepare_seed_scripts(location.repo, project, platform)?
+    prepare_seed_scripts(location.repo, project, platform, seed_built_programs())?
     mut command = Command.new(home.joinpath(program_name("bin/incan")).0)
     command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
     # Platform comes from the installation, so no seed commit selects the program's sources.
@@ -149,6 +159,6 @@ pub def prepare_seed_program(
     # 1. One projection owns both release implementations and their seed-built programs.
     make_directory(project.parent())?
     held = io_result(project.parent().joinpath("seed-scripts").lock_exclusive())?
-    prepare_seed_scripts(repo, project, installed_platform(home)?)?
+    prepare_seed_scripts(repo, project, installed_platform(home)?, seed_built_programs())?
     # 2. Callers use the installed standard library, never the candidate's checkout override.
     return Ok((project.joinpath(entry), held))

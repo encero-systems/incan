@@ -14,7 +14,7 @@ from pub::incan_platform.path_components import place_below
 
 
 @derive(Eq)
-enum Entry:
+enum EntryKind:
     """The two physical node kinds a placement may own; links never enter this classification."""
 
     File
@@ -92,7 +92,7 @@ class Placement:
         """
         # 1. Metadata is retained as a kind; exclusion prevents a cooperating publisher from changing it.
         for ancestor in self.ancestors:
-            if physical_entry(ancestor)? != Some(Entry.Directory):
+            if physical_entry(ancestor)? != Some(EntryKind.Directory):
                 return Err(f"{ancestor.0}: source layout is not a physical directory")
         tree_kind = physical_entry(self.tree)?
         record_kind = physical_entry(self.record)?
@@ -102,7 +102,7 @@ class Placement:
         record_exists = record_kind is not None
         for path, selected in [(self.record, record_kind), (self.obsolete_record, obsolete_kind)]:
             if let Some(kind) = selected:
-                if kind != Entry.File:
+                if kind != EntryKind.File:
                     return Err(f"{path.0}: source record is not a regular file")
         # 2. The generation's directory was already checked as the last physical ancestor.
         if let Some(generation) = self.generation:
@@ -126,7 +126,7 @@ class Placement:
         return Ok(removed)
 
 
-def physical_entry(path: Path) -> Result[Option[Entry], str]:
+def physical_entry(path: Path) -> Result[Option[EntryKind], str]:
     """Classify one metadata observation, distinguishing absence from I/O failure and refusing links first."""
     match FileStatus.of_path(RustPath.new(path.0), false):
         Err(error) =>
@@ -137,17 +137,17 @@ def physical_entry(path: Path) -> Result[Option[Entry], str]:
             if info.link:
                 return Err(f"{path.0}: source path is a link and was not followed")
             if info.directory:
-                return Ok(Some(Entry.Directory))
+                return Ok(Some(EntryKind.Directory))
             if info.regular:
-                return Ok(Some(Entry.File))
+                return Ok(Some(EntryKind.File))
             return Err(f"{path.0}: source path is not a regular file or directory")
 
 
-def remove_entry(path: Path, kind: Entry) -> Result[None, str]:
+def remove_entry(path: Path, kind: EntryKind) -> Result[None, str]:
     """Remove an already classified node while the caller's exclusion keeps its pathname stable."""
     match kind:
-        Entry.Directory => return io_result(path.remove_tree())
-        Entry.File => return io_result(path.unlink())
+        EntryKind.Directory => return io_result(path.remove_tree())
+        EntryKind.File => return io_result(path.unlink())
 
 
 def hex_name(name: str, width: int) -> bool:

@@ -109,7 +109,7 @@ pub def project_slots(
 def held_signature(
     graph: Snapshot, origin: str, module: str, name: str, claims: Borrowed[list[str]],
     facets: Borrowed[list[str]], selection: Borrowed[OwnerSelection],
-    mut records: BorrowedMut[Dict[str, PreparedBodyInput]],
+    mut records: Dict[str, PreparedBodyInput],
 ) -> Result[Option[RecordKey], str]:
     """Carry a slot only when all its claims select one present signature and name binding in its unchanged census."""
     mut chosen: Option[RecordKey] = None

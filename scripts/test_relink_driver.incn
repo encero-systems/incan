@@ -1240,7 +1240,8 @@ def seed_runner_selection(root: Path) -> Result[None, str]:
     runner = paths.source.joinpath(CONTRACT_RUNNER_ENTRY)
     for name in [
         "scripts/main.incn", "loaves/kernel/incan_loaf_names/loaf.toml",
-        "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/contracts/loaf.toml",
+        "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/contracts/loaf.toml", "scripts/loaf.toml",
+        "scripts/archive_unpack/loaf.toml",
     ]:
         file = paths.source.joinpath(name)
         make_directory(file.parent())?

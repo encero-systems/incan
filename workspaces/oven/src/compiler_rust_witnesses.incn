@@ -75,7 +75,7 @@ pub def rust_replay_demand(selected: Snapshot, origin: str, authority: str) -> R
     if marker is None:
         for key in rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), PREVIOUS_LOOKUP_PROFILE)?:
             keys.add(key)
-    return Ok(Some(sorted(set([key.split("\t")[3] for key in keys]))))
+    return Ok(Some(sorted(list(set([key.split("\t")[3] for key in keys])))))
 
 
 pub def stage_rust_replay(

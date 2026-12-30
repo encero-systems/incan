@@ -12,6 +12,7 @@ from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, V
 from std.primitives.views import MappedFile
 from error_text import binary_result, crumb_result
 
+# Compared as `SELECTOR[:]`: the release seed that compiles this Loaf does not compare bytes with a constant.
 const SELECTOR: bytes = b"libntn\x00"
 const MODEL: str = "compiler.library.native-type-names/1"
 const DEFINITIONS: bytes = b"defins"
@@ -58,7 +59,7 @@ pub def decode_native_type_names(encoded: bytes) -> Result[NativeTypeNames, str]
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
     rows = binary_result(read_rows(view, [description()], registry, false, budget))?
-    if rows.len() != 1 or rows.key(0) != SELECTOR:
+    if rows.len() != 1 or rows.key(0) != SELECTOR[:]:
         return Err("invalid native type names root")
     cells = [
         binary_result(rows.read_field(0, DEFINITIONS, budget))?,
@@ -198,7 +199,7 @@ pub def decode_native_alias_target(encoded: bytes) -> Result[NativeAliasTarget, 
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
     rows = binary_result(read_rows(view, [alias_description()], registry, false, budget))?
-    if rows.len() != 1 or rows.key(0) != ALIAS_SELECTOR:
+    if rows.len() != 1 or rows.key(0) != ALIAS_SELECTOR[:]:
         return Err("invalid native alias target root")
     # 2. Every binder and the target are read once.
     binders = binary_result(rows.read_field(0, BINDERS, budget))?
@@ -291,7 +292,7 @@ pub def decode_native_paths(encoded: bytes) -> Result[NativePathIndex, str]:
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
     rows = binary_result(read_rows(view, [path_description()], registry, false, budget))?
-    if rows.len() != 1 or rows.key(0) != PATH_SELECTOR:
+    if rows.len() != 1 or rows.key(0) != PATH_SELECTOR[:]:
         return Err("invalid native path index root")
     # 2. Each list transfers its facts to the lookup that owns them.
     return Ok(NativePathIndex(
@@ -478,7 +479,7 @@ pub def decode_native_storage(encoded: bytes) -> Result[list[NativeStorageField]
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
     rows = binary_result(read_rows(view, [storage_description()], registry, false, budget))?
-    if rows.len() != 1 or rows.key(0) != STORAGE_SELECTOR:
+    if rows.len() != 1 or rows.key(0) != STORAGE_SELECTOR[:]:
         return Err("invalid native storage root")
     # 2. No signature or neighboring declaration is opened here.
     value = binary_result(rows.read_field(0, STORAGE_FIELDS, budget))?

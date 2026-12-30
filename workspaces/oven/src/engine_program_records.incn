@@ -177,8 +177,8 @@ def descriptor_fields(data: bytes, standalone: bool) -> Result[Option[tuple[list
     if rows.len() != 1:
         return Err("unexpected native descriptor Crumb row")
     selector = binary_result(rows.selector(0))?
-    entry_only = standalone and selector == ENTRY_ONLY_ROW
-    if selector != VIEWS_DESCRIPTOR_ROW and not entry_only:
+    entry_only = standalone and selector == ENTRY_ONLY_ROW[:]
+    if selector != VIEWS_DESCRIPTOR_ROW[:] and not entry_only:
         return Ok(None)
     dictionary = binary_result(rows.descriptions(budget))?
     if len(dictionary) != 1 or dictionary[0].mode != DescriptionMode.Reference:

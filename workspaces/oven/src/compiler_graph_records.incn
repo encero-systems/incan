@@ -1001,7 +1001,7 @@ pub def retire_executable_predecessors(selected: Snapshot, mut transaction: Tran
     body_slots = OutputSlots(origin=origin, identity_profile="incan.stable-declaration/1")
     for prior in family_outputs(selected, "body-ir", checker, Some(body_slots))?:
         retire_output(transaction, checker, decode_record_key(prior)?)?
-    namespace = NAMESPACE_IDENTITY_PROFILE.split("/")
+    namespace = str(NAMESPACE_IDENTITY_PROFILE).split("/")
     for version in range(1, int(namespace[1])):
         existing = namespace[0] + "/" + str(version)
         namespace_slots = OutputSlots(origin=origin, identity_profile=existing)

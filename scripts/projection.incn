@@ -13,7 +13,7 @@ from release_git import command_text
 from seed_projection_inputs import LiveSources
 from seed_projection_witness import ProjectionWitness
 from support_closure import (
-    PLATFORM, installed_place, local_edges, local_project, read_manifest, support_paths,
+    PLATFORM, local_edges, local_project, read_manifest, source_closure, support_paths,
 )
 
 # The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
@@ -25,6 +25,8 @@ pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
 # Where a projection keeps its copies of installed Platform sources, one per installed generation.
 const INSTALLED_PLATFORMS: str = "installed-platform"
 const WORKSPACE_MANIFEST: str = "loaf.toml"
+const SCRIPTS: str = "scripts"
+const LOAVES: str = "loaves"
 # The helper's own program declaration in a seed Oven manifest that builds it beside the Oven.
 const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
 
@@ -85,40 +87,34 @@ def name_bootstrap_package(manifest: Path) -> Result[None, str]:
     return write(manifest, named.replace(NATIVE_DECLARATION, ""))
 
 
-pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path) -> Result[None, str]:
+pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, entries: list[str]) -> Result[None, str]:
     """
     Keep the one project locator while the launcher holds the projection lock.
 
-    A source Loaf the installed generation holds is the installation's, as in the bootstrap's projection: the installed
-    standard library reaches that copy, so an exported second one would name the same Loaf twice. It is linked to the
-    installed copy, not exported, and is no workspace member.
+    The projection holds the scripts, the project of each seed-built program in `entries` and every source Loaf their
+    manifests reach by path, so a dependency one of them gains is projected with it. A Loaf the installed generation
+    holds is the installation's, as in the bootstrap's projection: it is linked to the installed copy, not exported,
+    and is no workspace member.
     """
-    paths = [
-        "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
-        "workspaces/contracts",
-    ]
     generation = io_result(platform.resolve())?.parent()
-    mut exported: list[str] = []
-    mut installed: list[(str, Path)] = []
-    for path in paths:
-        match installed_place(generation, path):
-            Some(holder) => installed.append((path, holder))
-            None => exported.append(path)
-    git = ["-C", repo.0, "rev-parse"]
-    objects = command_text("git", git + ["HEAD"] + [f"HEAD:{path}" for path in paths])?.strip().split("\n")
-    head = objects[0]
-    # A linked Loaf is witnessed by its installed place, so a projection that exported it is made again.
-    mut sources = objects[1:]
-    for index in range(len(paths)):
-        for path, holder in installed:
-            if path == paths[index]:
-                sources[index] = f"installed {holder.0}"
+    scripts = str(SCRIPTS)
+    programs = [scripts] + [entry.split("/src/")[0] for entry in entries]
+    closure = source_closure(repo, "", programs, generation)?
+    # A project below the scripts is exported with them.
+    exported = [scripts] + [
+        path for path in sorted(programs[1:] + closure.paths) if not path.startswith(f"{scripts}/")
+    ]
+    head = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    # A Loaf that is not committed yet has no object, and reaches the projection with the live sources.
+    committed = command_text("git", ["-C", repo.0, "ls-tree", "-z", head, "--"] + exported)?
+    archived = [entry.split("\t")[1] for entry in committed.split("\u{0}") if entry != ""]
     live = LiveSources.capture(repo, head, exported)?
     physical = platform_copy(root, platform)?.0
-    witness = ProjectionWitness(
-        scripts=sources[0], loaf_names=sources[1], registry_contract=sources[2], contracts=sources[3],
-        live=live.digest, shipped_platform=physical,
-    ).canonical()?
+    # A linked Loaf is witnessed by its installed place, so a projection that exported it is made again.
+    mut sources = committed.replace("\u{0}", "\n")
+    for path, holder in closure.installed:
+        sources += f"installed {holder.0}\t{path}\n"
+    witness = ProjectionWitness(sources=sources, live=live.digest, shipped_platform=physical).canonical()?
     admission = root.joinpath("projection.comic")
     # A projection made before it was a workspace has no root manifest, and is made again.
     current = root.joinpath(WORKSPACE_MANIFEST).is_file()
@@ -128,14 +124,18 @@ pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path) -> Result[N
     make_directory(root)?
     temporary = io_result(TemporaryDirectory.try_new_with(".seed-sources-", "", Some(root.parent())))?
     staged = temporary.path()
-    archive_paths(repo, staged, head, exported)?
+    archive_paths(repo, staged, head, archived)?
     live.place(staged)?
-    for path, holder in installed:
+    for path, holder in closure.installed:
         make_directory(staged.joinpath(path).parent())?
         io_result(staged.joinpath(path).symlink_to(holder))?
     write(staged.joinpath(WORKSPACE_MANIFEST), workspace_manifest(exported))?
-    io_result(staged.joinpath("loaves/platform").symlink_to(Path(physical)))?
-    return replace_seed_projection(root, staged, paths + ["loaves/platform", WORKSPACE_MANIFEST], admission, witness)
+    make_directory(staged.joinpath(LOAVES))?
+    io_result(staged.joinpath(PLATFORM).symlink_to(Path(physical)))?
+    # The Loaves are replaced together, so one the programs no longer reach does not stay behind.
+    mut projected = [path for path in exported if not path.startswith(f"{LOAVES}/")]
+    projected.extend([str(LOAVES), str(WORKSPACE_MANIFEST)])
+    return replace_seed_projection(root, staged, projected, admission, witness)
 
 
 def workspace_manifest(paths: list[str]) -> str:

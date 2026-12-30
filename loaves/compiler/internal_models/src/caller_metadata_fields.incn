@@ -56,7 +56,7 @@ pub def option_str_read(value: Value) -> Result[Option[str], str]:
 
 pub def dict_str_caller_anchor_value(value: Dict[str, CallerAnchor]) -> Value:
     """Encode a declared Dict[str, CallerAnchor] field without text conversion."""
-    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+    return Value.Map([MapEntry(key=Value.Text(key), value=value[key].value()) for key in value.keys()])
 
 
 pub def dict_str_caller_anchor_read(value: Value) -> Result[Dict[str, CallerAnchor], str]:
@@ -92,7 +92,7 @@ pub def option_list_str_read(value: Value) -> Result[Option[list[str]], str]:
 
 pub def dict_str_str_value(value: Dict[str, str]) -> Value:
     """Encode a declared Dict[str, str] field without text conversion."""
-    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(item)) for key, item in value.items()])
+    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(value[key])) for key in value.keys()])
 
 
 pub def dict_str_str_read(value: Value) -> Result[Dict[str, str], str]:

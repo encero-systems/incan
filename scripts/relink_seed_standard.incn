@@ -6,6 +6,7 @@ from check_support import io_result, make_directory, read, write
 from release_git import command_text
 from relink_seed_dependencies import match_seed_dependencies
 from relink_tree_standard import TREE_STANDARD
+from release_tool_protocols import seed_writes_earlier_native_arguments
 
 
 pub const SEED_STANDARD_SOURCE: str = "seed-standard-source"
@@ -75,8 +76,11 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
     them must read the same sources, or an edited crate's producer proof names other sources than the checkout's.
     A standard Loaf's manifest is the candidate's too, with the dependencies its modules alone read set to the seed's.
     """
+    # The provider context owns the seed protocol decision once, even when no source overlay is needed.
+    mut standards = context.clone()
+    standards.earlier_native_arguments = seed_writes_earlier_native_arguments(context.repo, seed)?
     if seed == "" or matches_seed_standard_sources(context, seed, installed_stdlib)?:
-        return Ok(context)
+        return Ok(standards)
     revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     root = context.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(revision).joinpath(seed)
     seed_directories = command_text(
@@ -96,7 +100,7 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
     carry_working_changes(context.repo, root, sources)?
     _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
     match_seed_dependencies(root, seed, [source[:-len("/src")] for source in sources])?
-    mut standards = context.with_repo(root)
+    standards = standards.with_repo(root)
     standards.stdlib = root.joinpath("loaves/stdlib").0
     match_seed_standard_names(installed_stdlib, Path(standards.stdlib), directories)?
     return Ok(standards)

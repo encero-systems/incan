@@ -14,12 +14,12 @@ from generated_members import forget_member_misses
 from bakery import forget_verified, verification_entries
 from core_process import Process, executable, set_environment
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
-from engine_channel import Channel, Envelope
+from engine_channel import Channel, EngineFrame
 from engine_endpoint import engine_environment, transport
 from engine_environment import decode_entries, receive_environment
 from engine_epochs import CapturedRequest, observe_submit, required_capture
 from engine_faults import FaultBoundary, fault_at
-from engine_messages import Event, Message, Submit
+from engine_messages import EngineEvent, Message, Submit
 from engine_replies import request_console, send, send_request_refusal
 from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
@@ -119,7 +119,7 @@ pub class Settlement:
                     if let Err(refusal) = self.command(frame):
                         return stream_end(refusal)
 
-    def command(mut self, frame: Envelope) -> Result[None, Refusal]:
+    def command(mut self, frame: EngineFrame) -> Result[None, Refusal]:
         """Acknowledge one command and carry it out; only the stream itself fails with a transport refusal."""
         self.channel.acknowledge(frame)?
         request = frame.header.request
@@ -225,12 +225,12 @@ pub class Settlement:
     def complete(mut self, request: bytes, ready: Ready) -> Result[None, Refusal]:
         """Deliver the bounded replies while the scoped reader lock protects the selected result for handoff."""
         if ready.console != "":
-            send(self.channel, request, Message.Event(Event(status="Console", trace_handle=ready.console)))?
+            send(self.channel, request, Message.Event(EngineEvent(status="Console", trace_handle=ready.console)))?
         if ready.incomplete_proof != "":
             send(
                 self.channel,
                 request,
-                Message.Event(Event(status="ProofIncomplete", trace_handle=ready.incomplete_proof[:2048])),
+                Message.Event(EngineEvent(status="ProofIncomplete", trace_handle=ready.incomplete_proof[:2048])),
             )?
         if let Some(pin) = ready.pin:
             self.pins.append(pin)
@@ -240,14 +240,14 @@ pub class Settlement:
         """Deliver this request's compiler diagnostics before the refusal that summarizes them."""
         console = request_console(self.store, request)
         if Path(f"{console}.out").is_file() or Path(f"{console}.err").is_file():
-            send(self.channel, request, Message.Event(Event(status="Console", trace_handle=console)))?
+            send(self.channel, request, Message.Event(EngineEvent(status="Console", trace_handle=console)))?
         return send_request_refusal(self.channel, self.store, request, transport(reason), "unit-record")
 
     def release(mut self, request: bytes, token: str) -> Result[None, Refusal]:
         """Acknowledge release only after dropping the store lock in its owning process."""
         fault_at(FaultBoundary.Releasing)
         self.pins = [pin for pin in self.pins if pin.token != token]
-        return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
+        return send(self.channel, request, Message.Event(EngineEvent(status="Released", trace_handle=token)))
 
 
 def release_request_heap() -> None:

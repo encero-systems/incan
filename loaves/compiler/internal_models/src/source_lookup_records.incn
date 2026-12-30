@@ -10,6 +10,7 @@ from error_text import crumb_result
 from std.primitives.views import MappedView
 
 pub const RUST_LOOKUP_PROFILE: str = "incan.native-lookup/2"
+# Compared as `ROOT[:]`: the release seed that compiles this Loaf does not compare bytes with a constant.
 const ROOT: bytes = b"rustlk\x00"
 const MODEL: str = "incan.checker.native-lookup/2"
 
@@ -59,7 +60,11 @@ pub def encode_rust_lookup(
         required_value(b"item__", Value.Binary(item_digest)),
         required_value(b"path__", Value.Text(path)),
     ])?
-    return Ok(form(shape)? + row)
+    # The release seed that compiles this Loaf does not join bytes with `+`.
+    mut stored: list[u8] = [byte.saturating_resize[u8]() for byte in form(shape)?]
+    for byte in row:
+        stored.append(byte.saturating_resize[u8]())
+    return Ok(stored)
 
 
 pub def validate_rust_lookup_view(view: Borrowed[MappedView]) -> Result[None, str]:
@@ -86,6 +91,6 @@ pub def validate_rust_lookup_view(view: Borrowed[MappedView]) -> Result[None, st
         None => return Err("native lookup has no payload")
     mut budget = operation_budget(view.len())?
     rows = admit_rows_view(payload, [shape], view.len(), budget)?
-    if rows.len() != 1 or rows.key(0) != ROOT:
+    if rows.len() != 1 or rows.key(0) != ROOT[:]:
         return Err("invalid native lookup root")
     return Ok(None)

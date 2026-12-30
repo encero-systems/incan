@@ -6,12 +6,13 @@ description = "The contract test families and their table runner"
 [project.scripts]
 main = "src/main.incn"
 
+# A release builds this program with its seed and links the seed's installed libraries, so it depends on no Loaf that
+# needs this tree's kernel or standard Rust.
 [dependencies]
-incan_semantics_core = { loaf = "incan_semantics_core", path = "../../loaves/kernel/incan_semantics_core" }
 incan_platform = { path = "../../loaves/platform" }
-internal_models = { path = "../../loaves/compiler/internal_models" }
 
 [envs.test.dependencies]
+internal_models = { path = "../../loaves/compiler/internal_models" }
 incan_registry_contract = { path = "../../loaves/toolchain/incan_registry_contract" }
 
 # The runner's integration tests start local programs and inspect their files and environment.

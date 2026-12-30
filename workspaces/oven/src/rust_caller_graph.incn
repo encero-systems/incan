@@ -192,8 +192,8 @@ def source_references(
 
 def reference_document(references: Dict[str, Dict[str, str]]) -> JsonValue:
     """Expose typed item locations to the existing in-memory caller planner without JSON serialization."""
-    return JsonValue.object({alias: JsonValue.object({item: JsonValue.string(site)
-        for item, site in sites.items()}) for alias, sites in references.items()})
+    return JsonValue.object({alias: JsonValue.object({item: JsonValue.string(references[alias][item])
+        for item in references[alias].keys()}) for alias in references.keys()})
 
 
 pub def caller_driver_bytes(toolchain: Toolchain, arguments: list[str]) -> Result[bytes, str]:

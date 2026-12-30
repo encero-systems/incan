@@ -22,7 +22,9 @@ from files import discard_file, json_text, make_directory
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
-from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer, number, text
+from pub::internal_models.graph_crumb_fields import (
+    decode_graph_row, encode_graph_row, integer as integer_value, number, text,
+)
 from observation import now_seconds
 from publication import publish_binary
 from storage_policy import StoragePolicy, policy_file
@@ -88,11 +90,11 @@ pub model Reservation:
         return encode_graph_row(RESERVATION_ROW, reservation_description(), [
             required_value(b"basis_", Value.Text(self.basis)),
             required_value(b"claim_", Value.Text(self.claim)),
-            required_value(b"create", integer(self.created)),
-            required_value(b"ended_", integer(self.ended)),
+            required_value(b"create", integer_value(self.created)),
+            required_value(b"ended_", integer_value(self.ended)),
             required_value(b"name__", Value.Text(self.name)),
             required_value(b"phase_", Value.Text(self.phase)),
-            required_value(b"reserv", integer(self.reserved)),
+            required_value(b"reserv", integer_value(self.reserved)),
             required_value(b"work__", Value.Text(self.work)),
         ])
 

@@ -21,7 +21,7 @@ from engine_messages import (
     Captured,
     Query,
     Page,
-    Event,
+    EngineEvent,
     Complete,
     Cancel,
     Cancelled,
@@ -130,11 +130,11 @@ pub def test_credit_back_pressure_and_control_lane() -> Result[None, str]:
     mut client = Channel(transport=dial(path)?)
     mut server = Channel(transport=listener.accept()?)
     for _index in range(8):
-        match client.send(zero_id(), Message.Event(Event(status="progress", trace_handle=""))).map_err(detail)?:
+        match client.send(zero_id(), Message.Event(EngineEvent(status="progress", trace_handle=""))).map_err(detail)?:
             SendOutcome.Sent(_) => pass
             SendOutcome.Blocked =>
                 assert false, "initial data credit blocked"
-    blocked = client.send(zero_id(), Message.Event(Event(status="ninth", trace_handle=""))).map_err(detail)?
+    blocked = client.send(zero_id(), Message.Event(EngineEvent(status="ninth", trace_handle=""))).map_err(detail)?
     match blocked:
         SendOutcome.Blocked => pass
         SendOutcome.Sent(_) =>
@@ -145,7 +145,7 @@ pub def test_credit_back_pressure_and_control_lane() -> Result[None, str]:
     first = server.receive().map_err(detail)?
     server.acknowledge(first).map_err(detail)?
     acknowledged = client.receive().map_err(detail)?
-    match client.send(zero_id(), Message.Event(Event(status="resumed", trace_handle=""))).map_err(detail)?:
+    match client.send(zero_id(), Message.Event(EngineEvent(status="resumed", trace_handle=""))).map_err(detail)?:
         SendOutcome.Blocked =>
             assert false, "acknowledged credit did not resume the sender"
         SendOutcome.Sent(_) => pass
@@ -245,7 +245,7 @@ def check_bodies() -> Result[None, str]:
             Query(snapshot="descriptor", query_root="descriptor", cursor="descriptor", row_limit=1, byte_limit=1),
         ),
         Message.Page(Page(snapshot="descriptor", rows_root="descriptor", cursor="descriptor")),
-        Message.Event(Event(status="descriptor", trace_handle="descriptor")),
+        Message.Event(EngineEvent(status="descriptor", trace_handle="descriptor")),
         Message.Complete(
             Complete(
                 snapshot="descriptor",
@@ -344,14 +344,15 @@ pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, 
             assert refusal.kind == RefusalKind.BadMagic, refusal.detail
     # 3. The coordinator closes the stream before the worker acknowledges its last command.
     mut retiring = Channel(transport=dial(path)?)
-    _ = retiring.send(zero_id(), Message.Event(Event(status="GraphOrigin", trace_handle="origin"))).map_err(detail)?
+    origin = Message.Event(EngineEvent(status="GraphOrigin", trace_handle="origin"))
+    _ = retiring.send(zero_id(), origin).map_err(detail)?
     retiring.transport.close()?
     match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
         Ok(_) => pass
         Err(refusal) => return Err(f"a stream closed under the worker's reply was refused: {refusal.detail}")
     # 4. A command the protocol does not allow, on a stream that stays open.
     mut confused = Channel(transport=dial(path)?)
-    _ = confused.send(zero_id(), Message.Event(Event(status="Unscheduled", trace_handle=""))).map_err(detail)?
+    _ = confused.send(zero_id(), Message.Event(EngineEvent(status="Unscheduled", trace_handle=""))).map_err(detail)?
     match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
         Ok(_) => return Err("a command out of order ended the worker as a closed stream")
         Err(refusal) =>

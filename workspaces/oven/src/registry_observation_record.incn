@@ -6,7 +6,7 @@ from std.primitives.crumb.typed_value import EncodedCrumb, decode, encode_bytes,
 from std.primitives.reflection import Reconstruct
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import (
-    decode_graph_row, encode_graph_row, integer, items, number, text, tuple_items,
+    decode_graph_row, encode_graph_row, integer as integer_value, items, number, text, tuple_items,
 )
 from pub::incan_registry_contract.audit_feed import FeedHead, FeedSegment
 from registry_feed import FeedObservation, PackagePosition
@@ -26,7 +26,7 @@ pub class ObservationRecord:
         projection = FeedSegment(registry=value.head.registry, first_sequence=1,
             previous_head=value.transition_floor, envelopes=value.security)
         security = encode_bytes[FeedSegment](projection, work).map_err((error) => error.message())?
-        positions = [Value.Tuple([Value.Text(row.package), integer(row.sequence)]) for row in value.positions]
+        positions = [Value.Tuple([Value.Text(row.package), integer_value(row.sequence)]) for row in value.positions]
         return encode_graph_row(OBSERVATION, description(), [
             required_value(b"floor_", Value.Text(value.transition_floor)),
             required_value(b"head__", Value.Binary(head)),

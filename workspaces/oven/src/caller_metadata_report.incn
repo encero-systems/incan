@@ -15,7 +15,8 @@ pub def parameters_document(values: list[CallerParameter]) -> JsonValue:
 pub def exports_document(values: Dict[str, CallerExport]) -> JsonValue:
     """Render the existing public type/function alternatives without using them as private storage."""
     mut result: Dict[str, JsonValue] = {}
-    for name, item in values.items():
+    for name in values.keys():
+        item = values[name].clone()
         mut document = JsonValue.object({"kind": JsonValue.string("type")})
         if let Some(function) = item.function:
             document = JsonValue.object({
@@ -33,7 +34,8 @@ pub def exports_document(values: Dict[str, CallerExport]) -> JsonValue:
 pub def types_document(values: Dict[str, CallerNominalShape]) -> Result[JsonValue, str]:
     """Render each nominal's sole layout alternative with the original report fields."""
     mut result: Dict[str, JsonValue] = {}
-    for name, shape in values.items():
+    for name in values.keys():
+        shape = values[name].clone()
         alternatives = (
             int(shape.record.is_some()) + int(shape.enumeration.is_some()) + int(shape.newtype_shape.is_some())
         )

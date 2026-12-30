@@ -43,8 +43,8 @@ pub def baked_caller_plan(
         return Ok(None)
     # Several facets can select the same standard domain; retain only its final selected reference, as before.
     mut standard_references: Dict[str, CallerReference] = {}
-    for domain, carrier in standards.items():
-        standard_references[domain] = CallerReference.retain(carrier)?
+    for domain in standards.keys():
+        standard_references[domain] = CallerReference.retain(standards[domain])?
     return Ok(Some(NativeCallerPlan(
         uses=caller_uses(selected.users)?, libraries=libraries, standard=standard_references, retained=retained,
     )))

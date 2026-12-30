@@ -13,7 +13,7 @@ from pub::incan_platform.ipc import AcceptError, Listener, is_socket, listen, st
 from pub::incan_platform.probes import memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
 from decimal_text import digits_only
-from engine_channel import Channel, Envelope
+from engine_channel import Channel, EngineFrame
 from engine_faults import FaultBoundary, fault_at
 from engine_endpoint import (
     HANDSHAKE_SECONDS,
@@ -27,7 +27,7 @@ from engine_endpoint import (
 )
 from engine_environment import decode_entries, environment_order
 from engine_messages import Cancel, EnvironmentPage, EnvironmentRequest
-from engine_messages import Accepted, Cancelled, Event, Message, Refused, BindingOutcome, EffectDisposition
+from engine_messages import Accepted, Cancelled, EngineEvent, Message, Refused, BindingOutcome, EffectDisposition
 from engine_state import Identity, Interest, ServiceState, records_generation
 from engine_slot import Activation, Lease, LeaseRelease, Queued, Slot, idle_end, settlement_room
 from engine_settlement import SettlementProgram
@@ -490,7 +490,7 @@ class Coordinator:
                 break
         return Ok(None)
 
-    def handle(mut self, mut client: Client, frame: Envelope) -> Result[None, Refusal]:
+    def handle(mut self, mut client: Client, frame: EngineFrame) -> Result[None, Refusal]:
         """Handle public lifecycle controls and verify that requests and pins belong to this client."""
         request = frame.header.request
         match frame.message:
@@ -506,7 +506,7 @@ class Coordinator:
                         return send(
                             client.channel,
                             request,
-                            Message.Event(Event(status="Pinned", trace_handle=held.token)),
+                            Message.Event(EngineEvent(status="Pinned", trace_handle=held.token)),
                         )
                 return Err(
                     Refusal(
@@ -526,11 +526,11 @@ class Coordinator:
                 )
             Message.Drain(_) =>
                 self.state.draining = true
-                return send(client.channel, request, Message.Event(Event(status="Draining", trace_handle="")))
+                return send(client.channel, request, Message.Event(EngineEvent(status="Draining", trace_handle="")))
             Message.Stop(_) =>
                 self.state.stopping = true
                 _ = flush_trace()
-                unfinished = Event(status="Stopping", trace_handle=self.unfinished())
+                unfinished = EngineEvent(status="Stopping", trace_handle=self.unfinished())
                 return send(client.channel, request, Message.Event(unfinished))
             _ => return Err(Refusal(kind=RefusalKind.Schema, detail="message family has no E1 handler"))
 
@@ -816,7 +816,7 @@ class Coordinator:
                 _ => self.relay(slot, frame)?
         return Ok(None)
 
-    def relay(mut self, mut slot: Slot, frame: Envelope) -> Result[None, Refusal]:
+    def relay(mut self, mut slot: Slot, frame: EngineFrame) -> Result[None, Refusal]:
         """
         Translate private activation correlation to the original client and retain a selected remote lease. A terminal
         reply ends the activation, which returns its reservation.
@@ -944,7 +944,7 @@ class Coordinator:
             _ = self.state.release(pending.lease.token)
         if let Some(index) = self.client_index(pending.session):
             mut client = self.clients[index].clone()
-            reply = Message.Event(Event(status="Released", trace_handle=pending.lease.token))
+            reply = Message.Event(EngineEvent(status="Released", trace_handle=pending.lease.token))
             if send(client.channel, pending.request, reply).is_err():
                 self.close_client(client)
             self.clients[index] = client

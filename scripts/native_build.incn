@@ -60,6 +60,8 @@ pub model NativeContext:
     pub generation: str = TOOLCHAIN_DIRECTORY
     pub trace: Option[ReleaseTrace] = None
     pub seed_driver_home: str = ""
+    # The selected seed predates typed native requests; its helper writes the earlier argument sidecar.
+    pub earlier_native_arguments: bool = false
     # A target other than the build host (RFC 163): native production writes that target's support, and the owner
     # substitute for its link facts when no published artifact reproduces their recorded owner.
     pub target: str = ""
@@ -91,6 +93,7 @@ pub model NativeContext:
             timeout_seconds=self.timeout_seconds,
             trace=self.trace,
             seed_driver_home=self.seed_driver_home,
+            earlier_native_arguments=self.earlier_native_arguments,
             target=self.target,
             link_owner=self.link_owner,
             private_home=self.private_home,
@@ -339,6 +342,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
         seed_driver_home=context.seed_driver_home,
+        earlier_native_arguments=context.earlier_native_arguments,
         target=context.target,
         link_owner=context.link_owner,
         private_home=context.private_home,
@@ -724,11 +728,11 @@ def compile_library_step(
     candidate: bool = false,
 ) -> Result[Step, str]:
     """Describe one native library compiler child that retains its graph from the same checked activation."""
-    # The seed helper speaks only to its own driver. Current preparation has its own form identity; an older
-    # argument set is absent and prepare_standard_package runs identify from the checked description again.
-    suffix = match candidate:
-        true => NATIVE_ARGUMENT_SUFFIX
-        false => SEED_ERA_NATIVE_ARGUMENT_SUFFIX
+    # A modern seed keeps the seed calling convention but writes the current sidecar. The recorded seed source,
+    # rather than whichever files happen to remain, selects the argument form; a candidate always uses its own.
+    suffix = match not candidate and context.earlier_native_arguments:
+        true => SEED_ERA_NATIVE_ARGUMENT_SUFFIX
+        false => NATIVE_ARGUMENT_SUFFIX
     arguments_file = Path(unit.0 + suffix)
     flags = lines(read(arguments_file)?)
     arguments = [
