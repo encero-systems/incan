@@ -127,6 +127,26 @@ impl Drop for LocalExportPaths {
     }
 }
 
+/// Mark the ordinary observer's final use of public-name lookup data, including names earlier checks populated.
+/// The memo remains available throughout observation and is released before LLVM begins; other extraction routes
+/// keep their existing process memo.
+#[must_use = "keep the guard until the observation's last public-name lookup"]
+pub(crate) struct ObservationPaths;
+
+impl ObservationPaths {
+    /// Keep already-computed paths reusable until the ordinary observer has staged all its output.
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
+
+impl Drop for ObservationPaths {
+    /// Drop the completed memo, including its backing allocations, before the free-heap boundary runs.
+    fn drop(&mut self) {
+        PUBLIC_PATHS.with_borrow_mut(std::mem::take);
+    }
+}
+
 /// The crates already walked and the shortest public path found for each of their nominals.
 #[derive(Default)]
 struct PublicPaths {
@@ -364,4 +384,19 @@ fn nominals(ty: Ty<'_>) -> HashSet<DefId> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ObservationPaths, PUBLIC_PATHS};
+
+    /// Leaving observation releases the name table's allocation, rather than clearing entries but retaining pages.
+    #[test]
+    fn observation_paths_release_their_backing_allocations() {
+        PUBLIC_PATHS.with_borrow_mut(|memo| memo.paths.reserve(64));
+        let scope = ObservationPaths::enter();
+        assert!(PUBLIC_PATHS.with_borrow(|memo| memo.paths.capacity()) >= 64);
+        drop(scope);
+        assert_eq!(PUBLIC_PATHS.with_borrow(|memo| memo.paths.capacity()), 0);
+    }
 }

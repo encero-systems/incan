@@ -215,7 +215,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
                 if let Some(library) = unit:
                     if not library.reused and library.loaf == "":
                         if let Some(usage) = measured:
-                            memory.for_width(plan.jobs).record(facet, usage, plan.limit_jobs)?
+                            memory.for_width(plan.jobs).record(facet, usage, plan.limit_jobs, library.artifact)?
                     built[facet.key()] = library
                     search = search + [library.directory] + library.search
                 for program in programs:
@@ -332,7 +332,9 @@ def settle_rust_dependencies(
                         Ok(unit) =>
                             if not unit.reused and unit.loaf == "":
                                 if let Some(measured) = item.observation.completed():
-                                    memory.for_width(item.width).record(facet, measured, plans[facet.key()].limit_jobs)?
+                                    memory.for_width(item.width).record(
+                                        facet, measured, plans[facet.key()].limit_jobs, unit.artifact,
+                                    )?
                                     trace(
                                         f"Rust unit {facet.key()} peak_bytes={measured.peak_bytes} "
                                         + f"elapsed_ms={measured.elapsed_ms}",

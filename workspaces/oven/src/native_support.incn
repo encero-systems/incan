@@ -10,6 +10,7 @@ from features import FeatureRequest
 from files import json_text, read_json
 from home import home, standard_artifact_dir, standard_packages
 from home_paths import native_support_directory, written_home
+from compile_memory_prior import COMPILE_MEMORY_MEMBER, export_compile_memory
 from intake import ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
 from publication import publish
@@ -17,7 +18,7 @@ from rust_activation import DependencyDomain
 from rust_units import compile_library
 from rust_build import (
     BuiltUnit,
-    RustBuild,
+    RustBuild, rust_output,
     artifact_context,
     facet_bindings,
     native_artifacts,
@@ -79,8 +80,15 @@ pub def run() -> Result[None, str]:
     2. Read the selected source root and installed toolchain.
     3. Produce support artifacts or describe the selected source unit.
     """
-    # 1. Only support production and a package/profile description are accepted.
+    # 1. Admit support, measurement export, description and readmission operands before accessing the toolchain.
     arguments = [argument for argument in args()]
+    if len(arguments) >= 2 and arguments[1] == "--compile-memory":
+        if len(arguments) != 5:
+            return Err("usage: toolchain_native --compile-memory PROJECT PROFILE TOOLCHAIN")
+        return export_compile_memory(
+            rust_output(Path(arguments[2]), arguments[3]), arguments[3],
+            Path(arguments[4]).joinpath(COMPILE_MEMORY_MEMBER),
+        )
     if len(arguments) >= 2 and arguments[1] == "--readmit":
         earlier_receipts = len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-seed-driver-facts"
         retain_pair = earlier_receipts or (

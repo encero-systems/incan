@@ -21,14 +21,16 @@ from observation import skipped_directory
 from build_state import read_build_state
 from codegen import rust_arguments
 from request_environment import get_or
-from home_paths import written_home
+from home_paths import written_home, toolchain_directory
+from compile_memory_prior import CompilePrior, CompilePriors, COMPILE_MEMORY_MEMBER, build_prior_path
 from loaf_local_graph import LocalFacet
+from rust_activation import DependencyDomain
 from intake import ManifestReader
 from rust_manifest import rust_facet
 from observation import trace
 from publication import publish_binary
 from rust_build import RustBuild, facet_slot, rust_output
-from target_selection import build_host, cross_target
+from target_selection import build_host, cross_target, toolchain_host
 from unit_freshness import fingerprint
 
 # The recorded peak receives a quarter of its size again, rounded upward.
@@ -38,7 +40,9 @@ pub const UNKNOWN_RELEASE_BYTES: int = 12884901888
 pub const UNKNOWN_DEBUG_BYTES: int = 8589934592
 const RELEASE_BYTES_PER_SOURCE_BYTE: int = 4096
 const DEBUG_BYTES_PER_SOURCE_BYTE: int = 2048
-const MEMORY_SHAPE: str = "incan.rust-unit-compile-memory/2"
+# Rows before this profile can confuse a temporary scheduler share with a lasting memory cap.
+pub const MEMORY_SHAPE: str = "incan.rust-unit-compile-memory/3"
+pub const MEMORY_ROW_ID: bytes = b"rumem3\x00"
 # One compile's expected process-tree peak, independent of the host-wide admission budget.
 pub const UNIT_COMPILE_BYTES: int = 6442450944
 
@@ -51,6 +55,7 @@ pub model UnitCompilePlan:
     pub limit_jobs: int = 0
     pub measured_jobs: int = 0
     pub peak_bytes: int = 0
+    pub installed_prior: bool = false
 
     pub def report(self, facet: LocalFacet) -> None:
         """Record the selected concurrency beside its reservation, including the evidence and unit budget."""
@@ -60,7 +65,7 @@ pub model UnitCompilePlan:
         trace(
             f"Rust unit plan {facet.key()} reservation={self.reservation_bytes} jobs={self.jobs} "
             + f"job_limit={self.limit_jobs} measured_jobs={self.measured_jobs} peak_bytes={self.peak_bytes} "
-            + f"unit_budget={UNIT_COMPILE_BYTES} expected_bytes={expected}",
+            + f"unit_budget={UNIT_COMPILE_BYTES} expected_bytes={expected} installed_prior={self.installed_prior}",
         )
         if expected > UNIT_COMPILE_BYTES:
             trace(f"Rust unit {facet.key()}: the minimum job width does not establish its memory budget")
@@ -125,6 +130,8 @@ pub model UnitMemoryStore:
     pub target: str
     pub machine: str
     pub workers: int = 0
+    pub host_target: str = ""
+    pub priors: Arc[CompilePriors] = Arc.new(CompilePriors())
 
     @staticmethod
     pub def for_request(request: RustBuild) -> Result[UnitMemoryStore, str]:
@@ -140,12 +147,14 @@ pub model UnitMemoryStore:
             output=rust_output(Path(request.project), request.profile), profile=request.profile,
             compiler=fingerprint(compilation)?,
             target=f"{build_host()}\n{cross_target()}", machine=written_home()?.0,
-            workers=WorkerJobs.for_request().held_tokens(),
+            workers=WorkerJobs.for_request().held_tokens(), host_target=toolchain_host(),
+            priors=Arc.new(CompilePriors.read(toolchain_directory()?.joinpath(COMPILE_MEMORY_MEMBER))?),
         ))
 
     pub def for_width(self, workers: int) -> UnitMemoryStore:
         """Select the width whose peak is recorded or read; a later wider reservation remains conservative."""
-        # Only the small context strings are copied; the output records and compiler payload stay in place.
+        # Only small context strings are copied; the immutable prior table remains shared through Arc.
+        # Output records and compiler payloads stay in place.
         mut selected = self.clone()
         selected.workers = workers
         return selected
@@ -157,9 +166,16 @@ pub model UnitMemoryStore:
     def context(self, facet: LocalFacet) -> Result[str, str]:
         """A different compiler, machine, target or source owner cannot lend this unit a smaller reservation."""
         return fingerprint([
-            str(MEMORY_SHAPE), self.profile, self.compiler, self.target, self.machine,
+            str(MEMORY_SHAPE), self.profile, self.compiler, self.context_target(facet), self.machine,
             facet.project, facet_slot(facet, self.profile),
         ])
+
+    def context_target(self, facet: LocalFacet) -> str:
+        """Keep ordinary local keys, extending only the previously unbound shipping-host override."""
+        if facet.domain == DependencyDomain.Host and self.host_target != "":
+            if self.host_target != self.target.split("\n")[0]:
+                return f"{self.target}\n{self.host_target}"
+        return self.target
 
     def measured(self, facet: LocalFacet) -> Result[Option[MeasuredUnit], str]:
         """Decode this facet slot once; a different context or an earlier representation supplies no observation."""
@@ -204,6 +220,15 @@ pub model UnitMemoryStore:
         4. A serial unit needs no fallback admission estimate or source-size walk.
         """
         previous = self.measured(facet)?
+        if previous is None:
+            # A portable peak selects only a starting width; source and machine changes forbid byte reuse.
+            if let Some(prior) = self.priors.deref().find(portable_unit(facet)?, self.profile, self.prior_target(facet)):
+                limit = memory_job_limit(prior.peak_bytes, prior.jobs, 0)
+                return Ok(UnitCompilePlan(
+                    reservation_bytes=self.fallback_reservation(facet, reserve)?,
+                    jobs=capped_jobs(self.workers, limit), limit_jobs=limit,
+                    measured_jobs=prior.jobs, peak_bytes=prior.peak_bytes, installed_prior=true,
+                ))
         if let Some(observed) = previous:
             limit = memory_job_limit(observed.memory.peak_bytes, observed.jobs, observed.limit_jobs)
             jobs = capped_jobs(self.workers, limit)
@@ -221,13 +246,28 @@ pub model UnitMemoryStore:
             jobs=self.workers,
         ))
 
+    def prior_target(self, facet: LocalFacet) -> str:
+        """Use the canonical effective triple; ordinary host contexts retain their existing key."""
+        targets = self.target.split("\n")
+        if len(targets) == 2:
+            if facet.domain == DependencyDomain.Host:
+                if self.host_target != "":
+                    return self.host_target
+                return targets[0]
+            if targets[1] == "":
+                return targets[0]
+            return targets[1]
+        return self.target
+
     def fallback_reservation(self, facet: LocalFacet, reserve: bool) -> Result[int, str]:
         """Only a concurrent admission needs the conservative source-size estimate of an unmeasured width."""
         if not reserve:
             return Ok(0)
         return Ok(default_reservation(self.profile, source_bytes(Path(facet.project))?))
 
-    pub def record(self, facet: LocalFacet, memory: CompileMemory, limit_jobs: int = 0) -> Result[None, str]:
+    pub def record(
+        self, facet: LocalFacet, memory: CompileMemory, limit_jobs: int = 0, artifact: str = "",
+    ) -> Result[None, str]:
         """Replace this one slot after a real compile, preserving its memory cap across narrower fair shares."""
         if memory.peak_bytes <= 0 or memory.elapsed_ms < 0 or limit_jobs < 0:
             return Err("a successful compile needs positive memory, nonnegative elapsed time and a valid job cap")
@@ -239,7 +279,25 @@ pub model UnitMemoryStore:
         ]
         data = store_result(memory_row().encode(path.name(), cells))?
         make_directory(self.output)?
-        return publish_binary(path, data)
+        publish_binary(path, data)?
+        # Unknown scheduler widths are not measurements that another checkout may use.
+        if self.workers > 0 and facet.package != "" and facet.version != "" and artifact != "":
+            prior = CompilePrior(
+                unit=portable_unit(facet)?, profile=self.profile, target=self.prior_target(facet),
+                jobs=self.workers, peak_bytes=memory.peak_bytes, producer_artifact=Path(artifact).name(),
+                producer_directory=Path(artifact).parent().name(),
+            )
+            prior.write(build_prior_path(self.output, facet.key(), self.profile, artifact)?)?
+        return Ok(None)
+
+
+pub def portable_unit(facet: LocalFacet) -> Result[str, str]:
+    """Identify the declared package/version, domain, features and purpose; source changes keep a starting width."""
+    if facet.package == "" or facet.version == "":
+        return Ok("")
+    return fingerprint(
+        [facet.package, facet.version, facet.domain.value(), facet.purpose.value()] + sorted(facet.features),
+    )
 
 
 pub model CompileObservation:
@@ -354,7 +412,7 @@ def source_bytes(project: Path) -> Result[int, str]:
 
 def memory_row() -> StoreRow:
     """Keep the observation and its independent job cap in typed fields; earlier representations are absent."""
-    return StoreRow.define(b"rumem2\x00", MEMORY_SHAPE, [
+    return StoreRow.define(MEMORY_ROW_ID, MEMORY_SHAPE, [
         ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
         ("jobs", "i64"), ("limit_jobs", "i64"),
     ])

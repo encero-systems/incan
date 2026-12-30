@@ -47,8 +47,8 @@ from native_build import (
 )
 from relink_home import after_cleanup, remove_pair_home
 from relink_driver_identity import bind_seed_version, manifest_text, read_manifest
+from relink_driver_build import DriverBuild
 from relink import (
-    DriverBuild,
     Relink,
     seed_candidate_toolchain,
     standard_context,

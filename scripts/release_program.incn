@@ -154,7 +154,8 @@ from release_verification import (
 )
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from release_verifier_teardown import finish_installed_verifier
-from relink import DriverBuild, Relink, release_relink, withdraw_support_providers
+from relink import Relink, release_relink, withdraw_support_providers
+from relink_driver_build import DriverBuild, select_candidate_tools
 from release_tool_protocols import seed_writes_earlier_receipts, tool_protocol_changes
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY
@@ -739,19 +740,6 @@ def needs_candidate_tools(run: ReleaseRun) -> Result[bool, str]:
     return Ok(len(changed) > 0)
 
 
-def select_candidate_tools(seed_oven: Path, helper: Path, built: DriverBuild) -> Result[Path, str]:
-    """
-    The conductor of every candidate step: the candidate's Oven when the relink built one, else the seed's. The
-    candidate's support reader replaces the seed's at the lane's helper path, which the source closure no longer reads.
-    """
-    match built.tools.conductor:
-        None => return Ok(seed_oven)
-        Some(conductor) =>
-            if let Some(support) = built.tools.support:
-                _ = io_result(support.copy(helper, true, true))?
-            return Ok(conductor)
-
-
 def candidate_support_closure(context: NativeContext, helper: Path) -> Result[None, str]:
     """
     Replace the source closure's support providers with the candidate's own, as a home relink rebuilds its support
@@ -829,7 +817,7 @@ def build_candidate_providers(
         return Err(f"candidate driver Fact report already exists: {result.0}")
     request = DriverFactRequest(
         compiler_home=built.compiler_home, driver=built.executable, linker=built.companion, destination=result,
-        earlier_receipts=earlier,
+        earlier_receipts=earlier, project=built.project, profile=built.profile,
     )
     readmit_build_home(context, helper, "candidate-driver-readmit", Some(request))?
     if not result.is_file():

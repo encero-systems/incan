@@ -22,6 +22,7 @@ from release_trust import stamp_of
 from scratch import scratch_directory
 from toolchain_adopt import admit_packed_tree, packed_mode, stage_packed_tree
 from toolchain_tar import ArchivePayloads
+from compile_memory_prior import COMPILE_MEMORY_MEMBER, CompilePrior, CompilePriors
 
 
 pub def test_a_packed_tree_holds_what_its_archive_unpacks_to_and_stages_the_same() -> Result[None, str]:
@@ -41,6 +42,8 @@ pub def test_a_packed_tree_holds_what_its_archive_unpacks_to_and_stages_the_same
     make_directory(unpacked)?
     tar = Command.new("tar").args(["-xf", archive.0, "-C", unpacked.0]).status().map_err((error) => str(error))?
     assert tar.success(), "tar did not unpack the archive"
+    assert read_bytes(unpacked.joinpath(COMPILE_MEMORY_MEMBER))? == read_bytes(stage.joinpath(COMPILE_MEMORY_MEMBER))?
+    assert len(CompilePriors.read(unpacked.joinpath(COMPILE_MEMORY_MEMBER))?.units) == 1
     expected = members(unpacked)?
     packed = members(tree)?
     assert packed == expected, f"the packed tree differs from the unpacked archive:\n{packed}\n{expected}"
@@ -58,8 +61,8 @@ pub def test_staging_a_packed_tree_refuses_what_the_archive_route_refuses() -> R
     root = scratch.path()
     linked = root.joinpath("linked.toolchain")
     fixture(linked.joinpath("toolchain.json"), "{}\n")?
-    manifest_path = RustPath.new(linked.joinpath("toolchain.json").0)
-    alias = create_symlink(manifest_path, RustPath.new(linked.joinpath("alias.json").0))
+    manifest_path = linked.joinpath("toolchain.json")
+    alias = create_symlink(RustPath.new(manifest_path.0), RustPath.new(linked.joinpath("alias.json").0))
     alias.map_err((error) => str(error))?
     refused(linked, root.joinpath("linked-stage"), "is neither a directory nor a regular file")?
     reserved = root.joinpath("reserved.toolchain")
@@ -110,8 +113,13 @@ def staged_pack(root: Path, stage: Path) -> Result[ArchivePayloads, str]:
     fixture(payload, "native bytes\n")?
     io_result(payload.chmod(true))?
     immutable_file_name(payload.0, stage.joinpath("lib/native.rlib").0)?
+    prior = CompilePrior(
+        unit="fixture unit", profile="release", target="fixture target", jobs=4, peak_bytes=17,
+        producer_artifact="fixture.rlib", producer_directory="fixture-facet-slot",
+    )
+    CompilePriors(units={prior.key(): prior}).write(stage.joinpath(COMPILE_MEMORY_MEMBER))?
     mut payloads = ArchivePayloads()
-    for relative in ["bin/tool", "lib/a.rlib", "lib/b.rlib", "lib/native.rlib"]:
+    for relative in ["bin/tool", "lib/a.rlib", "lib/b.rlib", "lib/native.rlib", str(COMPILE_MEMORY_MEMBER)]:
         member = stage.joinpath(relative)
         digest = hexlify(sha256.digest(read_bytes(member)?))
         payloads.retain(member, observed_metadata(member)?, relative, digest)?

@@ -20,9 +20,11 @@ use incan_lang::interop::{
     RustPayloadCarrier, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo, RustTypeMetadataCompleteness,
     RustTypeShape, RustVariantInfo, RustVisibility,
 };
+pub(crate) use public_paths::ObservationPaths;
 use rustc_hir::def::{DefKind, MacroKinds};
 use rustc_hir::def_id::DefId;
 use rustc_interface::interface;
+
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeFoldable, TypeFolder};
 use rustc_session::config::Input;
 use rustc_span::{FileName, sym};

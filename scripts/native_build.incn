@@ -237,6 +237,8 @@ pub model DriverFactRequest:
     pub destination: Path
     # The seed that made this build writes compiler receipts in their earlier form.
     pub earlier_receipts: bool
+    pub project: Path = Path("")
+    pub profile: str = "release"
 
 
 pub def readmit_build_home(
@@ -251,7 +253,7 @@ pub def readmit_build_home(
         arguments = arguments + [
             option, selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
         ]
-    return require_native_step(
+    require_native_step(
         context,
         step(
             context,
@@ -262,7 +264,10 @@ pub def readmit_build_home(
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
         ),
-    )
+    )?
+    if let Some(selected) = driver_facts:
+        stage_compile_memory(context, helper, selected.project, selected.profile)?
+    return Ok(None)
 
 
 pub def build_standard_packages(
@@ -1224,3 +1229,16 @@ def manifest_text(value: JsonValue, key: str) -> Result[str, str]:
 def absolute(value: str, base: Path) -> Path:
     """Resolve a manifest path against the directory that owns the document."""
     return placed_path(base, value)
+
+
+pub def stage_compile_memory(
+    context: NativeContext, helper: Path, project: Path, profile: str,
+) -> Result[None, str]:
+    """Export the actual compiler request's measurement slots, independently of its executable's runtime view."""
+    if project.0 == "":
+        return Err("a compiler memory export needs its producing project")
+    return require_native_step(context, step(
+        context, "compile-memory-export", helper.0,
+        ["--compile-memory", project.0, profile, context.toolchain_directory().0], common_environment(context),
+        context.repo, context.evidence.joinpath("compile-memory-export.log"),
+    ))

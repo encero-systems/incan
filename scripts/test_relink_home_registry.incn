@@ -68,6 +68,21 @@ def test_the_compiler_home_reads_an_installed_registry_through_its_own_link() ->
     assert adjacent_search == installed_toolchain.joinpath("registry-other").0, adjacent_search
     native_search = json_result(search[4].expect_str())?
     assert native_search == installed_toolchain.joinpath("native/final").0, native_search
+    # The optional memory member follows the selected generation, including its absence.
+    memory = toolchain.joinpath("compile-memory.crumb")
+    io_result(memory.write_bytes(b"measured generation"))?
+    assert prepare_compiler_home(installed, compiler)?
+    memory_alias = selected.joinpath("compile-memory.crumb")
+    assert memory_alias.is_symlink() and io_result(memory_alias.read_bytes())? == b"measured generation"
+    io_result(memory.unlink())?
+    assert prepare_compiler_home(installed, compiler)?, "an absent optional member kept the retired alias"
+    assert not memory_alias.exists() and not memory_alias.is_symlink()
+    assert not prepare_compiler_home(installed, compiler)?, "an already absent member requested admission again"
+    external = temporary.path().joinpath("external-prior.crumb")
+    io_result(external.write_bytes(b"external guidance"))?
+    io_result(memory_alias.symlink_to(external))?
+    assert not prepare_compiler_home(installed, compiler)?, "an absent member removed an external alias"
+    assert io_result(memory_alias.read_bytes())? == b"external guidance"
     # 3. An absolute registry outside the installation is not the compiler home's to rename.
     write_manifest(toolchain, MANIFEST_HEAD + "\"registry_units\":\"/elsewhere/closure.json\"}")?
     _ = prepare_compiler_home(installed, compiler)?

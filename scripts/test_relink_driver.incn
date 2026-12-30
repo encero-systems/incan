@@ -18,6 +18,7 @@ from native_build import common_environment, private_bakery, runtime_root
 from registry_checksums import REGISTRY_CHECKSUMS
 from relink_driver_identity import bind_seed_version, paired_driver_suffix
 from relink_bootstrap_check import BootstrapDriver, bootstrap_builder, checked_bootstrap
+from relink_driver_build import selected_driver_build
 from relink import (
     CANDIDATE_HOME,
     Relink,
@@ -28,7 +29,6 @@ from relink import (
     relink_arguments,
     run,
     seed_candidate_toolchain,
-    selected_driver_build,
     standard_context,
     withdraw_seed_providers,
 )
@@ -104,6 +104,7 @@ def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
     3. A relink that installs another driver changes it again, so its admitted page must be replaced.
     4. Standard publication that replaces provider paths changes it again and the compiler home names the final
        installed providers, never the earlier home.
+    5. Removing an optional memory member removes its owned alias; restoring the member binds it again.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     installed = temporary.path().joinpath("home")
@@ -114,8 +115,12 @@ def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
     io_result(
         manifest.write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[]}"),
     )?
-    # 1. A new compiler home has no manifest yet.
+    # 1. A new compiler home inherits the ordinary memory member beside its manifest.
+    prior = manifest.parent().joinpath("compile-memory.crumb")
+    io_result(prior.write_bytes(b"opaque typed measurement member"))?
     assert prepare_compiler_home(installed, compiler)?
+    inherited = compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath("compile-memory.crumb")
+    assert io_result(inherited.read_bytes())? == io_result(prior.read_bytes())?
     # 2. The same installation leaves it as it is.
     assert not prepare_compiler_home(installed, compiler)?
     # 3. Another driver is another manifest.
@@ -134,6 +139,16 @@ def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
     compiler_text = read(compiler.joinpath(TOOLCHAIN_DIRECTORY + "/toolchain.json"))?
     final_root = io_result(installed.resolve())?.joinpath(TOOLCHAIN_DIRECTORY + "/native/final")
     assert final_root.0 in compiler_text, compiler_text
+    assert not prepare_compiler_home(installed, compiler)?
+    # 5. An absent optional member removes its owned alias, including a dangling one, and can return later.
+    io_result(prior.unlink())?
+    assert inherited.is_symlink()
+    assert prepare_compiler_home(installed, compiler)?
+    assert not inherited.exists() and not inherited.is_symlink()
+    assert not prepare_compiler_home(installed, compiler)?
+    io_result(prior.write_bytes(b"new opaque typed measurement member"))?
+    assert prepare_compiler_home(installed, compiler)?
+    assert io_result(inherited.read_bytes())? == io_result(prior.read_bytes())?
     assert not prepare_compiler_home(installed, compiler)?
     return Ok(None)
 
@@ -275,15 +290,20 @@ def require_switched_compiler_trees(installed: Path, compiler: Path, builder: Pa
     for member in ["loaves", "native", "registry"]:
         make_directory(legacy.joinpath(member))?
         make_directory(next.joinpath(member))?
+    io_result(legacy.joinpath("compile-memory.crumb").write_bytes(b"previous measurement"))?
     refresh_compiler_home(builder.0, installed, compiler)?
     make_directory(installed.joinpath("bin"))?
     write_manifest(next, "{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[]}")?
     target = Path(program_name("../toolchains/.generation-proof/bin/incan"))
     io_result(installed.joinpath(program_name("bin/incan")).symlink_to(target))?
+    # A generation without optional observations must not borrow the still-present earlier generation's record.
+    assert prepare_compiler_home(installed, compiler)?
+    prior = compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath("compile-memory.crumb")
+    assert not prior.exists() and not prior.is_symlink()
     io_result(legacy.remove_tree())?
     assert installed_toolchain(installed)?.0 == next.0, "bootstrap seed selection requires no version directory"
 
-    assert prepare_compiler_home(installed, compiler)?
+    assert not prepare_compiler_home(installed, compiler)?
     for member in ["loaves", "native", "registry"]:
         alias = compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath(member)
         assert io_result(alias.resolve())?.0 == io_result(next.joinpath(member).resolve())?.0
@@ -447,7 +467,8 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     make_directory(linker.parent())?
     io_result(linker.write_bytes(b"linker"))?
     reported = f"binary: {built.0}\nbinary: {linker.0}\n"
-    selected = selected_driver_build(reported)?
+    selected = selected_driver_build(reported, project=temporary.path(), profile="debug")?
+    assert selected.project.0 == temporary.path().0 and selected.profile == "debug"
     assert selected.executable.0 == built.0
     assert selected.companion.0 == linker.0
     match selected_driver_build(reported + f"binary: {built.0}\n"):
@@ -511,7 +532,9 @@ def test_a_candidate_withdraws_its_seeds_providers_and_removes_no_standard_loaf(
     write_manifest(seed, externs + "\"search\":[\"native/a\"],\"registry_units\":\"registry/units.json\"}")?
     candidate = temporary.path().joinpath("candidate")
     toolchain = candidate.joinpath(TOOLCHAIN_DIRECTORY)
+    io_result(seed.joinpath("compile-memory.crumb").write_bytes(b"opaque typed measurement member"))?
     seed_candidate_toolchain(seed, toolchain)?
+    assert io_result(toolchain.joinpath("compile-memory.crumb").read_bytes())? == b"opaque typed measurement member"
     seed_version = "0.6.0-dev.14"
     bind_seed_version(toolchain, seed_version)?
     seed_view = toolchain.parent().joinpath(seed_version)

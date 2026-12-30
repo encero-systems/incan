@@ -480,7 +480,10 @@ impl rustc_driver::Callbacks for Observer {
         };
         let mut timing = crate::native_timing::Timing::requested();
         timing.mark("rust_analysis_complete");
-        self.observation = Some(self.observe(tcx, output));
+        self.observation = Some({
+            let _paths = crate::rust_facts::ObservationPaths::enter();
+            self.observe(tcx, output)
+        });
         timing.mark("rust_observation_staged");
         // Only staged files remain; return the observer's free pages before LLVM adds its own working set.
         incan_platform_clock::release_free_heap();
