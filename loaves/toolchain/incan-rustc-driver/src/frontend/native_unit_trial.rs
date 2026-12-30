@@ -110,7 +110,14 @@ impl CheckedUnit<'_> {
             .clone();
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
         prepare_runtime_layouts(program, layouts)?;
+        if program.manifest.is_some() {
+            recorded.prepare_publication_bodies(&mut program.modules[program.own..])?;
+        }
         let fragments = prepare_native_executable_surface(program)?;
+        let publication_bodies = fragments
+            .as_ref()
+            .map(|_| recorded.detach_publication_bodies(&mut program.modules[program.own..]))
+            .transpose()?;
         crate::frontend::native_loaf_receipt::install_resident_loaf_receipts(program, Arc::make_mut(&mut recorded))?;
         let mut retained = program
             .retained_namespaces
@@ -149,7 +156,12 @@ impl CheckedUnit<'_> {
                 }
             }
         }
-        let prepared = self.prepare_settled_native(arguments, recorded, bodies.as_deref(), fragments)?;
+        let prepared = self.prepare_settled_native(
+            arguments,
+            recorded,
+            [bodies.as_deref(), publication_bodies.as_ref()],
+            fragments,
+        )?;
         let directory = self.output.parent().ok_or("native output has no staging directory")?;
         let certificate = body_reads.bodies.certificate()?;
         std::fs::write(
@@ -164,7 +176,7 @@ impl CheckedUnit<'_> {
         &mut self,
         arguments: &[String],
         recorded: Arc<RecordedLayouts>,
-        bodies: Option<&ResidentExecutables>,
+        bodies: [Option<&ResidentExecutables>; 2],
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         // rustc reuses this unit's MIR from its previous build under the same reports, so the frames' headers join it.
@@ -630,7 +642,7 @@ fn stage_trial_publication(
     project: &std::path::Path,
     publication_surface: Option<LoafSurfaceFragments>,
     declarations: &crate::plan::Plan,
-    bodies: Option<&ResidentExecutables>,
+    bodies: [Option<&ResidentExecutables>; 2],
 ) -> Result<Option<(PreparedSurface, LoafPublicationStage)>, String> {
     publication_surface
         .zip(program.manifest.as_ref())
@@ -639,8 +651,8 @@ fn stage_trial_publication(
             let mut stage = LoafPublicationStage::new(directory).map_err(|why| why.to_string())?;
             let authored = program.own..;
             let mut modules = std::mem::take(&mut program.modules).split_off(program.own);
-            if let Some(bodies) = bodies {
-                bodies.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
+            for held in bodies.into_iter().flatten() {
+                held.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
             }
             let keys = publication_keys(&program.files[authored.clone()], project);
             let sources = publication_sources(

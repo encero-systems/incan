@@ -1,13 +1,18 @@
 //! Demand checked initializer and decorator roles independently.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use super::{admit_fixture, check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
 use crate::adapter::active_plan::NativeBodySource;
 use incan_frontend::checker_records::NamespaceDeclarationUse;
 use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
 use incan_lowering::{
-    BodyCustody, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames,
+    BodyCustody, BodyExecution, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
+    namespace_nominal_frames,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 
 pub(super) const STATIC_OPERATIONS: &str = concat!(
     "def first() -> set[int]:\n    return {1}\n\n",
@@ -144,7 +149,6 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     };
     use incan_semantics_core::body_ir::{IdentityScope, StaticInitializer};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
     let file = "lease.incn";
@@ -322,6 +326,97 @@ fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Re
         bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
         *expected_initializer
     );
+    Ok(())
+}
+
+/// A fixture namespace's executable rows, joined to its planning roster as the driver joins a selected namespace.
+struct FixtureExecutables {
+    rows: incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows,
+    items: FixtureItems,
+    scopes: ExecutableScopeRecords,
+    file: &'static str,
+}
+
+impl std::fmt::Debug for FixtureExecutables {
+    /// Name the fixture; its rows and scopes have no text form.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FixtureExecutables")
+    }
+}
+
+impl NamespaceExecutableSource for FixtureExecutables {
+    /// The fixture's one callable is the only role it publishes.
+    fn includes(&self, _: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        Ok(role == CheckedBodyRole::Callable)
+    }
+
+    /// Open the callable's row and rejoin it to `frame`, with the defaults the roster left out.
+    fn demand(&self, frame: &Body, _: NamespaceBodyDemand) -> Result<Body, String> {
+        use incan_frontend::typechecker::executable_frames::{has_deferred_declaration, open_graph_executable_scope};
+
+        let row = self.rows.body(0, frame, |demand| {
+            supply(&self.items, demand, |digest| {
+                let bytes = self.scopes.values.get(digest).ok_or("missing fixture scope")?;
+                open_graph_executable_scope(bytes, self.file, digest).map_err(String::from)
+            })
+        })?;
+        Ok(BodyExecution::from(row).rejoin(frame, has_deferred_declaration(frame)))
+    }
+
+    /// Publication reads a default with its callable, never by itself.
+    fn source_default<'a>(&'a self, _: &'a Body, _: usize) -> Result<Cow<'a, DefaultComputation>, String> {
+        Err("publication read a default apart from its callable".into())
+    }
+}
+
+/// An edited library publishes its unchanged modules from their planning rosters, which hold no statements of a
+/// default. Publication takes them back with the body, and they stay when the body leaves for lowering: a caller in
+/// another package that omits the argument evaluates them, and without them reads a value nothing computed (E0381).
+#[test]
+fn a_republished_library_keeps_the_statements_of_its_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+
+    let file = "lease.incn";
+    let mut module = check_fixture("def steady(value: int, by: int = 1 + 1) -> int:\n    return value + by\n")?;
+    let (body_view, scopes, items) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts, None)?;
+    let mut roster = open_namespace_plan_roster(
+        &encoded.directory,
+        file,
+        roster_items(&encoded),
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err(incan_frontend::checker_records::NamespacePlanningError::MissingScope),
+    )?;
+    let statements = |module: &BodyIrModule| match &module.bodies[0].params[1].default {
+        CallableParamDefault::Source(default) => Ok(default.stmts.clone()),
+        _ => Err("the fixture has no source default"),
+    };
+    let authored = statements(&module)?;
+    assert!(!authored.is_empty());
+    assert!(statements(&roster)?.is_empty() && roster.bodies[0].block.stmts.is_empty());
+
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let owners = scopes.slots.len();
+    let rows = GraphExecutableBodyRows::open(&reader, &body_view, file, &module.module_id, 1, owners)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let source = FixtureExecutables {
+        rows,
+        items,
+        scopes,
+        file,
+    };
+    layouts.select_executable("lease".into(), Arc::new(source))?;
+
+    layouts.prepare_publication_bodies(std::slice::from_mut(&mut roster))?;
+    assert_eq!(statements(&roster)?, authored);
+    assert_eq!(roster.bodies[0].block, module.bodies[0].block);
+    layouts.detach_publication_bodies(std::slice::from_mut(&mut roster))?;
+    assert_eq!(statements(&roster)?, authored);
+    assert!(roster.bodies[0].block.stmts.is_empty());
     Ok(())
 }
 

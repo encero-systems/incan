@@ -31,6 +31,8 @@ pub enum NamespaceBodyDemand {
     DecoratorOriginal,
     /// The checked computation that publishes the replacement for a particular generic instance.
     DecoratorInitializer,
+    /// The library's execution-closure audit and checked archive require this complete checked role.
+    Publication(CheckedBodyRole),
 }
 
 impl NamespaceBodyDemand {
@@ -42,6 +44,7 @@ impl NamespaceBodyDemand {
             Self::StaticInitializer => "computed static initializer",
             Self::DecoratorOriginal => "decorated original callable",
             Self::DecoratorInitializer => "generic decorator initializer",
+            Self::Publication(_) => "checked library publication",
         }
     }
 
@@ -52,6 +55,7 @@ impl NamespaceBodyDemand {
             Self::StaticInitializer => CheckedBodyRole::StaticInitializer,
             Self::DecoratorOriginal => CheckedBodyRole::OriginalCallable,
             Self::DecoratorInitializer => CheckedBodyRole::DecoratorInitializer,
+            Self::Publication(role) => role,
         }
     }
 }
@@ -78,8 +82,8 @@ impl Default for BodyReaders {
 impl BodyReaders {
     /// Count one read, and tell whether another reader still needs the body.
     pub fn read(&mut self, demand: NamespaceBodyDemand) -> bool {
-        use NamespaceBodyDemand::{DecoratorInitializer, GenericInstance};
-        if !matches!(demand, GenericInstance | DecoratorInitializer) {
+        use NamespaceBodyDemand::{DecoratorInitializer, GenericInstance, Publication};
+        if !matches!(demand, GenericInstance | DecoratorInitializer | Publication(_)) {
             self.frames = self.frames.saturating_sub(1);
         }
         self.instances || self.frames > 0

@@ -825,9 +825,10 @@ impl ProgramBodies {
                 Some((path.clone(), std::sync::Arc::clone(analysis.namespace_planning(path)?)))
             })
             .collect();
-        // A program defers its restored namespaces' executable payloads to lowering, which reads each on first use;
-        // a check, which lowers nothing, never reads them, whatever its unit kind.
-        let defer_executables = (request.unit.kind == UnitKind::Program || request.stops_after_checking())
+        // Programs and libraries use selected planning reads for restored namespaces. Lowering opens only the
+        // executable items it reaches; checks, which lower nothing, never open them, whatever their unit kind.
+        let defer_executables = (matches!(request.unit.kind, UnitKind::Program | UnitKind::Library)
+            || request.stops_after_checking())
             && !request.inspection
             && request.graph_body_output.is_some()
             && publishes_planning

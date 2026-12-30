@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use incan_semantics_core::body_ir::{
-    Block, Body, BodyIrModule, Constant, DefaultComputation, Operand, Statement, StatementKind,
+    Block, Body, BodyIrModule, CallableParam, CallableParamDefault, Constant, DefaultComputation, LocalId, Operand,
+    OwnershipFact, Place, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
-    SymbolNamespace, SymbolOrigin,
+    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
+    IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
 use super::bodies::empty_body;
@@ -60,6 +61,33 @@ impl NamespaceExecutableSource for CheckedReader {
     /// Neither checked frame needs an omitted parameter computation.
     fn source_default<'a>(&'a self, _frame: &'a Body, _slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
         Err("the checked test frame has no source default".into())
+    }
+}
+
+/// A default that returns the local its one statement fills, as `= []` and `= build()` do.
+fn computed_default() -> CallableParam {
+    let result = LocalId(1);
+    CallableParam {
+        local: LocalId(0),
+        name: "extra".into(),
+        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        kind: IncanCallableParamKind::Normal,
+        span: HirSourceSpan::new(1, 2),
+        default: CallableParamDefault::Source(Box::new(DefaultComputation {
+            span: HirSourceSpan::new(1, 2),
+            stmts: vec![Statement {
+                kind: StatementKind::Assign {
+                    place: Place::from_local(result),
+                    rvalue: Rvalue::Use(Operand::Constant(Constant::Int(3))),
+                },
+                span: HirSourceSpan::new(1, 2),
+            }],
+            result: Operand::place(Place::from_local(result), OwnershipFact::Copy, true),
+        })),
+        mutable: false,
+        native_owned: false,
+        native_vector: false,
+        input_access: IncanInputAccess::Inferred,
     }
 }
 
@@ -277,13 +305,77 @@ fn resident_bodies_separate_the_roles_of_one_owner() -> Result<(), String> {
     Ok(())
 }
 
+/// A library with a generic template and an ordinary callee that reads the library's static storage.
+fn publication_fixture() -> BodyIrModule {
+    use incan_semantics_core::body_ir::{GlobalPlace, GlobalWritePolicy, StaticDeclaration, StaticInitializer};
+    let mut template = declaration("template", 0, 7);
+    template.type_parameters = vec!["T".into()];
+    let mut callee = declaration("ordinary", 11, 12);
+    let identity = CanonicalSymbolId {
+        namespace: SymbolNamespace::OrdinaryLexical,
+        origin: SymbolOrigin::Module(vec!["app".into()]),
+        declaration_name: "VALUE".into(),
+        kind: SemanticSourceTargetKind::Static,
+        scope_discriminant: None,
+        declaration_span: HirSourceSpan::new(40, 50),
+    };
+    let storage = StaticDeclaration {
+        canonical: identity.clone(),
+        ty: callee.return_type.clone(),
+        initial: StaticInitializer::Literal(Constant::Int(12)),
+    };
+    Arc::make_mut(&mut callee.block).stmts[0].kind = StatementKind::Return {
+        value: Some(Operand::place(
+            Place::from_global(GlobalPlace {
+                identity,
+                ty: storage.ty.clone(),
+                write_policy: GlobalWritePolicy::ProjectionOnly,
+            }),
+            OwnershipFact::Copy,
+            false,
+        )),
+    };
+    let mut checked = BodyIrModule::declarations_only("app".into());
+    checked.bodies = vec![template, callee];
+    checked.static_declarations.push(storage);
+    checked
+}
+
+/// A library publishes a default with the statements that compute it, or not at all: a caller that omits the argument
+/// would read a value nothing computed.
+#[test]
+fn a_library_refuses_a_default_without_its_statements() -> Result<(), String> {
+    let mut module = publication_fixture();
+    module.bodies[1].params.push(computed_default());
+    let publish =
+        |module: &mut BodyIrModule| RecordedLayouts::default().prepare_publication_bodies(std::slice::from_mut(module));
+    publish(&mut module)?;
+
+    let CallableParamDefault::Source(computation) = &mut module.bodies[1].params[0].default else {
+        return Err("the fixture's default is not a computation".into());
+    };
+    computation.stmts.clear();
+    let refusal = publish(&mut module)
+        .err()
+        .ok_or("an incomplete default was published")?;
+    assert!(
+        refusal.contains("INCAN-I0105") && refusal.contains("default of `extra` in `ordinary`"),
+        "{refusal}"
+    );
+
+    // A literal default has no statements to lose.
+    module.bodies[1].params[0].default = CallableParamDefault::Source(Box::new(DefaultComputation {
+        span: HirSourceSpan::new(1, 2),
+        stmts: Vec::new(),
+        result: Operand::Constant(Constant::Int(3)),
+    }));
+    publish(&mut module)
+}
+
 /// A body goes to the frame that lowers it, and a library gets every body back for its archive.
 #[test]
 fn a_library_keeps_the_bodies_that_a_program_gives_away() -> Result<(), String> {
-    let mut template = declaration("template", 0, 7);
-    template.type_parameters = vec!["T".into()];
-    let mut checked = BodyIrModule::declarations_only("app".into());
-    checked.bodies = vec![template, declaration("ordinary", 11, 12)];
+    let checked = publication_fixture();
     let readers = [
         NamespaceBodyDemand::GenericInstance,
         NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" },
@@ -320,6 +412,69 @@ fn a_library_keeps_the_bodies_that_a_program_gives_away() -> Result<(), String> 
             }
         }
     }
+
+    // An edited library receives declarations whose executable roles belong to the selected namespace source.
+    let mut stored = checked.clone();
+    stored.bodies.push(declaration("unselected", 22, 19));
+    let reader = Arc::new(CheckedReader {
+        checked: Arc::new(ResidentExecutables::detach(
+            stored.executable_roles_mut(),
+            BodyCustody::Publication,
+        )?),
+        observed: Mutex::default(),
+    });
+    let mut restored = stored;
+    restored.bodies.pop();
+    let mut recorded = RecordedLayouts::default();
+    recorded.admit_authored_frames(&checked);
+    recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&checked), "test".into())?;
+    recorded.select_executable("app".into(), reader.clone())?;
+    assert!(restored.bodies.iter().all(|body| body.block.stmts.is_empty()));
+    recorded.prepare_publication_bodies(std::slice::from_mut(&mut restored))?;
+    assert_eq!(
+        restored.bodies, checked.bodies,
+        "publication projects complete generic bodies"
+    );
+    assert_eq!(reader.observed.lock().map_err(|why| why.to_string())?.len(), 2);
+    let publication = recorded.detach_publication_bodies(std::slice::from_mut(&mut restored))?;
+    assert!(admit(&mut recorded, &mut restored, BodyCustody::Publication)?.is_none());
+    let mut cold = checked.clone();
+    admit(&mut RecordedLayouts::default(), &mut cold, BodyCustody::Publication)?;
+    assert_eq!(
+        restored.bodies, cold.bodies,
+        "cold and edited lowering see identical declarations"
+    );
+    let (cold_context, _) = crate::project::project_context(&[cold], 0)?;
+    let (edited_context, _) = crate::project::project_context(std::slice::from_ref(&restored), 0)?;
+    assert_eq!(
+        cold_context.bodies, edited_context.bodies,
+        "joined lowering input agrees across cold and edited libraries"
+    );
+    assert!(
+        edited_context
+            .bodies
+            .iter()
+            .all(|body| crate::namespace_executable::held_statements(body).is_none())
+    );
+    publication.restore(restored.executable_roles_mut())?;
+    assert_eq!(
+        restored.bodies, checked.bodies,
+        "the private publication holder restores complete bodies"
+    );
+
+    let mut incomplete = checked.clone();
+    let _ = incomplete.bodies[0].take_statement_block();
+    let refusal = RecordedLayouts::default().prepare_publication_bodies(std::slice::from_mut(&mut incomplete));
+    assert!(refusal.is_err_and(|why| why.contains("INCAN-I0105") && why.contains("template")));
+    incomplete.bodies[0].return_type = IncanType::Primitive(IncanPrimitiveType::Unit);
+    RecordedLayouts::default().prepare_publication_bodies(std::slice::from_mut(&mut incomplete))?;
+
+    let mut readers = BodyReaders {
+        frames: 1,
+        instances: false,
+    };
+    assert!(readers.read(NamespaceBodyDemand::Publication(CheckedBodyRole::Callable)));
+    assert_eq!(readers.frames, 1, "publication cannot consume a native frame's read");
     Ok(())
 }
 
