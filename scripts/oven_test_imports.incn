@@ -237,7 +237,6 @@ def external(module: str) -> bool:
     return false
 
 
-
 def resolve_module(source: Path, root: Path, module: str) -> Option[Path]:
     """Follow the reference's local-first, source-root and explicit relative module lookup order."""
     mut text = module.replace("::", ".")

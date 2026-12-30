@@ -19,6 +19,7 @@ from invocation_identity import invocation_facts
 from local_admission import require_admitted_reads
 from intake import ManifestReader
 from rust_source_reads import require_declared_reads
+from rust_read_evidence import read_source_inputs
 from rust_fact_out import PreparedOut
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
@@ -60,11 +61,18 @@ pub def library_key(
     reader: ManifestReader = ManifestReader(),
     published: Option[PreparedOut] = None,
     test_source: str = "",
+    prior: bool = false,
 ) -> Result[Key, str]:
-    """Identify declared Rust inputs and a selected harness's observed in-Loaf includes; refuse unproved reuse."""
+    """
+    Identify declared Rust inputs and a selected harness's observed in-Loaf includes; refuse unproved reuse.
+
+    A prior inventory is a hint, attributed by the completed producer's source identity. An undeclared read of
+    different inputs requires a fresh scan; an undeclared read of the same inputs remains a refusal.
+    """
     match observed_library_key(
         project, directory, dependencies, arguments, environment, linked, toolchain,
-        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass, reader, published, test_source,
+        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass, reader, published,
+        test_source, prior,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -89,13 +97,14 @@ def observed_library_key(
     reader: ManifestReader,
     published: Option[PreparedOut],
     test_source: str,
+    prior: bool,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
 
-    1. Read rustc's inventory and enforce its Loaf's source selection; a missing scan names no identity.
-    2. Reconcile their current contents, read in this checkout, and the exact linked libraries.
-    3. Bind them to the compiler, arguments and package environment, spelling the project's own paths from it.
+    1. Read rustc's inventory; a retained inventory also needs its completed producer's input attribution.
+    2. Reconcile current contents, exact linked libraries, compiler, arguments and observed environment.
+    3. Enforce the Loaf's source selection; an inventory of other inputs must be scanned again before it can refuse.
     """
     # 1. Read the files and environment keys rustc recorded, in whichever checkout it compiled.
     inventory = match retained_dependencies(dependencies)?:
@@ -103,7 +112,6 @@ def observed_library_key(
         None => return Err(f"{STALE_SCAN}: none is readable")
     paths, variables = inventory
     selected = source_paths(project, dependencies, arguments, paths)?
-    require_declared_reads(project, selected, reader, published, test_source)?
     if source_root != "":
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
@@ -111,6 +119,14 @@ def observed_library_key(
     # Every file digested from here on, the macro grant's included, is also what the request's capture watches.
     ledger.retain_file_digests = collecting_compiler_observations()
     ledger.captured_file_digests = captured_compiler_inputs()
+    # Earlier stored forms are absent, rather than a second route for enforcing an unattributed inventory.
+    mut prior_inputs: Option[list[str]] = None
+    if prior:
+        prior_inputs = read_source_inputs(directory)?
+        if prior_inputs is None:
+            return Err(
+                f"{STALE_SCAN}: {dependencies.0} has no current source attribution; rescan the selected Rust sources",
+            )
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
@@ -143,7 +159,17 @@ def observed_library_key(
         elif macros.authority.mode != MacroMode.Governed:
             mode = macros.authority.mode.value()
             key.refusal = f"{RELAXED_MACRO_REFUSAL} ({mode})"
-    # 3. Retain observations separately from the portable identity.
+    # 3. Only the same source and compilation context can make a prior inventory's undeclared read a refusal.
+    match require_declared_reads(project, selected, reader, published, test_source):
+        Ok(_) => pass
+        Err(reason) =>
+            if prior and prior_inputs != Some(key.parts):
+                ledger.save()?
+                return Err(
+                    f"{STALE_SCAN}: {dependencies.0} belongs to different inputs; rescan the selected Rust sources",
+                )
+            return Err(reason)
+    # Retain observations separately from the portable identity.
     ledger.save()?
     return Ok(key)
 
