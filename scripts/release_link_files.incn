@@ -1,0 +1,56 @@
+"""Admit a release link owner's directory and the trees unpacked into it."""
+
+from std.fs import Path
+from check_support import io_result
+from release_paths import is_absolute_path, place_in
+
+
+pub def refusal(place: str, reason: str) -> str:
+    """Name a preparation failure and the caller's remedy under one helper-specific code."""
+    return (
+        f"INCAN-LINK-OWNER-001: {place}: {reason}; "
+        + "correct it and prepare the owner again in a fresh empty directory"
+    )
+
+
+pub def owner_argument(arguments: list[str]) -> Result[Option[Path], str]:
+    """Accept one directory or side-effect-free help, refusing empty and option-shaped operands."""
+    if arguments == ["--help"]:
+        return Ok(None)
+    if len(arguments) != 1 or arguments[0] == "" or arguments[0].startswith("-"):
+        return Err(refusal("arguments", "usage: release_link_owner.incn DIR (or --help)"))
+    return Ok(Some(Path(arguments[0])))
+
+
+pub def empty_owner(directory: Path) -> Result[Path, str]:
+    """Require an existing empty directory with no symbolic link in its selected ancestry."""
+    mut entry = io_result(directory.absolute())?
+    while true:
+        if entry.is_symlink():
+            return Err(refusal(directory.0, f"linked directory component {entry.0}"))
+        parent = entry.parent()
+        if parent.0 == entry.0 or not is_absolute_path(parent.0):
+            break
+        entry = parent
+    if not directory.is_dir():
+        return Err(refusal(directory.0, "owner directory does not exist"))
+    if len(io_result(directory.iterdir())?) != 0:
+        return Err(refusal(directory.0, "owner directory is not empty"))
+    return io_result(directory.resolve())
+
+
+pub def require_contained_links(root: Path) -> Result[None, str]:
+    """
+    Require every link below an unpacked tree to lead to a member of that tree. A link out of it would name a file of
+    this host, so the same pins would give another owner elsewhere.
+    """
+    physical = io_result(root.resolve())?
+    mut pending = [physical]
+    while len(pending) > 0:
+        for entry in io_result(pending.pop().iterdir())?:
+            if entry.is_symlink():
+                if not entry.exists() or place_in(io_result(entry.resolve())?.0, physical.0).is_none():
+                    return Err(refusal(entry.0, "link leads outside its pinned archive"))
+            elif entry.is_dir():
+                pending.append(entry)
+    return Ok(None)

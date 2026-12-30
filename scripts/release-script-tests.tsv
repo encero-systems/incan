@@ -30,6 +30,7 @@ test_proc_identities.incn	-	-	installed-incan,directory:scripts/fixtures/host_pr
 test_reference_cache.incn	tool:git,tool:touch	-	-	-
 test_registry_screen.incn	-	-	-	-
 test_release_fixed_point.incn	tool:git	-	-	-
+test_release_link_owner.incn	-	-	-	-
 test_release_memory.incn	-	-	-	-
 test_release_paths.incn	-	-	-	-
 test_release_pin.incn	tool:git	-	-	-
