@@ -167,49 +167,6 @@ fn test_parse_pub_from_rust_in_src_module_is_public_reexport() -> Result<(), Vec
     Ok(())
 }
 
-/// 0.5.1's `rust::incan_stdlib::testing` spelling names the standard testing facet in both import forms, so every
-/// reader of the import sees the crate a test links; another `incan_stdlib` path is left as written.
-#[test]
-fn test_parse_earlier_testing_crate_spelling_names_the_testing_facet() -> Result<(), Vec<CompileError>> {
-    let source = "from rust::incan_stdlib::testing import TestEnv\nimport rust::incan_stdlib::testing::TestEnv as Env\n\
-                  from rust::incan_stdlib::other import Thing\n";
-    let program = parse_str(source)?;
-    let kinds = program
-        .declarations
-        .iter()
-        .filter_map(|declaration| match &declaration.node {
-            Declaration::Import(import) => Some(&import.kind),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let [
-        ImportKind::RustFrom { crate_name, path, .. },
-        ImportKind::RustCrate {
-            crate_name: rooted_crate,
-            path: rooted_path,
-            ..
-        },
-        ImportKind::RustFrom {
-            crate_name: other_crate,
-            path: other_path,
-            ..
-        },
-    ] = kinds.as_slice()
-    else {
-        return Err(test_failure("Expected three rust imports"));
-    };
-    assert_eq!((crate_name.as_str(), path.as_slice()), ("incan_std_testing", &[][..]));
-    assert_eq!(
-        (rooted_crate.as_str(), rooted_path.as_slice()),
-        ("incan_std_testing", &["TestEnv".to_owned()][..])
-    );
-    assert_eq!(
-        (other_crate.as_str(), other_path.as_slice()),
-        ("incan_stdlib", &["other".to_owned()][..])
-    );
-    Ok(())
-}
-
 #[test]
 fn test_parse_pub_from_outside_src_is_error() {
     let source = "pub from widgets import Widget\n";

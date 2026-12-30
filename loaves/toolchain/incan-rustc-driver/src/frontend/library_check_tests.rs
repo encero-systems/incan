@@ -422,7 +422,7 @@ fn verify_clean_owner_reuse() -> Result<(), Failure> {
         output.to_string_lossy().into_owned(),
         library.sysroot.clone(),
         "--no-codegraph".into(),
-        "--native-library-reuse".into(),
+        "--native-library-reuse-request".into(),
         super::provider_count_tests::authored_source_request(
             library.scratch.path(),
             &["lib.incn", "steady.incn", "wrong.incn"],
