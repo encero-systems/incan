@@ -10,7 +10,7 @@ from archive_registry_generation import (
     select_registry_generation, selected_document,
 )
 from check_support import io_result, json_result, read, required_items, required_text, write
-from installed_registry_files import unit_owners, write_registry
+from installed_registry_files import other_contract_remedy, record_publishers, typed_facts, write_registry
 from link_owners import named_owner_refusal, record_link_owners
 from native_build import (
     NativeContext, common_environment, readmit_build_home, require_native_step,
@@ -28,9 +28,7 @@ from release_paths import placed_path
 from release_registry_index import (
     RegistryIndex, STAGED_PLAN, STAGED_SUPPLY, enroll_index, prepare_index, quoted,
 )
-from release_registry_records import (
-    other_contract_remedy, oven_handoff, read_closure, read_resolution, release_roots, reused_roots,
-)
+from release_registry_records import oven_handoff, read_closure, read_resolution, release_roots, reused_roots
 from release_support import Step, digest, write_json
 
 const REFRESH: str = "registry-pin-refresh"
@@ -85,7 +83,7 @@ pub def publish_registry_supply(
         complete = checked_offer_document(qualified, supply.offers, target)?
         changed = json_result(closure.to_json())? != json_result(complete.to_json())?
         if changed:
-            write_registry(selected, complete, unit_owners(selected)?)?
+            write_registry(selected, complete, typed_facts(selected)?)?
     else:
         prepared = prepare_registry_generation(
             toolchain, STAGED_SUPPLY, publication.producers, supply.pins, Some(supply.offers), Some(publication.modes),
@@ -99,8 +97,10 @@ pub def publish_registry_supply(
             "selected_sha256": JsonValue.string(prepared.selected_sha256),
             "issued_entries": JsonValue.array(prepared.issued_entries),
         }))?
-    record_link_owners(selected_closure(toolchain)?, context.evidence)?
-    return Ok(changed)
+    final = selected_closure(toolchain)?
+    named = record_publishers(final, index.issuer, index.publishers()?)?
+    record_link_owners(final, context.evidence)?
+    return Ok(changed or named)
 
 
 def selected_closure(toolchain: Path) -> Result[Path, str]:
@@ -178,7 +178,9 @@ pub def refresh_registry_pins(
         "selected_sha256": JsonValue.string(prepared.selected_sha256),
         "published_entries": JsonValue.array(prepared.issued_entries),
     }))?
-    record_link_owners(selected_closure(toolchain)?, context.evidence)?
+    final = selected_closure(toolchain)?
+    _ = record_publishers(final, index.issuer, index.publishers()?)?
+    record_link_owners(final, context.evidence)?
     return Ok(index)
 
 

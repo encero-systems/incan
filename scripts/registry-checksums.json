@@ -3,8 +3,8 @@
   "source": "https://index.crates.io",
   "archive_writer_bootstrap": {
     "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
-    "index_commit": "271cf559d3254673c85593440553d8e5b7c65c2c",
-    "index_tree": "523e539aac02d4ecd40c772da0ffa61447502903",
+    "index_commit": "3c594ce5f92634f58abf961a7da3dde5c4279d70",
+    "index_tree": "1837e1d1ea0ca3e547c0600a81b7a457caf4e8f2",
     "target": "aarch64-apple-darwin",
     "profile": "debug",
     "units": [

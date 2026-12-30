@@ -5,7 +5,8 @@ A home's registry is read by programs of two generations while a relink or a rel
 that conducts a step and the ones it builds. An earlier Oven reads the JSON documents that `toolchain.json` names; this
 tree's Oven reads only the typed record beside each. Every writer here takes one in-memory document and writes both, so
 the two files of a home never describe different closures. Only the typed record names the compiler owners of a unit's
-native libraries, so a writer also takes those, from the record beside the closure it started from (`unit_owners`).
+native libraries and its publisher, so a writer also takes those `TypedFacts`, from the record beside the closure it
+started from (`typed_facts`).
 """
 
 from std.fs import Path
@@ -26,35 +27,85 @@ const REGISTRY_SOURCES: str = "sources"
 const SHA256: str = "sha256:"
 
 
-pub def unit_owners(closure: Path) -> Result[Dict[str, list[NativeOwner]], str]:
+pub model TypedFacts:
+    """What only the typed record says of its units, by unit entry."""
+
+    pub owners: Dict[str, list[NativeOwner]] = {}
+    pub publishers: Dict[str, str] = {}
+
+    pub def add_owners(mut self, units: list[ClosureUnit]) -> None:
+        """Name the compiler owners each of these units records beside those already known."""
+        for unit in units:
+            if let Some(recorded) = unit.native_owners:
+                self.owners[unit.entry] = recorded
+
+
+pub def typed_facts(closure: Path) -> Result[TypedFacts, str]:
     """
-    The compiler owners the typed record beside a closure document names, by unit entry. A home that has no record or
-    one of another revision was written by an earlier toolchain, which compiled under the recorded owners only.
+    The facts of the typed record beside a closure document. A home without a record was written by a toolchain that
+    compiled under the recorded owners only and named no publisher. A record of another revision may name a substitute
+    owner that this tree cannot read, so it is refused, and the refusal names the homes to start from.
     """
     record = closure.parent().joinpath(INSTALLED_REGISTRY)
-    mut owners: Dict[str, list[NativeOwner]] = {}
+    mut facts = TypedFacts()
     if not record.is_file():
-        return Ok(owners)
+        return Ok(facts)
     match InstalledRegistry.read(io_result(record.read_bytes())?):
         Err(reason) =>
-            if reason != OTHER_REVISION:
-                return Err(f"{record.0}: {reason}")
-        Ok(registry) => add_owners(owners, registry.closure.units)
-    return Ok(owners)
+            return Err(f"{record.0}: {reason}{other_contract_remedy(reason)}")
+        Ok(registry) =>
+            facts.add_owners(registry.closure.units)
+            for row in registry.facts:
+                if row.publisher != "":
+                    facts.publishers[row.entry] = row.publisher
+    return Ok(facts)
 
 
-pub def add_owners(mut owners: Dict[str, list[NativeOwner]], units: list[ClosureUnit]) -> None:
-    """Name the owners each of these units records beside those already known."""
-    for unit in units:
-        if let Some(recorded) = unit.native_owners:
-            owners[unit.entry] = recorded
+pub def other_contract_remedy(reason: str) -> str:
+    """
+    What to start from when an Oven and this tree declare the registry's records differently, else nothing. The Oven of
+    an earlier home says so of a record these scripts wrote, and these scripts of one that Oven wrote.
+    """
+    if OTHER_REVISION not in reason:
+        return ""
+    return ("; the home's Oven has another revision of this tree's registry contract: start from a clone of a home of "
+        + "the toolchain BUILD_TOOLCHAIN names, or from a home relinked with this contract")
 
 
-pub def write_registry(
-    path: Path, document: JsonValue, owners: Dict[str, list[NativeOwner]],
-) -> Result[None, str]:
-    """Write a closure document at `path` and the typed record of the same closure beside it, with its `owners`."""
-    replace_bytes(path.parent().joinpath(INSTALLED_REGISTRY), installed_registry(document, owners)?.comic()?)?
+pub def record_publishers(closure: Path, issuer: str, publishers: Dict[tuple[str, str, int], str]) -> Result[bool, str]:
+    """
+    Name the publisher of every unit `issuer` issued, from its index's `publishers` by Loaf, version and revision, in
+    the typed record beside `closure`. A unit the index does not carry keeps the name it has. Returns whether a row
+    changed. An issued unit that ends without a publisher is refused before the record is replaced, since a revocation
+    of its publisher could not reach it.
+    """
+    record = closure.parent().joinpath(INSTALLED_REGISTRY)
+    mut registry = InstalledRegistry.read(io_result(record.read_bytes())?).map_err((reason) => f"{record.0}: {reason}")?
+    mut changed = false
+    mut unnamed: list[str] = []
+    for position in range(len(registry.facts)):
+        unit = registry.closure.units[position]
+        if unit.registry != issuer:
+            continue
+        if let Some(publisher) = publishers.get((unit.loaf, unit.version, unit.revision)):
+            if publisher != registry.facts[position].publisher:
+                registry.facts[position].publisher = publisher
+                changed = true
+        if registry.facts[position].publisher == "":
+            unnamed.append(f"{unit.loaf} {unit.version} revision {unit.revision}")
+    if len(unnamed) > 0:
+        return Err(
+            f"{record.0}: the index of registry {issuer} names no publisher for {", ".join(unnamed)}; pin an index "
+                + "commit that issues them, or publish the units again from versions it issues",
+        )
+    if changed:
+        replace_bytes(record, registry.comic()?)?
+    return Ok(changed)
+
+
+pub def write_registry(path: Path, document: JsonValue, facts: TypedFacts) -> Result[None, str]:
+    """Write a closure document at `path` and the typed record of the same closure, with its `facts`, beside it."""
+    replace_bytes(path.parent().joinpath(INSTALLED_REGISTRY), installed_registry(document, facts)?.comic()?)?
     # The JSON document serves homes an earlier Oven reads.
     return replace_json(path, document)
 
@@ -133,15 +184,13 @@ pub def select_seed_registry(toolchain: Path, seed: Path) -> Result[None, str]:
 pub def own_receipt(closure: Path, registry: Path) -> Result[None, str]:
     """Copy a seed's closure into another home's `registry` directory, with the typed record made from that text."""
     text = read(closure)?
-    typed = installed_registry(parsed(text, closure)?, unit_owners(closure)?)?
+    typed = installed_registry(parsed(text, closure)?, typed_facts(closure)?)?
     replace_bytes(registry.joinpath(INSTALLED_REGISTRY), typed.comic()?)?
     # The JSON document serves homes an earlier Oven reads.
     return replace_bytes(registry.joinpath("closure.json"), text.encode("utf-8"))
 
 
-pub def installed_registry(
-    document: JsonValue, owners: Dict[str, list[NativeOwner]],
-) -> Result[InstalledRegistry, str]:
+pub def installed_registry(document: JsonValue, typed: TypedFacts) -> Result[InstalledRegistry, str]:
     """
     1. Read and index the closure document's recorded extern digests.
     2. Carry units and facts forward, completing only absent unit digests from their exact recorded extern.
@@ -165,16 +214,17 @@ pub def installed_registry(
     mut units: list[ClosureUnit] = []
     mut facts: list[InstalledUnit] = []
     for row in required_items(document, "units")?:
-        mut unit = installed_unit(row, owners)?
+        mut unit = installed_unit(row, typed.owners)?
         # Earlier conductors attested the extern without repeating its digest on the unit row.
         if unit.artifact != "" and unit.payload_digest == "" and unit.entry in attested:
             extern = externs[attested[unit.entry]]
             if extern.path == unit.artifact:
                 unit.payload_digest = extern.payload_digest
         units.append(unit)
+        entry = required_text(row, "entry")?
         facts.append(InstalledUnit(
-            entry=required_text(row, "entry")?, modes=resolved_modes(row)?, source=optional_string(row, "source")?,
-            recorded=row.get("dependencies").is_some(),
+            entry=entry, modes=resolved_modes(row)?, source=optional_string(row, "source")?,
+            recorded=row.get("dependencies").is_some(), publisher=typed.publishers.get(entry).unwrap_or(""),
         ))
     # 3. The canonical admission contract still checks every populated field.
     mut registry = InstalledRegistry(

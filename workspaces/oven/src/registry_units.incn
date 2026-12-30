@@ -42,6 +42,8 @@ pub model RegistryUnit:
     pub source_archive: str = ""
     pub source_digest: str = ""
     pub source_revision: str = ""
+    # The publisher the issuing index records for this version; empty when the installation recorded none.
+    pub publisher: str = ""
     # Omitted by seed closures. A qualified release binds its exact compiled graph to the modes it realizes.
     pub resolved_modes: Option[list[str]] = None
     # The triple the unit was compiled for, as its closure records it. Empty in a closure written before units named

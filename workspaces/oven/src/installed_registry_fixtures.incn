@@ -34,7 +34,9 @@ pub def fixture_closure(units: list[ClosureUnit], externs: list[ClosureExtern]) 
             profile="", toolchain=ClosureCompiler(rustc="", target="", compiler=""), locks=[], units=units,
             externs=externs, refused=[], release_roots=None,
         ),
-        facts=[InstalledUnit(entry=unit.entry, modes=None, source="", recorded=true) for unit in units],
+        facts=[
+            InstalledUnit(entry=unit.entry, modes=None, source="", recorded=true, publisher="") for unit in units
+        ],
         offers=Some([]),
     )
     # 2. Complete only evidence a synthetic fixture left absent.

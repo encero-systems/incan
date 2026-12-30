@@ -1,5 +1,5 @@
 """
-Signed artifact revocations take the resident registry units they name out of selection (RFC 125).
+Signed revocations take the resident registry units they name, by artifact or publisher, out of selection (RFC 125).
 
 A revocation is a signed registry event; a unit already resident in the Bakery stays where it is, under the Bakery's
 own collection rules, but no selection binds it again. A new selection takes its version among the others; a lock that
@@ -39,18 +39,17 @@ pub def without_revoked(selected: RegistryUnits, installed: RegistryUnits, now: 
 
 pub def revoked_units(registry: RegistryUnits, audits: list[VerifiedAudit], defaults: list[str]) -> RegistryUnits:
     """
-    These units, with every unit that an authenticated artifact revocation of its own registry names refused.
+    These units, with every unit that an authenticated revocation of its own registry names refused.
 
     An artifact is named by its digest: a unit's source archive, which revokes every unit built from it, or the unit's
-    own identity. A unit that records no registry id is one of the `defaults`' units. A unit that links a refused unit,
-    directly or through others, is refused with it. A publisher revocation acts where a source is selected, since an
-    installed unit records no publisher.
+    own identity. A publisher is named by the identity the unit's installed row records for its version; a unit without
+    one is out of a publisher revocation's reach. A unit that records no registry id is one of the `defaults`' units. A
+    unit that links a refused unit, directly or through others, is refused with it.
     """
     mut revoked: Dict[str, VerifiedRevocation] = {}
     for audit in audits:
         for revocation in audit.revocations:
-            if revocation.kind == RevocationKind.Artifact:
-                revoked[revocation_key(f"sha256:{audit.registry}", revocation.target)] = revocation
+            revoked[revocation_key(f"sha256:{audit.registry}", revocation.kind, revocation.target)] = revocation
     if len(revoked) == 0:
         return registry
     mut selected = registry.clone()
@@ -90,19 +89,23 @@ def refuse_linking(units: list[RegistryUnit]) -> list[RegistryUnit]:
 def refused(
     unit: RegistryUnit, revoked: Borrowed[Dict[str, VerifiedRevocation]], defaults: Borrowed[list[str]],
 ) -> RegistryUnit:
-    """`unit` refused with the revocation that names its source archive or its identity, else unchanged."""
+    """`unit` refused with the revocation that names its source archive, identity or publisher, else unchanged."""
     mut registries = [unit.registry]
     if unit.registry in UNNAMED_REGISTRIES:
         registries = defaults.clone()
     for registry in registries:
-        for target in [unit.source_digest, unit.entry]:
+        for kind, target in [
+            (RevocationKind.Artifact, unit.source_digest), (RevocationKind.Artifact, unit.entry),
+            (RevocationKind.Publisher, unit.publisher),
+        ]:
             if target == "":
                 continue
-            if let Some(revocation) = revoked.get(revocation_key(registry, target)):
+            if let Some(revocation) = revoked.get(revocation_key(registry, kind, target)):
                 mut kept = unit.clone()
                 kept.revoked = true
-                kept.refusal = (f"{unit.loaf} {unit.version}: artifact {target} is revoked by registry {registry} "
-                    + f"at feed sequence {revocation.sequence}: {revocation.reason}" + another_version(unit.loaf))
+                kept.refusal = (f"{unit.loaf} {unit.version}: {kind.value()} {target} is revoked by registry "
+                    + f"{registry} at feed sequence {revocation.sequence}: {revocation.reason}"
+                    + another_version(unit.loaf))
                 return kept
     return unit
 
@@ -112,6 +115,6 @@ pub def another_version(loaf: str) -> str:
     return f"; lock another version of {loaf}"
 
 
-def revocation_key(registry: str, target: str) -> str:
-    """Key a revoked artifact by its registry and digest without a delimiter collision."""
-    return f"{len(registry)}:{registry}{target}"
+def revocation_key(registry: str, kind: RevocationKind, target: str) -> str:
+    """Key a revoked artifact or publisher by its registry without a delimiter collision."""
+    return f"{len(registry)}:{registry}{kind.value()}:{target}"

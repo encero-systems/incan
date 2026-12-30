@@ -59,16 +59,22 @@ pub def withdrawn_entries(
     The refusal of each registry entry that is revoked or links a revoked one, by `pin_key`.
 
     The installed closure's units already carry theirs. When the lock records an entry the closure does not have, such
-    as every one selected as a source, all of its entries are judged from what the lock itself records of them.
+    as every one selected as a source, all of its entries are judged from what the lock itself records of them. A lock
+    names no publisher, so an entry takes the one the installation records for its version.
     """
     mut units = registry.units.clone()
     installed = set([unit.entry for unit in units])
     recorded = [entry for entry in lock.loaves if entry.origin in ["registry", "toolchain"]]
     if len([entry for entry in recorded if entry.entry not in installed]) > 0:
+        publishers = {
+            version_key(unit.registry, unit.loaf, unit.version): unit.publisher
+            for unit in units if unit.publisher != ""
+        }
         entries = [
             RegistryUnit(
                 loaf=entry.name, version=entry.version, domain="target", directory="", registry=entry.registry,
                 entry=pin_key(entry.name, entry.version, entry.entry), source_digest=entry.checksum,
+                publisher=publishers.get(version_key(entry.registry, entry.name, entry.version)).unwrap_or(""),
                 dependencies=[pin_key(edge.loaf, edge.version, edge.entry) for edge in entry.dependencies],
             ) for entry in recorded
         ]
@@ -78,6 +84,11 @@ pub def withdrawn_entries(
         if unit.revoked:
             withdrawn[unit.entry] = unit.refusal
     return Ok(withdrawn)
+
+
+def version_key(registry: str, loaf: str, version: str) -> str:
+    """One version of a Loaf in one registry; none of the three holds a space."""
+    return f"{registry} {loaf} {version}"
 
 
 pub def refuse_withdrawn_pins(

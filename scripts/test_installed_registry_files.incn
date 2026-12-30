@@ -8,8 +8,8 @@ from pub::incan_registry_contract import (
 )
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 from installed_registry_files import (
-    installed_registry, own_receipt, own_seed_registry, select_seed_registry, unit_owners, write_registry,
-    write_selection,
+    TypedFacts, installed_registry, own_receipt, own_seed_registry, record_publishers, select_seed_registry,
+    typed_facts, write_registry, write_selection,
 )
 from registry_checksums import prepare_seed_registry
 from release_helpers import read_json
@@ -73,7 +73,7 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     document = json_result(JsonValue.parse(CLOSURE))?
     selection = json_result(JsonValue.parse(SELECTION))?
     # 1. The projection is compared as text, which is what an earlier Oven and its digests see.
-    write_registry(registry.joinpath("closure.json"), document, {})?
+    write_registry(registry.joinpath("closure.json"), document, TypedFacts())?
     write_selection(registry.joinpath("selected.json"), selection)?
     assert_paired_registry(registry)?
     typed = InstalledRegistry.read(io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?)?
@@ -89,13 +89,13 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     mut fields = json_result(document.expect_object())?
     fields["units"] = JsonValue.array([])
     fields["externs"] = JsonValue.object({})
-    write_registry(candidate.joinpath("closure.json"), JsonValue.object(fields), {})?
+    write_registry(candidate.joinpath("closure.json"), JsonValue.object(fields), TypedFacts())?
     assert_paired_registry(candidate)?
     assert io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())? == before
     # 3. An unknown resolution mode has no typed form.
     kept = read(registry.joinpath("closure.json"))?
     unknown = json_result(JsonValue.parse(CLOSURE.replace("\"lowest\"", "\"latest\"")))?
-    assert write_registry(registry.joinpath("closure.json"), unknown, {}).is_err()
+    assert write_registry(registry.joinpath("closure.json"), unknown, TypedFacts()).is_err()
     assert read(registry.joinpath("closure.json"))? == kept
     assert_paired_registry(registry)?
     # 4. Carry recorded evidence forward without inspecting a library or trusting its present bytes.
@@ -114,7 +114,7 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
         earlier_text.replace('"externs":{"sha256:111', '"externs":{"sha256:999'),
         CLOSURE.replace(f'"sha256:{BARE}",', '"sha256:' + "".join(list.repeat("b", 64)) + '",'),
     ]:
-        match installed_registry(json_result(JsonValue.parse(damaged))?, {}):
+        match installed_registry(json_result(JsonValue.parse(damaged))?, TypedFacts()):
             Ok(_) => return Err("a seed library inherited unrelated payload evidence")
             Err(reason) =>
                 assert "INCAN-REGISTRY-PAYLOAD" in reason and "regenerate" in reason, reason
@@ -193,11 +193,12 @@ pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None,
     return Ok(None)
 
 
-pub def test_the_typed_record_alone_keeps_each_units_native_owners() -> Result[None, str]:
+pub def test_the_typed_record_alone_keeps_each_units_native_owners_and_publisher() -> Result[None, str]:
     """
-    1. A unit's compiler owners are written to the typed record and copied from it, never to the JSON document.
-    2. A home without a record, or with one of another revision, names no owner.
-    3. A damaged record is refused by its path, since dropping its owners would hide a substitute.
+    1. A unit's compiler owners and publisher go to the typed record and are copied from it, never to the JSON document.
+    2. A home without a record names no owner.
+    3. A damaged record, and one of another revision, is refused by its path, since dropping its owners would hide a
+       substitute. The latter names the homes to start from.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     seed = temporary.path().joinpath("seed")
@@ -207,25 +208,65 @@ pub def test_the_typed_record_alone_keeps_each_units_native_owners() -> Result[N
     entry = "sha256:" + "".join(list.repeat("1", 64))
     # 1. The seeded home reads them back from its own copy.
     owner = NativeOwner(library="zstd", recorded="sha256:aa", substitute=Some("sha256:bb"))
-    write_registry(closure, document, {entry: [owner]})?
+    write_registry(closure, document, TypedFacts(owners={entry: [owner]}, publishers={entry: "one maintainers"}))?
     assert "sha256:bb" not in read(closure)?
     assert json_result(read_json(closure)?.to_json())? == json_result(document.to_json())?
     home = temporary.path().joinpath("home")
     make_directory(home)?
     own_receipt(closure, home)?
-    copied = unit_owners(home.joinpath("closure.json"))?
-    assert list(copied.keys()) == [entry] and copied[entry] == [owner]
+    copied = typed_facts(home.joinpath("closure.json"))?
+    assert list(copied.owners.keys()) == [entry] and copied.owners[entry] == [owner]
+    assert list(copied.publishers.keys()) == [entry] and copied.publishers[entry] == "one maintainers"
     assert_paired_registry(home)?
-    # 2. The record of a contract without the field has every other declaration unchanged.
+    # 2. An earlier toolchain wrote only the JSON document.
     record = seed.joinpath(INSTALLED_REGISTRY)
     current = read(record)?
-    write(record, current.replace("refusal", "refused"))?
-    assert len(unit_owners(closure)?) == 0
     io_result(record.unlink())?
-    assert len(unit_owners(closure)?) == 0
-    # 3. Truncated bytes are no revision of anything.
+    assert len(typed_facts(closure)?.owners) == 0
+    # 3. Every declaration but one is unchanged, and the substitute is still there to lose.
+    write(record, current.replace("refusal", "refused"))?
+    match typed_facts(closure):
+        Ok(_) => return Err("a record of another revision was read as one without owners")
+        Err(reason) => assert record.0 in reason and "BUILD_TOOLCHAIN names" in reason, reason
+    # Truncated bytes are no revision of anything.
     write(record, current[:len(current) // 2])?
-    match unit_owners(closure):
+    match typed_facts(closure):
         Ok(_) => return Err("a damaged record was read as one without owners")
         Err(reason) => assert record.0 in reason, reason
+    return Ok(None)
+
+
+pub def test_a_registry_row_names_the_publisher_its_issuer_records() -> Result[None, str]:
+    """
+    1. The unit the issuer issued takes the publisher of its exact revision; a unit no registry issued takes none.
+    2. The same index changes nothing the second time, and an index without the version keeps the name.
+    3. An issued unit that would end without a publisher is refused by name, and the record stays as it was.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    closure = temporary.path().joinpath("closure.json")
+    write_registry(closure, json_result(JsonValue.parse(CLOSURE))?, TypedFacts())?
+    issuer = "sha256:" + "".join(list.repeat("f", 64))
+    entry = "sha256:" + "".join(list.repeat("2", 64))
+    listed: Dict[tuple[str, str, int], str] = {
+        ("crates-io/two", "2.0.0", 11): "earlier maintainers", ("crates-io/two", "2.0.0", 12): "two maintainers",
+        ("crates-io/itoa", "1.0.0", 0): "itoa maintainers",
+    }
+    # 1. Only the issued row is named.
+    assert not record_publishers(closure, "sha256:other", listed)?
+    assert record_publishers(closure, issuer, listed)?
+    named = typed_facts(closure)?.publishers
+    assert list(named.keys()) == [entry] and named[entry] == "two maintainers"
+    assert_paired_registry(temporary.path())?
+    # 2. Nothing moves without a new statement of the index.
+    assert not record_publishers(closure, issuer, listed)?
+    assert not record_publishers(closure, issuer, {})?
+    assert typed_facts(closure)?.publishers[entry] == "two maintainers"
+    # 3. A publisher revocation could never reach such a unit.
+    write_registry(closure, json_result(JsonValue.parse(CLOSURE))?, TypedFacts())?
+    record = temporary.path().joinpath(INSTALLED_REGISTRY)
+    before = read(record)?
+    match record_publishers(closure, issuer, {}):
+        Ok(_) => return Err("an issued unit without a publisher was recorded")
+        Err(reason) => assert record.0 in reason and "crates-io/two 2.0.0 revision 12" in reason, reason
+    assert read(record)? == before
     return Ok(None)

@@ -14,7 +14,7 @@ from pub::incan_registry_contract import (
 )
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_request import RegistryRequest
-from closure_fixture import archived, installed_oven
+from closure_fixture import ADOPTER, archived, installed_oven
 from compiler_record_admission import (
     CompilerRecordPin, compiler_record_limits, compiler_record_profile, convert, shipped_pin,
 )
@@ -148,6 +148,8 @@ model OriginalBake:
         registry = read_installed_registry(record)?
         selected = [unit for unit in registry.closure.units if unit.entry == self.unit.entry]
         assert len(selected) == 1, "the registry selected another original producer"
+        named = [fact.publisher for fact in registry.facts if fact.entry == self.unit.entry]
+        assert named == [ADOPTER], "transport lost the publisher a revocation is judged by"
         assert selected[0].loaf == self.unit.loaf and selected[0].version == self.unit.version
         attested = [item for item in registry.closure.externs if item.unit == self.unit.entry]
         assert len(attested) == 1 and attested[0].payload_digest == self.unit.payload_digest
@@ -241,7 +243,10 @@ def include_original_registry(original: OriginalBake, mut toolchain: Toolchain) 
     # 2. The real closure supplies all compiler and payload facts of the fixture entry.
     declared.closure.units.extend(original.closure.units)
     declared.closure.externs.extend(original.closure.externs)
-    declared.facts.append(InstalledUnit(entry=original.unit.entry, modes=None, source="", recorded=true))
+    # Its registry issued it, so the row names the publisher that registry's index records.
+    declared.facts.append(InstalledUnit(
+        entry=original.unit.entry, modes=None, source="", recorded=true, publisher=ADOPTER,
+    ))
     # 3. Supply is explicit, like the surrounding installed registry's existing requests.
     mut offers = match declared.offers:
         Some(found) => found

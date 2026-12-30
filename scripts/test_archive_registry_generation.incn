@@ -8,7 +8,7 @@ from archive_registry_generation import (
     restore_registry_manifest, select_publisher_view,
 )
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
-from installed_registry_files import write_registry
+from installed_registry_files import TypedFacts, other_contract_remedy, typed_facts, write_registry
 from link_owners import LINK_OWNER_EVIDENCE, record_link_owners
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import OfferedRequest, prepare_registry_transition, registry_pin_transition
@@ -19,7 +19,7 @@ from release_support import digest, write_json
 from registry_record_fixture import write_publisher
 from pub::incan_registry_contract import ClosureRoots, NativeOwner, RecordCodec
 from pub::incan_registry_contract.comic_schema import OTHER_REVISION
-from release_registry_records import closure_document, other_contract_remedy, read_closure, release_roots
+from release_registry_records import closure_document, read_closure, release_roots
 
 const TARGET: str = "aarch64-apple-darwin"
 const CHECKSUM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
@@ -232,7 +232,8 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
 
 pub def test_a_generation_names_the_owner_of_inherited_and_new_native_libraries() -> Result[None, str]:
     """
-    1. A stage unit whose record names a substitute stays in the generation, beside a unit compiled now.
+    1. A stage unit whose record names a substitute and a publisher keeps both in the generation and in the publisher's
+       view, beside a unit compiled now.
     2. The evidence lists both from the generation itself, once per unit, and drops what an earlier catalog held.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -247,7 +248,8 @@ pub def test_a_generation_names_the_owner_of_inherited_and_new_native_libraries(
     itoa = label_entry("crates-io/itoa")
     inherited = NativeOwner(library="first", recorded="sha256:aa", substitute=Some("sha256:bb"))
     closure = stage.joinpath("closure.json")
-    write_registry(closure, read_json(closure)?, {itoa: [inherited]})?
+    named = TypedFacts(owners={itoa: [inherited]}, publishers={itoa: "one maintainers"})
+    write_registry(closure, read_json(closure)?, named)?
     pins = fixture_pins("crates-io/itoa", CHECKSUM)
     _ = admitted_stage(candidate, pins)?
     # 1. The publisher compiles another library under the recorded owner.
@@ -260,6 +262,10 @@ pub def test_a_generation_names_the_owner_of_inherited_and_new_native_libraries(
         target=TARGET, profile="release",
     )
     _ = prepare_registry_generation(candidate, "supplied", [selection], pins)?
+    assert typed_facts(candidate.joinpath("supplied/closure.json"))?.publishers[itoa] == "one maintainers"
+    _ = select_publisher_view(candidate, "view", set())?
+    viewed = typed_facts(candidate.joinpath("view/closure.json"))?
+    assert viewed.owners[itoa] == [inherited] and viewed.publishers[itoa] == "one maintainers"
     # 2. The earlier file is replaced, not added to.
     evidence = root.joinpath("evidence")
     make_directory(evidence)?
