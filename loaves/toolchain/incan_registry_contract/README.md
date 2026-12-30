@@ -40,13 +40,13 @@ The standard library handles typed row encoding, typed reconstruction, and all C
 
 Index source names follow the publisher: `version`, `rust_facet`, `kind`, `build_script`, and `default_features`. Fact summaries carry the binding fields flat. The real sample has no `requires` or `rust.build-script`, so those facts are optional; no requirement ranges or build-script state are synthesized. Absent executable-owner lists become empty lists, as the publisher's conventions prescribe. A file statement retains the original payload digest and raw signature; serializing that statement does not sign the newly encoded index. The registry must sign its newly published bytes through its normal signing route.
 
-Canonical fixtures are generated from typed values under `tests/fixture_writer`. The root, five hashbrown index versions, and statement use only the supplied real fields. Other fixtures are explicitly synthetic. To regenerate the entire fixture set, run this single command from `tests/fixture_writer`:
+Canonical fixtures are generated from typed values under `loaves/toolchain/incan_registry_contract/tests/fixture_writer`. The root, five hashbrown index versions, and statement use only the supplied real fields. Other fixtures are explicitly synthetic. To regenerate the entire fixture set, run this single command from `loaves/toolchain/incan_registry_contract/tests/fixture_writer`:
 
 ```sh
-oven update && incan run src/main.incn
+oven update && incan run ./src/main.incn
 ```
 
-Run `incan test tests --fail-on-empty` from `tests/fixture_writer`. The release test runner discovers these sources as tests of the nested consumer project. The released dev.16 runner retains the invoking directory, so run these IO-bearing tests from their own project directory. The ordinary consumer Loaf exercises imported declaration identity, every published root type, every event tag, all tuple-payload alternatives, generated canonical bytes, complete typed state equality, and malformed-input refusals. All contract tests live in this ordinary consumer, including the unchanged offer-selection checks. A direct test module of a scoped project currently receives a noncanonical synthetic shared-library package name; the report records that tooling defect separately. The consumer keeps the published declarations under their real producer identity.
+Run `incan test tests --fail-on-empty` from `loaves/toolchain/incan_registry_contract/tests/fixture_writer`. The release test runner discovers these sources as tests of the nested consumer project. Tests start in their project’s root. The ordinary consumer Loaf exercises imported declaration identity, every published root type, every event tag, all tuple-payload alternatives, generated canonical bytes, complete typed state equality, and malformed-input refusals. All contract tests live in this ordinary consumer, including the unchanged offer-selection checks. The consumer keeps the published declarations under their real producer identity.
 
 A registry tool can depend on this workspace member through RFC 117's `loaf`, `git`, and exact `rev` dependency form, selecting this manifest's project name and the immutable published commit. Keep the existing Oven and script path dependencies. Provider authentication, root pins, archive digests, and signature verification remain the consuming tool's responsibility.
 

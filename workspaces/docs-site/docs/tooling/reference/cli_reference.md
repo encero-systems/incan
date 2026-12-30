@@ -22,7 +22,7 @@ oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
 oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS] [--report json [--report-output PATH]]
 oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]
-oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
+oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--no-link] [--report json [--report-output PATH]] [UNIT OPTIONS]
 oven owner stop
 oven bakery gc [--keep-days N] | status [--format text|json] | verify | discard-source DIRECTORY | repair-payload SHA256 FILE | rebind
 oven inspect dependencies PATH [UNIT OPTIONS]
@@ -42,7 +42,7 @@ incan check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 incan lint [PATH] [UNIT OPTIONS]
 incan explain CODE [--format text|json]
 incan test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS] [--report json [--report-output PATH]]
-incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
+incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--no-link] [--report json [--report-output PATH]] [UNIT OPTIONS]
 incan fmt [--check] [--diff] [PATH...]
 incan inspect codegraph PATH [GRAPH OPTIONS]
 incan inspect caller PATH
@@ -288,7 +288,9 @@ Diagnostics from a Loaf's authored Rust facet retain Rust codes such as `E0425`,
 
 `--engine-report` retains and prints the request's [work report](#oven-inspect-run-id-proofs). With an editor buffer, the report is the response's `work` field.
 
-`PATH` selects a unit as [`run`](#oven-run) does, and the check writes no lock. Checking and building share declaration owners' checked records in the selected store view. A check publishes checking pairs and source projections; it prepares no executable body, except temporary bodies needed for callable-input diagnostics. A later build restores matching pairs, checks the changed modules' headers, and prepares their executable bodies. An editor buffer publishes in its editor view; a save builds in that view.
+`PATH` selects a unit as [`run`](#oven-run) does, and the check writes no lock. Checking produces no executable. An editor check uses its open buffers; a save builds in the same editor view.
+
+A project program declared in `[project.scripts]` must have a `main` entry; checking one without it is refused. A source file that is not a declared program is checked as a module. A conventional test module (`test_*.incn`, `*_test.incn` or `conftest.incn`) is checked with the project’s test dependencies; other modules use production dependencies.
 
 ## `oven lint`
 
@@ -312,7 +314,11 @@ Rust error codes such as `E0425`, matched without regard to ASCII case, return t
 
 | Capability diagnostic | Condition |
 | --- | --- |
-| `INCAN-T0157` | A capability declaration outside the compiler's bundled `std.runtime` source claims the reserved `host.*` namespace. Requiring a host capability does not grant its authority. |
+| `INCAN-T0157` | A capability declaration outside the compiler's bundled `std.runtime` source claims the reserved `host.*` namespace. Package-defined capabilities belong under their own package namespace; bundled host capabilities can be named in `requires`. Requiring a host capability does not grant its authority. |
+
+### Preview dict diagnostic
+
+`incan explain INCAN-T0152` describes the `map_entry` hint for a dict presence test followed by an insert or index of the same key. The corresponding single-call forms are `table.setdefault(key, default)` for test-then-insert and `match table.get(key)` for test-then-index. This preview hint is not emitted by `incan check` or `oven lint`.
 
 ## `oven test`
 
@@ -362,23 +368,24 @@ A library source named `lib.incn` produces an rlib and checked library sidecars.
 
 ## `oven describe-unit`
 
-Writes the selected source's unit description, the typed unit record `incan.compiler-unit/4`, as COMIC text: the record's declarations, then its one value. Oven gives the compiler the same record as Crumb bytes; the compiler also reads this text. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
+Writes the selected source's unit description, the typed unit record `incan.compiler-unit/5`, as COMIC text: the record's declarations, then its one value. Oven gives the compiler the same record as Crumb bytes; the compiler also reads this text. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
 
 Every field is present. An optional field holds `None` when absent.
 
 | Fields | Type | Contract |
 | --- | --- | --- |
 | `source`, `project_root`, `source_root` | Strings | Entry file, owning project directory and authored source directory. |
-| `kind` | String | `program`, `library` or `test`. |
+| `kind` | Enum | `program`, `library` or `test`. |
 | `program_entries` | List of strings | Additional selected program-entry paths. |
 | `test_batch`, `excluded_sources` | Lists of strings | Further test modules a test unit compiles beside its entry, and the test modules a project's shared library leaves out. |
 | `project_library` | Optional string | The key a test unit binds its project's shared library under. |
 | `program_checks`, `standalone_script` | Booleans | Whether a library is checked as its project's program is, and whether the unit is a standalone script. |
 | `package`, `version`, `profile` | Strings | Package identity, package version and selected artifact profile. |
+| `native_crate` | String | Native crate name of the selected unit. |
 | `registry_id` | Optional string | The registry the unit's own package declares. |
 | `checked_context`, `checked_products` | Optional strings | Checked semantic context and private callable-product directory. |
 | `declared_features`, `active_features` | Lists of strings | Declared root features and the selected root features. |
-| `loaves` | List of records | Each entry has string `key`, `name` and `dir`, Boolean `standard` and `toolchain_provided`, and optional string `source_root`, absent when authored source is unavailable. `toolchain_provided` says the toolchain supplies the facade rather than the project declaring a dependency. Boolean `admitted_copy` says the unit reads the Loaf from a copy admitted from a local directory; a missing public module of such a Loaf is refused with `oven update NAME`, which admits the directory's newer files. |
+| `loaves` | List of records | Each entry has string `key`, `name` and `dir`, Boolean `standard` and `toolchain_provided`, and optional string `source_root`, absent when authored source is unavailable. `toolchain_provided` says the toolchain supplies the facade rather than the project declaring a dependency. String `native_crate` names the Loaf’s library crate. Boolean `admitted_copy` says the unit reads the Loaf from a copy admitted from a local directory; a missing public module of such a Loaf is refused with `oven update NAME`, which admits the directory's newer files. |
 | `rust_crates` | List of strings | Declared Rust crate aliases. |
 | `contract_models`, `c_headers` | Lists of strings | Selected model-bundle paths and C header paths. |
 | `cloves` | List of records | The Cloves the unit reaches, each with its compiled configurations. |
@@ -390,7 +397,7 @@ Every field is present. An optional field holds `None` when absent.
 | `covered_by` | List of records | Each entry has string `loaf`, a compile-time Loaf package identity, and string `authority`, the trust entry, installed-toolchain digest or `explicit-request` that authorized execution. Coverage through a published lock appends `through NAME's published lock`, where `NAME` is the directly covered Loaf whose exact identity, version and source digest pin authorized the selected package. |
 | `not_prepared_loaves` | List of strings | Selected Loaf identities not prepared under the unattended trust policy. |
 | `trust_stop` | String | Empty when preparation is complete; otherwise the stable `INCAN-T0134` stop also written to standard error. |
-| `rust_admission_refusals` | List of records | Local Rust crates whose facts checked metadata may not read, each with `crate`, `reason` (`missing` or `stale`), the `changed` input kinds and the `linked` path to it. |
+| `rust_admission_refusals` | List of records | Local Rust crates whose facts checked metadata may not read, each with string `crate`, enum `reason` (`missing` or `stale`), list `changed` of input-kind enums (`compiler`, `command`, `sources`, `artifacts` or `environment`) and list `linked` of linked artifact paths. |
 | `externs` | List of records | Exact native bindings, each with string `name` and `path`. |
 | `search`, `rust_abi` | Lists of strings | Additional native search directories and Rust ABI cache paths. |
 | `search_index` | Optional string | The toolchain generation's search index path. The index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. The compiler refuses indexes larger than 64 MiB or whose bytes do not match that digest. `search` lists directories beyond this index. |
@@ -704,6 +711,10 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 
 `install ARCHIVE` first requires Rust `1.98.0` with `rustc-dev`; without either it fails naming the `rustup` command that installs it. It stages and verifies the archive before publishing it under `INCAN_HOME/toolchains/`, in a folder of its own. A `.tar.zst` archive is decompressed in process beside the stage, so installation needs no `zstd` program; the decompressed copy is removed whatever the outcome. Absolute archive members, parent traversal and any member whose root component is `sysroot` are refused. The whole listing is admitted before anything is unpacked, by the [rules for the names of a source's files](project_configuration.md#names-of-a-sources-files); a member that is not a folder, a file or a hard link is refused. This protects the machine-local Rust sysroot link while allowing ordinary nested directories such as a bundled C environment's `c/sysroot`. Manifest paths must be portable, the toolchain name must match this Oven, and named artifacts must exist. Installation binds a local Rust sysroot and verifies the driver's compiler identity. A refused archive preserves the existing installation. Successful installation exposes `incan` and `oven` in the home's `bin` directory, both selecting the same verified installation, then prints `entry points: oven and incan in DIR`. The installation directory is generated and may change; `incan tools doctor` reports the home and its executable entry points. A different file with either name is refused and left in place.
 
+An installation or archive without its required compiled registry record is refused, naming the record's file; an installation gets the record from a toolchain archive that holds it.
+
+An archive holding a native library with only an earlier-form compiler receipt is refused before installation. See [Install a toolchain archive](../how-to/install_and_run.md#install-a-toolchain-archive) for recovery.
+
 A release build of `incan` carries a release signer, stamped into the program by the release that built it: the workflow that signs releases, its token issuer and the Sigstore trust root. With such a program, in a fresh home as in any other, `install ARCHIVE` first requires the signature bundle `ARCHIVE.sigstore.json` beside the archive and verifies it before unpacking anything: the bundle signs the archive's SHA-256 digest, its certificate chains to a certificate authority in the trust root and names the stamped workflow at a tag and the stamped issuer, and a transparency log in the trust root recorded the signature while the certificate was valid. An archive without a bundle, or whose bundle fails any of these, is refused with the reason and exit status `1`, and the existing installation is preserved. After a verified installation the selected installation retains the `release-signer.json` the archive ships at a generated location that may change. Later installations and `verify` by a release build in that home verify against that record instead of the stamp. The signer changes only through a signed release that states the new one. A program built any other way carries no signer: it installs without verifying a signature, prints `installing ARCHIVE unverified: this incan is a local build and carries no release signer`, and records nothing. `pack OUT` includes the installed toolchain's `release-signer.json` in the archive.
 
 `verify ASSET` verifies `ASSET.sigstore.json` for any release asset the same way and prints the signer and the transparency log entry. It exits `1` with the reason when verification fails, and when the program carries no release signer.
@@ -770,11 +781,7 @@ On macOS, the commands, and `println` in a program, write UTF-8 to a file or a p
 
 On Windows, the commands, and `println` in a program, write UTF-8 to a file or a pipe. A console shows the text whole whatever its code page is.
 
-Windows PowerShell 5.1 decodes the output of every native program with the console's code page, so a letter outside ASCII is changed by `|` and by `>`: at code page 437, `größe` becomes `gr├╢├ƒe` in the file that `Out-File` writes. Set UTF-8 first to keep it:
-
-```powershell
-[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-```
+Windows PowerShell 5.1 decodes the output of every native program with the console's code page, so a letter outside ASCII is changed by `|` and by `>`: at code page 437, `größe` becomes `gr├╢├ƒe` in the file that `Out-File` writes. See [Preserve text in Windows PowerShell](../how-to/troubleshooting.md#preserve-text-in-windows-powershell) for encoding setup.
 
 `cmd` hands the bytes on as they are.
 
@@ -782,7 +789,7 @@ Windows PowerShell 5.1 decodes the output of every native program with the conso
 
 On macOS, a program reads the bytes of a file or a pipe as they are. A line ending in CRLF keeps its carriage return, and a byte-order mark at the start stays as the first character, `U+FEFF`. Text that is not UTF-8 ends the read with an error.
 
-On Windows, a program reads the bytes of a file or a pipe as they are. A line that ends in CRLF keeps the carriage return, so strip a line before comparing it. A byte-order mark at the start stays as the first character, `U+FEFF`. Text that is not UTF-8 ends the read with an error. A console delivers typed and pasted letters whole at any code page, and Ctrl+Z at the start of a line followed by Enter ends the input. Windows PowerShell 5.1 replaces letters outside ASCII with `?` when it pipes text into a program, unless `$OutputEncoding` is set as [above](#text-encoding-of-output).
+On Windows, a program reads the bytes of a file or a pipe as they are. A line that ends in CRLF keeps the carriage return. A byte-order mark at the start stays as the first character, `U+FEFF`. Text that is not UTF-8 ends the read with an error. A console delivers typed and pasted letters whole at any code page, and Ctrl+Z at the start of a line followed by Enter ends the input. Windows PowerShell 5.1 replaces letters outside ASCII with `?` when it pipes text into a program, unless `$OutputEncoding` selects UTF-8.
 
 ## Exit codes
 

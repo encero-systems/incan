@@ -43,6 +43,8 @@ On macOS, any installed version of Apple's macOS SDK will do; it need not match 
 
 A refusal before publication leaves the existing toolchain in place. If moving the staged toolchain into place or preparing it there fails, the installer attempts to restore the previous installation. Use a separate `INCAN_HOME` to test an archive in its own home.
 
+If installation refuses a native library's earlier-form compiler receipt, install the archive with the toolchain that built it, or build the library again and pack the toolchain with the selected one.
+
 ## Create and exercise a project
 
 Create `loaf.toml`, `src/main.incn` and `tests/test_main.incn` as shown in [Getting started](../tutorials/getting_started.md).

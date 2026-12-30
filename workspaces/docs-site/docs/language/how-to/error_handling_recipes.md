@@ -11,6 +11,10 @@ This page is a practical companion to [Error handling](../explanation/error_hand
     - Use **`match`** to *handle/recover* locally (similar to `try`/`except`, but without hidden control flow).
     - Avoid **`unwrap()`** on user/config/network inputs; it’s closer to `assert False` than “normal error handling”.
 
+## Report errors from main
+
+When `main` returns a `Result`, give its error type `Debug` so the program can report an `Err` on standard error. For an authored type without it, add `@derive(Debug)` or return another error type with `Debug`, such as `str`. The checker names an unsupported entry error type with `INCAN-T0151`. See [Program entry](../reference/functions.md#program-entry) for accepted signatures and exit statuses.
+
 ## Pattern: Handle vs propagate
 
 Use `?` when you want to propagate failures to the caller.

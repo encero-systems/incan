@@ -55,6 +55,16 @@ Check the [run-time authority reference](../reference/run_time_authority.md#cont
 
 To check what a process does when it ends, a test can run its own executable again: a contained `test` launch may start and read its own program file. On Linux, a dynamically linked program starts through the ELF loader its header names, so the launch may also start that loader. These grants remain bounded by the launch's ceiling and writable-startup-file refusals.
 
+## Preserve text in Windows PowerShell
+
+Before piping native-program output or redirecting it to a file in Windows PowerShell 5.1, select UTF-8:
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+```
+
+This also preserves letters outside ASCII when PowerShell pipes text into an Incan program. When comparing a line read from a file or pipe, strip its line ending first: CRLF input keeps its carriage return. See [Text encoding of output](../reference/cli_reference.md#text-encoding-of-output) and [Standard input of a program](../reference/cli_reference.md#standard-input-of-a-program) for the byte and console behavior.
+
 ## Resolve a manifest environment refusal
 
 A toolchain excluded by `requires-incan` reports `COMMAND refused: REASON` and exits with status `1`. Check the requirement named in the reason and select a compatible toolchain.
