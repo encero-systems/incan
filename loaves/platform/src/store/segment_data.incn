@@ -65,7 +65,7 @@ model PayloadBytes:
 
 
 pub model DeferredValue:
-    """An admitted immutable extent whose preparation lease outlives every alias without retaining a mapping."""
+    """An admitted immutable extent pinned by its preparation or compared snapshot lease, without a mapping."""
 
     pub path: Path
     pub pin: PreparedPayload
@@ -76,10 +76,7 @@ pub model DeferredValue:
 
     pub def read(self) -> Result[MappedView, str]:
         """Authenticate the admitted extent; only the returned view keeps its short-lived mapping open."""
-        mapped = self.backing()?
-        selected = match mapped.view(self.offset, self.length):
-            Some(view) => view
-            None => return Err(pending_value_error(f"pending payload at {self.path.value}", "truncated extent"))
+        selected = self.extent()?
         mut hasher = sha256.new()
         hasher.update_view(selected)
         observed = hasher.finalize_bytes()
@@ -87,6 +84,16 @@ pub model DeferredValue:
         if observed != self.digest:
             return Err(f"{PENDING_PAYLOAD_CODE}: pending payload at {self.path.value} changed; retry the producer")
         return Ok(selected)
+
+    def extent(self) -> Result[MappedView, str]:
+        """Follow the store's existing frame relocation route for installed custody; pending custody follows its move."""
+        if let Some(installed) = self.pin.installed:
+            return installed.read(self.length)
+        else:
+            mapped = self.backing()?
+            if let Some(view) = mapped.view(self.offset, self.length):
+                return Ok(view)
+        return Err(pending_value_error(self.path.value, "truncated extent"))
 
     def backing(self) -> Result[MappedFile, str]:
         """Follow an atomic promotion only after the old name is gone; authenticate its selected bytes in read."""

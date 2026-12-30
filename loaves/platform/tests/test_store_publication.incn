@@ -12,14 +12,21 @@ from loaf.store import (
 )
 from loaf.store.collection import collect_layouts, collect_records
 from loaf.store.public_views import ensure_view
-from loaf.store.codec import EXPECT_ANY, KIND_TOMBSTONE, KIND_VALUE, Write
+from loaf.store.view_layers import layered_view, register_layer
+from loaf.store.codec import EXPECT_ANY, EXPECT_REPAIR, KIND_TOMBSTONE, KIND_VALUE, Write
 from loaf.store.pending import stage_remove_binding
 from loaf.store.pending_payloads import (
     PENDING_GROUP_BYTES, accept_pending_target, held_pending_bytes, stage_pending, stage_pending_if_full,
 )
 from loaf.store.segment_data import PENDING_PAYLOAD_CODE, SegmentData, StagedValue, payload_copy_work
 from loaf.store.segment_io import write_segment
-from loaf.store.payloads import payload_lease_directory, payload_work
+from loaf.store.payloads import payload_lease_directory, payload_work, lock_payload_registrations
+from loaf.store.publication_payloads import publication_lease_probes
+from loaf.store.payload_groups import retain_payload_groups
+from loaf.store.collection_names import CollectionNames
+from loaf.store.work_budget import WorkBudget
+from loaf.store.index import find
+from loaf.store.files import index_failure
 from loaf.store.staged_values import stage_value
 from loaf.store.stage import place_delta
 from loaf.store.failure_kind import StoreFailure
@@ -81,6 +88,8 @@ pub def test_a_publication_releases_written_payloads_before_index_staging() -> R
 def verify_pending_payload_bound(store: StorePath) -> Result[None, str]:
     """Count actual held encoded owners across producer groups and keep them valid through collection and retry."""
     initial = store_result(snapshot(store))?
+    verify_unfinished_publication_page()?
+    verify_publication_lease_width()?
     mut transaction = begin(initial)
     retained = StagedValue.create(b"independently retained pending value")
     stage_value(transaction, "retained", retained)
@@ -96,7 +105,7 @@ def verify_pending_payload_bound(store: StorePath) -> Result[None, str]:
         store_result(stage_pending(transaction))?
         assert held_pending_bytes(transaction) == 0, "an installed pending group retained encoded owners"
         assert retained.held_payload_bytes() == 0, "an upstream alias retained its encoded buffer"
-        assert pending_lease_count(store)? - before_leases == group + 1, "a pending group kept two leases"
+        assert pending_lease_count(store)? - before_leases == 1, "prepared groups opened additional leases"
         assert store_result(snapshot(store))?.digest == initial.digest, "pending staging switched the graph"
     assert peak < PENDING_GROUP_BYTES and expected_bytes > 4 * peak
     assert transaction.pending_cursor == len(transaction.writes) and transaction.pending_groups == 5
@@ -122,7 +131,8 @@ def verify_pending_payload_bound(store: StorePath) -> Result[None, str]:
     assert store_result(get(selected, "retained"))? == Some(b"independently retained pending value")
     assert store_result(get(selected, "pending/4/3"))? is not None
     assert retained.copy_payload()? == b"independently retained pending value"
-    return verify_pending_preconditions(selected)
+    verify_pending_installed_custody(selected)?
+    return verify_pending_preconditions(store_result(snapshot(selected.root))?)
 
 
 def pending_lease_count(store: StorePath) -> Result[int, str]:
@@ -641,3 +651,139 @@ def block_queue(path: str) -> Result[None, str]:
         return Ok(None)
     _ = store_io_result(queue.store_replace(backup))?
     return store_io_result(queue.store_mkdir(false, false))
+
+
+# behavior: Collection ignores unfinished member pages without admitting malformed published pages.
+def verify_unfinished_publication_page() -> Result[None, str]:
+    """
+    1. Leave a partial atomic-write member beside a live publication's complete page.
+    2. Collect without reading the temporary member or losing its prepared payload.
+    3. Refuse an invalid published page, then retire the publication after its owner ends.
+    """
+    # 1. The writer places a temporary sibling before publishing its immutable .crumb name.
+    scratch = io_result(TemporaryDirectory.try_new())?
+    selected = store_result(snapshot(disk_root(scratch.path().0).managed()))?
+    mut transaction = begin(selected)
+    stage_put(transaction, "pending", b"leased payload")
+    store_result(stage_pending(transaction))?
+    directory = match transaction.pending_lease:
+        Some(publication) => publication.directory
+        None => return Err("a prepared payload has no publication directory")
+    pages = store_io_result(directory.store_children())?
+    assert len(pages) > 0, "preparation did not publish a member page"
+    temporary = directory.joinpath(f"{pages[0].name()}.abandoned.tmp")
+    store_io_result(temporary.store_write_bytes(b"unfinished member page"))?
+
+    # 2. A temporary name is neither a membership marker nor a reason to refuse collection.
+    _ = store_result(collect_records(selected.root, (_key, _value) => Ok([])))?
+    assert temporary.is_file(), "collection changed an unpublished member while its owner was live"
+    assert transaction.writes[0].as_ref().copy_payload()? == b"leased payload"
+
+    # 3. Only unfinished names are ignored; malformed published members remain an integrity failure.
+    invalid = directory.joinpath("unexpected.crumb")
+    store_io_result(invalid.store_write_bytes(b"invalid published page"))?
+    match collect_records(selected.root, (_key, _value) => Ok([])):
+        Err(error) =>
+            assert error.kind == StoreFailure.Integrity and error.object == invalid.value
+            assert PENDING_PAYLOAD_CODE in error.detail and "invalid publication member page" in error.detail
+            assert "retain the store and retry the producer" in error.detail
+        Ok(_) => return Err("collection admitted a malformed publication member")
+    store_io_result(invalid.store_unlink())?
+    published = store_result(commit(transaction))?
+    assert store_result(get(published, "pending"))? == Some(b"leased payload")
+    drop(transaction)
+    _ = store_result(collect_records(published.root, (_key, _value) => Ok([])))?
+    assert not directory.exists(), "an ended publication retained its temporary member"
+    return Ok(None)
+
+
+def verify_publication_lease_width() -> Result[None, str]:
+    """Eight and thirty-two groups retain one descriptor, and a marking sees pages appended after its first pass."""
+    for width in [8, 32]:
+        scratch = io_result(TemporaryDirectory.try_new())?
+        selected = store_result(snapshot(disk_root(scratch.path().0).managed()))?
+        mut transaction = begin(selected)
+        before = pending_lease_count(selected.root)?
+        work = store_result(WorkBudget.open(268435456))?
+        marked = CollectionNames.open(selected.root.joinpath(f"lease-width-{width}"), work, 1)
+        probes = publication_lease_probes()
+        for item in range(width):
+            stage_put(transaction, f"lease-width/{width}/{item}", f"payload {item}".encode("utf-8"))
+            store_result(stage_pending(transaction))?
+            assert pending_lease_count(selected.root)? - before == 1, "publication descriptors grew with its groups"
+            owner = match transaction.writes[item].as_ref().prepared_owner():
+                Some(found) => found
+                None => return Err("a prepared group lost its publication lease")
+            first = match transaction.writes[0].as_ref().prepared_owner():
+                Some(found) => found
+                None => return Err("the first group lost its publication lease")
+            assert Rc.ptr_eq(owner.pin, first.pin), "prepared groups retained different descriptors"
+            # Keep one marking across producer appends, exactly as the collector does between payload prefixes.
+            held = store_result(lock_payload_registrations(payload_lease_directory(selected.root)))?
+            store_result(retain_payload_groups(payload_lease_directory(selected.root), marked, work))?
+            assert marked.contains(owner.digest), "a cached publication token hid an appended group"
+            drop(held)
+        assert publication_lease_probes() - probes == 1, "collection reprobed a live publication for its groups"
+        drop(transaction)
+    return Ok(None)
+
+
+def verify_pending_installed_custody(selected: Snapshot) -> Result[None, str]:
+    """An equal row avoids every early payload write and restores its operation after CURRENT advances."""
+    prior = store_result(commit(put(begin(selected), "already-installed", b"original bytes")))?
+    mut equal = begin(prior)
+    stage_put(equal, "already-installed", b"original bytes")
+    before = payload_work()
+    store_result(stage_pending(equal))?
+    assert payload_work().written_bytes == before.written_bytes, "an equal installed row was written again"
+    assert equal.pending_groups == 0 and equal.pending_lease is None
+    assert len(equal.writes) == 1 and held_pending_bytes(equal) == 0, "installed reuse discarded its operation"
+    alias = equal.writes[0].clone()
+    owner = match alias.as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("equal preparation omitted its installed extent")
+    assert owner.installed is not None and owner.source is None
+    assert alias.as_ref().copy_payload()? == b"original bytes"
+    drop(prior)
+    competing = store_result(commit(put(
+        begin(store_result(snapshot(selected.root))?), "already-installed", b"competing bytes",
+    )))?
+    _ = store_result(collect_layouts(selected.root))?
+    assert alias.as_ref().copy_payload()? == b"original bytes", "collection reclaimed compared installed custody"
+    before_commit = payload_work()
+    restored = store_result(commit(equal))?
+    assert restored.generation == competing.generation + 1, "equal preparation dropped a later necessary write"
+    assert store_result(get(restored, "already-installed"))? == Some(b"original bytes")
+    assert payload_work().written_bytes == before_commit.written_bytes, "installed publication wrote its payload"
+    assert alias.as_ref().copy_payload()? == b"original bytes"
+    layer = store_result(layered_view("installed-overlay", restored.view))?
+    store_result(register_layer(selected.root, layer))?
+    mut inherited = begin(store_result(snapshot(selected.root, layer))?)
+    stage_put(inherited, "already-installed", b"original bytes")
+    before_inherited = payload_work()
+    store_result(stage_pending(inherited))?
+    assert payload_work().written_bytes == before_inherited.written_bytes
+    assert inherited.pending_groups == 0 and held_pending_bytes(inherited) == 0
+    latest = store_result(snapshot(selected.root))?
+    _ = store_result(commit(put(begin(latest), "already-installed", b"parent changed")))?
+    local = store_result(commit(inherited))?
+    assert store_result(get(local, "already-installed"))? == Some(b"original bytes")
+    repair_store = root()
+    repair_prior = store_result(commit(put(
+        begin(store_result(snapshot(repair_store))?), "repair", b"good producer bytes",
+    )))?
+    mut repair = begin(repair_prior)
+    stage_put(repair, "repair", b"good producer bytes", EXPECT_REPAIR)
+    store_result(stage_pending(repair))?
+    repair_owner = match repair.writes[0].as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("a repair lost its private producer bytes")
+    assert repair_owner.installed is None and repair_owner.source is not None
+    damaged = match store_result(find(repair_store, repair_prior.index, "repair").map_err(index_failure))?:
+        Some(location) => repair_store.joinpath("segments").joinpath(f"{location.segment}.seg")
+        None => return Err("the repair fixture lost its selected frame")
+    store_io_result(damaged.store_chmod(false))?
+    store_io_result(damaged.store_write_bytes(b"damaged source"))?
+    repaired = store_result(commit(repair))?
+    assert store_result(get(repaired, "repair"))? == Some(b"good producer bytes")
+    return Ok(None)

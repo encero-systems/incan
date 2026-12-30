@@ -12,6 +12,7 @@ from loaf.store.path import StorePath as Path
 from loaf.store.reader_leases import ReaderLease, ReaderStatus, acquire_reader_with_record, lock_entry, probe_reader
 from loaf.store.record_rows import StoreRow
 from loaf.store.work_budget import WorkBudget
+from loaf.store.publication_payloads import retain_publication_payloads
 
 const GROUP_PREFIX: str = "group-"
 const GROUP_SUFFIX: str = ".crumb"
@@ -37,6 +38,14 @@ pub def canonical_digest(digest: str) -> bool:
 
 pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result[ReaderLease, StoreError]:
     """Enroll one content set under the caller's gate; every returned payload handle shares this owned lease."""
+    name = place_group(directory, digests)?
+    record = group_record(directory, name)
+    logical = directory.joinpath(name)
+    return acquire_reader_with_record(logical, gate, record).map_err((error) => io_failure(logical, error))
+
+
+pub def place_group(directory: Path, digests: list[str]) -> Result[str, StoreError]:
+    """Place one authenticated immutable member page; its caller supplies the owning lease and registration gate."""
     names = sorted([digest for digest in set(digests)])
     if len(names) == 0 or len(names) > GROUP_LIMIT:
         return Err(invalid(directory, "payload group exceeds its batch bound"))
@@ -51,8 +60,7 @@ pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result
         _ = decode_group(record, name, open_group(record)?)?
     else:
         place_synced(record, data)?
-    logical = directory.joinpath(name)
-    return acquire_reader_with_record(logical, gate, record).map_err((error) => io_failure(logical, error))
+    return Ok(name)
 
 
 pub def retain_payload_groups(
@@ -81,7 +89,7 @@ pub def retain_payload_groups(
             # An ended lease listed earlier in this pass already retired its record, which the listing can still name.
             if not lock_entry(directory.joinpath(logical)).exists() and entry.exists():
                 entry.store_unlink().map_err((error) => io_failure(entry, error))?
-    return Ok(None)
+    return retain_publication_payloads(directory, marked, work, retire)
 
 
 def retain_group(
@@ -95,15 +103,7 @@ def retain_group(
             # The group's own content name records that this marking already holds all of its members.
             if marked.contains(name):
                 return Ok(None)
-            image = open_group(record)?
-            charge = 512 + image.len() * 16
-            work.reserve(charge, "payload group decoding")?
-            names = decode_group(record, name, image)?
-            groups_read += 1
-            for digest in names:
-                marked.add(digest)?
-            marked.add(name)?
-            work.release(charge)?
+            retain_group_page(record, name, marked, work)?
         ReaderStatus.Ended(held) =>
             if retire:
                 if record.exists():
@@ -113,6 +113,24 @@ def retain_group(
         ReaderStatus.Absent =>
             if retire and record.exists():
                 record.store_unlink().map_err((error) => io_failure(record, error))?
+    return Ok(None)
+
+
+pub def retain_group_page(
+    record: Path, name: str, marked: CollectionNames, work: WorkBudget,
+) -> Result[None, StoreError]:
+    """Admit an immutable bounded page once; its content marker never represents changing membership."""
+    if marked.contains(name):
+        return Ok(None)
+    image = open_group(record)?
+    charge = 512 + image.len() * 16
+    work.reserve(charge, "payload group decoding")?
+    names = decode_group(record, name, image)?
+    groups_read += 1
+    for digest in names:
+        marked.add(digest)?
+    marked.add(name)?
+    work.release(charge)?
     return Ok(None)
 
 
@@ -157,7 +175,7 @@ def group_record(directory: Path, name: str) -> Path:
     return directory.joinpath(name + GROUP_SUFFIX)
 
 
-def group_name(name: str) -> bool:
+pub def group_name(name: str) -> bool:
     """Recognize precisely the group's content-addressed lease coordinate."""
     return name.startswith(GROUP_PREFIX) and canonical_digest(name[len(GROUP_PREFIX):])
 
