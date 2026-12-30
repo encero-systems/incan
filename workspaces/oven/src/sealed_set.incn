@@ -6,8 +6,9 @@ from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::std::vec import Vec
 from std.encoding.hex import hexlify
-from std.fs import MappedView, Path
-from std.hash import file_digest, sha256
+from std.fs import File as InputFile, MappedView, Path
+from std.hash import Sha256Hasher, file_digest, sha256
+from std.io import BytesIO, Endian, IoError
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.store.index import view_digest
@@ -29,7 +30,11 @@ from pub::incan_platform.store import (
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
 from pub::incan_platform.store.payloads import PayloadInput, payload_intact
-from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment
+from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment, fingerprint
+from pub::incan_platform.store.segment_data import (
+    COORDINATE_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, FRAME_LENGTH, FRAME_OFFSET,
+    legacy_segment_magic, segment_magic,
+)
 from pub::incan_platform.store.repair import quarantine_record
 from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
 from store_path_conversion import payload_path, store_path
@@ -316,12 +321,7 @@ def verify_transport(
     check_closure(verified)?
     # 3. Objects use digest-only names; paths and symlinks are never supplied by a record.
     index_path = transport_file(directory, "index.seg")?
-    expected_index = index_bytes(canonical, verified.entries, Some(work))?
-    actual_index = read_file(index_path, len(expected_index)).map_err(
-        (error) => failure(StoreFailure.Integrity, index_path.0, error.detail),
-    )?
-    if content_digest(expected_index) != verified.index or actual_index != expected_index:
-        return Err(failure(StoreFailure.Integrity, index_path.0, "index does not match its records"))
+    verify_index(index_path, verified, work)?
     if verify_objects:
         for object in verified.objects:
             path = transport_file(directory, f"payloads/{object.digest}")?
@@ -579,16 +579,220 @@ def envelope_bytes(spec: SetSpec, entry: Entry) -> Result[bytes, StoreError]:
     )
 
 
-def index_bytes(spec: SetSpec, entries: list[Entry], work: Option[WorkBudget] = None) -> Result[bytes, StoreError]:
-    """The store's canonical indexed base encoding of the selected record envelopes."""
+def index_bytes(spec: Borrowed[SetSpec], entries: list[Entry]) -> Result[bytes, StoreError]:
+    """Encode a maintenance export, or one verification member, through the store's canonical segment encoder."""
     mut writes: list[Rc[Write]] = []
     for entry in entries:
         key = record_key(spec, entry.record)?
         value = envelope_bytes(spec, entry)?
-        if let Some(budget) = work:
-            reserve_envelope(budget, key, value)?
         Vec.push(writes, Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ABSENT)))
     return encode_segment(writes)
+
+
+class IndexInput:
+    """One cursor into the transport index; all I/O failures retain the index integrity diagnostic."""
+
+    path: Path
+    file: InputFile
+    buffer: bytes = b""
+    offset: int = 0
+
+    @staticmethod
+    pub def open(path: Path) -> Result[IndexInput, StoreError]:
+        """Open an independent cursor so frame reads never disturb directory iteration."""
+        file = path.open("rb").map_err((error) => failure(StoreFailure.Integrity, path.0, error.message()))?
+        return Ok(IndexInput(path=path, file=file))
+
+    pub def read(mut self, length: int) -> Result[bytes, StoreError]:
+        """Consume an admitted extent through a 2 KiB window; large frames bypass the small read buffer."""
+        available = len(self.buffer) - self.offset
+        if length <= available:
+            start = self.offset.clone()
+            self.offset += length
+            return Ok(self.buffer[start:self.offset])
+        prefix = self.buffer[self.offset:]
+        self.buffer = b""
+        self.offset = 0
+        needed = length - len(prefix)
+        if needed >= 2048:
+            tail = self.file.read_exact(needed).map_err(
+                (error) => failure(StoreFailure.Integrity, self.path.0, error.message()),
+            )?
+            return Ok(prefix + tail)
+        self.buffer = self.file.read_bytes(2048).map_err(
+            (error) => failure(StoreFailure.Integrity, self.path.0, error.message()),
+        )?
+        if len(self.buffer) < needed:
+            return Err(index_mismatch())
+        self.offset = needed
+        return Ok(prefix + self.buffer[:needed])
+
+    pub def seek(mut self, offset: int) -> Result[None, StoreError]:
+        """Discard read-ahead and position this cursor without allocating any skipped transport bytes."""
+        self.buffer = b""
+        self.offset = 0
+        _ = self.file.seek(offset, 0).map_err(
+            (error) => failure(StoreFailure.Integrity, self.path.0, error.message()),
+        )?
+        return Ok(None)
+
+    pub def at_end(self) -> Result[bool, StoreError]:
+        """Require both the bounded window and its file cursor to be at EOF, preserving I/O failures."""
+        if self.offset != len(self.buffer):
+            return Ok(false)
+        trailing = self.file.read_bytes(1).map_err(
+            (error) => failure(StoreFailure.Integrity, self.path.0, error.message()),
+        )?
+        return Ok(trailing == b"")
+
+
+class SealedIndex:
+    """Authenticate the canonical index while owning only fixed reader state and one frame's scratch."""
+
+    rows: IndexInput
+    frames: IndexInput
+    work: WorkBudget
+    digest: Sha256Hasher
+
+    @staticmethod
+    pub def verify(path: Path, verified: Borrowed[VerifiedSet], work: WorkBudget) -> Result[None, StoreError]:
+        """Drop both bounded cursors and the streaming digest before the caller releases their fixed reservation."""
+        mut reader = SealedIndex(rows=IndexInput.open(path)?, frames=IndexInput.open(path)?,
+            work=work, digest=sha256.new())
+        return reader.check(verified)
+
+    def check(mut self, verified: Borrowed[VerifiedSet]) -> Result[None, StoreError]:
+        """
+        Hash the directory, then check every contiguous canonical frame and the complete transport digest.
+
+        Directory bytes are read again beside their frames. Their second digest must equal the first, so mutable
+        input cannot supply one directory to the pinned digest and another to frame validation.
+        """
+        header = self.rows.read(DIRECTORY_HEADER_BYTES)?
+        count = index_number(header, COORDINATE_BYTES)?
+        magic = match count == 0:
+            true => legacy_segment_magic()
+            false => segment_magic()
+        if count != len(verified.entries) or header[:COORDINATE_BYTES] != magic:
+            return Err(index_mismatch())
+        self.digest.update(header)
+        mut captured = sha256.new()
+        for _ in range(count):
+            row = self.rows.read(DIRECTORY_ROW_BYTES)?
+            self.digest.update(row)
+            captured.update(row)
+        directory_digest = captured.finalize_bytes()
+        self.rows.seek(DIRECTORY_HEADER_BYTES)?
+        mut offset = DIRECTORY_HEADER_BYTES + count * DIRECTORY_ROW_BYTES
+        self.frames.seek(offset)?
+        mut reread = sha256.new()
+        mut previous = ""
+        for _ in range(count):
+            row = self.rows.read(DIRECTORY_ROW_BYTES)?
+            reread.update(row)
+            length = index_number(row, FRAME_LENGTH)?
+            # Decode/encode scratch belongs to this frame, and dies before its reservation is returned.
+            if length > self.work.remaining() // 32:
+                return Err(failure(StoreFailure.Busy, "sealed index", "sealed envelope exceeds working allowance"))
+            charge = length * 32
+            self.work.reserve(charge, "sealed index frame")?
+            checked = self.check_frame(verified, row, offset, length)
+            self.work.release(charge)?
+            order = checked?
+            if order <= previous:
+                return Err(index_mismatch())
+            previous = order
+            offset += length
+        if not self.frames.at_end()?:
+            return Err(failure(StoreFailure.Integrity, "index", f"transport byte limit {offset} exceeded"))
+        if reread.finalize_bytes() != directory_digest:
+            return Err(index_mismatch())
+        if hexlify(self.digest.finalize_bytes()) != verified.index:
+            return Err(index_mismatch())
+        return Ok(None)
+
+    def check_frame(
+        mut self, verified: Borrowed[VerifiedSet], row: bytes, offset: int, length: int,
+    ) -> Result[str, StoreError]:
+        """Compare one frame and its row with the existing encoder, returning only its canonical ordering key."""
+        if index_number(row, FRAME_OFFSET)? != offset:
+            return Err(index_mismatch())
+        frame = self.frames.read(length)?
+        self.digest.update(frame)
+        key_length = index_number(frame, 0)?
+        if key_length != len(REVISION_PREFIX) + 64 or length < COORDINATE_BYTES + key_length:
+            return Err(index_mismatch())
+        key_end = COORDINATE_BYTES + key_length
+        key = frame[COORDINATE_BYTES:key_end].decode("utf-8", "strict").map_err((_) => index_mismatch())?
+        text = frame[key_end:].decode("utf-8", "strict").map_err((_) => index_mismatch())?
+        parsed = JsonValue.parse(text).map_err((_) => index_mismatch())?
+        fields = array(parsed, 3)?
+        member = array(fields[ENVELOPE_ENTRY_PART], 6)?
+        position = index_member(verified.entries, string(member[ENTRY_KEY_PART])?)?
+        # The one-element list owns only this member's encoding input, never a copy of the complete selection.
+        encoded = index_bytes(verified.spec, [verified.entries[position]])?
+        base = DIRECTORY_HEADER_BYTES + DIRECTORY_ROW_BYTES
+        location = BytesIO()
+        word = match offset.try_resize[u64]():
+            Some(value) => value
+            None => return Err(index_mismatch())
+        _ = location.write(word, Endian.Little).map_err((_) => index_mismatch())?
+        split = DIRECTORY_HEADER_BYTES + FRAME_OFFSET
+        expected_row = encoded[DIRECTORY_HEADER_BYTES:split] + location.getvalue() + encoded[
+            split + COORDINATE_BYTES:base
+        ]
+        if frame != encoded[base:] or row != expected_row:
+            return Err(index_mismatch())
+        return Ok(fingerprint(key.encode("utf-8")) + "\t" + key)
+
+
+def verify_index(path: Path, verified: Borrowed[VerifiedSet], work: WorkBudget) -> Result[None, StoreError]:
+    """Verify all current-format canonical index bytes under fixed state plus a released per-frame reservation."""
+    fixed = 8192
+    if fixed > work.remaining():
+        return Err(failure(StoreFailure.Busy, path.0, "sealed envelope exceeds working allowance"))
+    work.reserve(fixed, "sealed index readers")?
+    checked = SealedIndex.verify(path, verified, work)
+    work.release(fixed)?
+    match checked:
+        Err(error) =>
+            if error.kind == StoreFailure.Busy:
+                return Err(error)
+            if error.detail.startswith("transport byte limit "):
+                return Err(failure(StoreFailure.Integrity, path.0, error.detail))
+            return Err(failure(StoreFailure.Integrity, path.0, "index does not match its records"))
+        Ok(_) => return Ok(None)
+
+
+def index_number(data: bytes, offset: int) -> Result[int, StoreError]:
+    """Read a bounded little-endian segment coordinate without accepting values outside the signed file range."""
+    input = BytesIO(data)
+    _ = input.seek(offset, 0).map_err((_) => index_mismatch())?
+    decoded: Result[u64, IoError] = input.read(Endian.Little)
+    number = decoded.map_err((_) => index_mismatch())?
+    match number.try_resize[int]():
+        Some(value) => return Ok(value)
+        None => return Err(index_mismatch())
+
+
+def index_member(entries: Borrowed[list[Entry]], key: str) -> Result[int, StoreError]:
+    """Find one member in the already canonical manifest without constructing another whole-set lookup table."""
+    mut lower = 0
+    mut upper = len(entries)
+    while lower < upper:
+        middle = lower + (upper - lower) // 2
+        if entries[middle].record.key < key:
+            lower = middle + 1
+        else:
+            upper = middle
+    if lower == len(entries) or entries[lower].record.key != key:
+        return Err(index_mismatch())
+    return Ok(lower)
+
+
+def index_mismatch() -> StoreError:
+    """Use the same canonical-index refusal for malformed, missing, changed, duplicated or extra membership."""
+    return failure(StoreFailure.Integrity, "index", "index does not match its records")
 
 
 def reserve_envelope(work: WorkBudget, key: str, value: Borrowed[bytes]) -> Result[None, StoreError]:

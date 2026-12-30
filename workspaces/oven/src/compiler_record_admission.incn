@@ -22,6 +22,8 @@ from pub::incan_platform.error_text import store_result
 pub const COMPILER_RECORD_PROFILE: str = "incan.compiler-records/2"
 const COMPILER_RECORD_ORIGIN: str = "installed-toolchain"
 # Packing and installation verify one sealed inventory across both shipped profiles and all standard Loaves.
+# Index verification releases each frame's scratch. The manifest's whole decoded selection and admission's staged
+# writes/receipt still retain whole-set state, so their reservations remain until those APIs can stream it.
 const COMPILER_RECORD_WORK_BYTES: int = 2 * 1024 * 1024 * 1024
 # The directory, beside the installed Loaves, where a toolchain archive ships their compiler records as exported.
 pub const SHIPPED_RECORDS: str = "compiler-record-export"
@@ -91,8 +93,7 @@ pub def convert(
     )
     relative = "compiler-records"
     transport = installation.joinpath(relative)
-    limits = AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES)
-    digest = store_result(export_set(view, spec, transport, limits))?
+    digest = store_result(export_set(view, spec, transport, compiler_record_limits()))?
     # The sealed set now holds every shipped object, so the input export can be released.
     if shipped.is_dir():
         remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
@@ -155,7 +156,7 @@ pub def installed_records(
                     compiler_record_profile(),
                     COMPILER_RECORD_ORIGIN,
                     file_digest(Path(driver))?,
-                    AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES),
+                    compiler_record_limits(),
                 ),
             )?
             if pin.directory != "":
@@ -207,6 +208,11 @@ pub def compiler_record_profile() -> Profile:
         schema=COMPILER_RECORD_PROFILE,
         codec="incan.compiler-record-value/1",
     )
+
+
+pub def compiler_record_limits() -> AdmissionLimits:
+    """The bounds every verification and admission of a compiler-record set works within."""
+    return AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES)
 
 
 def decoded(value: bytes) -> str:
