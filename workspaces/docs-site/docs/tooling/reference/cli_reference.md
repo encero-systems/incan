@@ -262,6 +262,8 @@ Checks the source at `PATH` without producing an executable. A directory, or no 
 
 The JSON report has `schema_version: 2`, Boolean `ok`, and a `diagnostics` array. Diagnostic entries carry `code`, `severity`, `phase`, `origin`, `message`, `primary_span`, `notes`, `hints` and `explain`, with additional related or comparison fields when applicable. `explain` is always the string `incan explain CODE`, with the diagnostic's code. Message wording is not stable. A span carries its source file and positions, including byte offsets.
 
+Diagnostics from a Loaf's authored Rust facet retain Rust codes such as `E0425`, their source locations, severity and notes, with `explain` set to `incan explain E0425` for that code; a Rust diagnostic without a native code uses `INCAN-R0001`.
+
 `--engine-report` retains and prints the request's [work report](#oven-inspect-run-id-proofs). With an editor buffer, the report is the response's `work` field.
 
 `PATH` selects a unit as [`run`](#oven-run) does, and the check writes no lock. Checking and building share declaration owners' checked records in the selected store view. A check publishes checking pairs and source projections; it prepares no executable body, except temporary bodies needed for callable-input diagnostics. A later build restores matching pairs, checks the changed modules' headers, and prepares their executable bodies. An editor buffer publishes in its editor view; a save builds in that view.
@@ -273,6 +275,8 @@ Checks the Rust libraries of the Loaf at `PATH`, or of the Loaf at or above the 
 ## `incan explain`
 
 `CODE` names a stable diagnostic in the installed compiler's catalog, matched without regard to ASCII case. The command prints its title, severity, phase, summary, explanation, examples, common causes, fixes and documentation link when present, then exits `0`. An unknown code exits `1` and names the three nearest catalog codes. Missing or extra operands, unknown options and a `--format` other than `text` or `json` exit `2`. No project is required.
+
+Rust error codes such as `E0425`, matched without regard to ASCII case, return the installed Rust compiler's explanation in either format, with phase `rustc`, severity `error` and empty optional catalog lists; unknown Rust codes exit `1`.
 
 `--format json` prints the same entry as one JSON object with `schema_version` `1`, Boolean `found` `true` and `entry`: `code`, `title`, `severity`, `phase`, `summary`, `explanation`, the string arrays `examples`, `common_causes` and `fixes`, and `docs_url`, a string or null. For an unknown code it prints `schema_version` `1`, `found` `false`, `code` as given and `close_matches`, the nearest catalog codes, and exits `1`.
 

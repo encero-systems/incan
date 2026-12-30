@@ -314,6 +314,11 @@ impl Dependencies {
         self.graph_body_records.clone()
     }
 
+    /// Whether the unit compiles its own Rust crate together with its Incan sources.
+    pub(crate) fn mixes_rust(&self) -> bool {
+        self.mixed_rust.is_some()
+    }
+
     /// Whether this activation must publish checker products as well as diagnostics.
     pub(crate) fn requests_graph_body_output(&self) -> bool {
         self.graph_body_output.is_some()

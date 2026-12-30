@@ -8,6 +8,7 @@ use incan_lang::interop::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod reusable_views;
 mod thread_captures;
 
 /// The exact native declaration of a generic callback, including Rust's anonymous `impl Trait` binder spelling.
@@ -282,6 +283,9 @@ fn rust_generic_callbacks_keep_every_checked_form() -> Result<(), Box<dyn std::e
     }
     if let Err(error) = retained_native_callback_keeps_checked_ownership() {
         failures.push(format!("retained callback ownership: {error}"));
+    }
+    if let Err(error) = reusable_views::reusable_views_survive_native_passes() {
+        failures.push(format!("reusable callback views: {error}"));
     }
     if let Err(error) = consuming_native_callback_storage() {
         failures.push(format!("consuming native storage: {error}"));

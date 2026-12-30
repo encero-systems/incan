@@ -397,7 +397,8 @@ pub(super) fn checked_modules(
 }
 
 /// Open the ordinary compilation's authored modules before Rust expansion. The resulting session keeps the
-/// parsed modules, source captures, and admitted dependencies for the body checker.
+/// parsed modules, source captures, and admitted dependencies for the body checker, with the tokens of a check's
+/// `document` module.
 pub(super) fn collect_mixed_sources(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
@@ -405,7 +406,8 @@ pub(super) fn collect_mixed_sources(
     receipt: &RefusalReceipt,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     test_layout: Option<&crate::test_unit::TestLayout>,
-) -> Result<CollectedAttempt, String> {
+    document: Option<PathBuf>,
+) -> Result<CollectedAttempt, CheckFailure> {
     attempt::collect_mixed_sources(
         &AttemptRequest {
             unit,
@@ -421,12 +423,14 @@ pub(super) fn collect_mixed_sources(
             observation: None,
         },
         graph_body_records,
+        document,
     )
 }
 
 /// Check retained source modules against the same dependency inputs as ordinary compilation. If checked records
 /// reopen a module, the next attempt keeps the same resolved Rust header set. With a check observation, returns
-/// the check alternative with its requested planning inputs; only a build receives an executable program.
+/// the check alternative with its requested planning inputs; only a build, or a check that analyzes the unit's Rust
+/// crate, receives an executable program.
 pub(super) fn check_collected_modules(
     unit: &UnitDescription,
     rust: &RustFactsSetup,

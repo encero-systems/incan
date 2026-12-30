@@ -346,7 +346,7 @@ def body_edits(project: Path, store: Path) -> Result[None, str]:
 
 def declaration_witness(project: Path, store: Path, name: str, language: str) -> Result[str, str]:
     """Read both declaration identity and signature meaning from the installed graph output."""
-    result = invoke(project, store, ["inspect", "codegraph", ".", "--query", "defs", name, "--format", "json"])?
+    result = declarations_named(project, store, name)?
     records = array_value(parse_json(result)?)?
     matches = [
         row for row in records if text(row, "record") == "declaration"
@@ -358,6 +358,16 @@ def declaration_witness(project: Path, store: Path, name: str, language: str) ->
     digest = text(row, "semantic_digest")
     assert not identity.is_null() and digest != "", result
     return Ok(json_text(identity)? + digest)
+
+
+def declarations_named(project: Path, store: Path, name: str) -> Result[str, str]:
+    """Ask the installed `incan`: reading a code graph is a language command, which a bare engine binary refuses."""
+    mut command = Command.new(f"{get_or("INCAN_HOME", "")}/bin/incan")
+    command.args(["inspect", "codegraph", ".", "--query", "defs", name, "--format", "json", "--profile", "release"])
+    result = command.current_dir(project.0).env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(decoded(result.stderr))
+    return Ok(decoded(result.stdout))
 
 
 def nominal_executable_result(project: Path, store: Path) -> Result[None, str]:

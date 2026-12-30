@@ -50,9 +50,18 @@ pub(super) struct AttemptRequest<'a> {
     /// Check the library's sources for its checked metadata only: no Rust facts and no native verification.
     pub(super) checked_metadata: bool,
     pub(super) test_layout: Option<&'a crate::test_unit::TestLayout>,
-    /// A check command's observation. A check stops before lowering, so with one a library publishes its checked
-    /// output when checking ends instead of deferring it to native preparation.
+    /// A check command's observation.
     pub(super) observation: Option<&'a std::cell::RefCell<crate::frontend::check_observation::CheckObservation>>,
+}
+
+impl AttemptRequest<'_> {
+    /// Whether this attempt ends once checking has: a check command, unless its shared Rust crate still needs the
+    /// lowered bodies for its own analysis. A library that stops publishes its checked output when checking ends
+    /// instead of deferring it to native preparation.
+    fn stops_after_checking(&self) -> bool {
+        self.observation
+            .is_some_and(|observation| !observation.borrow().analyzes_rust)
+    }
 }
 
 /// Check the selected program and collect the current imports, physical owners and Body IR for this attempt.
@@ -66,7 +75,7 @@ pub(super) fn checked_attempt(
     let library = unit.kind == UnitKind::Library;
     let collects_codegraph = request.collect_codegraph && (library || request.rust.local_headers.is_some());
     let mut analyzed = analyzed_attempt(request, graph_body_records, collects_codegraph, collected)?;
-    if request.observation.is_some() {
+    if request.stops_after_checking() {
         return checked_analysis(request, graph_body_records, analyzed);
     }
     let inputs = match analyzed.prepare_body_inputs(request)? {
@@ -627,11 +636,13 @@ impl CollectedAttempt {
     }
 }
 
-/// Open the ordinary compilation's sources before rustc resolves the crate that will supply its Rust headers.
+/// Open the ordinary compilation's sources before rustc resolves the crate that will supply its Rust headers. A check
+/// that reports an editor document names its module here, where the module is parsed.
 pub(super) fn collect_mixed_sources(
     request: &AttemptRequest<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-) -> Result<CollectedAttempt, String> {
+    document: Option<PathBuf>,
+) -> Result<CollectedAttempt, CheckFailure> {
     collect_attempt_modules(
         AttemptSession {
             unit: request.unit,
@@ -641,12 +652,12 @@ pub(super) fn collect_mixed_sources(
             inspection: false,
             checked_metadata: false,
             test_layout: request.test_layout,
-            document: None,
+            document,
         },
         graph_body_records,
     )
-    .map_err(String::from)
 }
+
 /// Resolve the source, open the session for its unit, and collect its modules, test entries included.
 fn collect_attempt_modules(
     attempt: AttemptSession<'_>,
@@ -817,7 +828,7 @@ impl ProgramBodies {
             .collect();
         // A program defers its restored namespaces' executable payloads to lowering, which reads each on first use;
         // a check, which lowers nothing, never reads them, whatever its unit kind.
-        let defer_executables = (request.unit.kind == UnitKind::Program || request.observation.is_some())
+        let defer_executables = (request.unit.kind == UnitKind::Program || request.stops_after_checking())
             && !request.inspection
             && request.graph_body_output.is_some()
             && publishes_planning

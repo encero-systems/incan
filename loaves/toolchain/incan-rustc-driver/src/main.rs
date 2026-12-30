@@ -669,9 +669,12 @@ fn checked_bodies_report(
 /// With `--graph-body-output PATH`, or with an entry module, the check is the build's checking, stopped before
 /// lowering: it publishes the checked output there, a library's included, and reports in the requested format with
 /// the body report the options ask for.
+///
+/// With `--mixed-rust-request PATH`, the unit's own Rust crate as `--unit` takes it, the check is the build's too: the
+/// crate's signatures come from the rustc session both languages share, and its bodies are analyzed there.
 pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn std::error::Error>> {
     native_timing::observe_frontend(false);
-    let [path, _sysroot, rest @ ..] = arguments else {
+    let [path, sysroot, rest @ ..] = arguments else {
         return Err(USAGE.into());
     };
     let (format, rest) = match rest {
@@ -721,10 +724,17 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
     let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = captured_sources.map(Path::to_path_buf);
     let dependencies = frontend::dependencies_with_check_products(&unit, options, true)?;
-    if dependencies.requests_graph_body_output() || entry.is_some() {
+    if dependencies.requests_graph_body_output() || dependencies.mixes_rust() || entry.is_some() {
         let decoded_before = frontend::decoded_pages::decodes();
-        let (report, bodies) =
-            frontend::check_through_build(unit, dependencies, resident, entry, editor_document, document_module)?;
+        let (report, bodies) = frontend::check_through_build(
+            unit,
+            dependencies,
+            Path::new(sysroot),
+            resident,
+            entry,
+            editor_document,
+            document_module,
+        )?;
         let decoded = frontend::decoded_pages::decodes() - decoded_before;
         if let Some((path, counts_only)) = bodies_report {
             write_checked_bodies(path, counts_only, &bodies, decoded)?;

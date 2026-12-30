@@ -34,6 +34,8 @@ pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    /// Local capture lookup and reusable classifications shared by invocation and source validation.
+    closure_locals: locals::ClosureLocals<'a>,
     /// Checked storage-end candidates indexed by original source coordinates.
     storage_ends: storage_ends::StorageEnds<'a>,
     snapshot_captures: &'a BTreeSet<flow::LoanId>,
@@ -732,8 +734,9 @@ impl TypeCheckInfo {
         if !analysis.settles(graph) || !analysis.conflicts.is_empty() {
             return Err("explicit input body has conflicting or foreign source flow evidence");
         }
+        let closure_locals = locals::ClosureLocals::new(self, graph);
         if !ordinary_places {
-            self.validate_input_invocations(owner, graph)?;
+            self.validate_input_invocations(owner, graph, &closure_locals)?;
         }
 
         // Current-source classifications are exact owner/type facts, checked here whether they are fresh or restored.
@@ -750,6 +753,7 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            closure_locals,
             storage_ends: storage_ends::StorageEnds::new(graph, analysis),
             snapshot_captures: &analysis.snapshot_captures,
             aliased_reads: aliased_reads(graph, analysis),
@@ -763,7 +767,12 @@ impl TypeCheckInfo {
 
     /// Bind invocation loans to the selected canonical source signature. A graph's access tag cannot authorize a
     /// different callee, slot, receiver, or a contract unavailable to this checked body.
-    fn validate_input_invocations(&self, owner: &CanonicalSymbolId, graph: &flow::Graph) -> Result<(), &'static str> {
+    fn validate_input_invocations(
+        &self,
+        owner: &CanonicalSymbolId,
+        graph: &flow::Graph,
+        closures: &locals::ClosureLocals<'_>,
+    ) -> Result<(), &'static str> {
         let mut marker_roles = std::collections::BTreeSet::new();
         for (span, invocation) in &graph.invocations {
             let call = self
@@ -848,6 +857,7 @@ impl TypeCheckInfo {
             call_evaluation::validate_invocation_events(
                 self,
                 graph,
+                closures,
                 *span,
                 invocation,
                 &call.parameters,

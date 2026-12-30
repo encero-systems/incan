@@ -21,7 +21,8 @@ pub use catalog::{errors, lints};
 pub use miette::IncanDiagnostic;
 pub use stable::{
     CONSTRAINED_SCALAR_VALUE_CODE, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticCatalogEntry, DiagnosticOrigin,
-    DiagnosticPhase, DiagnosticRelatedDeclaration, DiagnosticRelatedSpan, SourcePositionIndex, StableDiagnostic,
-    catalog_entries, code_for_error, explain, phase_for_typecheck_span, position_for_offset, stable_diagnostic,
+    DiagnosticPhase, DiagnosticPosition, DiagnosticRelatedDeclaration, DiagnosticRelatedSpan, DiagnosticSpan,
+    RUST_SOURCE_REFUSED_CODE, SourcePositionIndex, StableDiagnostic, catalog_entries, code_for_error, explain,
+    phase_for_typecheck_span, position_for_offset, stable_diagnostic,
 };
 pub use terminal::standard_error_takes_color;

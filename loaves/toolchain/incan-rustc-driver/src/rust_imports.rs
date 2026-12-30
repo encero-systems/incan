@@ -135,7 +135,8 @@ pub(crate) fn mixed_dependency_declarations(
         &modules,
         session.loaves(),
         name,
-        (unit.kind == incan_driver::unit::UnitKind::Library).then_some(unit.package.as_str()),
+        unit.source_package(),
+        unit.kind == incan_driver::unit::UnitKind::Library,
     )?;
     let search = crate::native_search::dependency_directories(
         unit.externs.iter().map(|native| native.path.as_path()),
@@ -146,11 +147,14 @@ pub(crate) fn mixed_dependency_declarations(
 
 /// Project the written Incan declarations from the shared source collection. The normal native declaration
 /// emitter consumes this plan header before Rust expansion, and native compilation binds the full plan to it.
+/// `package` is the owner the unit's checking gives its source declarations, a program's included, so a written
+/// model carries the name its checked declaration has. Only a unit that `publishes` exports its declarations.
 pub(crate) fn mixed_declarations(
     modules: &[ParsedModule],
     loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
     rust_crate: &str,
     package: Option<&str>,
+    publishes: bool,
 ) -> Result<MixedWrittenDeclarations, String> {
     use crate::plan::{Function, Plan};
     use incan_frontend::typechecker::TypeChecker;
@@ -174,7 +178,7 @@ pub(crate) fn mixed_declarations(
                 && let Some(mut model) =
                     mixed_models::project(&mut checker, model, mixed_source_span(module, declaration.span)?)
             {
-                if package.is_some()
+                if publishes
                     && model.public
                     && let Some(binding) = checker.check_environment().lookup(&model.source_name)
                     && let Some(identity) = binding.canonical
@@ -188,7 +192,7 @@ pub(crate) fn mixed_declarations(
                     }
                 }
                 // Published Loaves expose the native layout while the manifest keeps source visibility.
-                model.public |= package.is_some();
+                model.public |= publishes;
                 models.push(model);
                 continue;
             }
@@ -209,9 +213,7 @@ pub(crate) fn mixed_declarations(
             if !names.insert(function.name.as_str()) {
                 return Err(failure("the shared Rust crate needs a unique Incan declaration name"));
             }
-            if package.is_some()
-                && let Some(identity) = &header.identity
-            {
+            if publishes && let Some(identity) = &header.identity {
                 let stable = checker
                     .declaration_view()
                     .source_identity(identity)

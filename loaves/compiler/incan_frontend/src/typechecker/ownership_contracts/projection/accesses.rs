@@ -23,7 +23,6 @@ impl CheckedInputBody<'_> {
         let mut coverage = SourceAccesses {
             proof: self,
             by_span: BTreeMap::new(),
-            closure_locals: BTreeMap::new(),
             consuming_closures: BTreeSet::new(),
             claimed: BTreeSet::new(),
             last: None,
@@ -53,10 +52,9 @@ impl CheckedInputBody<'_> {
                 return Err("synthetic input access fulfills more than one source role");
             }
         }
-        // The capture walk also indexes local lookup; source replay never rescans every closure per call.
+        // Local lookup is shared with invocation validation; this walk claims capture events and deferred effects.
         for (span, closure) in &self.graph.closures {
             if let Some(local) = &closure.local {
-                coverage.closure_locals.entry(local).or_insert(closure);
                 // Construction owns retained captures; only the deferred body's transfers consume an invocation.
                 // Index that distinction once per environment, rather than rescanning its body on every call.
                 let captures = closure.captures.iter().collect::<BTreeSet<_>>();
@@ -120,8 +118,6 @@ impl CheckedInputBody<'_> {
 struct SourceAccesses<'a, 'facts> {
     proof: &'a CheckedInputBody<'facts>,
     by_span: BTreeMap<HirSourceSpan, Vec<usize>>,
-    /// Lookup borrows the immutable graph only for this coverage operation.
-    closure_locals: BTreeMap<&'a incan_semantics_core::CanonicalSymbolId, &'a flow::ClosureCaptures>,
     /// Local environments whose deferred body consumes a captured owner, independently of construction moves.
     consuming_closures: BTreeSet<&'a incan_semantics_core::CanonicalSymbolId>,
     claimed: BTreeSet<usize>,
@@ -190,7 +186,7 @@ impl SourceAccesses<'_, '_> {
             return None;
         }
         let identity = self.proof.facts.resolved_identity(callee.span)?;
-        self.closure_locals.get(identity).copied()
+        self.proof.closure_locals.captures(identity)
     }
 
     /// Validate the enclosing call's attached loan accesses and its unique environment transfer, if any.
@@ -490,6 +486,14 @@ impl SourceAccesses<'_, '_> {
             return self.expression(value, false);
         }
         let source = self.place(value)?;
+        if self
+            .proof
+            .facts
+            .reusable_callable_argument(&self.proof.closure_locals, invocation_span, argument)
+        {
+            let (place, through) = source.ok_or("reusable Callable input has no stored place")?;
+            return self.access(closure_value.span, &place, through, flow::Access::Read);
+        }
         match argument.access {
             IncanInputAccess::Owned | IncanInputAccess::Inferred
                 if let Some((place, through)) = &source

@@ -160,6 +160,7 @@ fn refusal_inside_a_lowered_vocabulary_block_keeps_the_typecheck_phase() {
     assert_eq!(code_for_error(&refusal, DiagnosticPhase::Import), "INCAN-I0001");
 }
 
+/// Incan catalog codes and request-owned Rust codes share one public diagnostic projection.
 #[test]
 fn stable_diagnostic_preserves_structured_facts_and_related_spans() {
     let error = CompileError::type_error("type mismatch".to_string(), Span::new(8, 13))
@@ -173,6 +174,21 @@ fn stable_diagnostic_preserves_structured_facts_and_related_spans() {
     assert_eq!(diagnostic.related_spans.len(), 1);
     assert_eq!(diagnostic.related_spans[0].label, "Function parameter declared here");
     assert_eq!(diagnostic.related_spans[0].span.start.offset, 0);
+    assert!(matches!(diagnostic.code, std::borrow::Cow::Borrowed(_)));
+    let native = super::StableDiagnostic::from_rust(
+        Some(String::from("E0425")),
+        "error",
+        String::from("missing value"),
+        diagnostic.primary_span,
+    );
+    assert!(matches!(native.code, std::borrow::Cow::Owned(_)));
+    assert_eq!(native.code, "E0425");
+    assert_eq!(native.explain, "incan explain E0425");
+    assert_eq!(native.origin.as_str(), "rust");
+    let uncoded = super::StableDiagnostic::from_rust(None, "warning", String::from("unused"), native.primary_span);
+    assert_eq!(uncoded.code, super::RUST_SOURCE_REFUSED_CODE);
+    assert_eq!(uncoded.severity, "warning");
+    assert!(explain(&uncoded.code).is_some());
 }
 
 #[test]
