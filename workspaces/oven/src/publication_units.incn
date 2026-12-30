@@ -1,0 +1,124 @@
+"""
+The compiled units a publisher releases beside a source Loaf (RFC 125, "Baked assets"), taken from the closure
+`oven compile-closure` wrote.
+"""
+
+from std.fs import Path
+from pub::incan_registry_contract import ClosureResult, ClosureUnit, HandoffAsset, RecordCodec
+from pub::incan_platform.error_text import io_result
+from files import read_bytes
+from publication_handoff import CLOSURE_FILE, ReleaseFolder, UNIT_SUFFIX, asset_stem
+from registry_mirror import content_digest
+from revocation_targets import archive_digest
+from source_archive_codec import TarEntry, write_archive
+
+const UNIT_RECORD: str = "artifact.comic"
+const UNIT_LIBRARY: str = "payload"
+const UNIT_FILES: str = "artifacts"
+
+
+pub model UnitArchive:
+    """One compiled unit as the release asset it becomes."""
+
+    pub name: str
+    pub data: bytes
+
+
+pub model PublishedUnits:
+    """The units of one Loaf version in a compiled closure, with the closure's own bytes."""
+
+    pub root: Path
+    pub closure: bytes
+    pub units: list[ClosureUnit]
+    # The other Loaves the closure names, each with its version: whoever reads the release reads these too.
+    pub others: list[str]
+
+    @staticmethod
+    pub def open(directory: Path, name: str, version: str) -> Result[PublishedUnits, str]:
+        """Read the closure and keep the units of this version; units of other Loaves are not the publisher's."""
+        path = directory.joinpath(CLOSURE_FILE)
+        if not path.is_file():
+            return Err(f"{directory.0}: no {CLOSURE_FILE}; `--closure` names a folder `oven compile-closure` wrote")
+        closure = read_bytes(path)?
+        result = RecordCodec.one[ClosureResult](closure).map_err((reason) => f"{path.0}: {reason}")?
+        for refusal in result.refused:
+            if refusal.loaf == name and refusal.version == version:
+                return Err(f"{path.0}: {name} {version} was not compiled: {refusal.reason}")
+        units = [unit for unit in result.units if unit.loaf == name and unit.version == version]
+        if len(units) == 0:
+            return Err(f"{path.0}: holds no compiled unit of {name} {version}")
+        mut others: set[str] = set()
+        for unit in result.units:
+            if unit.loaf != name or unit.version != version:
+                others.add(f"{unit.loaf} {unit.version}")
+        for refusal in result.refused:
+            others.add(f"{refusal.loaf} {refusal.version}")
+        return Ok(PublishedUnits(root=directory, closure=closure, units=units, others=sorted(list(others))))
+
+    pub def require_source(self, digest: str) -> Result[None, str]:
+        """Require that every unit was compiled from the source Loaf being published."""
+        for unit in self.units:
+            if unit.checksum != digest:
+                return Err(
+                    f"{self.root.0}: unit {unit.unit} was compiled from the source Loaf {unit.checksum}, but "
+                    + f"{unit.loaf} {unit.version} is {digest} now; run `oven compile-closure` on this source Loaf",
+                )
+        return Ok(None)
+
+    pub def archives(self) -> Result[list[UnitArchive], str]:
+        """
+        Check every unit and pack it, before the release folder changes. Each file is read once, so the packed units
+        are in memory together.
+        """
+        mut packed: list[UnitArchive] = []
+        for unit in self.units:
+            name = f"{asset_stem(unit.loaf, unit.version)}-{hexadecimal(unit.unit)?}{UNIT_SUFFIX}"
+            packed.append(UnitArchive(name=name, data=unit_archive(self.root, unit)?))
+        return Ok(packed)
+
+    pub def write(
+        self, folder: ReleaseFolder, archives: list[UnitArchive],
+    ) -> Result[tuple[list[HandoffAsset], HandoffAsset], str]:
+        """Write the packed units, then the closure that lists them."""
+        mut assets: list[HandoffAsset] = []
+        for archive in archives:
+            assets.append(folder.add(archive.name, archive.data)?)
+        return Ok((assets, folder.add(CLOSURE_FILE, self.closure)?))
+
+
+def unit_archive(root: Path, unit: ClosureUnit) -> Result[bytes, str]:
+    """
+    One unit as a canonical archive: its record, its library as `payload`, and its other files under `artifacts/`.
+
+    1. The record beside the unit is the closure's own row.
+    2. The library is the file the row names, with the digest it states.
+    """
+    entry = root.joinpath(f"entries/sha256-{hexadecimal(unit.unit)?}")
+    # 1. One description of the unit, whichever file a reader starts from.
+    record = read_bytes(entry.joinpath(UNIT_RECORD))?
+    if record != RecordCodec.comic([unit])?:
+        return Err(f"{entry.0}/{UNIT_RECORD}: differs from the unit's record in {CLOSURE_FILE}")
+    # 2. Only the row says which of the files is the library.
+    mut entries = [TarEntry(path=str(UNIT_RECORD), executable=false, data=record)]
+    mut found = false
+    for file in io_result(entry.joinpath(UNIT_FILES).iterdir())?:
+        if file.is_symlink() or not file.is_file():
+            return Err(f"{file.0}: a compiled unit holds regular files only")
+        data = read_bytes(file)?
+        if file.0 != root.joinpath(unit.artifact).0:
+            entries.append(TarEntry(path=f"{UNIT_FILES}/{file.name()}", executable=false, data=data))
+            continue
+        if content_digest(data) != unit.payload_digest:
+            return Err(f"{file.0}: the library does not have the digest its record states, {unit.payload_digest}")
+        entries.append(TarEntry(path=str(UNIT_LIBRARY), executable=false, data=data))
+        found = true
+    if not found:
+        return Err(f"{entry.0}: the library its record names, {unit.artifact}, is missing")
+    return write_archive(entries)
+
+
+def hexadecimal(identity: str) -> Result[str, str]:
+    """The digits of a `sha256:` identity, which name a folder and an asset."""
+    if not archive_digest(identity):
+        return Err(f"`{identity}` is not a unit identity")
+    return Ok(identity[7:])

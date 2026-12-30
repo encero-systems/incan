@@ -4,6 +4,7 @@ Verify a prepared source Loaf by building its packed bytes alone (RFC 125), and 
 """
 
 from rust::incan_loaf_names import artifact_stem
+from rust::std::process import Command
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
@@ -12,6 +13,7 @@ from pub::incan_platform.path_places import folded_path
 from pub::incan_platform.program_name import named_program
 from files import make_directory, read_bytes
 from home import dependency_artifact_dir
+from registry_mirror import IDENTITY_REQUEST_TOKEN, IDENTITY_REQUEST_URL
 from source_archive_codec import TarEntry
 from source_archive_stage import extract_source_archive
 from target_selection import host_program
@@ -44,7 +46,8 @@ pub def verified_representation(
     Build the packed bytes alone and return the executable representation that build produced, if the Loaf has one.
 
     1. Extract the canonical archive into an empty scratch placement through the registry codec's checked stage.
-    2. Build that placement with the ordinary `oven build`, as its own invocation of `oven`.
+    2. Build that placement with the ordinary `oven build`, as its own invocation of `oven`, without the publisher's
+       identity.
     3. A failure that names a file the author has and the archive lacks names that file and its declaration; any
        other failure keeps the build's own words.
     4. Read the library's representation from the placement's library outputs; a Loaf without an Incan library has
@@ -56,8 +59,7 @@ pub def verified_representation(
     make_directory(placement)?
     extract_source_archive(archive, placement, set_unix_source_mode)?
     # 2. The build is the ordinary one: the same program, its own process, the placement's own lock.
-    mut command = named_program(oven, host_program("oven"))
-    command.arg("build").arg(placement.0).current_dir(placement.0)
+    mut command = verification_command(oven, placement)
     result = command.output().map_err((error) => f"{name}: cannot run the verification build: {error}")?
     if not result.status.success():
         failure = text_of(result.stderr) + text_of(result.stdout)
@@ -72,6 +74,17 @@ pub def verified_representation(
     if not built.is_file():
         return Ok(None)
     return Ok(Some(TarEntry(path=file, executable=false, data=read_bytes(built)?)))
+
+
+pub def verification_command(oven: str, placement: Path) -> Command:
+    """
+    `oven build` of the unpacked source Loaf. The build runs compile-time code of the Loaf and its dependencies, so it
+    does not get the variables a publishing workflow requests its identity with.
+    """
+    mut command = named_program(oven, host_program("oven"))
+    command.arg("build").arg(placement.0).current_dir(placement.0)
+    command.env_remove(IDENTITY_REQUEST_URL).env_remove(IDENTITY_REQUEST_TOKEN)
+    return command
 
 
 def missing_inputs(failure: str, placement: Path, author: Path, members: set[str]) -> list[str]:

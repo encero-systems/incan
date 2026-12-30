@@ -105,3 +105,30 @@ pub model YankRequest:
     pub package: str
     pub version: str
     pub reason: str
+
+
+pub model HandoffAsset:
+    """One release asset a hand-off names: its file name on the release, which holds no `/`, and its `sha256:` digest."""
+
+    pub name: str
+    pub digest: str
+
+
+pub model PublicationHandoff:
+    """
+    `publication.comic`, attached to a release of a publisher's repository: what that release hands to the registry
+    for one version of one Loaf. `oven publish` and `oven yank` write it; the registry reads it from the releases of a
+    scope's trusted publishers and admits what it names, after checking every asset against its digest here and
+    against the publisher's attestation.
+
+    `archive` is the source Loaf, when the release publishes the version. `units` are the asset archives of units the
+    publisher baked for it, and `closure` is that bake's `closure.comic`, present exactly when `units` is not empty.
+    `yank` is a `YankRequest`; a release that carries one carries nothing else.
+    """
+
+    pub package: str
+    pub version: str
+    pub archive: Option[HandoffAsset]
+    pub units: list[HandoffAsset]
+    pub closure: Option[HandoffAsset]
+    pub yank: Option[HandoffAsset]

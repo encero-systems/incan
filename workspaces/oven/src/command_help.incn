@@ -160,11 +160,14 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
         )
     elif command == "trust" and requested(arguments):
         return Some(render(TRUST_USAGE, [], "oven trust add publisher acme"))
-    elif command == "publish" and requested(arguments, ["--output", "--mirror"]):
+    elif command == "publish" and requested(arguments, ["--closure", "--output", "--mirror"]):
         return Some(
             publication_help(
                 PUBLISH_USAGE,
-                "--output DIR    Write the source Loaf here (default target/publication).",
+                [
+                    "--closure DIR   Release the units `oven compile-closure` compiled from this source Loaf with it.",
+                    "--output DIR    Write the release assets below DIR (default target/publication).",
+                ],
                 "oven publish --mirror ../mirror",
             ),
         )
@@ -172,7 +175,7 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
         return Some(
             publication_help(
                 YANK_USAGE,
-                "--output DIR    Write the request here (default the current directory).",
+                ["--output DIR    Write the release assets below DIR (default the current directory)."],
                 'oven yank acme/widgets 0.4.0 --reason "panics on empty input"',
             ),
         )
@@ -409,12 +412,11 @@ def env_help_requested(arguments: list[str]) -> bool:
     return false
 
 
-def publication_help(synopsis: str, output: str, example: str) -> str:
+def publication_help(synopsis: str, options: list[str], example: str) -> str:
     """Help for `oven publish` and `oven yank`, which share their hand-off options."""
     return render(
         synopsis,
-        [
-            f"  {output}",
+        [f"  {option}" for option in options] + [
             "  --mirror DIR    Hand it to the local registry mirror DIR (its keys/root and typed index).",
             "  --dry-run       Prepare and verify only; nothing is sent.",
             "  Without --mirror, it is a dry run unless the publishing workflow's OpenID Connect identity is",

@@ -16,8 +16,8 @@ from publication import publish_binary
 
 # GitHub Actions sets both in a job that may request its OpenID Connect token, the keyless identity the registry
 # checks against a scope's trusted publishers.
-const IDENTITY_REQUEST_URL: str = "ACTIONS_ID_TOKEN_REQUEST_URL"
-const IDENTITY_REQUEST_TOKEN: str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+pub const IDENTITY_REQUEST_URL: str = "ACTIONS_ID_TOKEN_REQUEST_URL"
+pub const IDENTITY_REQUEST_TOKEN: str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
 
 
 pub def publisher_identity() -> bool:
@@ -27,19 +27,19 @@ pub def publisher_identity() -> bool:
 
 pub def hosted_handoff(dry_run: bool, prepared: Path) -> Result[str, str]:
     """
-    What happens to the request at `prepared` when no mirror is named: a dry run without the publisher's identity or
-    when asked for, and otherwise a refusal, since this toolchain has no hosted transport of its own. Callers ask
-    before they build or write anything.
+    What happens to the release assets in the folder `prepared` when no mirror is named: a dry run without the
+    publisher's identity or when asked for, and otherwise a refusal, since this toolchain has no hosted transport of
+    its own. Callers ask before they build or write anything.
     """
     if dry_run or not publisher_identity():
         return Ok(
-            f"dry run: nothing was sent; {prepared.0} is what would be sent. Handing it to the registry needs the "
-            + "publishing workflow's OpenID Connect identity, which the registry checks against the scope's "
-            + "trusted publishers",
+            f"dry run: nothing was sent; the files in {prepared.0} are what would be sent. Handing them to the "
+            + "registry needs the publishing workflow's OpenID Connect identity, which the registry checks against the "
+            + "scope's trusted publishers",
         )
     return Err(
         f"this toolchain has no hosted transport to the registry: run this with `--dry-run` to prepare {prepared.0}, "
-        + "which the publishing workflow attests and hands to the registry's authored publication route",
+        + "whose files the publishing workflow attests and attaches to a release the registry reads",
     )
 
 

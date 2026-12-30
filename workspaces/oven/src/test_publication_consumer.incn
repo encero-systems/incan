@@ -1,0 +1,131 @@
+"""A publisher and a consumer that share only what the registry serves (RFC 125)."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from authored_publication_fixtures import (
+    NAME, PUBLISHER, VERSION, compiled_closure, consumer_project, read_handoff, widgets,
+)
+from closure_fixture import installed_oven
+from closure_sources import LockedSource, StagedSource, stage_sources
+from files import make_directory, read, read_bytes, write
+from lock_format import lock_path, read_lock
+from project_lock import LockCommand, lock_project
+from publish_command import PublishRequest, publish_project, release_path
+from registry_mirror import content_digest
+from scratch import scratch_directory
+from source_loaf import read_source_loaf
+from target_source_lock import TargetSources, lock_target_sources
+from test_authored_index_fixture import AuthoredRegistry, authored_record
+from unix_source_mode import set_unix_source_mode
+
+
+pub def test_a_separate_consumer_runs_a_published_loaf() -> Result[None, str]:
+    """
+    1. A publisher prepares a release. The registry, for which the test stands with its own keys, reads the release's
+       hand-off alone and serves the archive, the manifest and the index line from a folder.
+    2. The publisher compiles that version's closure and releases its unit with the same source Loaf.
+    3. The publisher's files are gone. A consumer with an empty Bakery locks the version by name, takes the archive
+       its lock names from the folder, and a program that reads that archive's Loaf prints the published width.
+    4. A changed archive, a missing archive and a yanked version are each refused in their own words, and the lock the
+       consumer already has keeps the yanked version.
+    """
+    publisher = scratch_directory()?
+    author = publisher.path().joinpath("widgets")
+    widgets(author, NAME)?
+    _ = lock_project(LockCommand(path=author.0))?
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = AuthoredRegistry.create(root.joinpath("registry"))?
+    # 1. The hand-off is the only thing the registry is told.
+    oven = installed_oven()?.0
+    _ = publish_project(PublishRequest(path=author.0, dry_run=true), oven)?
+    release = release_path(author, "", NAME, VERSION)
+    digest = serve(registry, release)?
+    source = LockedSource(loaf=NAME, version=VERSION, issuer=registry.issuer(), revision=0, checksum=digest)
+    plan = TargetSources(index=registry.index()?, candidates=[source])
+    # 2. The same source Loaf again, now with its unit.
+    builder = publisher.path().joinpath("builder")
+    consumer_project(builder)?
+    _ = lock_target_sources(LockCommand(path=builder.0), plan)?
+    compiled = compiled_closure(publisher.path(), builder, registry.root, plan.index)?
+    assert len(compiled.units) == 1 and len(compiled.refused) == 0, f"{len(compiled.units)} units"
+    closure = publisher.path().joinpath("closure")
+    lines = publish_project(PublishRequest(path=author.0, closure=closure.0, dry_run=true), oven)?.lines
+    assert "  compiled units: 1" in lines, "\n".join(lines)
+    released = read_handoff(release)?
+    match released.archive:
+        Some(asset) => assert asset.digest == digest, "the source Loaf changed between two releases"
+        None => return Err("a release with units names no source Loaf")
+    assert len(released.units) == 1 and released.closure is not None
+    for asset in released.units:
+        assert content_digest(read_bytes(release.joinpath(asset.name))?) == asset.digest, asset.name
+    # 3. Nothing of the publisher is left to find.
+    io_result(author.remove_tree())?
+    io_result(closure.remove_tree())?
+    consumer = root.joinpath("consumer")
+    consumer_project(consumer)?
+    _ = lock_target_sources(LockCommand(path=consumer.0), plan)?
+    pinned = [entry.checksum for entry in read_lock(lock_path(consumer))?.loaves if entry.name == NAME]
+    assert pinned == [digest], f"lock: {pinned}"
+    staged = fetched(registry, source, root.joinpath("fetched"))?
+    program = root.joinpath("program")
+    consumer_project(program)?
+    manifest = program.joinpath("loaf.toml")
+    by_name = f'{{ loaf = "{NAME}", version = "{VERSION}" }}'
+    write(manifest, read(manifest)?.replace(by_name, f'{{ path = "{staged.root.0}" }}'))?
+    output = Command.new(oven).args(["run", program.0]).current_dir(program.0)
+        .env("INCAN_BAKERY", root.joinpath("bakery").0).output().map_err((error) => str(error))?
+    errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+    assert output.status.success(), errors
+    assert str(from_utf8(output.stdout).map_err((error) => str(error))?) == "42\n", errors
+    # 4. Each refusal has its own reason.
+    archive = registry.root.joinpath(f"blobs/sha256/{digest[7:]}.tar")
+    original = read_bytes(archive)?
+    io_result(archive.write_bytes(original + b"\0"))?
+    refused(fetched(registry, source, root.joinpath("changed")).map((_) => None), "the lock records")?
+    io_result(archive.unlink())?
+    refused(fetched(registry, source, root.joinpath("missing")).map((_) => None), "no source archive")?
+    io_result(archive.write_bytes(original))?
+    registry.publish_line(authored_record(NAME, VERSION, digest, ["incan", "rust"], PUBLISHER, yanked=true))?
+    withdrawn = TargetSources(index=registry.index()?, candidates=[source])
+    fresh = root.joinpath("fresh")
+    consumer_project(fresh)?
+    refused(
+        lock_target_sources(LockCommand(path=fresh.0), withdrawn).map((_) => None), "cannot select a yanked source",
+    )?
+    assert not lock_target_sources(LockCommand(path=consumer.0, check=true), withdrawn)?.changed
+    return Ok(None)
+
+
+def serve(registry: AuthoredRegistry, release: Path) -> Result[str, str]:
+    """Admit the release's source Loaf into the registry's folder and return its digest."""
+    handoff = read_handoff(release)?
+    asset = match handoff.archive:
+        Some(value) => value
+        None => return Err("the release names no source Loaf")
+    checked = read_source_loaf(release.joinpath(asset.name), asset.digest)?
+    blobs = registry.root.joinpath("blobs/sha256")
+    make_directory(blobs)?
+    io_result(blobs.joinpath(f"{asset.digest[7:]}.tar").write_bytes(read_bytes(release.joinpath(asset.name))?))?
+    _ = registry.publish_manifest(handoff.package, handoff.version, checked.manifest)?
+    registry.publish_line(
+        authored_record(handoff.package, handoff.version, asset.digest, ["incan", "rust"], PUBLISHER),
+    )?
+    return Ok(asset.digest)
+
+
+def fetched(registry: AuthoredRegistry, source: LockedSource, folder: Path) -> Result[StagedSource, str]:
+    """Take the archive a lock names from the registry's folder, checked against the lock and the signed index."""
+    make_directory(folder)?
+    staged = stage_sources({source.key(): source}, registry.root, registry.index()?, folder, set_unix_source_mode)?
+    return Ok(staged[source.key()])
+
+
+def refused(result: Result[None, str], expected: str) -> Result[None, str]:
+    """Require a refusal whose words hold `expected`."""
+    match result:
+        Ok(_) => return Err(f"admitted, although `{expected}` was expected")
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)

@@ -15,7 +15,7 @@ oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
 oven trust list | add|remove publisher|loaf|project|repository VALUE | add|remove commit URL COMMIT
-oven publish [PATH] [--output DIR] [--mirror DIR] [--dry-run]
+oven publish [PATH] [--closure DIR] [--output DIR] [--mirror DIR] [--dry-run]
 oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]
 oven run [PATH] [UNIT OPTIONS] [--report json [--report-output PATH]] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
@@ -258,7 +258,22 @@ Prepares the source Loaf of the root project at or above `PATH`, which defaults 
 
 The project's name must be `SCOPE/NAME` with a SemVer version. A bare name, an adoption scope (`crates-io`, `c`) and the standard library's `std` scope are refused before any work. Whether a publisher may use any other scope, `incan` and `oven` included, is the registry's decision, from the trusted publishers it recorded for that scope. A path or Git dependency is refused, and so is an archive without a license file and a README (see [Source Loaves](project_configuration.md#publication)). The project's lock must exist and be current: a missing or stale lock is refused with the words `oven lock --check` uses, and the command never writes it.
 
-The archive holds exactly the files copy admission selects for the Loaf, with its closure lock. The verification build uses only the packed archive's files and closure. A file the build reads that the archive lacks is refused, naming the file, the Loaf and the required input declaration; any other failure is refused with the build's output. When the Loaf has an Incan library, the library's executable representation, `STEM.incnbody`, is added to the archive. The archive is written to `--output DIR`, by default the project's `target/publication/`, as `SCOPE/NAME/VERSION.tar`. The command prints `prepared NAME VERSION`, then the archive's path, digest, byte count, facets, member count and its executable representation member or `none`.
+The archive holds exactly the files copy admission selects for the Loaf, with its closure lock. The verification build uses only the packed archive's files and closure, and does not receive `ACTIONS_ID_TOKEN_REQUEST_URL` or `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. A file the build reads that the archive lacks is refused, naming the file, the Loaf and the required input declaration; any other failure is refused with the build's output. When the Loaf has an Incan library, the library's executable representation, `STEM.incnbody`, is added to the archive. The command prints `prepared NAME VERSION`, then the archive's path, digest, byte count, facets, member count, its executable representation member or `none`, the number of compiled units, the hand-off's path and, on a line that starts with `attest:`, the files the publishing workflow attests.
+
+The release assets are written to `SCOPE/NAME/VERSION/` below `--output DIR`, by default the project's `target/publication/`:
+
+| File | Contents |
+| --- | --- |
+| `NAME-VERSION.tar` | The source Loaf. |
+| `NAME-VERSION-UNIT.loaf` | With `--closure`, one archive for each compiled unit of the version, where `UNIT` is the hexadecimal unit identity: `artifact.comic`, the library as `payload`, and the unit's other files under `artifacts/`. |
+| `closure.comic` | With `--closure`, the closure record that lists the units. |
+| `publication.comic` | One `PublicationHandoff` record: the package, the version, and the name and `sha256:` digest of each file above. |
+
+The publishing workflow attests every file `publication.comic` names, `closure.comic` included. `publication.comic` itself is not attested. The closure's record of a unit equals the `artifact.comic` in that unit's archive; a closure that differs is refused.
+
+An asset name holds letters, digits, `.`, `_` and `-`, and starts with a letter or digit. A `+` in `VERSION` is written `_` in an asset name; the folder and the `PublicationHandoff` record keep the version. A folder whose `publication.comic` is of another version is refused. A later run removes the earlier `publication.comic`, the files it names, and files with exactly the names above that no `publication.comic` names. Another file whose name starts with `NAME-VERSION` or ends in `.loaf` or `.tar` is refused before anything is removed; every other file stays. A `publication.comic` that does not read is refused. Every compiled unit is checked before the folder changes.
+
+`--closure DIR` names a folder [`oven compile-closure`](#oven-compile-closure) wrote. A closure without a unit of the version, one that refused the version, and a unit compiled from a source Loaf with another digest are refused. Units of other Loaves in the closure are not released, but `closure.comic` names those Loaves and the ones it refused; the command lists them on a line that starts with `closure.comic also names:`. `--closure` does not take `--mirror`.
 
 `--mirror DIR` names a registry index checkout, with a typed `keys/root` and the typed sparse index `oven compile-closure` reads. A version its index already holds is refused before the build. The archive is placed at `blobs/sha256/HEX.tar`, and the command prints `handed to the mirror DIR: PATH`. The index line, the rendered manifest and the `publish` event are the registry's to write.
 
@@ -266,7 +281,7 @@ Without `--mirror`, the command is a dry run unless the publishing workflow's Op
 
 ## `oven yank`
 
-Writes the publisher's request to withdraw `NAME` `VERSION` from new resolutions, with `--reason TEXT`, which is required. The request is the registry contract's `YankRequest` record, one COMIC document, written to `--output DIR`, by default the current directory, as `SCOPE/NAME/VERSION.yank.comic`; the command prints its path and digest. The name follows `oven publish`'s rules and the version must be exact SemVer. A lock that already pins a yanked version keeps it; a new resolution skips it and refuses the yanked version.
+Writes the publisher's request to withdraw `NAME` `VERSION` from new resolutions, with `--reason TEXT`, which is required. The request is the registry contract's `YankRequest` record, one COMIC document. It is written as `NAME-VERSION.yank.comic` to `SCOPE/NAME/yank/VERSION/` below `--output DIR`, by default the current directory, beside a `publication.comic` that names it and nothing else; the command prints both paths, the request's digest and the `attest:` line, which names the request. The name follows `oven publish`'s rules and the version must be exact SemVer. A lock that already pins a yanked version keeps it; a new resolution skips it and refuses the yanked version.
 
 `--mirror DIR` refuses a version the mirror's index does not hold or already shows as yanked, and places the request at `content/sha256/HEX`, where the registry keeps it. The registry records the signed yank event and projects `yanked` into the index line. Without `--mirror`, the identity and dry-run rules of `oven publish` apply.
 
