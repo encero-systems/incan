@@ -17,7 +17,8 @@ pub from graph import ResolutionGraph, GraphRoot
 # The registry tool's own records, never published. They are hosted here until the tool builds with a toolchain
 # that lets it encode models under its own scoped name; then they move into the tool.
 pub from handoffs import (
-    AssetProposal, BakeRefusals, HarvestProposal, NativeTrace, PackedUnits, YankRequest,
+    AssetProposal, BakeRefusals, HandoffAsset, HarvestProposal, NativeTrace, PackedUnits, PublicationHandoff,
+    YankRequest,
 )
 pub from pins import BakeToolchain, CToolchainRelease, LinuxImages
 pub from audit_feed import Envelope, FeedHead, FeedSegment, REASON_BYTES, SEGMENT_SIZE, SegmentSummary, Transition

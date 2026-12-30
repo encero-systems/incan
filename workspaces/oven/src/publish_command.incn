@@ -4,18 +4,21 @@ bytes build on their own, and hand it to a local mirror or, without one, report 
 """
 
 from std.fs import Path
+from pub::incan_registry_contract import HandoffAsset, PublicationHandoff
 from cli_help import refused_option
 from loaf_identity import STANDARD_SCOPE, is_adopted_scope, validate_loaf_identity
 from loaf_sources import SourceArchiveKind, named_license_files, root_documents
 from project_lock import LockCommand, lock_project, root_project
+from publication_handoff import ReleaseFolder, asset_stem, attested_line
+from publication_units import PublishedUnits, UnitArchive
 from publish_verification import verified_representation
-from registry_mirror import Mirror, PreparedPublication, PublicationKind, hosted_handoff
+from registry_mirror import Mirror, PreparedPublication, PublicationKind, content_digest, hosted_handoff
 from semver_req import parse_version
 from source_archive_codec import checked_paths, write_archive
 from source_file_names import SourceFileNames
-from source_loaf import SelectedArchive, select_source_loaf, write_source_loaf
+from source_loaf import SelectedArchive, select_source_loaf
 
-pub const PUBLISH_USAGE: str = "oven publish [PATH] [--output DIR] [--mirror DIR] [--dry-run]"
+pub const PUBLISH_USAGE: str = "oven publish [PATH] [--closure DIR] [--output DIR] [--mirror DIR] [--dry-run]"
 # The scope of C sources, which the registry adopts as `crates-io` adopts crates.
 const C_SCOPE: str = "c"
 # Tells a README from a license file among the documents source selection finds at a Loaf's root.
@@ -26,22 +29,26 @@ pub model PublishRequest:
     """One `oven publish` invocation."""
 
     pub path: str = "."
+    # The folder `oven compile-closure` wrote for this source Loaf, whose units are released with it.
+    pub closure: str = ""
     pub output: str = ""
     pub mirror: str = ""
     pub dry_run: bool = false
 
 
 pub def parse_publish(arguments: list[str]) -> Result[PublishRequest, str]:
-    """Parse `oven publish [PATH] [--output DIR] [--mirror DIR] [--dry-run]`."""
+    """Parse `oven publish [PATH] [--closure DIR] [--output DIR] [--mirror DIR] [--dry-run]`."""
     mut request = PublishRequest()
     mut path_seen = false
     mut index = 0
     while index < len(arguments):
         argument = arguments[index]
-        if argument in ["--output", "--mirror"]:
+        if argument in ["--closure", "--output", "--mirror"]:
             if index + 1 >= len(arguments) or arguments[index + 1] == "" or arguments[index + 1].startswith("-"):
                 return Err(f"`{argument}` needs a directory")
-            if argument == "--output":
+            if argument == "--closure":
+                request.closure = arguments[index + 1]
+            elif argument == "--output":
                 request.output = arguments[index + 1]
             else:
                 request.mirror = arguments[index + 1]
@@ -59,6 +66,8 @@ pub def parse_publish(arguments: list[str]) -> Result[PublishRequest, str]:
         index += 1
     if request.dry_run and request.mirror != "":
         return Err("`--dry-run` sends nothing; it does not take `--mirror`")
+    if request.closure != "" and request.mirror != "":
+        return Err("`--mirror` takes the source Loaf alone; it does not take `--closure`")
     return Ok(request)
 
 
@@ -70,7 +79,8 @@ pub def publish_project(request: PublishRequest, oven: str) -> Result[PreparedPu
     1. Select the archive copy admission selects, and refuse a name, dependency, document or lock the registry or a
        consumer cannot take, before any build.
     2. Build the packed bytes alone, and carry the executable representation that build produced.
-    3. Write the source Loaf and retain its name, version and digest for reporting before any hand-off.
+    3. Write the release assets, the source Loaf and the units compiled from it, and the `publication.comic` that names
+       them; retain the name, version and digest for reporting before any hand-off.
     """
     # 1. One selection: the published archive is the admitted one, plus publication products.
     root = match root_project(Path(request.path))?:
@@ -85,8 +95,8 @@ pub def publish_project(request: PublishRequest, oven: str) -> Result[PreparedPu
     # The carried lock is the committed one: a missing or stale lock is refused, never written here.
     _ = lock_project(LockCommand(path=root.0, check=true))?
     # Where it goes is settled before the build: a mirror that holds the version, or an identity this toolchain has no
-    # transport for, refuses the request first.
-    output = publication_path(root, request.output, intent.name, intent.version)
+    # transport for, refuses the request first, and so does a closure without this version's units.
+    release = release_path(root, request.output, intent.name, intent.version)
     mut mirror: Option[Mirror] = None
     mut hosted = ""
     if request.mirror != "":
@@ -94,7 +104,10 @@ pub def publish_project(request: PublishRequest, oven: str) -> Result[PreparedPu
         opened.require_new(intent.name, intent.version)?
         mirror = Some(opened)
     else:
-        hosted = hosted_handoff(request.dry_run, output)?
+        hosted = hosted_handoff(request.dry_run, release)?
+    mut compiled: Option[PublishedUnits] = None
+    if request.closure != "":
+        compiled = Some(PublishedUnits.open(Path(request.closure), intent.name, intent.version)?)
     # 2. A file the compile reads that the archive lacks fails here, naming its declaration.
     kinds = facets(selected)
     members = [entry.path for entry in selected.entries]
@@ -106,21 +119,46 @@ pub def publish_project(request: PublishRequest, oven: str) -> Result[PreparedPu
         entries.append(product)
         entries = checked_paths(entries)?
         archive = write_archive(entries)?
-    # 3. Keep the verified bytes when no representation extends them, and report before the hand-off.
-    published = write_source_loaf(output, archive, entries, selected.manifest, selected.lock)?
-    lines = [
+    # 3. Keep the verified bytes when no representation extends them. Every unit is checked and packed before the
+    # release folder changes, so a refusal leaves an earlier release whole.
+    mut packed: list[UnitArchive] = []
+    mut others: list[str] = []
+    if let Some(units) = compiled:
+        units.require_source(content_digest(archive))?
+        packed = units.archives()?
+        others = units.others.clone()
+    stem = asset_stem(intent.name, intent.version)
+    folder = ReleaseFolder.open(release, intent.name, intent.version)?
+    source = folder.add(f"{stem}.tar", archive)?
+    mut assets: list[HandoffAsset] = []
+    mut closure: Option[HandoffAsset] = None
+    if let Some(units) = compiled:
+        written, document = units.write(folder, packed)?
+        assets = written
+        closure = Some(document)
+    count = len(assets)
+    record = PublicationHandoff(
+        package=intent.name, version=intent.version, archive=Some(source), units=assets, closure=closure, yank=None,
+    )
+    named = folder.hand_off(record)?
+    mut lines = [
         f"prepared {intent.name} {intent.version}",
-        f"  source Loaf: {output.0}",
-        f"  digest: {published.digest}",
+        f"  source Loaf: {release.joinpath(source.name).0}",
+        f"  digest: {source.digest}",
         f"  bytes: {len(archive)}",
         f"  facets: {listed(kinds)}",
-        f"  members: {len(published.members)}",
+        f"  members: {len(entries)}",
         f"  executable representation: {representation}",
+        f"  compiled units: {count}",
+        f"  hand-off: {named.0}",
+        attested_line(record),
     ]
+    if len(others) > 0:
+        lines.append(f"  closure.comic also names: {", ".join(others)}")
     return Ok(PreparedPublication(
         lines=lines,
         data=archive,
-        digest=published.digest,
+        digest=source.digest,
         kind=PublicationKind.SourceLoaf,
         mirror=mirror,
         hosted=hosted,
@@ -210,12 +248,12 @@ def facets(selected: SelectedArchive) -> list[str]:
     return kinds
 
 
-pub def publication_path(root: Path, output: str, name: str, version: str) -> Path:
+pub def release_path(root: Path, output: str, name: str, version: str) -> Path:
     """
-    Where the source Loaf is written below `--output DIR` or the project's `target/publication`: `SCOPE/NAME/VERSION`,
-    as the registry's index lays its versions out, so that no two Loaves share a file.
+    The folder of a version's release assets below `--output DIR` or the project's `target/publication`:
+    `SCOPE/NAME/VERSION`, as the registry's index lays its versions out, so that no two Loaves share a folder.
     """
     directory = match output:
         "" => root.joinpath("target/publication")
         _ => Path(output)
-    return directory.joinpath(name).joinpath(f"{version}.tar")
+    return directory.joinpath(name).joinpath(version)

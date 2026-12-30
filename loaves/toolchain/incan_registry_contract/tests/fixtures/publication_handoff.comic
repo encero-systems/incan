@@ -1,0 +1,21 @@
+n_94db5bbb417d00.HandoffAsset = Record { digest: string, name: string }
+
+n_b59d2bb5422b00.PublicationHandoff = Record {
+    archive: n_94db5bbb417d00.HandoffAsset? = None
+    yank: n_94db5bbb417d00.HandoffAsset? = None
+    version: string
+    closure: n_94db5bbb417d00.HandoffAsset? = None
+    package: string
+    units: list<n_94db5bbb417d00.HandoffAsset>
+}
+
+n_b59d2bb5422b00.PublicationHandoff << [
+    (("sha256:archive", "loaf-1.0.0.tar"), version="1.0.0", package="fixture/loaf", units=[]),
+    (
+        version="1.0.0",
+        closure=("sha256:closure", "closure.comic"),
+        package="fixture/loaf",
+        units=[(digest="sha256:unit", name="unit.loaf")],
+    ),
+    (yank=("sha256:request", "loaf-1.0.0.yank.comic"), version="1.0.0", package="fixture/loaf", units=[]),
+]

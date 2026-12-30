@@ -5,19 +5,12 @@ only from an index line the registry signed that records its publisher, and an e
 
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
-from pub::incan_registry_contract import AdoptedProvenance, ClosureResult, CloveProvenance, RecordCodec
+from pub::incan_registry_contract import AdoptedProvenance, CloveProvenance
 from test_authored_index_fixture import AuthoredRegistry, authored_record
-from closure_activation import activate_locked_units
-from closure_command import ClosureSourceAdmission, compile_closure_command
-from closure_compile import (
-    ActivatedUnit, ClosureOptions, ClosureProducer, FactContext, FactState, NativeClosureContext, PreparedUnit,
-    RealizedUnit,
-)
+from authored_publication_fixtures import compiled_closure
 from closure_fixture import archived
-from closure_native_producer import compile_native_units
-from closure_output import ClosureToolchain
 from closure_sources import (
-    LockedSource, SourceIndex, admitted_index, locked_source, selected_row, stage_sources,
+    LockedSource, admitted_index, locked_source, selected_row, stage_sources,
 )
 from files import make_directory, read, read_bytes, write
 from lock_format import LockLoaf, graph_identity, lock_path, read_lock, write_lock
@@ -25,12 +18,8 @@ from project_lock import LockCommand
 from pub::incan_registry_contract.audit_feed import RevocationKind as WireRevocationKind
 from pub::incan_registry_contract.event_adopt import DerivedFrom
 from pub::incan_registry_contract.statement import StatementKind as FileKind
-from rust_link_materialize import materialize_archives
-from rust_target import compiler_version, target_configuration
 from scratch import scratch_directory
 from target_source_lock import TargetSources, lock_target_sources
-from toolchain import load_toolchain, rust_compiler
-from unit_freshness import compiler_fingerprint
 from unix_source_mode import set_unix_source_mode
 
 const NAME: str = "incan/tiny"
@@ -62,7 +51,7 @@ pub def test_an_authored_version_locks_at_revision_zero_builds_and_stays_pinned(
     assert locked_source(entry)? == source
     assert not lock_target_sources(LockCommand(path=consumer.0, check=true), plan)?.changed
     assert not lock_target_sources(LockCommand(path=consumer.0), plan)?.changed
-    compiled = compiled_closure(root, consumer, plan.index)?
+    compiled = compiled_closure(root, consumer, root.joinpath("sources"), plan.index)?
     assert len(compiled.refused) == 0 and len(compiled.units) == 1, f"{len(compiled.units)} units"
     assert compiled.units[0].loaf == NAME and compiled.units[0].revision == 0
     assert compiled.units[0].checksum == source.checksum
@@ -310,36 +299,6 @@ def stage(root: Path, registry: AuthoredRegistry, source: LockedSource) -> Resul
         {source.key(): source}, root.joinpath("sources"), registry.index()?, folder.path(), set_unix_source_mode,
     )?
     return Ok(None)
-
-
-def compiled_closure(root: Path, consumer: Path, index: SourceIndex) -> Result[ClosureResult, str]:
-    """Compile the consumer's lock through the closure command, with the selected toolchain's native compiler."""
-    toolchain = load_toolchain()?
-    rustc = rust_compiler(toolchain)
-    configuration = target_configuration(rustc)?
-    selected = ClosureToolchain(
-        rustc=compiler_version(rustc)?.split("\n")[0].strip(), target=configuration.triple,
-        compiler=compiler_fingerprint(toolchain)?,
-    )
-    out = root.joinpath("closure")
-    options = ClosureOptions(
-        locks=[lock_path(consumer).0], profile="debug", sources=root.joinpath("sources").0, index=index.root.0,
-        out=out.0,
-    )
-    admission = ClosureSourceAdmission(index=index, set_source_mode=set_unix_source_mode)
-    producer = ClosureProducer(activate=activate_locked_units, fact=plain_fact, compile=compile_plain)
-    assert compile_closure_command(options, admission, producer, selected, toolchain, configuration)? == 0i32
-    return RecordCodec.one[ClosureResult](read_bytes(out.joinpath("closure.comic"))?)
-
-
-def plain_fact(_context: FactContext, _unit: ActivatedUnit) -> Result[FactState, str]:
-    """The fixture library has no build script, so no recorded fact applies."""
-    return Ok(FactState.Ready(None))
-
-
-def compile_plain(context: NativeClosureContext, units: list[PreparedUnit]) -> Result[list[RealizedUnit], str]:
-    """The launcher's own native producer."""
-    return compile_native_units(context, units, materialize_archives)
 
 
 def copy_file(source: Path, destination: Path) -> Result[None, str]:

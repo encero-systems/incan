@@ -1,0 +1,102 @@
+"""An authored Loaf, its consumer and the closure of a consumer's lock, for the publication and authored lock tests."""
+
+from std.fs import Path
+from pub::incan_registry_contract import ClosureResult, HandoffAsset, PublicationHandoff, RecordCodec
+from closure_activation import activate_locked_units
+from closure_command import ClosureSourceAdmission, compile_closure_command
+from closure_compile import (
+    ActivatedUnit, ClosureOptions, ClosureProducer, FactContext, FactState, NativeClosureContext, PreparedUnit,
+    RealizedUnit,
+)
+from closure_native_producer import compile_native_units
+from closure_output import ClosureToolchain
+from closure_sources import SourceIndex
+from files import make_directory, read_bytes, write
+from lock_format import lock_path
+from publication_handoff import HANDOFF_FILE
+from rust_link_materialize import materialize_archives
+from rust_target import compiler_version, target_configuration
+from toolchain import load_toolchain, rust_compiler
+from unit_freshness import compiler_fingerprint
+from unix_source_mode import set_unix_source_mode
+
+pub const NAME: str = "incan/widgets"
+pub const VERSION: str = "0.1.0"
+pub const PUBLISHER: str = "https://github.com/incan/widgets/.github/workflows/publish.yml@refs/tags/v0.1.0"
+
+
+pub def read_handoff(release: Path) -> Result[PublicationHandoff, str]:
+    """The one hand-off record a release folder carries, as the registry reads it."""
+    return RecordCodec.one[PublicationHandoff](read_bytes(release.joinpath(HANDOFF_FILE))?)
+
+
+pub def names_asset(asset: Option[HandoffAsset], name: str, digest: str) -> bool:
+    """Whether a hand-off names this asset with this digest."""
+    return match asset:
+        Some(named) => named.name == name and named.digest == digest
+        None => false
+
+
+pub def widgets(root: Path, name: str) -> Result[None, str]:
+    """An Incan library whose one function calls its Rust facet, which reads one compile-time input."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("rust/src"))?
+    write(root.joinpath("loaf.toml"), (
+        f'[project]\nname = "{name}"\nversion = "{VERSION}"\nlicense = "MIT"\n\n[incan.source]\nroot = "src"\n\n'
+        + '[rust]\nname = "widgets_native"\nbuild-script = false\n\n[rust.source]\nroot = "rust"\n'
+        + 'inputs = ["rust/src/width.txt"]\n'
+    ))?
+    write(root.joinpath("src/lib.incn"), (
+        "from rust::widgets_native import width\n\n\npub def doubled_width() -> int:\n"
+        + '    """Twice the width the Rust facet reads from its compile-time input."""\n    return width() * 2\n'
+    ))?
+    write(root.joinpath("rust/src/lib.rs"), (
+        'pub fn width() -> i64 {\n    include_str!("width.txt").trim().parse().unwrap_or(0)\n}\n'
+    ))?
+    write(root.joinpath("rust/src/width.txt"), "21\n")?
+    write(root.joinpath("README.md"), "# Widgets\n")?
+    return write(root.joinpath("LICENSE"), "MIT fixture license\n")
+
+
+pub def consumer_project(root: Path) -> Result[None, str]:
+    """A program that depends on the published Loaf by its registry name."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), (
+        '[project]\nname = "widgets-consumer"\nversion = "0.1.0"\n\n[project.scripts]\nmain = "src/main.incn"\n\n'
+        + f'[dependencies]\nwidgets = {{ loaf = "{NAME}", version = "{VERSION}" }}\n'
+    ))?
+    return write(root.joinpath("src/main.incn"), (
+        "from pub::widgets import doubled_width\n\n\ndef main() -> None:\n"
+        + '    """Print the published width."""\n    println(doubled_width())\n'
+    ))
+
+
+pub def compiled_closure(
+    root: Path, consumer: Path, sources: Path, index: SourceIndex,
+) -> Result[ClosureResult, str]:
+    """Compile the consumer's lock through the closure command, with the selected toolchain's native compiler."""
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    configuration = target_configuration(rustc)?
+    selected = ClosureToolchain(
+        rustc=compiler_version(rustc)?.split("\n")[0].strip(), target=configuration.triple,
+        compiler=compiler_fingerprint(toolchain)?,
+    )
+    out = root.joinpath("closure")
+    options = ClosureOptions(
+        locks=[lock_path(consumer).0], profile="debug", sources=sources.0, index=index.root.0, out=out.0,
+    )
+    admission = ClosureSourceAdmission(index=index, set_source_mode=set_unix_source_mode)
+    producer = ClosureProducer(activate=activate_locked_units, fact=plain_fact, compile=compile_plain)
+    assert compile_closure_command(options, admission, producer, selected, toolchain, configuration)? == 0i32
+    return RecordCodec.one[ClosureResult](read_bytes(out.joinpath("closure.comic"))?)
+
+
+def plain_fact(_context: FactContext, _unit: ActivatedUnit) -> Result[FactState, str]:
+    """The fixture library has no build script, so no recorded fact applies."""
+    return Ok(FactState.Ready(None))
+
+
+def compile_plain(context: NativeClosureContext, units: list[PreparedUnit]) -> Result[list[RealizedUnit], str]:
+    """The launcher's own native producer."""
+    return compile_native_units(context, units, materialize_archives)

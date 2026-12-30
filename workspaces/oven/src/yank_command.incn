@@ -5,13 +5,12 @@ The registry records the signed yank event; a lock that already pins the version
 """
 
 from std.fs import Path
-from pub::incan_registry_contract import RecordCodec, YankRequest
+from pub::incan_registry_contract import PublicationHandoff, RecordCodec, YankRequest
 from pub::incan_registry_contract.handoffs import YankAction
 from cli_help import refused_option
-from files import make_directory
-from publication import publish_binary
+from publication_handoff import ReleaseFolder, asset_stem, attested_line
 from publish_command import require_authored_name
-from registry_mirror import Mirror, PreparedPublication, PublicationKind, content_digest, hosted_handoff
+from registry_mirror import Mirror, PreparedPublication, PublicationKind, hosted_handoff
 from semver_req import parse_version
 
 pub const YANK_USAGE: str = "oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]"
@@ -71,13 +70,15 @@ pub def yank_version(command: YankCommand) -> Result[PreparedPublication, str]:
 
     1. Check the name as a publication's, the exact version and where the request goes: a mirror must hold the version
        unyanked, and a hosted send is refused.
-    2. Encode the contract's `YankRequest` as one COMIC document and write it beside the caller.
+    2. Encode the contract's `YankRequest` as one COMIC document and write it with the `publication.comic` that
+       names it.
     3. Retain the prepared bytes and selected destination for the later hand-off.
     """
     # 1. A request for a name no publisher may own, or for a version the mirror cannot yank, is never written.
     require_authored_name(command.name)?
     _ = parse_version(command.version).map_err((reason) => f"version `{command.version}`: {reason}")?
-    output = Path(command.output).joinpath(command.name).joinpath(f"{command.version}.yank.comic")
+    # `yank` is no version, so a yank never shares a folder with a publication.
+    release = Path(command.output).joinpath(command.name).joinpath("yank").joinpath(command.version)
     mut mirror: Option[Mirror] = None
     mut hosted = ""
     if command.mirror != "":
@@ -85,22 +86,28 @@ pub def yank_version(command: YankCommand) -> Result[PreparedPublication, str]:
         opened.require_yankable(command.name, command.version)?
         mirror = Some(opened)
     else:
-        hosted = hosted_handoff(command.dry_run, output)?
+        hosted = hosted_handoff(command.dry_run, release)?
     # 2. The request is the record the publisher's workflow attests; Oven makes no signature.
     request = YankRequest(
         action=YankAction.Yank, package=command.name, version=command.version, reason=command.reason.strip(),
     )
     data = RecordCodec.comic([request])?
-    digest = content_digest(data)
-    make_directory(output.parent())?
-    publish_binary(output, data)?
+    stem = asset_stem(command.name, command.version)
+    folder = ReleaseFolder.open(release, command.name, command.version)?
+    asset = folder.add(f"{stem}.yank.comic", data)?
+    record = PublicationHandoff(
+        package=command.name, version=command.version, archive=None, units=[], closure=None, yank=Some(asset),
+    )
+    named = folder.hand_off(record)?
     lines = [
         f"yank request {command.name} {command.version}",
-        f"  request: {output.0}",
-        f"  digest: {digest}",
+        f"  request: {release.joinpath(asset.name).0}",
+        f"  digest: {asset.digest}",
+        f"  hand-off: {named.0}",
+        attested_line(record),
         "  a lock that pins this version keeps it; a new resolution skips it",
     ]
     # 3. The CLI reports the prepared request before the registry receives its bytes.
     return Ok(PreparedPublication(
-        lines=lines, data=data, digest=digest, kind=PublicationKind.YankRequest, mirror=mirror, hosted=hosted,
+        lines=lines, data=data, digest=asset.digest, kind=PublicationKind.YankRequest, mirror=mirror, hosted=hosted,
     ))

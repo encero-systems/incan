@@ -90,7 +90,7 @@ pub def create_source_loaf(
     )
 
 
-pub def write_source_loaf(
+def write_source_loaf(
     output: Path, archive: bytes, entries: list[TarEntry], manifest: bytes, lock: Option[OvenLock],
 ) -> Result[SourceLoaf, str]:
     """Write `archive`, the canonical RFC 125 tar of `entries`, at `output` and return its digest and members."""

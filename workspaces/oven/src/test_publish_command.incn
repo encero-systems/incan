@@ -6,12 +6,16 @@ from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract import RecordCodec, YankRequest
 from pub::incan_registry_contract.handoffs import YankAction
 from test_authored_index_fixture import AuthoredRegistry, authored_record
+from authored_publication_fixtures import (
+    NAME, PUBLISHER, VERSION, consumer_project, names_asset, read_handoff, widgets,
+)
 from closure_fixture import installed_oven
 from closure_sources import LockedSource, stage_sources
 from files import make_directory, read, read_bytes, write
 from lock_format import lock_path, read_lock
 from project_lock import LockCommand, lock_project
-from publish_command import PublishRequest, publication_path, publish_project, require_authored_name
+from publication_handoff import HANDOFF_FILE
+from publish_command import PublishRequest, publish_project, release_path, require_authored_name
 from publish_verification import REPRESENTATION_SUFFIX
 from registry_mirror import Mirror, content_digest
 from scratch import scratch_directory
@@ -22,9 +26,6 @@ from target_source_lock import TargetSources, lock_target_sources
 from unix_source_mode import set_unix_source_mode
 from yank_command import YankCommand, yank_version
 
-const NAME: str = "incan/widgets"
-const VERSION: str = "0.1.0"
-const PUBLISHER: str = "https://github.com/incan/widgets/.github/workflows/publish.yml@refs/tags/v0.1.0"
 const IDENTITY_VARIABLES: FrozenList[str] = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
 
 
@@ -68,7 +69,8 @@ pub def test_a_published_loaf_reaches_the_mirror_a_consumer_lock_and_a_yank(mut 
     lines = prepared.lines
     assert not mirror.joinpath("blobs").exists(), "preparation handed the archive over before it was reported"
     assert lines[0] == f"prepared {NAME} {VERSION}", "\n".join(lines)
-    archive = root.joinpath(f"out/{NAME}/{VERSION}.tar")
+    release = root.joinpath(f"out/{NAME}/{VERSION}")
+    archive = release.joinpath(f"widgets-{VERSION}.tar")
     data = read_bytes(archive)?
     digest = content_digest(data)
     assert f"  digest: {digest}" in lines, "\n".join(lines)
@@ -80,6 +82,10 @@ pub def test_a_published_loaf_reaches_the_mirror_a_consumer_lock_and_a_yank(mut 
     ]:
         assert member in checked.members, f"members: {checked.members}"
     assert "src/lib.incn" in checked.members, f"members: {checked.members}"
+    handoff = read_handoff(release)?
+    assert handoff.package == NAME and handoff.version == VERSION
+    assert names_asset(handoff.archive, archive.name(), digest)
+    assert len(handoff.units) == 0 and handoff.closure is None and handoff.yank is None
     represented = [member for member in checked.members if member.endswith(REPRESENTATION_SUFFIX)]
     assert len(represented) == 1, f"the executable representation is missing: {checked.members}"
     _ = prepared.handoff()?
@@ -107,13 +113,17 @@ pub def test_a_published_loaf_reaches_the_mirror_a_consumer_lock_and_a_yank(mut 
     yanked = yank_version(YankCommand(
         name=NAME, version=VERSION, reason="widths overflow", output=root.0, mirror=mirror.0,
     ))?
-    request_bytes = read_bytes(root.joinpath(f"{NAME}/{VERSION}.yank.comic"))?
+    withdrawal = root.joinpath(f"{NAME}/yank/{VERSION}")
+    request_bytes = read_bytes(withdrawal.joinpath(f"widgets-{VERSION}.yank.comic"))?
     yank = RecordCodec.one[YankRequest](request_bytes)?
     assert yank.action == YankAction.Yank and yank.package == NAME and yank.reason == "widths overflow"
     assert not mirror.joinpath("content").exists(), "preparation handed the yank over before it was reported"
     _ = yanked.handoff()?
     assert read_bytes(mirror.joinpath(f"content/sha256/{content_digest(request_bytes)[7:]}"))? == request_bytes
     assert f"  digest: {content_digest(request_bytes)}" in yanked.lines, "\n".join(yanked.lines)
+    asked = read_handoff(withdrawal)?
+    assert names_asset(asked.yank, f"widgets-{VERSION}.yank.comic", content_digest(request_bytes))
+    assert asked.archive is None and len(asked.units) == 0 and asked.closure is None
     mut withdrawn = record.clone()
     withdrawn.yanked = true
     registry.publish_line(withdrawn)?
@@ -167,10 +177,10 @@ pub def test_publication_refuses_an_adoption_scope_an_undeclared_input_and_a_hos
     match yank_version(yank):
         Ok(_) => return Err("a yank was sent without a transport")
         Err(reason) => assert "no hosted transport" in reason, reason
-    assert not root.joinpath(f"{NAME}/{VERSION}.yank.comic").exists(), "a refused yank was written"
+    assert not root.joinpath(NAME).exists(), "a refused yank was written"
     prepared = publish_project(PublishRequest(path=author.0, dry_run=true), oven)?
     assert prepared.handoff()?.startswith("dry run: nothing was sent")
-    assert author.joinpath(f"target/publication/{NAME}/{VERSION}.tar").is_file()
+    assert author.joinpath(f"target/publication/{NAME}/{VERSION}/widgets-{VERSION}.tar").is_file()
     # A Rust-only binary still has a Rust facet, without an explicit library type.
     binary = root.joinpath("binary")
     make_directory(binary.joinpath("src"))?
@@ -185,7 +195,7 @@ pub def test_publication_refuses_an_adoption_scope_an_undeclared_input_and_a_hos
     tool = publish_project(PublishRequest(path=binary.0, dry_run=true), oven)?
     assert "  facets: rust" in tool.lines, "\n".join(tool.lines)
     assert "  executable representation: none" in tool.lines, "\n".join(tool.lines)
-    tool_archive = binary.joinpath(f"target/publication/incan/widget-tool/{VERSION}.tar")
+    tool_archive = binary.joinpath(f"target/publication/incan/widget-tool/{VERSION}/widget-tool-{VERSION}.tar")
     tool_digest = content_digest(read_bytes(tool_archive)?)
     assert "src/tool.rs" in read_source_loaf(tool_archive, tool_digest)?.members
     return Ok(None)
@@ -266,16 +276,16 @@ pub def test_a_mirror_takes_only_what_its_digests_and_index_allow() -> Result[No
         Ok(_) => return Err("a version the mirror does not hold was yanked")
         Err(reason) => assert "is not published in" in reason, reason
     assert not root.joinpath(NAME).exists(), "a refused yank was written"
-    assert publication_path(root, "out", "a-b/c", VERSION) != publication_path(root, "out", "a/b-c", VERSION)
+    assert release_path(root, "out", "a-b/c", VERSION) != release_path(root, "out", "a/b-c", VERSION)
     for name in ["a-b/c", "a/b-c"]:
         _ = yank_version(YankCommand(name=name, version=VERSION, reason="unused", output=root.0, dry_run=true))?
-        assert root.joinpath(f"{name}/{VERSION}.yank.comic").is_file(), name
+        assert root.joinpath(f"{name}/yank/{VERSION}/{HANDOFF_FILE}").is_file(), name
     # A hand-off refusal keeps the prepared identity and digest on stdout, before the CLI reports failure.
     registry.publish_line(authored_record(NAME, VERSION, digest, ["rust"], PUBLISHER))?
     _ = yank_version(YankCommand(
         name=NAME, version=VERSION, reason="bad width", output=root.0, mirror=registry.root.0,
     ))?
-    request_bytes = read_bytes(root.joinpath(f"{NAME}/{VERSION}.yank.comic"))?
+    request_bytes = read_bytes(root.joinpath(f"{NAME}/yank/{VERSION}/widgets-{VERSION}.yank.comic"))?
     request_digest = content_digest(request_bytes)
     occupied = registry.root.joinpath(f"content/sha256/{request_digest[7:]}")
     make_directory(occupied.parent())?
@@ -302,27 +312,6 @@ def refused(author: Path, expected: str) -> Result[None, str]:
     return Ok(None)
 
 
-def widgets(root: Path, name: str) -> Result[None, str]:
-    """An Incan library whose one function calls its Rust facet, which reads one compile-time input."""
-    make_directory(root.joinpath("src"))?
-    make_directory(root.joinpath("rust/src"))?
-    write(root.joinpath("loaf.toml"), (
-        f'[project]\nname = "{name}"\nversion = "{VERSION}"\nlicense = "MIT"\n\n[incan.source]\nroot = "src"\n\n'
-        + '[rust]\nname = "widgets_native"\nbuild-script = false\n\n[rust.source]\nroot = "rust"\n'
-        + 'inputs = ["rust/src/width.txt"]\n'
-    ))?
-    write(root.joinpath("src/lib.incn"), (
-        "from rust::widgets_native import width\n\n\npub def doubled_width() -> int:\n"
-        + '    """Twice the width the Rust facet reads from its compile-time input."""\n    return width() * 2\n'
-    ))?
-    write(root.joinpath("rust/src/lib.rs"), (
-        'pub fn width() -> i64 {\n    include_str!("width.txt").trim().parse().unwrap_or(0)\n}\n'
-    ))?
-    write(root.joinpath("rust/src/width.txt"), "21\n")?
-    write(root.joinpath("README.md"), "# Widgets\n")?
-    return write(root.joinpath("LICENSE"), "MIT fixture license\n")
-
-
 def computed_input(root: Path) -> Result[None, str]:
     """A Rust library that reads a file by a computed path, without the declaration such a path needs."""
     make_directory(root.joinpath("src"))?
@@ -338,16 +327,3 @@ def computed_input(root: Path) -> Result[None, str]:
     write(root.joinpath("data/label.txt"), "widgets\n")?
     write(root.joinpath("README.md"), "# Widgets\n")?
     return write(root.joinpath("LICENSE"), "MIT fixture license\n")
-
-
-def consumer_project(root: Path) -> Result[None, str]:
-    """A program that depends on the published Loaf by its registry name."""
-    make_directory(root.joinpath("src"))?
-    write(root.joinpath("loaf.toml"), (
-        '[project]\nname = "widgets-consumer"\nversion = "0.1.0"\n\n[project.scripts]\nmain = "src/main.incn"\n\n'
-        + f'[dependencies]\nwidgets = {{ loaf = "{NAME}", version = "{VERSION}" }}\n'
-    ))?
-    return write(root.joinpath("src/main.incn"), (
-        "from pub::widgets import doubled_width\n\n\ndef main() -> None:\n"
-        + '    """Print the published width."""\n    println(doubled_width())\n'
-    ))

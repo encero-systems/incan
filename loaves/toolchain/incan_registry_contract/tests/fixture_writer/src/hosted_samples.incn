@@ -6,8 +6,8 @@ from samples import sample_index_version, sample_resolution_graph
 from pub::records import CloveProvenance, IndexVersion
 from pub::records.c_sysroot import CSysroot, SysrootPackage
 from pub::records.handoffs import (
-    AssetProposal, BakeRefusals, HarvestProposal, NativeTrace, PackedUnit, PackedUnits,
-    ProposalProject, ProposalSource, Refusal, YankAction, YankRequest,
+    AssetProposal, BakeRefusals, HandoffAsset, HarvestProposal, NativeTrace, PackedUnit, PackedUnits,
+    ProposalProject, ProposalSource, PublicationHandoff, Refusal, YankAction, YankRequest,
 )
 from pub::records.pins import BakeToolchain, CToolchainRelease, ImageRef, LinuxImages
 from pub::records.audit_feed import (
@@ -35,6 +35,16 @@ pub def verify_hosted(regenerate: bool) -> Result[None, str]:
     check[YankRequest]("yank_request", [YankRequest(action=YankAction.Yank, package="fixture/loaf", version="1.0.0",
         reason="fixture"), YankRequest(action=YankAction.Unyank, package="fixture/loaf", version="1.0.0",
         reason="resolved")], regenerate)?
+    source = HandoffAsset(name="loaf-1.0.0.tar", digest="sha256:archive")
+    check[PublicationHandoff]("publication_handoff", [
+        PublicationHandoff(package="fixture/loaf", version="1.0.0", archive=Some(source), units=[], closure=None,
+            yank=None),
+        PublicationHandoff(package="fixture/loaf", version="1.0.0", archive=None,
+            units=[HandoffAsset(name="unit.loaf", digest="sha256:unit")],
+            closure=Some(HandoffAsset(name="closure.comic", digest="sha256:closure")), yank=None),
+        PublicationHandoff(package="fixture/loaf", version="1.0.0", archive=None, units=[], closure=None,
+            yank=Some(HandoffAsset(name="loaf-1.0.0.yank.comic", digest="sha256:request"))),
+    ], regenerate)?
     check[BakeToolchain]("bake_toolchain", [BakeToolchain(commit="commit", bundles={"target": "digest"})], regenerate)?
     image = ImageRef(repository="fixture/image", tag="fixture", digest="sha256:fixture")
     check[CToolchainRelease]("c_toolchain_release", [CToolchainRelease(llvm="version", llvm_source_sha256="source",

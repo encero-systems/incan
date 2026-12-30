@@ -104,7 +104,73 @@ oven publish . --dry-run
 
 If verification reports a file that the Loaf reads while compiling but its archive omits, add that file to `[rust.source] inputs`, keeping any other inputs, and publish again. The diagnostic names the relative path and manifest. Check the prepared name, version and digest before sending the archive; a published name and version are permanent.
 
-For a hosted publishing workflow, prepare with `--dry-run`, attest the archive and hand it to the registry's authored publication route. This toolchain has no hosted transport. A local registry mirror accepts `oven publish . --mirror DIR` instead. See [`oven publish`](../reference/cli_reference.md#oven-publish) for options, destinations and refusals.
+Publish from a workflow the registry recorded as a trusted publisher of the scope. This toolchain has no hosted transport, so the workflow prepares the release assets, attests every file `publication.comic` names, and attaches them to a release of the repository. The registry reads `publication.comic` from that release.
+
+Use two jobs. `oven publish` builds the Loaf, which runs compile-time code of the Loaf and its dependencies, so the job that runs it gets no write permission and no identity. The second job has the publisher's identity and runs no code of the project. This example publishes `acme/widgets` when a version tag such as `v0.1.0` is pushed:
+
+```yaml
+name: publish
+on:
+  push:
+    tags: ["v*"]
+permissions: {}
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Install the toolchain here and put its bin directory on PATH.
+      - run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - run: oven publish --dry-run --output release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/acme/widgets/${{ env.VERSION }}/
+          if-no-files-found: error
+  attest-and-release:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            release/*.tar
+            release/*.loaf
+            release/closure.comic
+      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
+
+The upload names the folder of the tagged version, so a tag that differs from the manifest's version stops the workflow. `publication.comic` itself needs no attestation. The command's `attest:` line names the files to attest; for `oven yank` that is the one `.yank.comic` file, attached with its `publication.comic`.
+
+### Release compiled units
+
+Compiled units come in a second release. `oven compile-closure` compiles a version from the registry's index, so the version must be in the index first.
+
+1. Release the source Loaf as above and wait until the registry's index holds the version.
+2. In a separate project, depend on this Loaf alone and save its lock. The closure states every registry Loaf of the lock it was compiled from, so the lock of a larger project would publish the names and versions of its other Loaves.
+3. Compile that lock with [`oven compile-closure`](../reference/cli_reference.md#oven-compile-closure).
+4. Check out the commit you released, and run `oven publish --dry-run --closure DIR --output release` with the same toolchain. The source Loaf must have the same bytes as in the first release; otherwise the units are refused. Read the `closure.comic also names:` line, if there is one, before you continue.
+5. Attest and attach the files as above, under another tag on the same commit, such as `v0.1.0-units`. `VERSION` stays the Loaf's version, so the workflow of this release takes the suffix off the tag.
+
+The compile and `oven publish` both run project code, so they belong in the job without the identity.
+
+### Publish to a local mirror
+
+A local registry mirror accepts `oven publish . --mirror DIR` instead. See [`oven publish`](../reference/cli_reference.md#oven-publish) for options, destinations and refusals.
 
 ## Prepare source inputs for copying and publication
 
