@@ -29,10 +29,10 @@ def test_a_test_source_written_in_a_string_defines_no_test() -> Result[None, str
 
 
 def test_each_differing_id_names_the_side_that_lacks_it() -> Result[None, str]:
-    """An unlisted test and a listed id no source defines are both named, and agreeing ids are not."""
+    """Refuse missing ids, unscheduled sources and invalid local imports while honoring aliases and declared roots."""
     defined = set(["a.incn::test_new", "a.incn::test_kept"])
     listed = set(["a.incn::test_kept", "b.incn::test_gone"])
-    findings = differences(defined, listed, defined)
+    mut findings = differences(defined, listed, defined)
     assert findings == [
         "workspaces/contracts/oven-tests.txt lacks a.incn::test_new, which a test source defines",
         "workspaces/contracts/oven-tests.txt names b.incn::test_gone, which no test source defines",
@@ -54,4 +54,39 @@ def test_each_differing_id_names_the_side_that_lacks_it() -> Result[None, str]:
     write(root, consumer + "loaf.toml", "[project]\nname = \"consumer\"\n")?
     _ = git(root, ["add", "."])?
     assert check(root)? == []
+    # Listed definitions must also name modules and exported items that exist in this tree.
+    source = "workspaces/oven/src/test_unit.incn"
+    write(root, source, "from missing import value\ndef test_unit() -> None:\n    pass\n")?
+    findings = check(root)?
+    assert len(findings) == 1 and "missing" in findings[0] and "test_unit.incn:1" in findings[0], str(findings)
+    write(root, "workspaces/oven/src/missing.incn", "pub def value() -> int:\n    return 7\n")?
+    assert check(root)? == []
+    write(root, source, "from missing import (\n    absent as value,\n)\ndef test_unit() -> None:\n    pass\n")?
+    findings = check(root)?
+    assert len(findings) == 1 and "absent" in findings[0] and "export" in findings[0], str(findings)
+    write(root, source, "from missing import value as other\ndef test_unit() -> None:\n    pass\n")?
+    assert check(root)? == []
+    for malformed in ["from missing import ()", "from missing import", "from missing"]:
+        write(root, source, malformed + "\ndef test_unit() -> None:\n    pass\n")?
+        match check(root):
+            Ok(_) => return Err(f"a malformed test import was accepted: {malformed}")
+            Err(why) => assert "test_unit.incn: line 1" in why and "import" in why, why
+    write(root, source, "from\tmissing\timport\tvalue\ndef test_unit() -> None:\n    pass\n")?
+    assert check(root)? == []
+    write(
+        root, source,
+        'import rust::regex @ "1"\nimport rust::regex with ["unicode"]\ndef test_unit() -> None:\n    pass\n',
+    )?
+    assert check(root)? == [], "native provider annotations are the compiler's responsibility"
+    # Declared roots take precedence over a conventional src directory, for both manifest spellings.
+    for selection in ["[incan.source]\nroot = 'code'\n", "[build]\nsource-root = 'code'\n"]:
+        write(root, consumer + "loaf.toml", "[project]\nname = 'consumer'\n" + selection)?
+        write(root, consumer + "code/helper.incn", "pub const value: int = 7\n")?
+        write(root, consumer + "src/helper.incn", "pub const stale: int = 0\n")?
+        write(root, consumer + "tests/test_records.incn", "from loaf.helper import value\ndef test_records() -> None:\n    pass\n")?
+        assert check(root)? == []
+    write(root, source, "from missing import (\n    value,\ndef test_unit() -> None:\n    pass\n")?
+    match check(root):
+        Ok(_) => return Err("an unclosed test import list was accepted")
+        Err(why) => assert "test_unit.incn" in why and "closing parenthesis" in why, why
     return Ok(None)

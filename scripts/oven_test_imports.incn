@@ -1,0 +1,275 @@
+"""Resolve test sources' local imports against authored modules without building Oven or loading native providers."""
+
+from rust::std::rc import Rc
+from std.fs import Path
+from std.toml import TomlValue
+from check_support import read, source_lines
+from oven_test_literals import closing_quote, test_name
+
+
+model SourceModule:
+    """The small immutable import/export projection retained after its source text is released."""
+
+    statements: list[tuple[int, str]]
+    exported: set[str]
+
+
+pub model TestImports:
+    """One inventory pass's shared module projections and visited source graph; no cache survives the pass."""
+
+    modules: Dict[str, Rc[SourceModule]] = {}
+    visited: set[str] = set()
+    roots: Dict[str, Path] = {}
+
+    pub def check(mut self, source: Path) -> Result[list[str], str]:
+        """
+        Resolve the scheduled test's local source graph.
+
+        1. Visit each reached module once, sharing its compact parsed import and export projection.
+        2. Resolve local imports in reference order and report missing modules or exported declarations.
+        """
+        mut findings: list[str] = []
+        mut pending = [source]
+        # 1. Pop an owned path before adding more work; no queue element stays borrowed across its growth.
+        while len(pending) > 0:
+            path = pending.pop()
+            if path.0 in self.visited:
+                continue
+            self.visited.add(path.0)
+            root = self.source_root(path)?
+            current = self.module(path)?
+            for line, statement in current.as_ref().statements:
+                for module, names in imports(statement):
+                    if external(module):
+                        continue
+                    # 2. External providers stay the compiler's responsibility; local modules come from this tree.
+                    mut target = resolve_module(path, root, module)
+                    # Fallback can replace this compact name list; its copy is bounded by this import clause.
+                    mut selected_names = names.clone()
+                    if target is None and len(selected_names) == 0:
+                        # `import module.item` may bind an exported item rather than a submodule.
+                        parts = module.replace("::", ".").split(".")
+                        if len(parts) > 1:
+                            selected_names = [parts[len(parts) - 1]]
+                            target = resolve_module(path, root, ".".join(parts[:len(parts) - 1]))
+                    match target:
+                        None => findings.append(
+                            f"{path.0}:{line}: import `{module}` names no local module; "
+                            + "correct the import or add the module at its source-root path",
+                        )
+                        Some(found) =>
+                            imported = self.module(found)?
+                            for name in selected_names:
+                                if name in imported.as_ref().exported:
+                                    continue
+                                match resolve_module(path, root, module + "." + name):
+                                    Some(nested) => pending.append(nested)
+                                    None => findings.append(
+                                        f"{path.0}:{line}: `{module}` does not export `{name}`; "
+                                        + "correct the imported name or publish it in the module",
+                                    )
+                            pending.append(found)
+        return Ok(findings)
+
+    pub def definitions(mut self, source: Path) -> Result[list[str], str]:
+        """Use the already parsed scheduled source for its test ids without rereading or reparsing it."""
+        current = self.module(source)?
+        mut names: list[str] = []
+        for _line, statement in current.as_ref().statements:
+            if let Some(name) = test_name(statement):
+                names.append(name)
+        return Ok(names)
+
+    def source_root(mut self, source: Path) -> Result[Path, str]:
+        """Select the owning manifest's declared or conventional root, parsing each reached manifest once."""
+        mut directory = source.parent()
+        while not directory.joinpath("loaf.toml").is_file():
+            parent = directory.parent()
+            if parent.0 == directory.0 or parent.0 in ["", "."]:
+                return Ok(source.parent())
+            directory = parent
+        if let Some(selected) = self.roots.get(directory.0):
+            return Ok(selected.clone())
+        manifest = directory.joinpath("loaf.toml")
+        document = TomlValue.parse(read(manifest)?).map_err(
+            (error) => f"{manifest.0}: {error.message()}; correct the test project's manifest",
+        )?
+        authored = document.get_optional[str]("incan.source.root").map_err(
+            (error) => f"{manifest.0}: {error.message()}; correct the test project's Incan source-root declaration",
+        )?
+        legacy = document.get_optional[str]("build.source-root").map_err(
+            (error) => f"{manifest.0}: {error.message()}; correct the test project's Incan source-root declaration",
+        )?
+        if authored is not None and legacy is not None:
+            return Err(f"{manifest.0}: two Incan source roots are declared; keep only [incan.source] root")
+        root = match (authored, legacy):
+            (Some(declared), None) => directory.joinpath(declared)
+            (None, Some(declared)) => directory.joinpath(declared)
+            _ => match directory.joinpath("src").is_dir():
+                true => directory.joinpath("src")
+                false => directory.clone()
+        self.roots[directory.0] = root.clone()
+        return Ok(root)
+
+    def module(mut self, path: Path) -> Result[Rc[SourceModule], str]:
+        """Read and project each module once; sharing a handle never copies its statements or export set."""
+        if let Some(found) = self.modules.get(path.0):
+            return Ok(found.clone())
+        text = read(path)?
+        lines = source_lines(text)?
+        parsed = statements(lines).map_err((why) => f"{path.0}: {why}")?
+        published = exports(lines, parsed)
+        found = Rc.new(SourceModule(statements=parsed, exported=published))
+        self.modules[path.0] = found.clone()
+        return Ok(found)
+
+
+def statements(lines: list[str]) -> Result[list[tuple[int, str]], str]:
+    """Top-level declarations outside fixture literals, joining parenthesized imports and skipping comments."""
+    mut found: list[tuple[int, str]] = []
+    mut quote = ""
+    mut pending = ""
+    mut start = 0
+    for index in range(len(lines)):
+        line = lines[index]
+        if quote == "":
+            if pending != "":
+                if line != "" and line[0] not in " \t#" and not line.startswith(")"):
+                    return Err(f"line {start}: import list has no closing parenthesis; close it with `)`")
+                pending += " " + " ".join(line.split("#")[0].replace("\t", " ").split_whitespace())
+                if ")" in pending:
+                    found.append((start, pending))
+                    pending = ""
+            elif line != "" and line[0] not in " \t#":
+                statement = " ".join(line.split("#")[0].replace("\t", " ").split_whitespace())
+                if len(imports(statement)) > 0 and "(" in statement and ")" not in statement:
+                    pending = statement
+                    start = index + 1
+                else:
+                    found.append((index + 1, statement))
+        quote = closing_quote(line, quote)
+    if pending != "":
+        return Err(f"line {start}: import list has no closing parenthesis; close it with `)`")
+    if quote != "":
+        return Err("source has an unclosed triple-quoted string; add its closing triple quote")
+    for line, statement in found:
+        validate_import(statement).map_err((why) => f"line {line}: {why}")?
+    return Ok(found)
+
+
+def validate_import(statement: str) -> Result[None, str]:
+    """Refuse incomplete module/name/alias clauses before treating a source import as a valid graph edge."""
+    mut text = statement.replace("pub from ", "from ")
+    if text == "from" or text.startswith("from "):
+        parts = text[5:].split(" import ")
+        if len(parts) != 2 or parts[0].strip() == "":
+            return Err("malformed from import; write `from module import name`")
+        text = "import " + parts[1].replace("(", "").replace(")", "")
+    if text == "import" or text.startswith("import "):
+        items = [item.strip() for item in text[7:].split(",") if item.strip() != ""]
+        if len(items) == 0:
+            return Err("import has no names; name a module or exported declaration")
+        for item in items:
+            words = item.split_whitespace()
+            if external(words[0]):
+                continue
+            if len(words) != 1 and not (len(words) == 3 and words[1] == "as"):
+                return Err("malformed import name or alias; write `name` or `name as alias`")
+    return Ok(None)
+
+
+pub def imports(statement: str) -> list[tuple[str, list[str]]]:
+    """The module and original imported names, preserving path roots and discarding local aliases."""
+    text = statement.replace("pub from ", "from ")
+    if text.startswith("from ") and " import " in text:
+        parts = text[5:].split(" import ")
+        names = [
+            item.strip().split(" as ")[0] for item in parts[1].replace("(", "").replace(")", "").split(",")
+            if item.strip() != ""
+        ]
+        return [(parts[0].strip(), names)]
+    if text.startswith("import "):
+        return [(item.strip().split(" as ")[0], []) for item in text[7:].split(",")]
+    return []
+
+
+def exports(lines: list[str], declarations: list[tuple[int, str]]) -> set[str]:
+    """Public declaration and re-export names, without treating fixture text as declarations."""
+    mut names: set[str] = set()
+    for _line, statement in declarations:
+        if not statement.startswith("pub "):
+            continue
+        if statement.startswith("pub from "):
+            items = statement.split(" import ")
+            if len(items) == 2:
+                for item in items[1].replace("(", "").replace(")", "").split(","):
+                    words = item.strip().split(" as ")
+                    if words[0] != "":
+                        names.add(words[len(words) - 1])
+            continue
+        words = statement[4:].replace("async ", "").split(" ")
+        if len(words) > 1:
+            name = words[1].split("(")[0].split("[")[0].split(":")[0].split("=")[0]
+            names.add(name)
+    # Public enum variants are also module exports, including their explicit aliases.
+    mut in_enum = false
+    mut quote = ""
+    for line in lines:
+        if quote == "" and line.strip() != "" and not line.strip().startswith("#"):
+            if line[0] not in " ":
+                in_enum = line.startswith("pub enum ")
+            elif in_enum and line.startswith("    ") and not line.startswith("     "):
+                mut variant = line.strip()
+                if variant.startswith("alias "):
+                    variant = variant[6:]
+                name = variant.split("(")[0].split(" ")[0].split("=")[0].split(":")[0]
+                if name != "" and name[0] not in "\"'@":
+                    names.add(name)
+        quote = closing_quote(line, quote)
+    return names
+
+
+def external(module: str) -> bool:
+    """Native, standard, package and Python imports are owned by compiled providers, not local module discovery."""
+    for root in ["rust", "std", "pub", "python", "this"]:
+        if module == root or module.startswith(root + ".") or module.startswith(root + "::"):
+            return true
+    return false
+
+
+
+def resolve_module(source: Path, root: Path, module: str) -> Option[Path]:
+    """Follow the reference's local-first, source-root and explicit relative module lookup order."""
+    mut text = module.replace("::", ".")
+    mut base = source.parent()
+    if text.startswith(".") and not text.startswith(".."):
+        return None
+    mut relative = false
+    if text.startswith("loaf."):
+        base = root
+        text = text[5:]
+        relative = true
+    elif text.startswith(".."):
+        text = text[1:]
+        while text.startswith("."):
+            if base.0 == root.0:
+                return None
+            base = base.parent()
+            text = text[1:]
+        relative = true
+    while text.startswith("super."):
+        if base.0 == root.0:
+            return None
+        base = base.parent()
+        text = text[6:]
+        relative = true
+    mut candidates = [base]
+    if not relative:
+        candidates.append(root)
+    for directory in candidates:
+        name = directory.joinpath(text.replace(".", "/"))
+        for suffix in [".incn", ".incan", "/mod.incn", "/mod.incan", "/__init__.incn", "/__init__.incan"]:
+            path = Path(name.0 + suffix)
+            if path.is_file():
+                return Some(path)
+    return None

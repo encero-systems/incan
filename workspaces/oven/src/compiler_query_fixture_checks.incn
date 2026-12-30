@@ -104,7 +104,6 @@ def verify_earlier_manifest_is_absent(project: Path) -> Result[None, str]:
     return Ok(None)
 
 
-
 def verify_public_editor_report() -> Result[None, str]:
     """The documented editor report renders the typed index, omitting only absent markdown."""
     member = EditorMember(name="call", kind="function", detail="pub::words", markdown=None)

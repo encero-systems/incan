@@ -1,0 +1,51 @@
+"""Track triple-quoted fixture literals while scanning authored test declarations and imports."""
+
+
+pub def closing_quote(line: str, open: str) -> str:
+    """The triple quote still open after `line`, given the one open before it, or "" when none is."""
+    mut quote = open.clone()
+    mut index = 0
+    while index < len(line):
+        if quote == "":
+            if line[index:index + 3] in ["\"\"\"", "'''"]:
+                quote = line[index:index + 3]
+                index += 3
+                continue
+            if line[index] == "#":
+                return ""
+            if line[index] in ["\"", "'"]:
+                index = after_short_string(line, index)
+                continue
+        elif line[index] == "\\":
+            index += 2
+            continue
+        elif line[index:index + 3] == quote:
+            quote = ""
+            index += 3
+            continue
+        index += 1
+    return quote
+
+
+def after_short_string(line: str, start: int) -> int:
+    """The index after the one-line string literal that opens at `start`, or the line's end when it does not close."""
+    mut index = start + 1
+    while index < len(line):
+        if line[index] == "\\":
+            index += 2
+        elif line[index] == line[start]:
+            return index + 1
+        else:
+            index += 1
+    return len(line)
+
+
+pub def test_name(line: str) -> Option[str]:
+    """The name a top-level `def test_NAME(` line defines, with an optional `pub` and `async`."""
+    mut rest = line.clone()
+    for prefix in ["pub ", "async "]:
+        if rest.startswith(prefix):
+            rest = rest[len(prefix):]
+    if not rest.startswith("def test_") or "(" not in rest:
+        return None
+    return Some(rest[len("def "):].split("(")[0])
