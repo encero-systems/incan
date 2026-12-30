@@ -6,7 +6,7 @@ from files import make_directory
 from git_loaf_selection import member_directories, missing_root, selected_loaf
 from git_sources import GitRequest
 from loaf_source_manifest import selection_with
-from loaf_sources import LoafSelection, loaf_source_paths_with, order_source_entries
+from loaf_sources import LoafSelection, loaf_source_paths_with, order_source_entries, rust_crate_roots
 from manifest_intent import ManifestSnapshot
 from manifest_models import LocalDependency, ManifestEvidence
 from std.hash import sha256
@@ -21,7 +21,9 @@ from manifest_errors import IntakeError, IntakeErrorKind
 from manifest_fields import refusal
 from source_archive_codec import TarEntry, checked_paths
 from source_file_names import SourceFileNames, SourceName
-from rust_source_literals import rust_literal_inputs
+from c_source_literals import CSourceClosure
+from rust_source_closure import RustSourceClosure
+from rust_source_literals import rust_inputs, selected_literals
 from workspace_version import VersionDocument, VersionLookup
 from workspace_inheritance import workspace_members
 from error_text import intake_result, toml_result
@@ -150,6 +152,9 @@ pub class GitSourceSelection with VersionLookup:
         chosen_owner = Rc.new(GitSourceOwner(root=chosen.root, name=chosen.name))
         mut selected: Dict[str, Rc[GitSourceOwner]] = {"loaf.toml": chosen_owner}
         mut selections: list[GitLockSelection] = []
+        mut closures: Dict[str, RustSourceClosure] = {}
+        mut c_closures: Dict[str, CSourceClosure] = {}
+        mut c_owners: Dict[str, Rc[GitSourceOwner]] = {}
         mut index = 0
         while index < len(pending):
             directory = pending[index].clone()
@@ -169,7 +174,18 @@ pub class GitSourceSelection with VersionLookup:
                 root=directory, name=name, version=selection.intent.version,
                 owner=self.lock_owner(selection, workspace)?,
             ))
-            paths = loaf_source_paths_with(selection, self.names).map_err((reason) => f"Loaf {name}: {reason}")?
+            mut c_files: list[str] = []
+            paths = loaf_source_paths_with(selection, self.names, c_files).map_err(
+                (reason) => f"Loaf {name}: {reason}",
+            )?
+            c_root = folded_path("", directory.0)
+            c_closures[c_root] = CSourceClosure(
+                root=directory, files=set([folded_path("", file) for file in c_files]),
+            )
+            c_owners[c_root] = owner.clone()
+            closures[directory.0] = RustSourceClosure(
+                root=directory, crate_roots=rust_crate_roots(selection, self.names)?,
+            )
             for file in paths:
                 relative = repository_path(file, self.root)?
                 if place_below(file, directory.0) is None:
@@ -178,38 +194,84 @@ pub class GitSourceSelection with VersionLookup:
             self.path_dependencies(directory, name, selection.intent.dependencies, pending)?
             for environment in selection.intent.environment_local_dependencies.values():
                 self.path_dependencies(directory, name, environment, pending)?
-        # 3. Manifests reuse their snapshot; each selected payload read extends the literal Rust input closure.
+        # 3. Each selected blob extends its source owner's literal-input closure once.
+        mut entries = self.archive_payloads(selected, closures, c_closures, c_owners)?
+        # 4. A workspace lock is read and parsed once, then sliced through the shared archive rule per Loaf.
+        self.closure_locks(selections, entries)?
+        order_source_entries(entries)?
+        return checked_paths(entries)
+
+    def archive_payloads(
+        self, mut selected: Dict[str, Rc[GitSourceOwner]], mut closures: Dict[str, RustSourceClosure],
+        mut c_closures: Dict[str, CSourceClosure], c_owners: Dict[str, Rc[GitSourceOwner]],
+    ) -> Result[list[TarEntry], str]:
+        """
+        Read the selected blobs once and close literal inputs before judging directory placement.
+
+        C contexts drain before ordinary files, completing ancestor contexts before nested ones. Thus every payload
+        is scanned once under the widest reaching C root, even if a nested dependency owns its placement. Its archive
+        owner remains the one already assigned by selection; newly reached files belong to their C context.
+        """
+        # Manifests reuse their snapshot; each selected payload read extends the literal source closure.
         mut entries: list[TarEntry] = []
         mut pending_files = sorted(list(selected.keys()))
+        # Folded ancestor paths sort before their descendants; exhaust each one's full C reach before moving on.
+        c_roots = sorted(list(c_closures.keys()))
+        mut c_pending: Dict[str, list[str]] = {}
+        for root in c_roots:
+            c_pending[root] = [
+                repository_path(file, self.root)? for file in sorted([path for path in c_closures[root].files])
+            ]
+        mut c_root_index = 0
+        mut c_index = 0
         mut file_index = 0
-        while file_index < len(pending_files):
-            path = pending_files[file_index]
-            file_index += 1
+        mut read: set[str] = set()
+        while file_index < len(pending_files) or c_root_index < len(c_roots):
+            mut path = ""
+            mut c_root: Option[str] = None
+            if c_root_index < len(c_roots):
+                root = c_roots[c_root_index]
+                if c_index == len(c_pending[root]):
+                    c_root_index += 1
+                    c_index = 0
+                    continue
+                c_root = Some(root)
+                path = c_pending[root][c_index]
+                c_index += 1
+            else:
+                path = pending_files[file_index]
+                file_index += 1
+            if path in read:
+                continue
+            read.add(path)
             owner = selected[path].clone()
             member = self.regular(path, owner.as_ref().name)?
             data = self.content(path, member)?
-            inputs = rust_literal_inputs(owner.as_ref().root, self.root.joinpath(path).0, data, self.names)?
+            mut inputs: list[str] = []
+            if path.endswith(".rs"):
+                file = self.root.joinpath(path).0
+                scan = rust_inputs(file, data)?
+                inputs = selected_literals(owner.as_ref().root, file, scan.literals, self.names)?
+                closures[owner.as_ref().root.0].add(file, scan, inputs)
+            if let Some(root) = c_root:
+                for input in c_closures[root].inputs(self.root.joinpath(path).0, data, self.names)?:
+                    relative = repository_path(input, self.root)?
+                    if relative not in selected:
+                        selected[relative] = c_owners[root].clone()
+                    c_pending[root].append(relative)
             entries.append(TarEntry(path=path, executable=member.mode == "100755", data=data))
             for input in inputs:
                 relative = repository_path(input, self.root)?
                 if relative not in selected:
                     selected[relative] = owner.clone()
                     pending_files.append(relative)
+        for directory in sorted(list(closures.keys())):
+            closures[directory].require_inputs(self.names)?
         if self.names.has_literal_directories():
-            required = set(self.names.literal_roots())
-            mut grouped: Dict[str, list[str]] = {}
-            for entry in entries:
-                owner = folded_path("", selected[entry.path].as_ref().root.0)
-                if owner in required:
-                    if owner not in grouped:
-                        grouped[owner] = []
-                    grouped[owner].append(self.root.joinpath(entry.path).0)
-            for owner in sorted(list(required)):
-                self.names.require_literal_directories(Path(owner), grouped[owner])?
-        # 4. A workspace lock is read and parsed once, then sliced through the shared archive rule per Loaf.
-        self.closure_locks(selections, entries)?
-        order_source_entries(entries)?
-        return checked_paths(entries)
+            files = [self.root.joinpath(entry.path).0 for entry in entries]
+            for owner in self.names.literal_roots():
+                self.names.require_literal_directories(Path(owner), files)?
+        return Ok(entries)
 
     def path_dependencies(
         self, directory: Path, name: str, dependencies: list[LocalDependency], mut pending: list[Path],

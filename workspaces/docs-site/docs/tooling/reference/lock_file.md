@@ -17,7 +17,7 @@ Unknown fields are refused.
 
 ## Toolchain table
 
-`toolchain.version` is required. `toolchain.identity` records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. A different build identity within the same version leaves the lock current for ordinary execution when the selected graph is identical. `--locked` and `oven lock --check` require the recorded version and build identity. When the build identity is the only difference, `oven lock --check` reports `toolchain build identity (RECORDED -> ACTIVE)` on stderr and `oven lock` prints it on stdout. `oven lock` records the active identity, keeps the recorded mode unless `--versions` selects another, and retains exact producer selections that still satisfy the graph.
+`toolchain.version` is required. `toolchain.identity` records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. A different build identity within the same version leaves the lock current for ordinary execution when the selected graph is identical. `--locked` and `oven lock --check` require the recorded version and build identity. When the build identity is the only difference, `oven lock --check` reports the recorded and active identities on stderr and `oven lock` reports them on stdout. See [lock troubleshooting](../how-to/troubleshooting.md#resolve-a-lock-mismatch). `oven lock` records the active identity, keeps the recorded mode unless `--versions` selects another, and retains exact producer selections that still satisfy the graph.
 
 ## Loaf entries
 
@@ -72,7 +72,7 @@ Each `[[interop.artifact]]` table requires `name` and `kind`, which is `static`,
 | `capability` | String | A `system` artifact's toolchain or SDK capability. |
 | `origin` | Inline table | The artifact's declared origin: `source`, `revision` and `license`, all required. |
 
-A digest of a header or artifact file, as of every other interop fact, is part of `graph`. With `--locked`, a changed contract is refused, naming ``the C interop contract of `TARGET` `` or, for an artifact, ``KIND artifact `NAME` of `TARGET` ``, followed by `` in `PACKAGE` `` for a path dependency's target. Unknown fields in `[[interop]]`, `[[interop.artifact]]` and `origin` are refused.
+A digest of a header or artifact file, as of every other interop fact, is part of `graph`. With `--locked`, a changed contract is refused, naming its target and, for an artifact, its kind and name. A path dependency's target also names its package. Unknown fields in `[[interop]]`, `[[interop.artifact]]` and `origin` are refused.
 
 ## Graph identity
 

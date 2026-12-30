@@ -1,0 +1,9 @@
+[project]
+name = "rust_input_names_no_file"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+leaf = { path = "leaf" }

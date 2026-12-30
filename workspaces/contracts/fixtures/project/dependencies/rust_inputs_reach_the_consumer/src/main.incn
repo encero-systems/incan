@@ -1,0 +1,13 @@
+# behavior: a local Rust Loaf is admitted and built with a literal, a declared computed and a conditional missing include (#3731)
+# fresh-project:
+# cli-commands:
+#   oven run src/main.incn
+# expect-stdout:
+#   14
+
+from rust::leaf import value
+
+
+def main() -> None:
+    """Reach the Rust Loaf that is admitted by copy."""
+    println(value())

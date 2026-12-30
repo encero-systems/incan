@@ -37,17 +37,31 @@ name = "counter"
 path = "src/main.rs"
 ```
 
-A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are not supported in 0.6; their declarations are refused. `rlib` is spelled `lib` in the manifest. `dylib` is excluded: that dynamic-library format has no stable interface between compiler versions. Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
+A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are not supported in 0.6; their declarations are refused. `rlib` is spelled `lib` in the manifest. `dylib` is excluded. See [native library boundaries](../explanation/projects_today.md#native-library-boundaries). Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
 
 ## Source inputs
 
-Literal paths in `include_str!`, `include_bytes!`, `include!` and `#[path = "…"]` select existing files relative to the containing Rust file; `#[path]` inside an inline module includes that module's directory. Publication, copy admission and pinned Git source selection carry these files without an `inputs` entry. A compile that can load a procedural macro is contained by default. Of the Loaf's files it may read exactly these, the unit's `.rs` files and the files in `inputs`, each granted by name and never by folder; editing one of them rebuilds the unit. Newly selected `.rs` files select their literal inputs in turn. Plain and raw string literals are recognized after comments are discarded. A file also listed in `inputs` is carried once. Absolute file inputs and absolute inline directory attributes used by a file input are refused; use relative paths. Existing targets outside the Loaf are refused before packing or copying, naming the Rust file, line and literal path and requiring the input to move inside the Loaf. Selected files and every traversed parent, including a parent canceled by `..`, must not be symbolic links. A path that needs an empty directory with no selected file beneath it is refused; the source archive carries regular files only. Use a path through the directories of the selected files. `oven.lock` is the generated closure lock and cannot also be a Rust source input; use a separate authored file for such input. Missing relative literal targets are ignored during source selection; rustc reports a missing input if an active compilation needs it.
+Literal paths in `include_str!`, `include_bytes!`, `include!` and `#[path = "…"]` select existing files relative to the containing Rust file; `#[path]` inside an inline module includes that module's directory. Publication, copy admission and pinned Git source selection carry these files without an `inputs` entry. A compile that can load a procedural macro is contained by default. Of the Loaf's files it may read exactly these, the unit's `.rs` files and the files in `inputs`, each granted by name and never by folder; editing one of them rebuilds the unit. Newly selected `.rs` files select their literal inputs in turn. Plain and raw string literals are recognized after comments are discarded. A file also listed in `inputs` is carried once. Absolute file inputs and absolute inline directory attributes used by a file input are refused. Existing targets outside the Loaf are refused before packing or copying, naming the Rust file, line and literal path. Selected files and every traversed parent, including a parent canceled by `..`, must not be symbolic links. A path that needs an empty directory with no selected file beneath it is refused. `oven.lock` is the generated closure lock and cannot also be a Rust source input. See [source-input preparation](../how-to/dependencies.md#prepare-source-inputs-for-copying-and-publication) and [source-archive boundaries](../explanation/projects_today.md#source-archive-boundaries).
 
-Paths computed with `concat!`, `env!` or another macro are not discovered statically. Their files, and files a procedural macro opens itself, are the only ones that still require `rust.source.inputs`; a contained compile is refused such a file, and when the compiler's message names it the refusal gives the `inputs` line to add. Conditions are not evaluated during source selection. For a Rust filename other than `mod.rs`, inline path inputs are selected in both the ordinary-module and explicitly located module contexts when those targets exist.
+Paths computed with `concat!`, `env!` or another macro are not discovered statically. Their files, and files a procedural macro opens itself, are the only ones that still require `rust.source.inputs`; a contained compile is refused such a file, and when the compiler's message names it the refusal gives the `inputs` line to add. For a Rust filename other than `mod.rs`, inline path inputs are selected in both the ordinary-module and explicitly located module contexts when those targets exist.
+
+Before packing, copy admission and pinned Git selection, the inputs of the code a library always compiles are checked. A Loaf without a library is checked from its `rust.bin` entries. Conditions are not evaluated: an input reached only under an attribute such as `cfg`, `cfg_attr`, `test`, `feature` or a macro's, inside a macro definition or macro call, or in a file no unconditional `mod`, `#[path]` or `include!` reaches is not checked before packing, and rustc reports it if a compilation needs it. An inner attribute of that kind covers the whole file or block it stands in: a file that starts with `#![feature(…)]` or `#![cfg_attr(…)]` is not checked, nor is a file reached only through it. A checked input is refused with its Rust file and line in these cases:
+
+| Input | Refused when |
+| --- | --- |
+| Literal path | It names no file. |
+| `concat!` of string literals, with or without a leading `env!("CARGO_MANIFEST_DIR")` | The file is missing. |
+| The same | The file is outside the Loaf. |
+| The same | The file is in the Loaf, and is not an `.rs` source, a literal input or listed in `inputs`. |
+| Any other expression | `inputs` is empty. |
+
+A path under `env!("OUT_DIR")` names a build product and is not checked. See [source-input refusals](../how-to/troubleshooting.md#resolve-a-rust-source-input-refusal) for repairs.
+
+Literal input paths must match the stored case of every component. `OVEN-SOURCE-CASE` names the stored spelling to use.
 
 ## Dependency roles and features
 
-Production requirements use [`[dependencies]`](project_configuration.md#dependencies): the entry key is the Rust extern name, and a requirement identifies a Loaf. Local path origins and selected registry Loaves use that same grammar. Features, optional activation, target conditions and the selected host or target belong to the compilation unit's identity. Procedural-macro dependencies are built for the host. Ordinary builds select compiled registry units already admitted to the installed toolchain without contacting a registry. An unavailable unit is refused with its requirement and the note `the registry was not consulted; this build selects installed compiled units`.
+Production requirements use [`[dependencies]`](project_configuration.md#dependencies): the entry key is the Rust extern name, and a requirement identifies a Loaf. Local path origins and selected registry Loaves use that same grammar. Features, optional activation, target conditions and the selected host or target belong to the compilation unit's identity. Procedural-macro dependencies are built for the host. Ordinary builds select compiled registry units already admitted to the installed toolchain without contacting a registry. An unavailable unit is refused with its requirement, identifying that selection used installed compiled units without consulting a registry. See [dependency troubleshooting](../how-to/troubleshooting.md#inspect-selected-dependencies).
 
 Development requirements use `[envs.test.dependencies]`. The root's test overlay applies to its unit-test harness and test roles. An ordinary build omits it; a dependency's test overlay does not propagate to consumers. Build-script dependency roles (`[build-dependencies]` and `[rust.build-dependencies]`) are not supported in 0.6; their declarations are refused. A `build.rs` remains inert even when it contains valid Rust or is present alongside a Rust facet.
 
@@ -83,20 +97,20 @@ needless_return = "allow"
 
 ## Refusals
 
-Manifest diagnostics include the manifest location and field. The following table gives their detail text; `VALUE`, `NAME`, `KIND` and `KEY` stand for the authored value or key.
+Manifest diagnostics identify the manifest location and field. These declarations are refused:
 
-| Declaration | Detail |
+| Declaration | Refusal condition |
 | --- | --- |
-| `rust.type = 'rlib'` | `rust.type = 'rlib' is refused; write rust.type = 'lib'` |
-| `rust.type = 'dylib'` | `rust.type = 'dylib' is refused: Rust's dynamic library format has no stable interface between compiler versions; write rust.type = 'lib'` |
-| `rust.type = 'cdylib'` or `rust.type = 'staticlib'` | `rust.type = 'VALUE' is not supported in 0.6; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary` |
-| Another library type, including `bin` | `unsupported rust.type = 'VALUE'; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary` |
-| `[rust.build-dependencies] KEY = ...` | `rust.build-dependencies dependency 'KEY' is not supported in 0.6: build scripts are inert; consume a registry-adopted Loaf with recorded build facts; declare test-only requirements under [envs.test.dependencies]` |
-| `[build-dependencies] KEY = ...` | The same detail with `build-dependencies` as the field. An empty table names the table without a dependency key. |
-| `[[rust.link]] name='NAME', kind='KIND'` | `rust.link library 'NAME' with kind 'KIND' is not supported in 0.6; consume a registry-adopted Loaf with a recorded link fact` |
-| An empty `rust.link` array | `rust.link is not supported in 0.6; consume a registry-adopted Loaf with a recorded link fact` |
-| Local `rust.build-script = true` | `rust.build-script = true: NAME requires a recorded build fact for this exact binding; consume a registry-adopted Loaf with that fact; local build scripts are inert` |
-| An unsupported Rust edition | `unsupported Rust edition` |
-| Another unsupported field | `intent is outside local intake` |
+| `rust.type = 'rlib'` | The accepted manifest spelling is `lib`. |
+| `rust.type = 'dylib'` | Dynamic Rust libraries are outside the local manifest contract. |
+| `rust.type = 'cdylib'` or `rust.type = 'staticlib'` | These product types are unsupported. |
+| Another library type, including `bin` | Only `lib` and `proc-macro` are accepted. Binary roles require `[[rust.bin]]`. |
+| `[rust.build-dependencies]` or `[build-dependencies]` | Build-script dependency roles are unsupported, including empty tables. |
+| `[[rust.link]]`, including an empty array | Local native-link declarations are unsupported. |
+| Local `rust.build-script = true` | A local manifest cannot authorize build-script execution. |
+| An unsupported Rust edition | Only the editions listed under [library and binary declarations](#library-and-binary-declarations) are accepted. |
+| Another unsupported field | The field is outside the accepted manifest tables. |
+
+See [Rust-facet troubleshooting](../how-to/troubleshooting.md#resolve-a-rust-facet-declaration-refusal) for diagnostic examples and repairs.
 
 Malformed declarations are refused at the field requiring a different type, a required value or a nonempty string, before the corresponding semantic refusal. Retired development-dependency spellings name the replacement `[envs.test.dependencies]` entry. Source, dependency and toolchain access constraints also apply as specified in [project configuration](project_configuration.md).

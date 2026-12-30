@@ -9,6 +9,19 @@ from pub::incan_platform.path_components import place_below
 from pub::incan_platform.path_places import folded_path, is_absolute_path
 
 
+# The attributes that neither remove the item they stand on nor hand it to a macro.
+const INERT_ATTRIBUTES: FrozenList[str] = [
+    "allow", "warn", "deny", "forbid", "expect", "doc", "path", "inline", "derive", "repr", "must_use",
+    "non_exhaustive", "deprecated", "cold", "track_caller", "macro_use", "macro_export", "no_mangle", "no_std",
+    "recursion_limit", "proc_macro", "proc_macro_derive", "proc_macro_attribute",
+]
+# The tokens that start an item or a statement, so a closed block before one ends what stood there.
+const ITEM_STARTS: FrozenList[str] = [
+    "#", "}", "pub", "fn", "mod", "use", "struct", "enum", "union", "impl", "trait", "type", "const", "static",
+    "unsafe", "extern", "async", "let", "include", "macro_rules",
+]
+
+
 model RustToken:
     """One comment-free token, with decoded string text and its original source line."""
 
@@ -30,6 +43,32 @@ pub model RustLiteral:
     pub absolute: bool
     # The unfolded paths, so a canceled component is still checked before it disappears.
     pub places: list[str]
+    # `path` for the attribute, else the include macro's name.
+    pub form: str
+    # No condition or macro stands around it in its file, so every compile of the file reads it.
+    pub always: bool
+
+
+pub model RustComputed:
+    """One include whose path is an expression, with the path when literals and the package directory decide it."""
+
+    pub form: str
+    pub line: int
+    pub always: bool
+    pub path: Option[str] = None
+    # `path` continues the package directory instead of the containing file's.
+    pub from_package: bool = false
+    # The path names a build product, which no source archive holds.
+    pub generated: bool = false
+
+
+pub model RustInputs:
+    """What one Rust file names from its text alone: file inputs, and the module files no condition guards."""
+
+    pub literals: list[RustLiteral] = []
+    pub computed: list[RustComputed] = []
+    # Relative to the directory the file's modules are found in, without a suffix.
+    pub modules: list[str] = []
 
 
 pub def rust_literal_inputs(
@@ -42,8 +81,15 @@ pub def rust_literal_inputs(
     Existing escapes fail before placement; in-Loaf targets retain the shared inventory's parent/link checks,
     including explicit paths outside walked trees.
     """
+    return selected_literals(root, file, rust_inputs(file, data)?.literals, names)
+
+
+pub def selected_literals(
+    root: Path, file: str, literals: list[RustLiteral], names: SourceFileNames,
+) -> Result[list[str], str]:
+    """Select the existing targets of one file's scanned literals, as `rust_literal_inputs` describes."""
     mut selected: list[str] = []
-    for literal in rust_literals(file, data)?:
+    for literal in literals:
         origin = f"{file}:{literal.line}: Rust input `{literal.text}`"
         if literal.absolute:
             return Err(
@@ -69,61 +115,210 @@ pub def rust_literal_inputs(
 
 
 pub def rust_literals(file: str, data: Borrowed[bytes]) -> Result[list[RustLiteral], str]:
+    """Name only the literal include and path-attribute inputs of one Rust file."""
+    return Ok(rust_inputs(file, data)?.literals)
+
+
+pub def rust_inputs(file: str, data: Borrowed[bytes]) -> Result[RustInputs, str]:
     """
-    Name the literal include and path-attribute inputs of one Rust file from its text alone.
+    Name the include, path-attribute and module inputs of one Rust file from its text alone.
 
     1. Decode one borrowed payload into a scalar index and discard comments during tokenization.
-    2. Recognize literal forms with their original lines and inline module directories.
+    2. Recognize each form with its original line, its inline module directories and whether it always compiles.
 
     Comments and other string/character contents cannot supply syntax, and nothing here reads the file system.
     """
     if not file.endswith(".rs"):
-        return Ok([])
+        return Ok(RustInputs())
     # 1. Tokenization owns only this file's temporary scalar index and token list.
     source = str(from_utf8(data).map_err((error) => f"{file}: Rust source is not UTF-8: {error}")?)
     mut scanner = RustTokens(source=[character for character in source])
     tokens = scanner.tokens().map_err((reason) => f"{file}:{scanner.line}: {reason}")?
     # 2. Syntax and inline scope are recognized without expanding macros or evaluating conditions.
-    mut found: list[RustLiteral] = []
+    mut found = RustInputs()
     mut scopes = RustScopes()
+    mut conditions = RustConditions()
+    # A module that a path attribute places is reached through that literal, never by its name.
+    mut placed = false
     for index in range(len(tokens)):
         scopes.observe(tokens, index)
+        conditions.observe(tokens, index)
         token = tokens[index]
-        mut attribute = false
-        mut literal: Option[RustToken] = None
+        always = conditions.always()
         if not token.literal and token.text in ["include_str", "include_bytes", "include"]:
-            if index + 4 < len(tokens) and tokens[index + 1].is_syntax("!"):
-                opening = match tokens[index + 2].literal:
-                    true => ""
-                    false => tokens[index + 2].text
-                closing = match opening:
-                    "(" => ")"
-                    "[" => "]"
-                    "{" => "}"
-                    _ => ""
-                mut end = index + 4
-                if tokens[end].is_syntax(","):
-                    end += 1
-                if closing != "" and end < len(tokens) and tokens[end].is_syntax(closing):
-                    literal = Some(tokens[index + 3])
-        elif token.is_syntax("#") and index + 5 < len(tokens):
-            if (tokens[index + 1].is_syntax("[") and tokens[index + 2].is_syntax("path")
-                and tokens[index + 3].is_syntax("=") and tokens[index + 5].is_syntax("]")):
-                if not scopes.inline_attribute(index):
-                    literal = Some(tokens[index + 4])
-                    attribute = true
-        if let Some(input) = literal:
-            if not input.literal:
+            closing = include_end(tokens, index)
+            if closing == 0:
                 continue
-            bases = match attribute:
-                true => scopes.path_bases(file)
-                false => [Path(file).parent().0]
-            found.append(RustLiteral(
-                text=input.text, line=token.line,
-                absolute=is_absolute_path(input.text) or (attribute and scopes.absolute_directory()),
-                places=[Path(base).joinpath(input.text).0 for base in bases],
-            ))
+            if literal_argument(tokens, index + 3, closing):
+                text = tokens[index + 3].text.clone()
+                found.literals.append(RustLiteral(
+                    text=text, line=token.line, absolute=is_absolute_path(text),
+                    places=[Path(file).parent().joinpath(text).0], form=token.text, always=always,
+                ))
+            else:
+                mut computed = RustComputed(form=token.text, line=token.line, always=always)
+                evaluate(tokens, index + 3, closing, computed)
+                found.computed.append(computed)
+        elif token.is_syntax("#") and path_attribute(tokens, index):
+            if not scopes.inline_attribute(index):
+                text = tokens[index + 4].text.clone()
+                found.literals.append(RustLiteral(
+                    text=text, line=token.line, absolute=is_absolute_path(text) or scopes.absolute_directory(),
+                    places=[Path(base).joinpath(text).0 for base in scopes.path_bases(file)], form="path",
+                    always=always,
+                ))
+                placed = true
+        elif token.is_syntax("mod"):
+            if let Some(name) = module_name(tokens, index):
+                if name + 1 < len(tokens) and tokens[name + 1].is_syntax(";"):
+                    if always and not placed:
+                        found.modules.append(scopes.module_path(tokens[name].text))
+                    placed = false
     return Ok(found)
+
+
+def include_end(tokens: list[RustToken], index: int) -> int:
+    """The index of the token closing an include macro's argument, or zero when the name is no macro call."""
+    if index + 3 >= len(tokens) or not tokens[index + 1].is_syntax("!") or tokens[index + 2].literal:
+        return 0
+    if tokens[index + 2].text not in ["(", "[", "{"]:
+        return 0
+    return group_end(tokens, index + 2)
+
+
+def group_end(tokens: list[RustToken], opening: int) -> int:
+    """The index of the token that closes the group opened at `opening`, or zero for unbalanced text."""
+    mut depth = 0
+    for index in range(opening, len(tokens)):
+        if tokens[index].literal:
+            continue
+        if tokens[index].text in ["(", "[", "{"]:
+            depth += 1
+        elif tokens[index].text in [")", "]", "}"]:
+            depth -= 1
+            if depth == 0:
+                return index
+    return 0
+
+
+def literal_argument(tokens: list[RustToken], start: int, end: int) -> bool:
+    """Whether a macro's whole argument is one string literal, with or without a trailing comma."""
+    if start >= end or not tokens[start].literal:
+        return false
+    return start + 1 == end or (start + 2 == end and tokens[start + 1].is_syntax(","))
+
+
+def path_attribute(tokens: list[RustToken], index: int) -> bool:
+    """Whether `#[path = "..."]` starts at `index`."""
+    return (
+        index + 5 < len(tokens) and tokens[index + 1].is_syntax("[") and tokens[index + 2].is_syntax("path")
+        and tokens[index + 3].is_syntax("=") and tokens[index + 4].literal and tokens[index + 5].is_syntax("]")
+    )
+
+
+def evaluate(tokens: list[RustToken], start: int, end: int, mut computed: RustComputed) -> None:
+    """
+    Decide a computed path from `concat!`, string literals and the package directory; leave any other undecided.
+
+    `env!` of the build output directory marks the path as generated, whatever the rest of the expression says.
+    """
+    mut text: list[str] = []
+    mut decided = true
+    mut index = start.clone()
+    while index < end:
+        if tokens[index].literal:
+            text.append(tokens[index].text)
+        elif tokens[index].text in ["concat", "env"] and index + 3 < end and tokens[index + 1].is_syntax("!"):
+            if tokens[index].text == "env":
+                closing = group_end(tokens, index + 2)
+                name = tokens[index + 3].text.clone()
+                if name == "OUT_DIR":
+                    computed.generated = true
+                elif name == "CARGO_MANIFEST_DIR" and len(text) == 0 and closing > index + 3:
+                    computed.from_package = true
+                else:
+                    decided = false
+                index += 3
+                if closing > index:
+                    index = closing
+            else:
+                index += 1
+        elif tokens[index].text not in ["(", "[", "{", ")", "]", "}", ","]:
+            decided = false
+        index += 1
+    if decided:
+        computed.path = Some("".join(text))
+
+
+class RustConditions:
+    """Track whether a token stands in code that a condition, a macro or an unknown attribute may leave out."""
+
+    # One entry for the file and one for each open group: the group's contents may be left out.
+    groups: list[bool] = [false]
+    # Beside each group, whether the item now being read in it may be left out.
+    items: list[bool] = [false]
+    # The opening brackets of attributes, and whether what they hold is compiled with their item.
+    attributes: Dict[int, bool] = {}
+
+    pub def always(self) -> bool:
+        """Whether every compile of the file reads the current token."""
+        last = len(self.groups) - 1
+        return not self.groups[last] and not self.items[last]
+
+    pub def observe(mut self, tokens: list[RustToken], index: int) -> None:
+        """Enter and leave groups, items and attributes at one token; an uncertain end keeps the item open."""
+        token = tokens[index]
+        if token.literal:
+            return
+        last = len(self.groups) - 1
+        if token.text == "#":
+            self.attribute(tokens, index)
+        elif token.text in ["(", "[", "{"]:
+            mut omitted = not self.always() or macro_group(tokens, index)
+            if index in self.attributes:
+                omitted = not self.always() or not self.attributes[index]
+            self.groups.append(omitted)
+            self.items.append(false)
+        elif token.text in [")", "]", "}"]:
+            if last > 0:
+                _ = self.groups.pop()
+                _ = self.items.pop()
+            if token.text == "}" and (index + 1 == len(tokens) or tokens[index + 1].text in ITEM_STARTS):
+                self.items[len(self.items) - 1] = false
+        elif token.text == ";":
+            self.items[last] = false
+
+    def attribute(mut self, tokens: list[RustToken], index: int) -> None:
+        """Read this attribute and the ones after it on the same item, so a later condition covers an earlier input."""
+        last = len(self.groups) - 1
+        mut start = index.clone()
+        while start + 2 < len(tokens) and tokens[start].is_syntax("#"):
+            inner = tokens[start + 1].is_syntax("!")
+            opening = match inner:
+                true => start + 2
+                false => start + 1
+            # The first attribute already looked ahead through this item's whole chain.
+            if opening in self.attributes:
+                return
+            closing = group_end(tokens, opening)
+            if closing == 0 or not tokens[opening].is_syntax("["):
+                return
+            name = tokens[opening + 1].text.clone()
+            inert = name in INERT_ATTRIBUTES and not tokens[opening + 2].is_syntax(":")
+            self.attributes[opening] = name == "doc"
+            if not inert:
+                if inner:
+                    self.groups[last] = true
+                else:
+                    self.items[last] = true
+            start = closing + 1
+
+
+def macro_group(tokens: list[RustToken], index: int) -> bool:
+    """Whether a group is a macro call's argument or a `macro_rules!` body, whose tokens may never be compiled."""
+    if index > 1 and tokens[index - 1].is_syntax("!"):
+        return true
+    return index > 2 and tokens[index - 2].is_syntax("!") and tokens[index - 3].is_syntax("macro_rules")
 
 
 class RustScopes:
@@ -166,6 +361,10 @@ class RustScopes:
             if self.braces.pop():
                 _ = self.directories.pop()
 
+    pub def module_path(self, name: str) -> str:
+        """A module's path below the directory its file's modules are found in, through the open inline modules."""
+        return "/".join(self.directories + [name])
+
     pub def absolute_directory(self) -> bool:
         """Whether an inline directory attribute would bind a selected input to the author's absolute location."""
         for directory in self.directories:
@@ -191,14 +390,23 @@ class RustScopes:
 
 def inline_module(tokens: list[RustToken], index: int) -> Option[int]:
     """Locate a named inline module's opening brace, including a raw module identifier."""
-    if index >= len(tokens) or not tokens[index].is_syntax("mod"):
-        return None
-    mut opening = index + 2
-    if opening + 2 < len(tokens) and tokens[index + 1].is_syntax("r") and tokens[opening].is_syntax("#"):
-        opening += 2
-    if opening < len(tokens) and tokens[opening].is_syntax("{"):
-        return Some(opening)
+    if let Some(name) = module_name(tokens, index):
+        opening = name + 1
+        if opening < len(tokens) and tokens[opening].is_syntax("{"):
+            return Some(opening)
     return None
+
+
+def module_name(tokens: list[RustToken], index: int) -> Option[int]:
+    """The module identifier's token, excluding a raw identifier's `r#` prefix in either module form."""
+    if index + 1 >= len(tokens) or not tokens[index].is_syntax("mod"):
+        return None
+    mut name = index + 1
+    if name + 2 < len(tokens) and tokens[name].is_syntax("r") and tokens[name + 1].is_syntax("#"):
+        name += 2
+    if tokens[name].literal:
+        return None
+    return Some(name)
 
 
 class RustTokens:

@@ -1,0 +1,218 @@
+"""A Rust input that only a consumer's compile would miss is refused before a Loaf is packed or copied."""
+
+from std.fs import Path
+from rust::incan_std_testing import TestEnv
+from files import make_directory, read, write
+from git_fixtures import GitFixture, route
+from git_sources import GitRequest, GitRevisionKind
+from git_store import GitStore
+from local_admission import loaf_entries
+from loaf_local_graph import LocalFacet
+from observation import ObservationClock
+from pub::incan_platform.error_text import io_result
+from registry_units import RegistryUnits
+from rust_activation import DependencyDomain
+from rust_build import BuiltUnit, RustBuild, rust_output
+from rust_manifest import rust_facet
+from rust_units import compile_rust_library
+from scratch import scratch_directory
+from source_loaf import create_source_loaf
+from toolchain import load_toolchain, rust_compiler
+
+
+pub def test_a_rust_input_no_consumer_can_read_is_refused_before_packing() -> Result[None, str]:
+    """
+    Packing and copy admission refuse each input with the same reason, naming the Rust file, the line, the reason and
+    what admits it, and packing writes no archive. Every reached module of the library is judged.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    cases = [
+        ("literal", 'pub const A: &str = include_str!("../data/absent.txt");\n', [
+            "src/lib.rs:2: Rust input `../data/absent.txt` names no file", "add the file inside the Loaf",
+        ]),
+        ("bytes", 'pub fn a() -> usize { include_bytes!("absent.bin").len() }\n', ["`absent.bin` names no file"]),
+        ("document", '#[doc = include_str!("../ABSENT.md")]\npub struct A;\n', ["`../ABSENT.md` names no file"]),
+        ("after", '#[cfg(any())]\nfn left() {}\npub const A: &str = include_str!("absent.txt");\n', [
+            "src/lib.rs:4: Rust input `absent.txt` names no file",
+        ]),
+        ("module", "pub mod inner;\n", ["src/inner.rs:1: Rust input `absent.txt` names no file"]),
+        ("raw-module", "pub mod r#inner;\n", ["src/inner.rs:1: Rust input `absent.txt` names no file"]),
+        ("nested", "pub mod outer;\n", ["src/outer/deep.rs:1: Rust input `absent.txt` names no file"]),
+        ("concat", 'pub const A: &str = include_str!(concat!("../data/", "present.txt"));\n', [
+            "src/lib.rs:2: `include_str!` computes its path",
+            "`data/present.txt` is not among the declared Rust inputs",
+            'write inputs = ["data/present.txt"] under [rust.source] in loaf.toml',
+        ]),
+        ("package", 'pub const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));\n', [
+            "`README.md` is not among the declared Rust inputs", 'write inputs = ["README.md"]',
+        ]),
+        ("computed", 'pub const A: &str = include_str!(concat!("absent", ".txt"));\n', [
+            "`src/absent.txt` names no file",
+        ]),
+        ("outside", 'pub const A: &str = include_str!(concat!("../../", "beside.txt"));\n', [
+            "`../../beside.txt` lies outside the Loaf", "move the file inside the Loaf",
+        ]),
+        ("unknown", 'pub const A: &str = include_str!(env!("SOME_FILE"));\n', [
+            "which source selection cannot read", "list the file it names in inputs under [rust.source]",
+        ]),
+    ]
+    write(root.joinpath("beside.txt"), "beside")?
+    for name, source, expected in cases:
+        loaf = input_loaf(root.joinpath(name), source, "")?
+        archive = root.joinpath(f"{name}.loaf")
+        packed = match create_source_loaf(loaf, root.joinpath("absent.lock"), archive, true):
+            Ok(_) => return Err(f"{name}: a Loaf no consumer can build was packed")
+            Err(reason) => reason
+        for part in expected:
+            assert part in packed, f"{name}: {packed}"
+        assert loaf.0 in packed and not archive.exists(), f"{name}: {packed}"
+        match loaf_entries(loaf):
+            Ok(_) => return Err(f"{name}: a Loaf no consumer can build was copied")
+            Err(reason) => assert reason == packed, f"{name}: {reason}"
+    # A declared source root moves the library, and its modules with it.
+    moved = input_loaf(root.joinpath("moved"), "pub fn a() {}\n", "[rust.source]\nroot = 'rust'\n")?
+    make_directory(moved.joinpath("rust/src"))?
+    write(moved.joinpath("rust/src/lib.rs"), "mod part;\n")?
+    write(moved.joinpath("rust/src/part.rs"), 'pub const A: &str = include_str!("absent.txt");\n')?
+    match loaf_entries(moved):
+        Ok(_) => return Err("a missing input below the declared source root was copied")
+        Err(reason) => assert "rust/src/part.rs:1" in reason and "src/inner.rs" not in reason, reason
+    return Ok(None)
+
+
+pub def test_a_rust_input_a_condition_or_declaration_covers_is_packed() -> Result[None, str]:
+    """
+    An input stays rustc's to judge under a condition, in a macro, and in a file no unconditional module reaches. A
+    computed path is packed when its file is a Rust source, declared or a build product.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    absent = 'include_str!("absent.txt")'
+    declared = "[rust.source]\ninputs = ['data/present.txt']\n"
+    cases = [
+        ("condition", f"#[cfg(any())]\nconst A: &str = {absent};\n", ""),
+        ("later-condition", f"#[doc = {absent}]\n#[allow(dead_code)]\n#[cfg(any())]\npub struct A;\n", ""),
+        ("test", f"#[cfg(test)]\nmod tests {{\n    const A: &str = {absent};\n}}\n", ""),
+        ("test-function", f"#[test]\nfn a() {{ let _ = {absent}; }}\n", ""),
+        ("branch", f"pub fn a() {{\n    #[cfg(any())]\n    let _a = if true {{ \"\" }} else {{ {absent} }};\n}}\n", ""),
+        ("whole-file", f"#![cfg(any())]\nconst A: &str = {absent};\n", ""),
+        ("definition", f"macro_rules! a {{ () => {{ {absent} }}; }}\n", ""),
+        ("call", f"macro_rules! drop {{ ($($t:tt)*) => {{}}; }}\ndrop!({absent});\n", ""),
+        ("placed", f'#[cfg(any())]\n#[path = "absent.rs"]\nmod a;\n', ""),
+        ("conditional-module", "#[cfg(any())]\nmod inner;\n", ""),
+        ("rust-source", 'pub const A: &str = include_str!(concat!("inn", "er.rs"));\n', ""),
+        ("declared", 'pub const A: &str = include_str!(concat!("../data/", "present.txt"));\n', declared),
+        ("covered", 'pub const A: &str = include_str!(env!("SOME_FILE"));\n', declared),
+        ("generated", 'include!(concat!(env!("OUT_DIR"), "/tables.rs"));\n', ""),
+    ]
+    for name, source, manifest in cases:
+        loaf = input_loaf(root.joinpath(name), source, manifest)?
+        copied = loaf_entries(loaf).map_err((reason) => f"{name}: {reason}")?
+        packed = create_source_loaf(loaf, root.joinpath("absent.lock"), root.joinpath(f"{name}.loaf"), true)?
+        assert packed.members == [entry.path for entry in copied], name
+    # A library's consumer never builds the binary beside it.
+    tool = "[[rust.bin]]\nname = 'tool'\npath = 'tool/main.rs'\n"
+    binary = input_loaf(root.joinpath("binary"), "pub fn a() {}\n", tool)?
+    make_directory(binary.joinpath("tool"))?
+    write(binary.joinpath("tool/main.rs"), f"fn main() {{ let _ = {absent}; }}\n")?
+    _ = loaf_entries(binary)?
+    return Ok(None)
+
+
+pub def test_a_refused_computed_input_is_one_the_compile_cannot_read(mut env: TestEnv) -> Result[None, str]:
+    """
+    A file can travel and still be closed to the compile: the author's own build refuses the README that admission
+    refuses. It builds from the author's directory and from the admitted copy once the input is declared.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set("INCAN_BAKERY", root.joinpath("bakery").0)
+    source = 'pub const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));\n'
+    loaf = input_loaf(root.joinpath("author"), source, "")?
+    match compiled(loaf, root):
+        Ok(_) => return Err("an undeclared computed input was read")
+        Err(reason) => assert 'inputs = ["README.md"] under [rust.source]' in reason, reason
+    match loaf_entries(loaf):
+        Ok(_) => return Err("an input the author's own build refuses was copied")
+        Err(reason) => assert 'inputs = ["README.md"] under [rust.source]' in reason, reason
+    manifest = loaf.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "[rust.source]\ninputs = ['README.md']\n")?
+    _ = compiled(loaf, root)?
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    digest = store.admit(loaf, "inputs", loaf_entries(loaf)?, clock)?
+    copy = match store.admitted(loaf.0, digest)?:
+        Some(found) => found
+        None => return Err("the declared copy was not admitted")
+    _ = compiled(copy, root)?
+    # A computed path to one of the unit's own Rust sources needs no declaration.
+    # A store of its own: the reads recorded for one library also judge another of the same name in the same store.
+    env.set("INCAN_BAKERY", root.joinpath("own-bakery").0)
+    own = input_loaf(root.joinpath("own"), 'pub const A: &str = include_str!(concat!("inn", "er.rs"));\n', "")?
+    _ = loaf_entries(own)?
+    _ = compiled(own, root.joinpath("own-consumer"))?
+    return Ok(None)
+
+
+pub def test_a_pinned_git_loaf_is_refused_for_the_same_rust_inputs(mut env: TestEnv) -> Result[None, str]:
+    """A pinned commit is judged from its own names: a missing input is refused, and a conditional one is selected."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set("INCAN_BAKERY", root.joinpath("bakery").0)
+    env.set("GIT_CONFIG_GLOBAL", root.joinpath("gitconfig").0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    repository = GitFixture.init(root.joinpath("repository"))?
+    repository.write("loaf.toml", MANIFEST)?
+    repository.write("src/lib.rs", 'pub const A: &str = include_str!("absent.txt");\n')?
+    missing = repository.commit("a missing input")?
+    repository.write("src/lib.rs", '#[cfg(any())]\npub const A: &str = include_str!("absent.txt");\n')?
+    conditional = repository.commit("a conditional input")?
+    route([repository], root.joinpath("gitconfig"))?
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    match store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=missing,
+    ), clock):
+        Ok(_) => return Err("a pinned Loaf without its Rust input was selected")
+        Err(reason) => assert "src/lib.rs:1" in reason and "`absent.txt` names no file" in reason, reason
+    _ = store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=conditional,
+    ), clock)?
+    return Ok(None)
+
+
+const MANIFEST: str = "[project]\nname = 'inputs'\nversion = '0.1.0'\n[rust]\nname = 'inputs'\ntype = 'lib'\n"
+
+
+def input_loaf(root: Path, source: str, manifest: str) -> Result[Path, str]:
+    """
+    Write a Rust library whose first line is blank, with one present data file, a README and modules that each name an
+    absent file. Only `source` decides whether a module is reached.
+    """
+    make_directory(root.joinpath("src/outer"))?
+    make_directory(root.joinpath("data"))?
+    write(root.joinpath("loaf.toml"), str(MANIFEST) + manifest)?
+    # A crate-level attribute stays first in its file.
+    write(root.joinpath("src/lib.rs"), "\n" + source)?
+    write(root.joinpath("src/inner.rs"), 'pub const B: &str = include_str!("absent.txt");\n')?
+    write(root.joinpath("src/outer/mod.rs"), "pub mod deep;\n")?
+    write(root.joinpath("src/outer/deep.rs"), 'pub const B: &str = include_str!("absent.txt");\n')?
+    write(root.joinpath("data/present.txt"), "present")?
+    write(root.joinpath("README.md"), "# Inputs\n")?
+    return io_result(root.resolve())
+
+
+def compiled(project: Path, consumer: Path) -> Result[BuiltUnit, str]:
+    """Compile the Loaf's Rust library as an ordinary build does."""
+    toolchain = load_toolchain()?
+    declared = rust_facet(project.0)?
+    facet = LocalFacet(
+        project=project.0, domain=DependencyDomain.Target, features=[], local=[], registry=[], registry_aliases=[],
+        package=declared.package, version=declared.version,
+    )
+    request = RustBuild(
+        project=consumer.0, rustc=rust_compiler(toolchain), registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+    )
+    return compile_rust_library(facet, declared, rust_output(consumer, "debug"), request, {}, [])

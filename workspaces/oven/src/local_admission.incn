@@ -62,7 +62,10 @@ pub def admit_local(
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
         manifest = archive_manifest(snapshot, selection.intent.version)?
         sources = loaf_sources(selection)?
-        entries = loaf_archive_entries(directory, sources.files, manifest, sources.lock, names=Some(sources.names))?
+        entries = loaf_archive_entries(
+            directory, sources.files, manifest, sources.lock,
+            names=Some(sources.names), crate_roots=sources.crate_roots, c_files=sources.c_files,
+        )?
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
@@ -74,7 +77,10 @@ pub def admit_local(
         return Err(not_pinned(name, directory))
     manifest = archive_manifest(snapshot, selection.intent.version)?
     sources = loaf_sources(selection)?
-    entries = loaf_archive_entries(directory, sources.files, manifest, sources.lock, names=Some(sources.names))?
+    entries = loaf_archive_entries(
+        directory, sources.files, manifest, sources.lock,
+        names=Some(sources.names), crate_roots=sources.crate_roots, c_files=sources.c_files,
+    )?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
     digest = store.admit(directory, name, entries, clock)?
     line = admission_line(name, directory, entries, digest)
@@ -106,7 +112,10 @@ pub def loaf_entries_from_selection(
     """Pack the shared selection with its authoritative lock, including a Git view's already sliced member lock."""
     manifest = archive_manifest(snapshot, selection.intent.version)?
     sources = loaf_sources(selection)?
-    return loaf_archive_entries(selection.root, sources.files, manifest, sources.lock, names=Some(sources.names))
+    return loaf_archive_entries(
+        selection.root, sources.files, manifest, sources.lock,
+        names=Some(sources.names), crate_roots=sources.crate_roots, c_files=sources.c_files,
+    )
 
 
 
