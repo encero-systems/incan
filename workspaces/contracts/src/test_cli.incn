@@ -3,6 +3,11 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from compare import located
+from header import Header, parse_header
+from command_report import begin_commands, end_commands, remember_command
+from files import json_text, parse_json
+from std.json import JsonValue
+from run_report_contract import protected_invocation_failures, report_failures
 from files import io_result
 from run import Outcome
 
@@ -30,3 +35,165 @@ def test_a_project_directory_is_replaced_only_where_it_is_absolute() -> None:
     seen = located(outcome, Path("case"))
     assert seen.stdout == "case: case/alpha\n"
     assert seen.stderr == "at case/beta\n"
+
+
+def test_a_report_case_checks_complete_receipts_and_secret_absence() -> Result[None, str]:
+    """Positive substrings cannot hide an extra receipt, a missing denied link, or a secret in either stream."""
+    header = parse_header(
+        "# behavior: exact receipt fixture\n# environment:\n#   REPORT_TOKEN=protected-fixture-value\n" +
+        "# expect-exit: 0\n",
+    )?
+    source = complete_report()
+    accepted = Outcome(stdout=source, stderr="", code=Some(0))
+    assert report_failures(header, accepted, Path(".")) == []
+    # No positive text expectation can reject these mutations on incidental JSON layout alone.
+    for field, value in [
+        ("schema_version", JsonValue.int(2)),
+        ("command", JsonValue.string("test")),
+        ("exit_code", JsonValue.int(1)),
+        ("mode", JsonValue.string("observe")),
+        ("authority_reporting", JsonValue.string("disabled")),
+        ("complete", JsonValue.bool(false)),
+        ("receipts", JsonValue.array([])),
+        ("denied_capabilities", JsonValue.array([])),
+        ("requested_capabilities", JsonValue.array([])),
+        ("granted_capabilities", JsonValue.array([])),
+        ("diagnostics", JsonValue.array([JsonValue.string("unexpected")])),
+        ("programs", JsonValue.array([])),
+        ("redaction", JsonValue.object({"withheld_values": JsonValue.int(0)})),
+    ]:
+        mut changed = parse_json(source)?
+        changed.set(field, value).map_err((error) => error.message())?
+        outcome = Outcome(stdout=json_text(changed)?, stderr="", code=Some(0))
+        assert len(report_failures(header, outcome, Path("."))) > 0, f"report admitted invalid {field}"
+    for before, after in [
+        ('"receipts": [\n', '"receipts": [{"unexpected": true},\n'),
+        ('"id": "1.1"', '"id": "1.2"'),
+        ('"status": "allowed"', '"status": "denied"'),
+        ('"operation": "std.environ.get"', '"operation": ""'),
+        ('"receipts": ["1.2"]', '"receipts": ["1.1"]'),
+        ('"reason": "not_granted"', '"reason": "out_of_scope"'),
+        ('"value": "REPORT_TOKEN"', '"value": "OTHER_TOKEN"'),
+        ('"withheld": true', '"withheld": false'),
+        ('"dimension": "path",', '"dimension": "path", "value": "unexpected",'),
+        ('"count": 1', '"count": 2'),
+        ('"dropped_receipts": 0', '"dropped_receipts": 1'),
+        ('"receipt_batches": 1', '"receipt_batches": 0'),
+        ('"receipt_bytes": 200', '"receipt_bytes": 0'),
+    ]:
+        outcome = Outcome(stdout=source.replace(before, after), stderr="", code=Some(0))
+        assert len(report_failures(header, outcome, Path("."))) > 0, f"report admitted mutation of {before}"
+    check_test_harness_reports(header, source)?
+    ordinary_header = parse_header(
+        "# behavior: exact ordinary receipt fixture\n# environment:\n" +
+        "#   REPORT_ALLOWED=available\n#   REPORT_REFUSED=also-available\n# expect-exit: 0\n",
+    )?
+    mut ordinary = source.replace("REPORT_TOKEN", "REPORT_ALLOWED").replace("host.fs.read", "host.env.read")
+    ordinary = ordinary.replace('"dimension": "path"', '"dimension": "key"')
+    ordinary = ordinary.replace('"reason": "not_granted"', '"reason": "out_of_scope"')
+    assert report_failures(ordinary_header, Outcome(stdout=ordinary, stderr="", code=Some(0)), Path(".")) == []
+    for stdout, stderr in [
+        (source + "protected-fixture-value", ""),
+        (source, "protected-fixture-value"),
+        (source.replace('"diagnostics": []', '"diagnostics": ["protected-fixture-value"]'), ""),
+        ("malformed protected-fixture-value", ""),
+        (source.replace("std.environ.get", "\\u0070rotected-fixture-value"), ""),
+        (source.replace('"diagnostics": []', '"extra": "\\u0070rotected-fixture-value", "diagnostics": []'), ""),
+        (source.replace('"diagnostics": []', '"\\u0070rotected-fixture-value": null, "diagnostics": []'), ""),
+    ]:
+        outcome = Outcome(stdout=stdout, stderr=stderr, code=Some(0))
+        begin_commands()
+        remember_command(outcome.report())
+        mut failures = protected_invocation_failures(header, Ok(outcome), Path("."))
+        failures.extend(end_commands(true))
+        assert len(failures) > 0, "a report case admitted the protected environment value"
+        assert "protected-fixture-value" not in "\n".join(failures), "a failure message exposed the secret"
+    begin_commands()
+    remember_command(Outcome(stdout="", stderr="protected-fixture-value", code=Some(0)).report())
+    mut refused = protected_invocation_failures(header, Err("capture error: protected-fixture-value"), Path("."))
+    refused.extend(end_commands(true))
+    assert len(refused) > 0 and "protected-fixture-value" not in "\n".join(refused)
+    return Ok(None)
+
+
+def check_test_harness_reports(header: Header, source: str) -> Result[None, str]:
+    """Accept reported private-directory keys without a host list, rejecting malformed or extra authority."""
+    test_report = source.replace('"command": "run"', '"command": "test"')
+    refused = test_report.replace('"not_granted"', '"out_of_scope"')
+    fixed_grants = [
+        "host.env.read:key=REPORT_TOKEN", "host.fs.read:path", "host.fs.write:path", "host.process.spawn:executable",
+    ]
+    for names in [["CONTRACT_PRIVATE_DIRECTORY"], ["CONTRACT_PRIVATE_FIRST", "CONTRACT_PRIVATE_SECOND"]]:
+        grants = fixed_grants + [f"host.env.read:key={name}" for name in names]
+        encoded = json_text(JsonValue.array([JsonValue.string(term) for term in sorted(grants)]))?
+        complete = refused.replace('["host.env.read:key=REPORT_TOKEN"]', encoded)
+        assert report_failures(header, Outcome(stdout=complete, stderr="", code=Some(0)), Path("."), "test") == []
+        for field in ["requested_capabilities", "granted_capabilities"]:
+            mut changed = parse_json(complete)?
+            changed.set(field, JsonValue.array([])).map_err((error) => error.message())?
+            empty_grants = Outcome(stdout=json_text(changed)?, stderr="", code=Some(0))
+            assert len(report_failures(header, empty_grants, Path("."), "test")) > 0
+        mut mismatch = parse_json(complete)?
+        other = fixed_grants + ["host.env.read:key=CONTRACT_DIFFERENT_PRIVATE_DIRECTORY"]
+        mismatch.set("granted_capabilities", JsonValue.array([
+            JsonValue.string(term) for term in sorted(other)
+        ])).map_err((error) => error.message())?
+        mismatched = Outcome(stdout=json_text(mismatch)?, stderr="", code=Some(0))
+        assert len(report_failures(header, mismatched, Path("."), "test")) > 0
+    mut wrong_type = parse_json(refused)?
+    wrong_type.set("requested_capabilities", JsonValue.array([JsonValue.int(1)])).map_err(
+        (error) => error.message(),
+    )?
+    nontext = Outcome(stdout=json_text(wrong_type)?, stderr="", code=Some(0))
+    assert len(report_failures(header, nontext, Path("."), "test")) > 0
+    for additional in [
+        [], ["host.env.read:key="], ["host.env.read:key=REPORT_TOKEN"],
+        ["host.env.read:key=CONTRACT_PRIVATE", "host.env.read:key=CONTRACT_PRIVATE"],
+        ["host.env.read:key=CONTRACT_PRIVATE", "host.fs.read:path=unexpected"],
+    ]:
+        grants = fixed_grants + additional
+        encoded = json_text(JsonValue.array([JsonValue.string(term) for term in sorted(grants)]))?
+        changed = refused.replace('["host.env.read:key=REPORT_TOKEN"]', encoded)
+        invalid = Outcome(stdout=changed, stderr="", code=Some(0))
+        assert len(report_failures(header, invalid, Path("."), "test")) > 0
+    ordinary_header = parse_header(
+        "# behavior: exact ordinary receipt fixture\n# environment:\n" +
+        "#   REPORT_ALLOWED=available\n#   REPORT_REFUSED=also-available\n# expect-exit: 0\n",
+    )?
+    mut ordinary = refused.replace("REPORT_TOKEN", "REPORT_ALLOWED").replace("host.fs.read", "host.env.read")
+    ordinary = ordinary.replace('"dimension": "path"', '"dimension": "key"')
+    mut grants = [term.replace("REPORT_TOKEN", "REPORT_ALLOWED") for term in fixed_grants]
+    grants.extend(["host.env.read:key=CONTRACT_PRIVATE", "host.env.read:key=REPORT_REFUSED"])
+    encoded = json_text(JsonValue.array([JsonValue.string(term) for term in sorted(grants)]))?
+    ordinary = ordinary.replace('["host.env.read:key=REPORT_ALLOWED"]', encoded)
+    unauthorized = Outcome(stdout=ordinary, stderr="", code=Some(0))
+    assert len(report_failures(ordinary_header, unauthorized, Path("."), "test")) > 0
+    return Ok(None)
+
+
+def complete_report() -> str:
+    """The known two-operation redaction case, with no incidental timing or source-position expectations."""
+    return """{
+  "schema_version": 1,
+  "command": "run",
+  "exit_code": 0,
+  "mode": "governed",
+  "authority_reporting": "enabled",
+  "complete": true,
+  "diagnostics": [],
+  "requested_capabilities": ["host.env.read:key=REPORT_TOKEN"],
+  "granted_capabilities": ["host.env.read:key=REPORT_TOKEN"],
+  "programs": [{"program": 1, "mode": "governed", "receipts": 2, "records": true, "complete": true}],
+  "receipts": [
+    {"id": "1.1", "capability": "host.env.read", "operation": "std.environ.get", "mode": "governed",
+     "status": "allowed", "ceiling": false, "source_span": {"start": 10, "end": 20},
+     "scope": [{"dimension": "key", "value": "REPORT_TOKEN", "sensitivity": "public", "withheld": false}]},
+    {"id": "1.2", "capability": "host.fs.read", "operation": "std.fs.read_file", "mode": "governed",
+     "status": "denied", "reason": "not_granted", "ceiling": false, "source_span": {"start": 30, "end": 40},
+     "scope": [{"dimension": "path", "sensitivity": "internal", "withheld": true}]}
+  ],
+  "denied_capabilities": [{"capability": "host.fs.read", "reason": "not_granted", "receipts": ["1.2"]}],
+  "redaction": {"operation_values": "not recorded", "withheld_values": 1,
+    "withheld": [{"capability": "host.fs.read", "dimension": "path", "sensitivity": "internal", "count": 1}]},
+  "cost": {"programs": 1, "receipts": 2, "dropped_receipts": 0, "receipt_batches": 1, "receipt_bytes": 200}
+}"""

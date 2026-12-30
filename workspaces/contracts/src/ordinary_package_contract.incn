@@ -4,10 +4,16 @@ from rust::std::fs import metadata, set_permissions
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from std.toml import parse as parse_toml
+from std.encoding.hex import hexlify
+from std.hash import file_digest
 from std.tempfile import TemporaryDirectory
 from compare import compare
-from files import io_result, items, make_directory, parse_json, read, required, required_text, string_of, write
+from files import (
+    hash_result, io_result, items, make_directory, parse_json, read, required, required_text, string_of, write,
+)
 from header import Header
+from ordinary_package_inputs import RegistryInput, require_locked_inputs, require_ordinary_inputs
 from run import Outcome, invoke
 
 
@@ -113,7 +119,10 @@ model InstalledPackage:
         if len(failures) > 0:
             return Err("ordinary package output: " + "; ".join(failures))
         receipt = selected.oven(["inspect", "caller-plan", ".", "--profile", self.profile])?
-        return registry_inputs(parse_json(receipt.stdout)?, home, self.profile)
+        inputs = registry_inputs(parse_json(receipt.stdout)?, home, self.profile, selected.host()?)?
+        lock = parse_toml(read(project.joinpath("oven.lock"))?).map_err((error) => error.message())?
+        require_locked_inputs(inputs, lock)?
+        return Ok(inputs)
 
 
 model InstalledCommands:
@@ -142,25 +151,21 @@ model InstalledCommands:
         """Select the ordinary project command surface using its documented program name."""
         return self.call(arguments, true)
 
-
-@derive(Eq)
-model RegistryInput:
-    """The path-independent facts of one selected producer; artifact paths are checked separately at each home."""
-
-    loaf: str
-    version: str
-    domain: str
-    checksum: str
-    features: list[str]
-    target: str
-    profile: str
-    entry: str
-    producer: str
-    payload: str
-    dependencies: list[str]
+    def host(self) -> Result[str, str]:
+        """Ask this copied installation's driver for its verified host, independently of the reported producers."""
+        compiler = io_result(self.home.joinpath("bin/incan").resolve())?
+        generation = compiler.parent().parent()
+        description = parse_json(read(generation.joinpath("toolchain.json"))?)?
+        driver = generation.joinpath(required_text(description, "driver")?)
+        sysroot = generation.joinpath(required_text(description, "sysroot")?)
+        answer = invoke(driver.0, ["--identity", sysroot.0], self.project)?
+        host = answer.stdout.strip()
+        if answer.code != Some(0) or host == "" or len(host.split("\n")) != 1:
+            return Err("the ordinary package cannot verify its installed driver host; inspect the copied toolchain")
+        return Ok(host)
 
 
-def registry_inputs(report: JsonValue, home: Path, profile: str) -> Result[Dict[str, RegistryInput], str]:
+def registry_inputs(report: JsonValue, home: Path, profile: str, host: str) -> Result[Dict[str, RegistryInput], str]:
     """Read the public roster once; reject partial JSON features and nonrelease producers in a release build."""
     mut units: Dict[str, RegistryInput] = {}
     mut wrong_profile: list[str] = []
@@ -178,6 +183,9 @@ def registry_inputs(report: JsonValue, home: Path, profile: str) -> Result[Dict[
         resolved = io_result(artifact.resolve())?
         if not resolved.0.startswith(home.0 + "/") or not resolved.is_file():
             return Err(f"{unit.loaf} selected an artifact outside its copied installed home: {resolved.0}")
+        digest = hexlify(hash_result(file_digest(resolved, "sha256"))?)
+        if digest != unit.payload:
+            return Err(f"{unit.loaf}'s reported payload differs from its selected installed artifact")
         key = f"{unit.domain}:{unit.loaf}"
         if key in units:
             return Err(f"the registry receipt repeats {key}")
@@ -191,12 +199,7 @@ def registry_inputs(report: JsonValue, home: Path, profile: str) -> Result[Dict[
         for dependency in unit.dependencies:
             if dependency not in entries:
                 return Err(f"the registry receipt omits {unit.loaf}'s producer dependency {dependency}")
-    for loaf in ["markdown", "caseless", "brotli", "serde_json"]:
-        if f"target:crates-io/{loaf}" not in units:
-            return Err(f"the ordinary package receipt omits {loaf}")
-    json = units["target:crates-io/serde_json"]
-    if json.version != "1.0.151" or json.features != ["default", "raw_value", "std", "unbounded_depth"]:
-        return Err("the selected serde_json unit is not exactly 1.0.151 with default, std, raw_value, unbounded_depth")
+    require_ordinary_inputs(units, host)?
     if len(wrong_profile) > 0:
         return Err("release registry supply required: " + ", ".join(sorted(wrong_profile)))
     return Ok(units)

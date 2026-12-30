@@ -1,0 +1,159 @@
+"""Build a real package-owned C archive and observe its replacement through the ordinary Oven commands."""
+
+from rust::std::process import Output, Stdio
+from std.environ import get_or
+from std.fs import Path
+from c_facet import CCompile, CConfiguration, CFacet, DEFAULT_CONFIGURATION
+from c_interop import target_triple
+from clove_units import CloveCompileSelection, clove_unit, select_clove_compiles
+from files import make_directory, read_bytes, write
+from home import home
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from rust_target import decoded, target_configuration
+from target_selection import host_program
+from toolchain import load_toolchain, rust_compiler
+
+
+pub class StaticArchiveFixture:
+    """One archive producer and its consumer, sharing command settings while only the archive's bytes change."""
+
+    pub root: Path
+    pub producer: Path
+    pub bakery: Path
+    pub binary: str
+    pub facet: CFacet
+    pub selection: CloveCompileSelection
+
+    @staticmethod
+    pub def create(scratch: Path) -> Result[StaticArchiveFixture, str]:
+        """
+        Prepare one archive producer and the consumer that explicitly selects its output.
+
+        1. Create their directories, manifest and consumer source.
+        2. Select the producer's target facts and compiled source entries.
+        3. Retain their shared command settings for the replacement proof.
+        """
+        root = scratch.joinpath("app")
+        producer = scratch.joinpath("producer")
+        # 1. The consumer declares its own archive, with no C source facet.
+        make_directory(root.joinpath("src"))?
+        make_directory(root.joinpath("interop/lib"))?
+        make_directory(producer.joinpath("csrc"))?
+        write(producer.joinpath("loaf.toml"), "[project]\nname='bridge'\nversion='1.0.0'\n")?
+        write(root.joinpath("interop/bridge.h"), "int archive_value(void);\n")?
+        write(root.joinpath("loaf.toml"), consumer_manifest())?
+        write(root.joinpath("src/main.incn"), consumer_source())?
+        # 2. Both archive generations compile the same entries for this target.
+        facet = CFacet(
+            library="bridge",
+            public_headers=[],
+            compiles=[CCompile(sources=["csrc/bridge.c"])],
+            configurations={str(DEFAULT_CONFIGURATION): CConfiguration()},
+        )
+        target = target_configuration(rust_compiler(load_toolchain()?))?
+        selected = select_clove_compiles(facet, target, producer.joinpath("loaf.toml").0)?
+        # 3. Every consumer command shares this private Bakery and installed compiler.
+        return Ok(StaticArchiveFixture(
+            root=root,
+            producer=producer,
+            bakery=scratch.joinpath("bakery"),
+            binary=get_or("OVEN_ENGINE_BINARY", home()?.joinpath("bin").joinpath(host_program("incan")).0),
+            facet=facet,
+            selection=selected,
+        ))
+
+    pub def verify_replacement(self) -> Result[None, str]:
+        """
+        Prove the consumer selects the archive's current implementation and a lock freezes its previous bytes.
+
+        1. Link and run an archive-owned symbol, then lock that exact archive.
+        2. Replace the archive alone with a different implementation and refuse the stale lock.
+        3. Run normally and observe the replacement implementation.
+        """
+        # 1. The declared archive is the only implementation of this binding's symbol.
+        self.replace_archive(7)?
+        self.require_value(7)?
+        locked = self.command(["lock", "."])?
+        if not locked.status.success():
+            return Err(decoded(locked.stderr))
+        # 2. Neither the consumer's manifest nor its source changes with the archive.
+        self.replace_archive(29)?
+        refused = self.command(["run", "src/main.incn", "--locked"])?
+        reason = decoded(refused.stderr)
+        if refused.status.success():
+            return Err("a locked run accepted changed static archive bytes")
+        for required in ["would change at static artifact", "bridge", target_triple(), "oven lock"]:
+            if required not in reason:
+                return Err(reason)
+        # 3. Ordinary execution must rebuild the consumer instead of replaying its old result.
+        return self.require_value(29)
+
+    def replace_archive(self, value: int) -> Result[None, str]:
+        """Compile an actual C definition with the existing Clove producer and replace the declared archive bytes."""
+        write(self.producer.joinpath("csrc/bridge.c"), f"int archive_value(void) {{ return {value}; }}\n")?
+        built = clove_unit(
+            "bridge", self.producer.0, self.facet, self.selection, "debug", self.producer.0,
+        )?
+        if len(built.configurations) != 1:
+            return Err("the fixture requires one archive configuration")
+        archive = Path(built.configurations[0].archive)
+        return io_result(self.root.joinpath("interop/lib/libbridge.a").write_bytes(read_bytes(archive)?))
+
+    def require_value(self, value: int) -> Result[None, str]:
+        """Run the unchanged consumer and require the value provided by the currently declared archive."""
+        output = self.command(["run", "src/main.incn"])?
+        if not output.status.success():
+            return Err(decoded(output.stderr))
+        actual = decoded(output.stdout)
+        if actual != f"{value}\n":
+            return Err(f"archive consumer: expected {value}, got {actual}")
+        return Ok(None)
+
+    def command(self, arguments: list[str]) -> Result[Output, str]:
+        """Run the selected Oven under one private Bakery, with no inherited engine tracing or interactive input."""
+        return named_program(self.binary, host_program("oven"))
+            .args(arguments)
+            .current_dir(self.root.0)
+            .env("INCAN_BAKERY", self.bakery.0)
+            .env("INCAN_C_COMPILER", "host")
+            .env_remove("INCAN_ENGINE_TRACE")
+            .stdin(Stdio.null())
+            .output()
+            .map_err((error) => str(error))
+
+    pub def stop(self) -> Result[None, str]:
+        """Stop the fixture's engines before its owner removes scratch, including when a check returned an error."""
+        if self.bakery.is_dir():
+            return stop_example_engine(self.binary, self.bakery)
+        return Ok(None)
+
+
+def consumer_manifest() -> str:
+    """Declare the host archive and the binding that explicitly selects it, without a C source facet."""
+    return (
+        "[project]\nname='archive_consumer'\nversion='1.0.0'\n"
+        + "[project.scripts]\nmain='src/main.incn'\n[interop.c]\n"
+        + f"[[interop.c.targets]]\ntarget='{target_triple()}'\nheaders=['interop/bridge.h']\n"
+        + "[[interop.c.targets.artifacts]]\nname='bridge'\nkind='static'\npath='interop/lib/libbridge.a'\n"
+        + "[[interop.c.targets.bindings]]\nmodule=['main']\nname='Bridge'\nartifacts=['bridge']\n"
+    )
+
+
+def consumer_source() -> str:
+    """Call a symbol only the package-owned archive defines, so an omitted or stale archive changes the result."""
+    return '''from std.interop import c
+
+binding Bridge:
+    header = "interop/bridge.h"
+    link = c.system_library("bridge")
+
+    symbol value() -> c.i32:
+        native = "archive_value"
+
+def main() -> None:
+    """Print the archive's value."""
+    unsafe:
+        println(Bridge.value())
+'''

@@ -2,6 +2,7 @@
 
 from rust::std::fs import OpenOptions, metadata
 from rust::std::process import Command, Stdio
+from rust::incan_std_testing import TestEnv
 from rust::incan_loaf_names import artifact_stem
 from std.environ import get_or
 from std.fs import Path
@@ -54,6 +55,7 @@ from rust_activation import DependencyDomain
 from rust_registry import read_registry_units, resolve_registry
 from rust_target import decoded
 from scratch import scratch_directory
+from static_archive_fixtures import StaticArchiveFixture
 from toolchain import load_toolchain
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
@@ -371,26 +373,14 @@ pub def test_a_settled_lock_is_not_resolved_again_until_its_inputs_change() -> R
     return Ok(None)
 
 
-pub def test_a_changed_static_archive_is_refused_by_a_locked_build() -> Result[None, str]:
-    """A lock records a declared static archive's bytes, and locked mode refuses another generation."""
+pub def test_a_changed_static_archive_is_refused_by_a_locked_build(mut env: TestEnv) -> Result[None, str]:
+    """An ordinary run links an archive's current symbol; a lock refuses replacement bytes until it is reconciled."""
     scratch = scratch_directory()?
-    root = scratch.path().joinpath("app")
-    make_directory(root.joinpath("src"))?
-    manifest = f"[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[interop.c]\n\n[[interop.c.targets]]\ntarget = \"{target_triple()}\"\n\n[[interop.c.targets.artifacts]]\nname = \"bridge\"\nkind = \"static\"\npath = \"libbridge.a\"\n"
-    write(root.joinpath("loaf.toml"), manifest)?
-    write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
-    archive = root.joinpath("libbridge.a")
-    write(archive, "first archive generation")?
-    _ = lock_project(LockCommand(path=root.0))?
-    write(archive, "second archive generation")?
-    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
-        Ok(_) => return Err("locked mode accepted a changed static archive")
-        Err(message) =>
-            assert "would change at static artifact" in message
-            assert "bridge" in message
-            assert target_triple() in message
-            assert "oven lock" in message
-    return Ok(None)
+    env.set("INCAN_C_COMPILER", "host")
+    fixture = StaticArchiveFixture.create(scratch.path())?
+    result = fixture.verify_replacement()
+    fixture.stop()?
+    return result
 
 
 pub def test_a_selected_clove_compile_predicate_is_locked() -> Result[None, str]:

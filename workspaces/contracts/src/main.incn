@@ -35,6 +35,7 @@ from check_edits import compare_check_edits
 from macro_reach import compare_external_macro_reach, compare_macro_reach, compare_native_macro_load
 from ordinary_package_contract import compare_installed_package
 from cli import compare_cli
+from run_report_contract import compare_report_case
 from batch import run_batches, run_separate
 from group_hints import hint_path
 from timing import report as report_time
@@ -865,6 +866,13 @@ def case_failures(
         "project/dependencies/ordinary_package_rust_closure_release",
     ]:
         match compare_installed_package(incan, project, header):
+            Err(reason) => failures.append(reason)
+            Ok(found) => failures = found
+    elif fixture.case_name() in [
+        "project/cli/report_json_lists_requested_granted_denied",
+        "project/cli/env_secret_redacted_in_receipt_and_report",
+    ]:
+        match compare_report_case(incan, project, header):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "project" and header.declares("cli-commands"):

@@ -40,7 +40,7 @@ const EPOCH: str = "incan.engine.build-epoch\t"
 pub def test_standalone_projection_preserves_the_first_capture() -> Result[None, str]:
     """
     1. Keep the first standalone capture reusable after creating its build output directory.
-    2. Observe an imported body edit under selected standard sources without recompiling an independent consumer.
+    2. Resolve public standard methods and observe edits without recompiling an independent consumer.
     """
     # 1. Projecting output cannot invalidate the unchanged source selection.
     scratch = scratch_directory()?
@@ -136,7 +136,7 @@ def verify_selected_checkout_builds(root: Path, binary: str) -> Result[None, str
     """
     Build consumers inside a selected standard checkout, edit an imported body, and rebuild only its reader.
 
-    1. Copy matching standard sources and their path dependencies, then select them through a symlink.
+    1. Copy matching standard sources and dependencies, select their symlink and import a public type.
     2. Build two independent consumers and prove unchanged reuse.
     3. Edit the imported body and prove one native rebuild, new output, and independent reuse.
     """
@@ -164,7 +164,10 @@ def verify_selected_checkout_builds(root: Path, binary: str) -> Result[None, str
     write(source, "pub def value() -> int:\n    return 17\n")?
     prefix = f"selected standard {process_id()}: "
     write(affected.joinpath("hello.incn"), (
-        'from value import value\n\ndef main() -> None:\n'
+        'from std.primitives.fs.path import PrimitivePath\nfrom value import value\n\n'
+        + 'def main() -> None:\n'
+        + '    """Resolve selected public methods and print the edited local value."""\n'
+        + '    assert PrimitivePath(value="root").join("child").name() == "child"\n'
         + f'    println("{prefix}" + str(value()))\n'
     ))?
     control = f"independent standard {process_id()}"
