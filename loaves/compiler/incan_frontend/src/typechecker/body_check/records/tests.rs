@@ -180,6 +180,7 @@ fn signature_reflections_restore_from_typed_records() -> Result<(), Box<dyn std:
         identity: None,
         doc: ReflectedDocumentation::None,
         published_read: None,
+        source_read: None,
     };
     local.expressions.signature_reflections.insert(span, reflection);
     let positions = Positions::for_local(&checker, &program, owner, &local)?;

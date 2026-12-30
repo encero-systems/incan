@@ -927,6 +927,13 @@ pub struct TypeChecker {
     /// that module's own check gave the method. A body record names an imported method by this key, so overloads of
     /// one name stay apart and a restored interface reads the same key a fresh check of its provider published.
     pub dependency_member_keys: std::collections::BTreeMap<CanonicalSymbolId, String>,
+    /// Immutable callable metadata received from each selected source namespace.
+    dependency_source_callables:
+        std::collections::BTreeMap<CanonicalSymbolId, Arc<dependency_interface::SourceCallableMetadata>>,
+    /// Header projections owned by this request, captured before each provider restores its lexical bindings.
+    dependency_source_callable_headers: HashMap<String, dependency_interface::CapturedSourceCallables>,
+    /// Failed checked callable projections by canonical package/module owner, reported at their reflection queries.
+    dependency_source_callable_refusals: std::collections::BTreeMap<SymbolOrigin, Arc<str>>,
     /// Reverse lookup of the exact member keys dependency interfaces publish.
     dependency_members_by_record_key: std::collections::BTreeMap<String, CanonicalSymbolId>,
     /// Exact source-module partial projection metadata collected from dependencies, keyed by canonical module name.

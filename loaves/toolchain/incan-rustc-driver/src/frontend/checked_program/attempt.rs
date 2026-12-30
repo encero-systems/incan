@@ -1,8 +1,6 @@
 //! One checking attempt: collect the selected program, analyze it, reach its Loaf declarations, settle its recorded
 //! call reads and assemble its Body IR, or name the modules a changed read reopens.
 
-use internal_models_native::library_fact_archive::SignatureDocumentation;
-
 use super::{
     BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckFailure, CheckedProgram, CheckedSourceMetadata,
     CompilationAnalysis, CompilationSession, LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt,
@@ -216,6 +214,7 @@ fn published_attempt(
     let body_evaluations = observers.body_evaluations;
     let (signature_documentation, checked) = observers.publish_with_documentation(
         &modules,
+        &unit.project_root,
         &mut program.bodies[own..],
         analysis,
         (reads_by_module, settled_inputs),
@@ -507,7 +506,7 @@ fn analyzed_attempt(
             library && graph_body_records.is_empty(),
         )?,
         publication,
-        signature_documentation: SignatureDocumentation::new(),
+        signature_documentation: Default::default(),
 
         body_evaluations: 0,
         retained_meanings: Vec::new(),

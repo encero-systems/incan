@@ -40,6 +40,7 @@ pub use checked_namespace::{
     executable_scope_value, join_read, read_identity_text, restore_executable_body_value,
     restore_executable_module_value, restore_executable_scope_value, stored_identity, to_atom, to_cell,
 };
+pub(crate) use checked_namespace::{CapturedSourceCallables, SourceCallableMetadata};
 pub(crate) use checked_namespace::{
     CheckedCellProjection, NamespaceMemberIdentities, callable_projection, contract_projection, install_projection,
     source_span_field_ids,
@@ -247,6 +248,8 @@ pub struct ModuleDependencyInterface {
     const_witnesses: Arc<HashMap<CanonicalSymbolId, [u8; 32]>>,
     /// The key the provider's own check gave each of its methods, signature included.
     member_keys: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
+    /// Source-owned reflection metadata shared with consumers of this exact namespace.
+    source_callables: CapturedSourceCallables,
     /// Partial projections after facade re-export refresh.
     member_partial_projections: Arc<HashMap<String, PartialProjectionInfo>>,
     /// Direct provider declarations before facade projection.
@@ -655,6 +658,7 @@ impl TypeChecker {
             registry_consts: Arc::new(facts.registry_consts),
             const_witnesses: Arc::new(facts.const_witnesses),
             member_keys: Arc::new(facts.member_keys),
+            source_callables: self.captured_source_callables(module_name),
             member_partial_projections: cached_entry(self.dependency_member_partial_projections.get(module_name)),
             direct_member_symbols,
             direct_member_type_aliases: cached_entry(self.dependency_direct_member_type_aliases.get(module_name)),
@@ -687,22 +691,6 @@ impl TypeChecker {
         })
     }
 
-    /// The namespace consumers read of a module whose checked rows the store can hold, built from them by the routine a
-    /// restore uses, so a reused module answers its consumers as its own check did; `None` when the rows cannot.
-    fn seal_from_rows(
-        &mut self,
-        module_name: &str,
-        module_ast: &Program,
-        exports: &Arc<[ExportedSymbol]>,
-    ) -> Option<Arc<ModuleDependencyInterface>> {
-        let path = self.provider_seal_path(module_name);
-        let rows = CheckedNamespaceInterface::from_checked(module_name, &path, module_ast, self).ok()??;
-        let interface = rows.interface_from_rows().ok()?;
-        self.dependency_exports
-            .insert(module_name.to_string(), Arc::clone(exports));
-        Some(interface)
-    }
-
     /// Build the current checked module's dependency tables and publish its own checked input contracts before
     /// selecting that provider's partition.
     fn prepare_current_provider_seal(
@@ -711,6 +699,7 @@ impl TypeChecker {
         module_ast: &Program,
         public_only: bool,
     ) -> Vec<String> {
+        self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, public_only);
         self.cache_dependency_registry_definitions(module_name, module_ast, public_only);
@@ -763,6 +752,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.clear_source_callable_metadata();
         self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
@@ -792,6 +782,7 @@ impl TypeChecker {
 
     /// Install one sealed provider while preserving the selected closure's stable order.
     fn install_dependency_interface(&mut self, interface: &ModuleDependencyInterface) {
+        self.install_source_callable_metadata(interface);
         let name = interface.module_name.clone();
         self.dependency_exports
             .insert(name.clone(), Arc::clone(&interface.exports));

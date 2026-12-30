@@ -186,7 +186,9 @@ pub def prepare_captured_source_inputs(
     staging.published_documentation(documents)?
     staging.captured(inputs)?
     staging.pinned()?
-    return Ok(staging.prepared_inputs())
+    prepared = staging.prepared_inputs()
+    documents.bind_sources(selected, source_origin(unit), prepared.transaction)
+    return Ok(prepared)
 
 
 model SourceStaging:
@@ -345,6 +347,7 @@ model SourceStaging:
             encode_record_key(projection.positioned.key)?,
         ])
         keys.extend(projection_record_keys(projection.feature_inputs)?)
+        records.extend(projection.reflected_documentation())
         keys.extend(projection_record_keys(records)?)
         self.reads.select_locations(self.selected, keys)?
         # 4. Preserve semantic change detection and staged position ownership.
@@ -670,6 +673,7 @@ def module_families() -> list[SourceFamily]:
         SourceFamily.Raw,
         SourceFamily.Comments,
         SourceFamily.Documentation,
+        SourceFamily.ReflectedDocumentation,
         SourceFamily.Capture,
     ]
 
@@ -776,6 +780,4 @@ def logical_module(relative: str) -> str:
 
 pub def source_origin(unit: Borrowed[UnitDescription]) -> str:
     """Use the package authority, or isolate one manifest-free entry by its exact source path."""
-    if unit.package != "":
-        return unit.package
-    return "standalone:" + unit.source
+    return unit.source_origin()

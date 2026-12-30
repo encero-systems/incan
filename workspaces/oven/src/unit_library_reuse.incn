@@ -72,7 +72,9 @@ pub def keyed_library_is_sealed(store: Path, library: UnitDescription, key: Key)
     """Whether `store` holds the sealed Fact of a prepared library's `key`, with its current documentation."""
     if key.refusal != "":
         return Ok(false)
-    return Ok(current_library_fact(store, unit_identity(key), library, SignatureDocSelection())? is not None)
+    documents = SignatureDocSelection()
+    documents.bind_library(library, key)
+    return Ok(current_library_fact(store, unit_identity(key), library, documents)? is not None)
 
 
 def retained_library(

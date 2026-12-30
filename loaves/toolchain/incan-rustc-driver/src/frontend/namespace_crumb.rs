@@ -631,16 +631,18 @@ mod tests {
             .map_err(|error| format!("{error:?}"))
     }
 
+    /// Callable and nominal docs refresh their positioned products without changing imported checked meaning.
     #[test]
     fn documentation_changes_the_hover_product_and_preserves_checked_meaning() -> Result<(), String> {
         let loaves = no_loaves()?;
+        /// Publish the same checked callable surface with independently edited prose or return type.
         fn publication(
             doc: &str,
             ty: &str,
             literal: &str,
         ) -> Result<(internal_models::NamespacePublication, Vec<String>), String> {
             let provider = program(&format!(
-                "pub model Page:\n    \"\"\"{doc}\"\"\"\n    pub value: {ty}\n\n    pub def read(self) -> {ty}:\n        return self.value\n\npub def sample() -> {ty}:\n    return {literal}\n"
+                "pub model Page:\n    \"\"\"{doc}\"\"\"\n    pub value: {ty}\n\n    pub def read(self) -> {ty}:\n        return self.value\n\npub def sample() -> {ty}:\n    \"\"\"{doc}\"\"\"\n    return {literal}\n"
             ))?;
             let path = vec!["domain".into()];
             let mut checker = TypeChecker::new();

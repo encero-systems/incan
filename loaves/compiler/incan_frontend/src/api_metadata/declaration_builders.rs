@@ -58,6 +58,11 @@ pub(super) fn api_function(
         &mut callable.return_type,
     );
     ApiFunction {
+        source_identity: signature
+            .identity
+            .as_ref()
+            .and_then(|identity| checker.type_info().declarations.source_identities.get(identity))
+            .map(incan_semantics_core::stable_identity::StableDeclarationId::render_compact),
         result_dependency: callable.result_dependency,
         ownership: callable.ownership.clone(),
         name: callable.name.clone(),

@@ -261,6 +261,12 @@ pub model UnitDescription:
                     declared.append(f"{loaf.name}\t{registry}")
         return sorted(declared)
 
+    pub def source_origin(self) -> str:
+        """Use package authority for source witnesses, isolating manifest-free entries by their exact source path."""
+        if self.package != "":
+            return self.package
+        return "standalone:" + self.source
+
     pub def source_text(self, path: Path) -> Result[str, str]:
         """Read an already captured source from its request, or open a source that has no captured reading."""
         if let Some(readings) = self.source_readings:

@@ -18,7 +18,7 @@ const CRUMB_REFERENCE: &[u8] = b"CRMB\x01\x01\x00";
 static READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
     let reflection = model_description(
         ROOT,
-        "compiler.signature-reflection/1",
+        "compiler.signature-reflection/2",
         &[
             ModelField::new(
                 b"params",
@@ -31,6 +31,7 @@ static READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
             ModelField::new(b"name__", "name", "option<string>"),
             ModelField::new(b"ident_", "identity", "option<string>"),
             ModelField::new(b"doc___", "documentation", "enum@73696770726f"),
+            ModelField::new(b"sread_", "source_read", "option<tuple<string,string>>"),
             ModelField::new(
                 b"pread_",
                 "published_read",
@@ -99,22 +100,49 @@ pub fn decode(row: &[u8]) -> Result<NamespaceAtom, String> {
     decode_prepared_checked_projection(READER.as_ref().map_err(Clone::clone)?, &reference_envelope(row)?)
 }
 
-/// Read only the published documentation witness for an already selected reflection result.
-pub fn published_signature_reflection_read(record: Vec<u8>) -> Result<Option<(String, String, String)>, String> {
+/// The independently selected published and project-source documentation witnesses of one checked query.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignatureReflectionReads {
+    /// A selected Loaf binding, declaration anchor and observed parsed-documentation revision.
+    pub published: Option<(String, String, String)>,
+    /// A logical source module and its documentation owner, resolved through the compiler's project source map.
+    pub source: Option<(String, String)>,
+}
+
+/// Read both documentation witnesses in one bounded view, without decoding signature types or prose.
+pub fn signature_reflection_reads(record: Vec<u8>) -> Result<SignatureReflectionReads, String> {
     let mut bytes = reference_envelope(&record)?;
     let mapping = take_mapped_bytes(&mut bytes)?;
     let view = complete_view(&mapping).ok_or("missing checked signature reflection view")?;
     let reader = READER.as_ref().map_err(Clone::clone)?;
-    let mut selected = checked_projection_fields(reader, &view, &[b"pread_".to_vec()])?;
-    match selected.pop() {
-        Some(NamespaceAtom::Missing) => Ok(None),
-        Some(NamespaceAtom::Present(values)) => {
+    let selected = checked_projection_fields(reader, &view, &[b"pread_".to_vec(), b"sread_".to_vec()])?;
+    let Ok([published, source]) = <[NamespaceAtom; 2]>::try_from(selected) else {
+        return Err("missing checked signature documentation read fields".into());
+    };
+    let published = optional_read(published)?.map(parse_read).transpose()?;
+    let source = optional_read(source)?
+        .map(|items| {
+            let Ok([NamespaceAtom::Text(module), NamespaceAtom::Text(owner)]) = <[NamespaceAtom; 2]>::try_from(items)
+            else {
+                return Err("invalid source signature documentation read".to_owned());
+            };
+            Ok((module, owner))
+        })
+        .transpose()?;
+    Ok(SignatureReflectionReads { published, source })
+}
+
+/// Admit an optional typed tuple without accepting a malformed current witness as absence.
+fn optional_read(value: NamespaceAtom) -> Result<Option<Vec<NamespaceAtom>>, String> {
+    match value {
+        NamespaceAtom::Missing => Ok(None),
+        NamespaceAtom::Present(values) => {
             let Ok([NamespaceAtom::TupleItems(items)]) = <[NamespaceAtom; 1]>::try_from(values) else {
                 return Err("invalid signature documentation read option".into());
             };
-            parse_read(items).map(Some)
+            Ok(Some(items))
         }
-        _ => Err("missing checked signature documentation read field".into()),
+        _ => Err("invalid signature documentation read field".into()),
     }
 }
 
@@ -165,7 +193,7 @@ pub fn parse_read(items: Vec<NamespaceAtom>) -> Result<(String, String, String),
 
 #[cfg(test)]
 mod tests {
-    use super::{NamespaceAtom as Atom, decode, encode, published_signature_reflection_read};
+    use super::{NamespaceAtom as Atom, SignatureReflectionReads, decode, encode, signature_reflection_reads};
     use crate::checker_records::{
         CHECKER_PROFILE, CanonicalField, CheckedFamily, CheckedRecord, CheckedReflection, decode_owned_record,
         encode_record,
@@ -196,6 +224,13 @@ mod tests {
             field(b"ident_", Atom::Missing),
             field(b"doc___", Atom::Alternative(doc, Vec::new())),
             field(
+                b"sread_",
+                Atom::Present(vec![Atom::TupleItems(vec![
+                    Atom::Text("prices".into()),
+                    Atom::Text("price".into()),
+                ])]),
+            ),
+            field(
                 b"pread_",
                 Atom::Present(vec![Atom::TupleItems(vec![
                     Atom::Text("dependency".into()),
@@ -207,8 +242,11 @@ mod tests {
         let reflection = encode(&value)?;
         assert!(matches!(decode(&reflection)?, Atom::Fields(_)));
         assert_eq!(
-            published_signature_reflection_read(reflection.clone())?,
-            Some(("dependency".into(), "prices::price".into(), "absent".into())),
+            signature_reflection_reads(reflection.clone())?,
+            SignatureReflectionReads {
+                published: Some(("dependency".into(), "prices::price".into(), "absent".into())),
+                source: Some(("prices".into(), "price".into())),
+            },
         );
         let mut record = CheckedRecord {
             held: vec![crate::CheckedHeldStore {

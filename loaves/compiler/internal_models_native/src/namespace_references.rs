@@ -14,7 +14,7 @@ use std::collections::HashSet;
 const NAMESPACE_REFERENCE_PAGE: &str = "namespace-references.crumb";
 const NAMESPACE_HEADER_REFERENCE_PAGE: &str = "namespace-header-references.crumb";
 /// Select namespaces whose typed signature-documentation companion shares the current callable omission rights.
-pub const NAMESPACE_IDENTITY_PROFILE: &str = "incan.editable-namespace-crumb/12";
+pub const NAMESPACE_IDENTITY_PROFILE: &str = "incan.editable-namespace-crumb/13";
 /// Record family for the namespace interface used by checking and lowering.
 pub const NAMESPACE_INTERFACE_FAMILY: &str = "namespace-checked-interface";
 const LEGACY_ROW: &[u8] = b"nsrefs\x00";

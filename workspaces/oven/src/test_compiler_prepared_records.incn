@@ -4,7 +4,7 @@ extent."""
 
 from compiler_graph_record_fixtures import family_key, key, request
 from pub::incan_platform.store import (
-    begin, commit, fork, get, lookup_binding, put, read_counts, BindingLookup, Snapshot,
+    begin, commit, fork, get, lookup_binding, put, read_counts, stage_put, BindingLookup, Snapshot,
 )
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
@@ -30,6 +30,8 @@ from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_sou
 from pub::internal_models.compiler_lookup_records import RustLookupWitness, encode_rust_lookup_witness
 from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_MODULE_PROFILE, retained_documentation_page
 from pub::internal_models.library_fact_archive import encode_signature_documentation_page
+from compiler_source_projection import project_source
+from compiler_source_signature_documentation import SourceDocRead, SourceDocValues
 from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
 from pub::incan_platform.store.segment_data import payload_hash_work
 from compiler_prepared_records import PreparedBodyRecordSource
@@ -50,6 +52,7 @@ from std.fs import Path
 from std.io import BytesIO
 from std.primitives.views import MappedFile
 from std.primitives.hash import sha256
+from observation import source_reading
 from rust::std::rc import Rc
 from pub::incan_platform.error_text import io_result, store_result
 
@@ -138,6 +141,7 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
     after = read_counts()
     assert after.records - membership.records == 2
     documentation_form_migration()?
+    source_documentation_witnesses()?
     return Ok(None)
 
 
@@ -503,15 +507,62 @@ def documentation_form_migration() -> Result[None, str]:
     graph = store_result(store_snapshot(memory_root()))?
     origin = "documentation-form"
     module = "src/main.incn"
-    old_key = f"incan.signature-documentation-readers/1\t{origin}\t{module}"
-    old = store_result(commit(put(begin(graph), old_key, b"[]")))?
+    old_key = f"incan.signature-documentation-readers/2\t{origin}\t{module}"
+    old = store_result(commit(put(begin(graph), old_key, b"obsolete typed predecessor")))?
     selected = {module: "namespace"}
     assert retained_documentation_page(old, origin, selected)? is None
-    encoded = encode_signature_documentation_page([(module, [("provider", "entry", "absent")])])?
+    encoded = encode_signature_documentation_page([(module, [("provider", "entry", "absent")])], [])?
     new_key = f"{SIGNATURE_DOCUMENTATION_MODULE_PROFILE}\t{origin}\t{module}"
     current = store_result(commit(put(begin(old), new_key, encoded)))?
     assert retained_documentation_page(current, origin, selected)? == Some(encoded)
     assert retained_documentation_page(current, origin, selected)? == Some(encoded)
     damaged = store_result(commit(put(begin(current), new_key, encoded[:len(encoded) - 1])))?
     assert retained_documentation_page(damaged, origin, selected).is_err()
+    return Ok(None)
+
+
+def source_documentation_witnesses() -> Result[None, str]:
+    """Doc-only edits change only their exact raw witness; ordinary signatures and other docs stay equal."""
+    source = (
+        'pub def counted(value: int) -> int:\n    """First count."""\n    return value\n\n'
+        + 'pub def other() -> int:\n    return 2\n'
+    )
+    before = project_source("fixture", "src/provider.incn", source)?
+    after = project_source("fixture", "src/provider.incn", source.replace("First count.", "Later count."))?
+    assert before.header.text == after.header.text
+    assert before.declarations.text == after.declarations.text
+    assert before.owners[0].text == after.owners[0].text
+    assert before.reflected_documentation()[0].text != after.reflected_documentation()[0].text
+    assert before.reflected_documentation()[1].text == after.reflected_documentation()[1].text
+    graph = store_result(store_snapshot(memory_root()))?
+    mut values = SourceDocValues()
+    mut pending = begin(graph)
+    for record in before.reflected_documentation():
+        stage_put(pending, encode_record_key(record.key)?, record.encoded()?)
+    values.bind(graph, "fixture", pending)
+    read = SourceDocRead(source="src/provider.incn", owner="counted")
+    first = values.revision(read)?
+    assert first.is_some()
+    carried = store_result(commit(pending))?
+    values.bind(carried, "fixture", begin(carried))
+    assert values.revision(read)? == first
+    mut changed = begin(graph)
+    for record in after.reflected_documentation():
+        stage_put(changed, encode_record_key(record.key)?, record.encoded()?)
+    values.bind(graph, "fixture", changed)
+    assert values.revision(read)? != first
+    # An ordinary library has no graph transaction, but its captured authored key must witness identical values.
+    root = Path("/library-documents")
+    path = root.joinpath(read.source).0
+    for text, expected in [(source, first), (source.replace("First count.", "Later count."), values.revision(read)?)]:
+        digest = hexlify(sha256.digest(text.encode("utf-8")))
+        captured = Rc.new({path: source_reading(text, digest)})
+        values.bind_library(root.0, "fixture", {path: digest}, Some(captured), [], [])
+        assert values.revision(read)? == expected
+        assert values.revision(SourceDocRead(source=read.source, owner="other"))?.is_some()
+        assert values.revision(read)? == expected
+        assert values.revision(SourceDocRead(source=read.source, owner="missing"))? is None
+    captured = Rc.new({path: source_reading(source, "different authored input")})
+    values.bind_library(root.0, "fixture", {path: "selected input"}, Some(captured), [], [])
+    assert values.revision(read).is_err(), "a captured source differing from its authored key authorized replay"
     return Ok(None)
