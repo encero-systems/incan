@@ -327,6 +327,7 @@ impl Roster {
             header: Some(frame.function.header),
             product: frame.function.product,
             helpers: Vec::new(),
+            taken: frame.taken,
         })?;
         let mut positions = Vec::with_capacity(frame.helpers.len());
         for helper in frame.helpers {
@@ -359,6 +360,8 @@ impl Roster {
                 header: Some(helper.header),
                 product: helper.product,
                 helpers: Vec::new(),
+                // A helper's input derives from its owner's.
+                taken: None,
             })?);
         }
         self.pending[owner].helpers = positions;
@@ -381,6 +384,8 @@ impl Roster {
             header: None,
             product: None,
             helpers: Vec::new(),
+            // A generated frame names everything it reads in its recipe's input.
+            taken: None,
         })
         .map(|_| ())
     }
@@ -406,6 +411,8 @@ struct PendingFrame {
     product: Option<NativeProduct>,
     /// Positions of the functions this frame's lowering synthesizes, in product order.
     helpers: Vec<usize>,
+    /// The content of other declarations that the frame's lowering copied into it, as part of its native input.
+    taken: Option<String>,
 }
 
 /// One selected checked body or an independent wrapper generated entirely from its declaration.

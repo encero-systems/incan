@@ -63,6 +63,8 @@ mod computed_statics;
 mod constructor_fields;
 mod continuation_context;
 mod decimal_plan;
+mod declared_content;
+mod declared_content_records;
 mod decls;
 mod decorator_caches;
 mod default_storage;

@@ -16,6 +16,11 @@ use internal_models_bindings::{
 };
 use internal_models_native::record_lengths::record_length;
 
+mod family;
+pub(crate) use family::SchemaFamily;
+#[cfg(test)]
+pub(crate) use family::take_family_input_copies;
+
 use crate::SpanFile;
 
 /// The largest encoded plan or graph record, in bytes.

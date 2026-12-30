@@ -34,8 +34,9 @@ use crate::generic_layouts::{generic_models, referenced_templates};
 use crate::instance_products::{InstanceProducts, instance_transport};
 use crate::library_exports::loaf_exports;
 use crate::native_type_identity::{
-    ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
-    extend_constructor_index, extend_enum_index, extend_generic_constructor_arities, with_generic_constructor_arities,
+    ConstructorIndex, constructor_index_with_packages as index_constructors, extend_argument_sources,
+    extend_constructor_authority, extend_constructor_index, extend_enum_index, extend_generic_constructor_arities,
+    with_generic_constructor_arities,
 };
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
@@ -299,6 +300,7 @@ pub fn program_context(
         dependency_diagnostics: Arc::default(),
         test_unit: false,
         collected_tests: Arc::default(),
+        declared: Default::default(),
     })
 }
 
@@ -912,6 +914,7 @@ pub(crate) fn layout_tables(
 ) -> Result<(ConstructorIndex, BodyIndex, Vec<IncanType>, Vec<EnumDeclaration>), String> {
     let mut constructors = index_constructors(&context.nominal_declarations, source_files, package_versions);
     extend_enum_index(&mut constructors, &context.enum_declarations);
+    extend_argument_sources(&mut constructors, context)?;
     let body_indices = body_index(context);
     let unions = collect_unions(context);
     let intrinsics = intrinsic_declarations(
@@ -1083,6 +1086,7 @@ fn specialize_plan_context(
         retained_templates,
     );
     extend_enum_index(&mut constructors, &source_context.enum_declarations);
+    extend_argument_sources(&mut constructors, context)?;
     let template_references = referenced_templates(context);
     trace_lowering_footprint(footprint_trace, "retained source templates");
     // A closed enum payload can name a nominal instance no frame uses, and a closed nominal field or method frame can

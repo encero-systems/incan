@@ -904,6 +904,7 @@ pub(crate) fn method_ordinary_operands(
             body,
             parameter_offset: 1,
             owned: false,
+            partial: None,
         };
         return default_arguments(module, builder, binding, &arguments[1..], &types, &call, span);
     }
@@ -1125,6 +1126,11 @@ pub(crate) fn method_partial_arguments(
                 body: &frame,
                 parameter_offset: 1,
                 owned: false,
+                partial: Some(crate::defaults::PartialDefault {
+                    owner,
+                    binding: &preset.name,
+                    template,
+                }),
             };
             let values = default_arguments(module, builder, &target.binding, &arguments[1..], types, &call, span)?;
             return Ok(Some(values));

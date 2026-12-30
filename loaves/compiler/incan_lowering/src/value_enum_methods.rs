@@ -152,7 +152,7 @@ fn value_enum_ordinal_schema(builder: &Builder, owner: usize) -> Result<String, 
     let mut segments: Vec<String> = path.iter().map(|segment| segment.to_string()).collect();
     segments.push(declaration.name.to_string());
     let mut schema = format!("value-enum:{backing}:{}:", segments.join("."));
-    for variant in &declaration.variants {
+    for variant in builder.program.take_raw_values(owner)?.iter() {
         match &variant.raw_value {
             SourceConstant::Str(value) => schema += &format!("{}:{value};", value.len()),
             SourceConstant::Int(value) => schema += &format!("{value};"),
@@ -186,19 +186,17 @@ pub fn select_value_enum_raw(
     span: &SourceSpan,
 ) -> Result<(), String> {
     // 1. Allocate a branch per checked variant.
-    let raw_values: Vec<SourceConstant> = builder.value_enums()[owner]
-        .variants
-        .iter()
-        .map(|variant| variant.raw_value.clone())
-        .collect();
+    // Retain shared declaration storage while the executable plan takes ownership of individual constants.
+    let program = builder.program.clone();
+    let raw_values = program.take_raw_values(owner)?;
     let result_type = value_enum_raw_type(builder, owner);
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
     let branches = tag_branches(builder, source, raw_values.len(), span)?;
     // 2. Materialize that variant's retained scalar value.
-    for (branch, raw_value) in branches.into_iter().zip(raw_values) {
+    for (branch, variant) in branches.into_iter().zip(raw_values.iter()) {
         builder.select(branch);
-        let operand = SourceOperand::Constant(raw_value);
+        let operand = SourceOperand::Constant(variant.raw_value.clone());
         if result_type == PlanType::String {
             lower_string_assignment(builder, output.clone(), &Rvalue::Use(operand), span)?;
         } else {
@@ -294,13 +292,11 @@ pub fn lower_value_enum_from_value(
     }
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
-    let raw_values: Vec<SourceConstant> = builder.value_enums()[owner]
-        .variants
-        .iter()
-        .map(|variant| variant.raw_value.clone())
-        .collect();
-    for (slot, raw_value) in raw_values.into_iter().enumerate() {
-        let condition = raw_value_matches(builder, &raw, raw_value, span)?;
+    // Retain shared declaration storage while the executable plan takes ownership of individual constants.
+    let program = builder.program.clone();
+    let raw_values = program.take_raw_values(owner)?;
+    for (slot, variant) in raw_values.iter().enumerate() {
+        let condition = raw_value_matches(builder, &raw, variant.raw_value.clone(), span)?;
         let matched = builder.new_block(span);
         let next = builder.new_block(span);
         builder.finish(TerminatorKind::SwitchBool(condition, next, matched), span);

@@ -254,8 +254,9 @@ impl ScalarAccessor {
             ty: parameter.ty.clone(),
             span: span.clone(),
         }));
+        // The accessor's input names the first value it reads, so nothing else needs the frame's ledger.
         let mut builder = synthetic_builder(
-            program.clone(),
+            program.lowering_frame(),
             SyntheticFrame {
                 locals,
                 parameter_count: i64::from(store),

@@ -269,7 +269,7 @@ fn source_default_take_uses_replacement() -> Result<(), String> {
     });
     let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
     let mut builder = synthetic_builder(
-        synthetic_program_context(&module, Arc::new(constructors)),
+        synthetic_program_context(&module, Arc::new(constructors)).lowering_frame(),
         SyntheticFrame {
             locals: vec![
                 local(PlanType::Unit),
@@ -355,7 +355,7 @@ fn static_source_take_keeps_element_loan(
         .push(PlaceElem::Index(Box::new(Operand::Constant(Constant::Int(0)))));
     let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
     let mut builder = synthetic_builder(
-        synthetic_program_context(&module, Arc::new(constructors)),
+        synthetic_program_context(&module, Arc::new(constructors)).lowering_frame(),
         SyntheticFrame {
             locals: vec![local(PlanType::Unit), local(PlanType::Model(0, "Row".into()))],
             parameter_count: 0,

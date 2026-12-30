@@ -24,7 +24,10 @@ use crate::enum_instances::EnumLayouts;
 use crate::layout_types::native_source_type;
 use crate::library_model_arguments::library_model_arguments;
 use crate::models::model_type;
-use crate::native_type_identity::{argument_identities, constructor_index, declaration_rows_read, extend_enum_index};
+use crate::native_type_identity::{
+    argument_identities, argument_identity_index, argument_sources, constructor_index, declaration_rows_read,
+    extend_argument_sources, extend_enum_index,
+};
 use crate::nominal_instances::{NominalInstance, close_layout, specialize_nominals_with_instances};
 use crate::nominal_records::{PlanDependencySource, RecordedLayouts, computed_layout_witnesses, unit_product_nominals};
 use crate::options::retain_carrier;
@@ -478,13 +481,16 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 nominal(packet.clone(), "Packet", &[(&packet_key, &packet)]),
                 nominal(header.clone(), "Header", &[(&header_key, &header)]),
             ];
+            let mut authority = BodyIrModule::declarations_only("app".into());
+            authority.nominal_declarations = declarations;
+            let inventory = argument_identity_index(&authority)?;
             let shared = rust_item_identity("std::rc::Rc").ok_or("no Rc item identity")?;
             let template = native_opaque_nominal(&shared, 1).ok_or("no Rc template")?;
             let closed = |argument: &str| -> Result<NominalDeclaration, String> {
                 let arguments = vec![IncanType::Named(argument.to_owned())];
                 close_layout(&NominalInstance {
                     declaration: template.clone(),
-                    argument_identities: argument_identities(&declarations, &arguments),
+                    argument_identities: argument_identities(&inventory, &arguments),
                     arguments: arguments.into(),
                     ancestors: Vec::new(),
                 })
@@ -496,6 +502,7 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
                 witness(&closed(&header_key)?)?.0 != over_packet.0,
                 "a different argument kept the specialization"
             );
+            source_layout_argument_bindings(&packet)?;
             Ok(())
         },
     },
@@ -736,4 +743,306 @@ fn verify_constructed_field_discovery(mut module: BodyIrModule, field: &IncanTyp
         PlanType::ModelRef(..)
     ));
     Ok(())
+}
+
+/// A source template's deferred field default, whose local and parameter type close over the application argument.
+fn source_default_frame(owner: &CanonicalSymbolId, ty: &IncanType) -> incan_semantics_core::body_ir::Body {
+    use incan_semantics_core::body_ir::{
+        CallableParam, CallableParamDefault, Constant, DefaultComputation, LocalDecl, LocalId, LocalOrigin, Operand,
+        ScopeId,
+    };
+    use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
+
+    let mut frame = super::bodies::empty_body("SourceStep");
+    frame.canonical = Some(owner.clone());
+    frame.locals.push(LocalDecl {
+        id: LocalId(0),
+        name: Some("value".into()),
+        identity: None,
+        ty: ty.clone(),
+        inferred_loan: false,
+        origin: LocalOrigin::Parameter,
+        scope: ScopeId(0),
+        span: frame.span,
+    });
+    frame.params.push(CallableParam {
+        local: LocalId(0),
+        name: "value".into(),
+        ty: ty.clone(),
+        kind: IncanCallableParamKind::Normal,
+        span: frame.span,
+        default: CallableParamDefault::Source(Box::new(DefaultComputation {
+            span: frame.span,
+            stmts: Vec::new(),
+            result: Operand::Constant(Constant::None),
+        })),
+        mutable: false,
+        native_owned: false,
+        native_vector: false,
+        input_access: IncanInputAccess::Inferred,
+    });
+    frame.param_locals.push(LocalId(0));
+    frame
+}
+
+/// The production nominal worklist binds source arguments introduced after a generic template was checked, including
+/// the separate deferred-default frame. Moving the argument keeps meaning; a different declaration changes it.
+fn source_layout_argument_bindings(argument: &CanonicalSymbolId) -> Result<(), String> {
+    for (table, kind) in [
+        ("nominal", SemanticSourceTargetKind::Model),
+        ("nominal", SemanticSourceTargetKind::Class),
+        ("nominal", SemanticSourceTargetKind::Newtype),
+        ("enum", SemanticSourceTargetKind::Enum),
+        ("fieldless", SemanticSourceTargetKind::Enum),
+        ("value", SemanticSourceTargetKind::Enum),
+        ("alias", SemanticSourceTargetKind::Model),
+        ("alias", SemanticSourceTargetKind::Class),
+        ("alias", SemanticSourceTargetKind::Newtype),
+        ("alias", SemanticSourceTargetKind::Enum),
+        ("alias", SemanticSourceTargetKind::Trait),
+        ("trait", SemanticSourceTargetKind::Trait),
+    ] {
+        let owner = CanonicalSymbolId {
+            kind,
+            ..argument.clone()
+        };
+        for nesting in 0..6 {
+            source_argument_binding_case(&owner, table, nesting)?;
+        }
+    }
+    source_argument_evidence_refuses_guesses(argument)?;
+    Ok(())
+}
+
+/// Missing and contradictory declaration evidence must never become argument authority.
+fn source_argument_evidence_refuses_guesses(argument: &CanonicalSymbolId) -> Result<(), String> {
+    let owner = CanonicalSymbolId {
+        kind: SemanticSourceTargetKind::Enum,
+        ..argument.clone()
+    };
+    let key = carrier_key(&owner)?;
+    let arguments = [IncanType::Named(key.clone())];
+    let mut module = BodyIrModule::declarations_only("app".into());
+    assert!(argument_identities(&argument_identity_index(&module)?, &arguments).is_empty());
+    module = source_argument_inventory(&owner, "enum")?;
+    module.enum_declarations[0].named_type_identities = Arc::default();
+    assert!(argument_identities(&argument_identity_index(&module)?, &arguments).is_empty());
+    Arc::make_mut(&mut module.enum_declarations[0].named_type_identities).insert(key.clone(), identity("Wrong"));
+    assert!(argument_identity_index(&module).is_err());
+    module = source_argument_inventory(&owner, "enum")?;
+    let mut constructors = constructor_index(&module.nominal_declarations);
+    extend_argument_sources(&mut constructors, &module)?;
+    let first = argument_sources(&constructors, &module)?;
+    extend_argument_sources(&mut constructors, &module)?;
+    assert!(Arc::ptr_eq(&first, &argument_sources(&constructors, &module)?));
+    let later = CanonicalSymbolId {
+        declaration_name: "Later".into(),
+        ..owner.clone()
+    };
+    let later_module = source_argument_inventory(&later, "value")?;
+    extend_argument_sources(&mut constructors, &later_module)?;
+    let later_key = carrier_key(&later)?;
+    assert!(!first.contains_key(&later_key));
+    assert_eq!(argument_sources(&constructors, &module)?.get(&later_key), Some(&later));
+    let mut conflicting = source_argument_inventory(&owner, "alias")?;
+    let alias = conflicting
+        .type_alias_declarations
+        .get_mut(0)
+        .ok_or("alias fixture missing")?;
+    let mut changed = owner.clone();
+    changed.declaration_span = HirSourceSpan::new(700, 800);
+    Arc::make_mut(&mut alias.named_type_identities).insert(key.clone(), changed);
+    module.type_alias_declarations = conflicting.type_alias_declarations;
+    assert!(argument_identity_index(&module).is_err());
+    let mut template = nominal(identity("SourceStep"), "SourceStep", &[(&key, &identity("Wrong"))]);
+    template.type_parameters = vec!["T".into()];
+    template.type_parameter_count = 1;
+    module = source_argument_inventory(&owner, "enum")?;
+    let inventory = argument_identity_index(&module)?;
+    assert!(
+        close_layout(&NominalInstance {
+            declaration: template,
+            arguments: Arc::from(arguments),
+            ancestors: Vec::new(),
+            argument_identities: argument_identities(&inventory, &[IncanType::Named(key)]),
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Close plain and nested consumer arguments through the production worklist, never lending the producer a binding.
+fn source_argument_binding_case(argument: &CanonicalSymbolId, table: &str, nesting: usize) -> Result<(), String> {
+    let close = |argument: &CanonicalSymbolId| -> Result<NominalDeclaration, String> {
+        let key = nominal_carrier_key(argument).unwrap_or_default();
+        let owner = identity("SourceStep");
+        let mut template = nominal(owner.clone(), "SourceStep", &[]);
+        let pool = incan_semantics_core::body_ir::NominalBindingPool::default();
+        let unrelated = identity("Unrelated");
+        let base = Arc::new(pool.collect(std::iter::once(("Unrelated", &unrelated))));
+        template.named_type_identities = Arc::new(incan_semantics_core::body_ir::IdentityScope::overlay(
+            Arc::clone(&base),
+            incan_semantics_core::body_ir::PooledBindings::default(),
+            Default::default(),
+        ));
+        template.type_parameters = vec!["T".into()];
+        template.type_parameter_count = 1;
+        template.fields = vec!["value".into()];
+        template.field_identities = vec![identity("value")];
+        let field = generic("Option".into(), vec![IncanType::TypeVar("T".into())]);
+        template.field_types = vec![field.clone()];
+        template.has_field_defaults = true;
+        let mut defaults = source_default_frame(&owner, &field);
+        defaults.named_type_identities = Arc::clone(&template.named_type_identities);
+        template.field_default_body = Some(Box::new(defaults));
+        let mut holder = nominal(identity("Holder"), "Holder", &[]);
+        holder.fields = vec!["step".into()];
+        holder.field_identities = vec![identity("step")];
+        let leaf = if key.is_empty() {
+            IncanType::Trait(argument.clone().into())
+        } else {
+            IncanType::Named(key.clone())
+        };
+        let wrapper = identity("Wrapper");
+        let wrapper_key = carrier_key(&wrapper)?;
+        let applied = match nesting {
+            0 => leaf,
+            1 => generic("list".into(), vec![leaf]),
+            2 => generic("dict".into(), vec![leaf.clone(), leaf]),
+            3 => IncanType::Tuple(vec![leaf]),
+            4 => generic("Option".into(), vec![leaf]),
+            _ => generic(wrapper_key.clone(), vec![leaf]),
+        };
+        holder.field_types = vec![generic("SourceStep".into(), vec![applied])];
+        let mut module = source_argument_inventory(argument, table)?;
+        let mut wrapper = nominal(wrapper.clone(), &wrapper_key, &[(&wrapper_key, &wrapper)]);
+        wrapper.type_parameters = vec!["U".into()];
+        wrapper.type_parameter_count = 1;
+        module.nominal_declarations.extend([holder, template, wrapper]);
+        let constructors = constructor_index(&module.nominal_declarations);
+        let mut enums = EnumLayouts::of_module(&module)?;
+        let instances = specialize_nominals_with_instances(
+            &constructors,
+            &mut module,
+            &mut enums,
+            &mut BTreeMap::new(),
+            &RecordedLayouts::default(),
+        )?;
+        let instance = instances
+            .iter()
+            .find(|instance| instance.declaration.canonical == owner)
+            .ok_or("source application was not discovered")?;
+        let closed = module
+            .nominal_declarations
+            .into_iter()
+            .find(|declaration| declaration.canonical == owner)
+            .ok_or("source application was not retained")?;
+        model_layout_witness(&closed).map_err(|why| why.to_string())?;
+        let expected = if key.is_empty() { None } else { Some(argument) };
+        assert_eq!(instance.argument_identities.get(&key), expected);
+        assert_eq!(closed.named_type_identities.get(&key), expected);
+        let frame = closed
+            .field_default_body
+            .as_deref()
+            .ok_or("source default frame was dropped")?;
+        assert_eq!(frame.named_type_identities.get(&key), expected);
+        let original = base.get("Unrelated").ok_or("pooled fixture omitted its base binding")?;
+        for scope in [&closed.named_type_identities, &frame.named_type_identities] {
+            assert!(
+                std::ptr::eq(
+                    scope.get("Unrelated").ok_or("specialization lost a base binding")?,
+                    original
+                ),
+                "specialization copied an existing pooled binding payload"
+            );
+        }
+        Ok(closed)
+    };
+
+    let first = close(argument)?;
+    let witness = model_layout_witness(&first).map_err(|why| why.to_string())?;
+    let mut unbound_layout = first.clone();
+    unbound_layout.named_type_identities = Arc::default();
+    assert!(
+        argument.kind == SemanticSourceTargetKind::Trait || model_layout_witness(&unbound_layout).is_err(),
+        "generated argument text became layout authority"
+    );
+    let mut unbound_default = first.clone();
+    unbound_default
+        .field_default_body
+        .as_deref_mut()
+        .ok_or("source default frame was dropped")?
+        .named_type_identities = Arc::default();
+    assert!(
+        argument.kind == SemanticSourceTargetKind::Trait || model_layout_witness(&unbound_default).is_err(),
+        "default locals lost their independent checked scope"
+    );
+    let mut moved = argument.clone();
+    moved.declaration_span = HirSourceSpan::new(270, 440);
+    assert_eq!(
+        model_layout_witness(&close(&moved)?).map_err(|why| why.to_string())?,
+        witness
+    );
+    let mut changed = argument.clone();
+    changed.declaration_name = "AnotherPacket".into();
+    assert_ne!(
+        model_layout_witness(&close(&changed)?)
+            .map_err(|why| why.to_string())?
+            .0,
+        witness.0
+    );
+    Ok(())
+}
+
+/// Each authenticated declaration inventory can provide an argument, including an alias whose target has no row.
+fn source_argument_inventory(argument: &CanonicalSymbolId, table: &str) -> Result<BodyIrModule, String> {
+    use incan_semantics_core::body_ir::{
+        FieldlessEnumDeclaration, TypeAliasDeclaration, ValueEnumBacking, ValueEnumDeclaration,
+    };
+    let mut module = BodyIrModule::declarations_only("app".into());
+    if argument.kind == SemanticSourceTargetKind::Trait {
+        if table == "alias" {
+            module.type_alias_declarations.push(TypeAliasDeclaration {
+                canonical: identity("Alias"),
+                ty: IncanType::Trait(argument.clone().into()),
+                named_type_identities: Arc::default(),
+            });
+        } else {
+            module.trait_declarations.push(argument.clone());
+        }
+        return Ok(module);
+    }
+    let key = carrier_key(argument)?;
+    let direct = CompilerNodeId::declaration_span("app", 0, 10);
+    match table {
+        "nominal" => module
+            .nominal_declarations
+            .push(nominal(argument.clone(), "Packet", &[(&key, argument)])),
+        "enum" => {
+            let mut declaration = source_enum("Packet", Vec::new());
+            declaration.canonical = argument.clone();
+            Arc::make_mut(&mut declaration.named_type_identities).insert(key, argument.clone());
+            module.enum_declarations.push(declaration);
+        }
+        "fieldless" => module.fieldless_enum_declarations.push(FieldlessEnumDeclaration {
+            direct_declaration_id: direct,
+            canonical: argument.clone(),
+            name: "Packet".into(),
+            variants: Vec::new(),
+        }),
+        "value" => module.value_enum_declarations.push(ValueEnumDeclaration {
+            direct_declaration_id: direct,
+            canonical: argument.clone(),
+            name: "Packet".into(),
+            backing: ValueEnumBacking::Int,
+            variants: Vec::new(),
+        }),
+        "alias" => module.type_alias_declarations.push(TypeAliasDeclaration {
+            canonical: identity("Alias"),
+            ty: IncanType::Named(key.clone()),
+            named_type_identities: nominal(argument.clone(), "Packet", &[(&key, argument)]).named_type_identities,
+        }),
+        _ => return Err("unknown argument authority fixture".into()),
+    }
+    Ok(module)
 }

@@ -7,6 +7,7 @@ use incan_semantics_core::wire_digest::WireDigest;
 use incan_mir_plan_native::{Callee, ExternalFunction, Function, FunctionSlot, NativeBodyUse, PlanType};
 
 use super::staged_products::NativeProduct;
+use crate::declared_content::DeclaredContent;
 
 /// One frame's declaration, read from its lowered product. Nothing else declares a lowered frame.
 pub(super) struct FrameHeader {
@@ -74,6 +75,8 @@ pub(super) struct DeclaredFrame {
     pub(super) externals: Vec<ExternalFunction>,
     /// The functions this frame's lowering synthesizes, in the order its product holds them.
     pub(super) helpers: Vec<DeclaredFunction>,
+    /// The content of other declarations that the frame holds, as part of its native input.
+    pub(super) taken: Option<String>,
 }
 
 impl DeclaredFrame {
@@ -84,6 +87,7 @@ impl DeclaredFrame {
         externals: Vec<ExternalFunction>,
         helpers: &[Function],
         rows: Option<Vec<NativeProduct>>,
+        taken: &DeclaredContent,
     ) -> Result<Self, String> {
         if rows.as_ref().is_some_and(|rows| rows.len() != helpers.len() + 1) {
             return Err("restored frame has a different staged helper count; rebuild the native request".into());
@@ -98,6 +102,7 @@ impl DeclaredFrame {
             function: declared((0, function))?,
             externals: distinct_calls(externals)?,
             helpers: (1..).zip(helpers).map(declared).collect::<Result<_, _>>()?,
+            taken: taken.input()?,
         })
     }
 }

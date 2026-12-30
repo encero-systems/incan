@@ -112,7 +112,7 @@ fn consumer_frame(shift: usize) -> Result<String, String> {
     let span = call_site();
     let local = |ty: PlanType| Local { ty, span: span.clone() };
     let mut builder = synthetic_builder(
-        synthetic_program_context(&module, Arc::default()),
+        synthetic_program_context(&module, Arc::default()).lowering_frame(),
         SyntheticFrame {
             locals: vec![local(PlanType::Unit), local(PlanType::Int)],
             parameter_count: 0,

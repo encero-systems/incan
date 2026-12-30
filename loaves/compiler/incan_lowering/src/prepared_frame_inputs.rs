@@ -70,8 +70,15 @@ impl PreparedOrdinaryFrames {
             .transpose()
     }
 
-    /// Join the runtime facades that a frame's calls are redirected to.
+    /// Join what the frame's lowering read beside its own body: the content it took from other declarations, and the
+    /// runtime facades that its calls are redirected to. A frame that read neither keeps its input.
     fn bind_input(&self, frame: &PendingFrame, input: String) -> Result<String, String> {
+        let input = match &frame.taken {
+            Some(taken) => {
+                semantic_digest(&("incan.checked-native-taken/1", input, taken)).map_err(|why| why.to_string())?
+            }
+            None => input,
+        };
         let selected = frame
             .runtime_inputs
             .iter()

@@ -9,6 +9,7 @@ use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
+use crate::declared_content::{DefaultRead, HeldDefaults, Taken};
 use crate::default_storage::default_local_count;
 use crate::explicit_arguments::{argument_access, parameter_accesses, reference_contract};
 use crate::frame::{
@@ -71,7 +72,8 @@ pub fn model_default_arguments(
     }
     let mut operands = written_operands(builder, binding, elements, &types, span, true, &[], None)?;
     for slot in omitted_slots(binding, types.len())? {
-        let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
+        let body = program
+            .take_field_supplier(index, slot)?
             .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
         operands[slot] = evaluate_default(module, builder, body, slot, &types[slot], span, true)?;
     }
@@ -111,11 +113,23 @@ pub(crate) fn field_default_frame<'a>(
     Ok((!matches!(body.params[slot].default, CallableParamDefault::Required)).then_some(body))
 }
 
-/// The declaration frame that owns a call's defaults, the slots its receiver takes, and the passing policy.
+/// The checked owner and binding of a partial's retained template, independent of the target method's identity.
+pub(crate) struct PartialDefault<'a> {
+    /// The declaring nominal, including its checked owner specialization.
+    pub(crate) owner: &'a NominalDeclaration,
+    /// The partial's source binding within that owner.
+    pub(crate) binding: &'a str,
+    /// The retained preset template from which `DefaultCall::body` was specialized.
+    pub(crate) template: &'a Body,
+}
+
+/// The selected frame's ownership and optional declaring partial binding, which cannot be inferred from its target.
 pub struct DefaultCall<'a> {
     pub body: &'a Body,
     pub parameter_offset: usize,
     pub owned: bool,
+    /// Explicit source authority for a method partial; absent for ordinary/default-frame calls.
+    pub(crate) partial: Option<PartialDefault<'a>>,
 }
 
 /// Fill canonical slots, using a fresh declaration-local frame for each deferred default.
@@ -148,7 +162,17 @@ pub fn default_arguments(
     )?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = index + call.parameter_offset;
-        operands[index] = evaluate_default(module, builder, call.body, parameter, &types[index], span, call.owned)?;
+        let access = call.body.params[parameter].input_access;
+        operands[index] = evaluate_default_from(
+            module,
+            builder,
+            call.body,
+            parameter,
+            (&types[index], access),
+            span,
+            call.owned,
+            call.partial.as_ref(),
+        )?;
     }
     Ok(operands)
 }
@@ -162,8 +186,8 @@ pub(crate) fn open_method_arguments(
     elements: &[ArgumentElement],
     types: &[PlanType],
     parameters: &[CallableParam],
+    declaration: Option<&HeldDefaults>,
     span: &SourceSpan,
-    local_types: &[IncanType],
     native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
 ) -> Result<Vec<Operand>, String> {
     let accesses = parameters
@@ -173,12 +197,14 @@ pub(crate) fn open_method_arguments(
     let mut operands = written_operands(builder, binding, elements, types, span, false, &accesses, Some(1))?;
     for index in omitted_slots(binding, types.len())? {
         let parameter = &parameters[index];
-        let computation = checked_computation(&parameter.default)?;
+        let source = declaration.ok_or("open method declares no default for an omitted argument")?;
+        let declaration = source.frame();
+        let computation = builder.program.take_held_source(source, index + 1)?;
         operands[index] = evaluate_computation(
             module,
             builder,
-            computation,
-            local_types,
+            &computation,
+            declaration.locals.iter().map(|local| &local.ty),
             &native,
             parameter.input_access,
             &types[index],
@@ -190,7 +216,7 @@ pub(crate) fn open_method_arguments(
 }
 
 /// Read the declaration-owned computation or preserve the precise refusal attached during checking.
-fn checked_computation(default: &CallableParamDefault) -> Result<&DefaultComputation, String> {
+pub(crate) fn checked_computation(default: &CallableParamDefault) -> Result<&DefaultComputation, String> {
     match default {
         CallableParamDefault::Source(computation) => Ok(computation),
         CallableParamDefault::Unsupported { description, .. } => {
@@ -224,6 +250,7 @@ pub fn library_default_arguments(
             body: frame,
             parameter_offset,
             owned: false,
+            partial: None,
         };
         return default_arguments(module, builder, binding, elements, types, &call, span);
     }
@@ -243,7 +270,14 @@ pub fn library_default_arguments(
     )?;
     for index in omitted_slots(binding, types.len())? {
         operands[index] = builder.at_helper_site(HelperSite::Default(index + parameter_offset), |builder| {
-            library_default(builder, &defaults[index + parameter_offset], &types[index], span)
+            library_default(
+                module,
+                builder,
+                declaration,
+                index + parameter_offset,
+                &types[index],
+                span,
+            )
         })?;
     }
     Ok(operands)
@@ -329,12 +363,15 @@ fn omitted_slots(binding: &ArgumentBinding, count: usize) -> Result<Vec<usize>, 
 
 /// Pass a stdlib default, which a crate-call record holds only as a closed constant with no statements to run.
 pub(crate) fn library_default(
+    module: &BodyIrModule,
     builder: &mut Builder,
-    default: &CallableParamDefault,
+    callable: &LoafCallable,
+    slot: usize,
     ty: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    match default {
+    let default = builder.program.take_constant_default(module, callable, slot)?;
+    match *default {
         CallableParamDefault::Source(computation) => {
             if !computation.stmts.is_empty() {
                 return Err("unsupported Body IR stdlib default with statements".into());
@@ -386,10 +423,30 @@ pub(crate) fn evaluate_default_input(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let parameter = body.params.get(index).ok_or("invalid Body IR default parameter slot")?;
+    evaluate_default_from(module, builder, body, index, (ty, access), span, owned, None)
+}
+
+/// Evaluate the selected source or partial default with its explicit declaring binding before placing its value.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_default_from(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+    index: usize,
+    (ty, access): (&PlanType, IncanInputAccess),
+    span: &SourceSpan,
+    owned: bool,
+    partial: Option<&PartialDefault<'_>>,
+) -> Result<Operand, String> {
     builder.at_helper_site(HelperSite::Default(index), |builder| {
-        let recorded = builder.program.recorded.clone();
-        let computation = recorded.source_default(body, index, checked_computation(&parameter.default)?)?;
+        // Shared handles let the builder mutate while an inline default stays borrowed.
+        let program = builder.program.clone();
+        let computation = match partial {
+            Some(partial) => {
+                program.take_partial_default(module, partial.owner, partial.binding, partial.template, body, index)?
+            }
+            None => program.take_supplied_default(module, body, index)?,
+        };
         evaluate_computation(
             module,
             builder,
@@ -419,7 +476,7 @@ pub(crate) fn evaluate_default_input(
 fn evaluate_computation<'a>(
     module: &BodyIrModule,
     builder: &mut Builder,
-    computation: &DefaultComputation,
+    computation: &Taken<DefaultRead<'_>>,
     local_types: impl IntoIterator<Item = &'a IncanType>,
     native: impl Fn(&Builder, &IncanType) -> Result<PlanType, String>,
     access: IncanInputAccess,

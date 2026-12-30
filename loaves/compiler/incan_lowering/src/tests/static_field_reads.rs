@@ -136,7 +136,7 @@ fn module() -> BodyIrModule {
 fn frame(module: &BodyIrModule, local: PlanType) -> Builder {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut builder = synthetic_builder(
-        synthetic_program_context(module, constructors),
+        synthetic_program_context(module, constructors).lowering_frame(),
         SyntheticFrame {
             locals: vec![
                 Local {

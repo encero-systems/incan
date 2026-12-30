@@ -282,6 +282,7 @@ fn check_authored_export(plan: &mut Plan) -> Result<(), String> {
 /// Keep computed storage and its slot references, library names and generic declarations, and test registration.
 #[test]
 fn complete_native_inventory() -> Result<(), String> {
+    check_frame_request_admission()?;
     let span = source_span("native_tables.incn", 12, 8);
     let mut initialize = empty_function("initialize", PlanType::String, &span);
     for kind in [
@@ -358,6 +359,71 @@ fn complete_native_inventory() -> Result<(), String> {
     assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
     retained.functions = crate::decode_interface_module(&module)?;
     assert!(retained == plan);
+    Ok(())
+}
+
+/// Each typed frame-request root admits its input once, including callers carrying no declared-content rows.
+fn check_frame_request_admission() -> Result<(), String> {
+    crate::records::frame_requests::check_malformed_closures()?;
+    use crate::{
+        CallableDefaultInstanceRecord, CallableDefaultSourceRecord, DeclaredContentRecord,
+        DeclaredContentSupplierRecord, FrameRequestRecord, decode_frame_request, encode_callable_default_instance,
+        encode_declared_content_native, encode_declared_content_supplier, encode_instance_request,
+    };
+
+    let int = CheckedType::Primitive(CheckedPrimitiveType::Int);
+    let ordinary = encode_instance_request("generic", std::slice::from_ref(&int), &[], false)?;
+    let specialized = encode_callable_default_instance(CallableDefaultInstanceRecord {
+        declaration: "generic".into(),
+        arguments: vec![int],
+        owned_callable_slots: Vec::new(),
+        original_callable: false,
+        default_sources: vec![CallableDefaultSourceRecord {
+            slot: 0,
+            supplier: "supplier".into(),
+            supplier_type_arguments: Vec::new(),
+            omitted: vec![1],
+            witness: "source".into(),
+            provider_item: None,
+        }],
+    })?;
+    let supplier = encode_declared_content_supplier(DeclaredContentSupplierRecord {
+        kind: "default".into(),
+        name: "supplier|with|delimiters".into(),
+        closing: "closed".into(),
+        slot: 1,
+        witness: "source".into(),
+        shape: None,
+    })?;
+    let native = encode_declared_content_native("effective")?;
+    for (kind, encoded) in [(0, ordinary), (1, specialized), (2, supplier), (3, native)] {
+        crate::wire::take_family_input_copies();
+        let record = decode_frame_request(&encoded)?;
+        assert_eq!(crate::wire::take_family_input_copies(), (1, encoded.len()));
+        match (kind, record) {
+            (
+                0,
+                FrameRequestRecord::Instance {
+                    declaration, arguments, ..
+                },
+            ) => {
+                assert_eq!(declaration, "generic");
+                assert_eq!(arguments.len(), 1);
+            }
+            (1, FrameRequestRecord::CallableDefault(record)) => {
+                assert_eq!(record.declaration, "generic");
+                assert_eq!(record.default_sources.len(), 1);
+            }
+            (2, FrameRequestRecord::DeclaredContent(DeclaredContentRecord::Supplier(record))) => {
+                assert_eq!(record.name, "supplier|with|delimiters");
+                assert_eq!(record.slot, 1);
+            }
+            (3, FrameRequestRecord::DeclaredContent(DeclaredContentRecord::Native(witness))) => {
+                assert_eq!(witness, "effective");
+            }
+            _ => return Err("frame request selected another typed root".into()),
+        }
+    }
     Ok(())
 }
 

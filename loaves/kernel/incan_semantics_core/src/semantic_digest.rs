@@ -713,12 +713,7 @@ pub fn model_layout_witness(model: &crate::body_ir::NominalDeclaration) -> Resul
         nominals: &model.named_type_identities,
         binders: &model.type_parameters,
     };
-    let specialization = scoped_digest(
-        &model.native_type_arguments,
-        &context,
-        b"incan.layout-arguments/1",
-        true,
-    )?;
+    let specialization = model_specialization_digest(model)?;
     let declaration = scoped_digest(model, &context, b"incan.model-layout/1", true)?;
     let default = model
         .field_default_body
@@ -731,6 +726,61 @@ pub fn model_layout_witness(model: &crate::body_ir::NominalDeclaration) -> Resul
         .map(|partial| layout_body_digest(&partial.frame))
         .collect::<Result<Vec<_>, _>>()?;
     Ok((specialization, semantic_digest(&(declaration, default, partials))?))
+}
+
+/// The type arguments that close a model, class or newtype, under its typed nominal bindings.
+///
+/// # Errors
+///
+/// Returns an error when a referenced declaration lacks a stable identity.
+pub fn model_specialization_digest(model: &crate::body_ir::NominalDeclaration) -> Result<String, DigestError> {
+    let context = SourceSignatureContext {
+        nominals: &model.named_type_identities,
+        binders: &model.type_parameters,
+    };
+    scoped_digest(
+        &model.native_type_arguments,
+        &context,
+        b"incan.layout-arguments/1",
+        true,
+    )
+}
+
+/// The meaning of one default that `frame` declares: its computation and the first `locals` checked local types, which
+/// are the ones the computation addresses. The frame's name, its other defaults and its body are not part of it.
+///
+/// # Errors
+///
+/// Returns an error when the computation cannot be serialized.
+pub fn default_computation_digest(
+    frame: &crate::body_ir::Body,
+    computation: &crate::body_ir::DefaultComputation,
+    locals: usize,
+) -> Result<String, DigestError> {
+    let types: Vec<_> = frame.locals.iter().take(locals).map(|local| &local.ty).collect();
+    let context = SourceSignatureContext {
+        nominals: &frame.named_type_identities,
+        binders: &frame.type_parameters,
+    };
+    scoped_digest(&(computation, types), &context, b"incan.default-computation/1", false)
+}
+
+/// The receiver and type arguments that close `frame`, by which copies of one declaration differ.
+///
+/// # Errors
+///
+/// Returns an error when a closing type cannot be serialized.
+pub fn frame_closing_digest(frame: &crate::body_ir::Body) -> Result<String, DigestError> {
+    let context = SourceSignatureContext {
+        nominals: &frame.named_type_identities,
+        binders: &frame.type_parameters,
+    };
+    let closing = (
+        &frame.nominal_instantiation,
+        &frame.trait_default_instantiation,
+        frame.declaring_receiver_type(),
+    );
+    scoped_digest(&closing, &context, b"incan.frame-closing/1", false)
 }
 
 /// The specialization and complete checked version of an enum under its actual source binding map.

@@ -29,16 +29,33 @@ fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Erro
     let session = std::env::var_os(EDIT_SESSION).ok_or("checked fixture has no native session path")?;
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let output = directory.join(LIBRARY);
+    // Nominal fixtures retain the same explicit native supplies selected by Oven for their authored source.
+    let descriptor = directory.join("unit.comic");
+    let dependencies = if descriptor.is_file() {
+        let unit = incan_driver::unit::UnitDescription::read(&descriptor).map_err(|why| why.message)?;
+        Some(crate::frontend::dependencies(&unit, &[])?)
+    } else {
+        None
+    };
+    let externs = dependencies
+        .as_ref()
+        .map(|value| value.externs.as_slice())
+        .unwrap_or_default();
     let mut args = compilation_arguments(
         "checked_edits",
         &output,
         &identity,
         UnitKind::Library,
         false,
-        &[],
+        externs,
         "2024",
         crate::adapter::SYNTHETIC_SOURCE_NAME,
     );
+    if let Some(dependencies) = &dependencies {
+        for path in &dependencies.directories {
+            args.extend(["-L".into(), format!("dependency={}", path.display())]);
+        }
+    }
     let session = session.to_str().ok_or("invalid checked fixture session path")?;
     args.extend(["-C".to_owned(), format!("incremental={session}")]);
     let (mut callbacks, checked) = checked_fixture_callbacks(directory)?;
@@ -154,6 +171,137 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
             warm == std::fs::read(directory.join(LIBRARY))?,
             "archives differ after a build that lowered {lowered} functions"
         );
+    }
+    Ok(())
+}
+
+/// An edited default reaches the caller that omits the argument. The caller that supplies it is not compiled again.
+#[test]
+fn an_edited_default_compiles_only_the_callers_that_omit_it() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    let source = |default: i64| {
+        format!(
+            "pub def shifted(value: int, by: int = {default}) -> int:\n    return value + by\n\npub def omitted() -> int:\n    return shifted(100)\n\npub def supplied() -> int:\n    return shifted(100, 7)\n"
+        )
+    };
+    issue_fixture(directory, &source(1))?;
+    observe_edit(directory)?;
+    let first = std::fs::read(directory.join(LIBRARY))?;
+    for default in [2, 3, 1] {
+        issue_fixture(directory, &source(default))?;
+        let verdicts = observe_edit(directory)?;
+        for (owner, expected) in [
+            ("omitted", ("red", "true")),
+            ("supplied", ("green", "false")),
+            // The declaration that holds the default is read again, and its own MIR stays equal.
+            ("shifted", ("green", "true")),
+        ] {
+            assert_eq!(
+                query_row(&verdicts, owner, "mir_built")?,
+                expected,
+                "{owner}: {verdicts}"
+            );
+        }
+    }
+    assert!(
+        first == std::fs::read(directory.join(LIBRARY))?,
+        "the first default builds another archive when it returns"
+    );
+    // A body-only edit still builds exactly that body, with no new work for either caller.
+    issue_fixture(directory, &source(1).replace("value + by", "value - by"))?;
+    let verdicts = observe_edit(directory)?;
+    for (owner, expected) in [
+        ("shifted", ("red", "true")),
+        ("omitted", ("green", "false")),
+        ("supplied", ("green", "false")),
+    ] {
+        assert_eq!(query_row(&verdicts, owner, "mir_built")?, expected, "{verdicts}");
+    }
+    an_unchanged_default_keeps_callers_when_its_callee_body_changes()?;
+    independent_partial_defaults_keep_their_unchanged_callers()?;
+    Ok(())
+}
+
+/// A call embedded in an unchanged default follows its callee's body at runtime without rebuilding either caller.
+fn an_unchanged_default_keeps_callers_when_its_callee_body_changes() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    let source = |value: i64| {
+        format!(
+            "pub def computed() -> int:\n    return {value}\n\npub def held(value: int = computed()) -> int:\n    return value\n\npub def omitted() -> int:\n    return held()\n\npub def supplied() -> int:\n    return held(7)\n"
+        )
+    };
+    issue_fixture(directory, &source(1))?;
+    observe_edit(directory)?;
+    let first = std::fs::read(directory.join(LIBRARY))?;
+    for value in [2, 3, 1] {
+        issue_fixture(directory, &source(value))?;
+        let verdicts = observe_edit(directory)?;
+        assert_eq!(
+            query_row(&verdicts, "computed", "mir_built")?,
+            ("red", "true"),
+            "{verdicts}"
+        );
+        for owner in ["held", "omitted", "supplied"] {
+            assert_eq!(
+                query_row(&verdicts, owner, "mir_built")?,
+                ("green", "false"),
+                "{verdicts}"
+            );
+        }
+    }
+    assert!(
+        first == std::fs::read(directory.join(LIBRARY))?,
+        "restoring the callee body changed the archive"
+    );
+    Ok(())
+}
+
+/// Distinct method presets retain their own supplier: an unchanged build compiles no caller, and changing one
+/// preset compiles only the wrapper that omits that preset, leaving the target default and other partial untouched.
+fn independent_partial_defaults_keep_their_unchanged_callers() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    std::fs::create_dir(directory.join(NATIVE_STATE))?;
+    std::fs::write(
+        directory.join(NATIVE_STATE).join("producer-profile"),
+        "partial default generation",
+    )?;
+    let source = |preset: i64| {
+        format!(
+            "pub model Counter:\n    pub value: int\n\n    pub def raised(self, by: int = 1) -> int:\n        return self.value + by\n\n    hundred = partial raised(by={preset})\n    fifty = partial raised(by=50)\n\npub def method() -> int:\n    return Counter(value=100).raised()\n\npub def preset() -> int:\n    return Counter(value=100).hundred()\n\npub def fixed_preset() -> int:\n    return Counter(value=100).fifty()\n"
+        )
+    };
+    issue_fixture(directory, &source(11))?;
+    let descriptor = crate::adapter::tests::describe_native_fixture(&directory.join("lease.incn"), "debug")?;
+    std::fs::write(directory.join("unit.comic"), descriptor)?;
+    observe_edit(directory)?;
+    issue_fixture(directory, &source(11))?;
+    let verdicts = observe_edit(directory)?;
+    for owner in ["method", "preset", "fixed_preset"] {
+        assert_eq!(
+            query_row(&verdicts, owner, "mir_built")?,
+            ("green", "false"),
+            "{verdicts}"
+        );
+    }
+    // A cold rustc session asks for every MIR body; stored products still need no checked executable opened.
+    std::fs::remove_dir_all(directory.join("incremental"))?;
+    observe_edit(directory)?;
+    assert_eq!(
+        std::fs::read_to_string(directory.join(OPENED))?,
+        "0",
+        "unchanged partial callers were lowered again"
+    );
+    issue_fixture(directory, &source(21))?;
+    let verdicts = observe_edit(directory)?;
+    for (owner, expected) in [
+        ("method", ("green", "false")),
+        ("preset", ("red", "true")),
+        ("fixed_preset", ("green", "false")),
+    ] {
+        assert_eq!(query_row(&verdicts, owner, "mir_built")?, expected, "{verdicts}");
     }
     Ok(())
 }
