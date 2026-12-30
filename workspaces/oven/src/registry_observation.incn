@@ -6,12 +6,20 @@ from home_paths import installation_catalog, written_installation_catalog
 from registry_feed import FeedObservation, FeedReader, VerifiedAudit
 from registry_observation_record import ObservationRecord
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
-from registry_trust import Root
+from registry_trust import Key, KeyKind, Root, pin
 from store_path_conversion import claim, snapshot
 from pub::incan_platform.error_text import store_result
 
-# An observation stored under an earlier key is never read: the first read under this key walks the feed again.
-const AUDIT_OBSERVATION: str = "incan.oven.registry-audit-observation/3"
+# An observation stored under an earlier key is never used: the first read under this key walks the feed again. Only
+# the length an earlier one proves is kept, so that first read cannot accept a shorter feed.
+# `/4` holds the package positions as a typed list; `/3` held them as text in the registry series' form.
+const AUDIT_OBSERVATION: str = "incan.oven.registry-audit-observation/4"
+const EARLIER_OBSERVATIONS: FrozenList[str] = [
+    "incan.oven.registry-audit-observation/2", "incan.oven.registry-audit-observation/3",
+]
+# The root key each observed registry was verified under. A registry's id is the digest of this key, so the key is
+# checked against the id alone, and a unit's recorded registry id finds its observation without a registration.
+const REGISTRY_ROOT: str = "incan.oven.registry-root/1"
 
 
 pub def observe_audit(
@@ -27,8 +35,8 @@ pub def retain_audit(
 ) -> Result[VerifiedAudit, str]:
     """
     1. Hold the pinned registry's claim while opening its latest authenticated local snapshot.
-    2. Verify only the required feed segments against that durable prefix, the freshness policy when online, and the
-       toolchain's floor when this home has no observation yet.
+    2. Verify only the required feed segments against that durable prefix, the freshness policy when online, and,
+       when this home has no observation yet, the toolchain's floor and the length its earlier-form records prove.
     3. Publish one typed observation atomically; any refusal leaves the prior snapshot untouched.
     """
     # 1. A response fetched earlier must compare with the newest committed observation.
@@ -38,9 +46,15 @@ pub def retain_audit(
     saved = observation(view, key)?
     # 2. The reader never fetches a sealed predecessor whose complete summary still matches.
     checked = FeedReader(root=root).read(directory, saved, now, online, max_age_seconds, floor)?
+    if saved is None:
+        proven = earlier_length(view, root)?
+        if checked.checkpoint.length < proven:
+            return Err(f"the registry feed ends at length {checked.checkpoint.length}, short of the {proven} "
+                + "envelopes this home has already verified; the copy is older, so fetch the registry again or use "
+                + "another mirror")
     # 3. The Bakery authenticates this verified projection on every subsequent read.
     encoded = ObservationRecord.write(checked.observation)?
-    store_result(commit(put(begin(view), key, encoded)))?
+    store_result(commit(put(put(begin(view), key, encoded), root_key(root.registry), root.key.material)))?
     return Ok(checked)
 
 
@@ -51,10 +65,32 @@ pub def offline_registry_audit(root: Root, now: int) -> Result[VerifiedAudit, st
 
 pub def retained_audit(store: Path, root: Root, now: int) -> Result[VerifiedAudit, str]:
     """Read an immutable Bakery snapshot and reverify its security signatures and signed checkpoint."""
+    match observed_audit(store, root, now)?:
+        Some(audit) => return Ok(audit)
+        None => return Err("no authenticated audit document has been observed for this registry")
+
+
+pub def observed_audit(store: Path, root: Root, now: int) -> Result[Option[VerifiedAudit], str]:
+    """The home's reverified observation of the registry, or none when this home has not observed it."""
     view = store_result(snapshot(store))?
     match observation(view, observation_key(root))?:
-        Some(saved) => return FeedReader(root=root).retained(saved, now)
-        None => return Err("no authenticated audit document has been observed for this registry")
+        Some(saved) => return FeedReader(root=root).retained(saved, now).map((audit) => Some(audit))
+        None => return Ok(None)
+
+
+pub def observed_registries(store: Path, registries: list[str], now: int) -> Result[list[VerifiedAudit], str]:
+    """
+    The home's reverified observation of each registry in `registries`, given by id, in that order. The root key kept
+    beside an observation must be the one the id is the digest of; a registry never observed contributes nothing.
+    """
+    view = store_result(snapshot(store))?
+    mut audits: list[VerifiedAudit] = []
+    for registry in registries:
+        if let Some(material) = store_result(get(view, root_key(registry)))?:
+            root = pin(registry, Key(kind=KeyKind.Ed25519, material=material))?
+            if let Some(saved) = observation(view, observation_key(root))?:
+                audits.append(FeedReader(root=root).retained(saved, now)?)
+    return Ok(audits)
 
 
 def observation(view: Snapshot, key: str) -> Result[Option[FeedObservation], str]:
@@ -64,6 +100,23 @@ def observation(view: Snapshot, key: str) -> Result[Option[FeedObservation], str
         None => return Ok(None)
 
 
+def earlier_length(view: Snapshot, root: Root) -> Result[int, str]:
+    """The longest feed a still readable record of an earlier form proves; zero when there is none."""
+    mut length = 0
+    for form in EARLIER_OBSERVATIONS:
+        if let Some(data) = store_result(get(view, f"{form}:{root.registry}"))?:
+            if let Some(head) = ObservationRecord.earlier_head(data):
+                if let Some(checkpoint) = head.checkpoint:
+                    if head.registry == root.registry:
+                        length = max([length, checkpoint.length])
+    return Ok(length)
+
+
 def observation_key(root: Root) -> str:
     """Bind durable observations to the authenticated key digest, independent of endpoint and alias."""
     return f"{AUDIT_OBSERVATION}:{root.registry}"
+
+
+def root_key(registry: str) -> str:
+    """The key of the root key `registry` was verified under."""
+    return f"{REGISTRY_ROOT}:{registry}"

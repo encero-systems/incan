@@ -1,0 +1,80 @@
+"""The installed registry keeps a closure's units with the facts a release settled, and refuses an incomplete record."""
+
+from oven_samples import sample_unit
+from pub::records import (
+    ClosureCompiler, ClosureExtern, ClosureResult, InstalledRegistry, InstalledSelection, InstalledUnit, RecordCodec,
+    RegistryRequest, SelectedUnit, unit_revision,
+)
+from pub::records.declared_supply import RegistryOffer
+
+
+pub def test_an_installed_registry_round_trips_and_refuses_unmatched_facts() -> Result[None, str]:
+    """
+    1. Every unit, fact and offer survives, and a listing without offers stays distinct from one that offers nothing.
+    2. A missing fact row, a fact row of another unit and an unknown mode are refused, as is a plain closure result.
+    3. A repeated unit or extern, and a payload digest in any other spelling, are refused by the record and the field.
+    """
+    # 1. One complete unit with its offer.
+    unit = sample_unit()
+    request = RegistryRequest(loaf=unit.loaf, requirement="^1", features=["a"], default_features=false)
+    installed = InstalledRegistry(
+        closure=ClosureResult(profile="", toolchain=ClosureCompiler(rustc="", target="", compiler=""), locks=[],
+            units=[unit], externs=[ClosureExtern(unit=unit.entry, path=unit.artifact,
+                payload_digest=unit.payload_digest)], refused=[], release_roots=None),
+        facts=[InstalledUnit(entry=unit.entry, modes=Some(["lowest", "newest"]), source="sources/one.loaf",
+            recorded=true)],
+        offers=Some([RegistryOffer(request=request, version=unit.version, defines_default=true)]),
+    )
+    decoded = InstalledRegistry.read(installed.comic()?)?
+    assert decoded.closure.units[0].entry == unit.entry and decoded.closure.externs[0].path == unit.artifact
+    assert decoded.facts[0].modes == Some(["lowest", "newest"]) and decoded.facts[0].source == "sources/one.loaf"
+    offers = match decoded.offers:
+        Some(rows) => rows
+        None => return Err("the declared offers were lost")
+    assert offers[0].request.requirement == "^1" and not offers[0].request.default_features
+    assert offers[0].defines_default and unit_revision(decoded.closure.units[0]) == "2"
+    mut listing = installed.clone()
+    listing.offers = None
+    assert InstalledRegistry.read(listing.comic()?)?.offers.is_none()
+    # 2. Every refusal is made on writing and on reading.
+    mut missing = installed.clone()
+    missing.facts = []
+    assert missing.comic().is_err()
+    assert InstalledRegistry.read(RecordCodec.comic([missing])?).is_err()
+    mut other = installed.clone()
+    other.facts[0].entry = "sha256:other"
+    assert other.comic().is_err()
+    mut unknown = installed.clone()
+    unknown.facts[0].modes = Some(["latest"])
+    assert unknown.comic().is_err()
+    assert InstalledRegistry.read(RecordCodec.comic([installed.closure])?).is_err()
+    # 3. A digest nothing equals must not read as one that was never recorded.
+    mut repeated = installed.clone()
+    repeated.closure.externs = installed.closure.externs + installed.closure.externs
+    assert InstalledRegistry.read(RecordCodec.comic([repeated])?).is_err()
+    mut twice = installed.clone()
+    twice.closure.units = installed.closure.units + installed.closure.units
+    twice.facts = installed.facts + installed.facts
+    assert InstalledRegistry.read(RecordCodec.comic([twice])?).is_err()
+    for spelling in [unit.payload_digest[7:], unit.payload_digest.upper(), "sha256:bb"]:
+        mut bare = installed.clone()
+        bare.closure.externs[0].payload_digest = spelling
+        match InstalledRegistry.read(RecordCodec.comic([bare])?):
+            Ok(_) => return Err(f"an extern with the payload digest {spelling} was admitted")
+            Err(reason) => assert f"extern {unit.entry} has the malformed payload_digest `{spelling}`" in reason, reason
+    return Ok(None)
+
+
+pub def test_an_installed_selection_round_trips_and_refuses_an_unknown_domain() -> Result[None, str]:
+    """The producer choices keep their order, domain and note."""
+    selection = InstalledSelection(producer="first release", units=[
+        SelectedUnit(domain="target", entry="sha256:b"), SelectedUnit(domain="host", entry="sha256:a"),
+    ])
+    decoded = InstalledSelection.read(selection.comic()?)?
+    assert decoded.producer == "first release"
+    assert [unit.domain + " " + unit.entry for unit in decoded.units] == ["target sha256:b", "host sha256:a"]
+    mut wrong = selection.clone()
+    wrong.units[0].domain = "elsewhere"
+    assert wrong.comic().is_err()
+    assert InstalledSelection.read(RecordCodec.comic([wrong])?).is_err()
+    return Ok(None)

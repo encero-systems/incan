@@ -15,6 +15,7 @@ from rust::std::path import Path as RustPath
 from std.json import JsonValue
 from files import read_json
 from core_process import issuing_oven
+from installed_registry_record import read_installed_registry, registry_record_path
 from home_paths import release_directory, toolchain_directory
 from toolchain_types import NativeCrate
 from unit_publication import import_payload
@@ -293,30 +294,47 @@ pub def shipped_host_units() -> Result[list[ShippedHostUnit], str]:
     directory = toolchain_directory()?
     document = read_json(directory.joinpath("toolchain.json"))?
     mut units: list[ShippedHostUnit] = []
-    for field in ["host_units", "local_host_units"]:
-        if let Some(value) = document.get(field):
-            text = value.expect_str().map_err((error) => f"{field}: {error.message()}")?
-            listing = located(directory, text)
-            for row in read_json(listing)?.require("units").and_then((found) => found.expect_array()).map_err(
-                (error) => f"{listing.0}: {error.message()}",
-            )?:
-                units.append(shipped_unit(row, listing)?)
+    if let Some(listing) = host_unit_closure(document, directory)?:
+        for unit in read_installed_registry(listing)?.closure.units:
+            units.append(ShippedHostUnit(
+                crate_name=listed_crate(unit.name), loaf=unit.loaf, version=unit.version,
+                features=sorted(unit.features), artifact=located(listing.parent(), unit.artifact).0, entry=unit.entry,
+            ))
+    if let Some(value) = document.get("local_host_units"):
+        text = value.expect_str().map_err((error) => f"local_host_units: {error.message()}")?
+        listing = located(directory, text)
+        for row in read_json(listing)?.require("units").and_then((found) => found.expect_array()).map_err(
+            (error) => f"{listing.0}: {error.message()}",
+        )?:
+            units.append(shipped_unit(row, listing)?)
     return Ok(units)
 
 
+def host_unit_closure(document: JsonValue, directory: Path) -> Result[Option[Path], str]:
+    """The typed record of the registry closure a target support names in `host_units`, or none when it names none."""
+    match document.get("host_units"):
+        None => return Ok(None)
+        Some(value) =>
+            text = value.expect_str().map_err((error) => f"host_units: {error.message()}")?
+            return Ok(Some(Path(registry_record_path(located(directory, text).0))))
+
+
+def listed_crate(qualified: str) -> str:
+    """The crate of a listing's qualified name, without the context a build appends to it."""
+    if "-" in qualified:
+        return "-".join(qualified.split("-")[:-1])
+    return qualified
+
+
 def shipped_unit(row: JsonValue, listing: Path) -> Result[ShippedHostUnit, str]:
-    """One host unit of a listing; its crate is its qualified name without the context."""
+    """One of the toolchain's own host units, as `local_host_units` lists it."""
     mut features: list[str] = []
     for feature in row.require("features").and_then((found) => found.expect_array()).map_err(
         (error) => f"{listing.0}: {error.message()}",
     )?:
         features.append(feature.expect_str().map_err((error) => f"{listing.0}: {error.message()}")?)
-    qualified = listed_text(row, "name", listing)?
-    mut crate_name = qualified.clone()
-    if "-" in qualified:
-        crate_name = "-".join(qualified.split("-")[:-1])
     return Ok(ShippedHostUnit(
-        crate_name=crate_name, loaf=listed_text(row, "loaf", listing)?,
+        crate_name=listed_crate(listed_text(row, "name", listing)?), loaf=listed_text(row, "loaf", listing)?,
         version=listed_text(row, "version", listing)?, features=sorted(features),
         artifact=located(listing.parent(), listed_text(row, "artifact", listing)?).0,
         entry=listed_text(row, "entry", listing)?,
@@ -339,11 +357,7 @@ pub def foreign_host_units() -> Result[Option[Path], str]:
     if toolchain_host() == build_host() or cross_target() == "":
         return Ok(None)
     directory = toolchain_directory()?
-    match read_json(directory.joinpath("toolchain.json"))?.get("host_units"):
-        None => return Ok(None)
-        Some(value) =>
-            text = value.expect_str().map_err((error) => f"host_units: {error.message()}")?
-            return Ok(Some(located(directory, text)))
+    return host_unit_closure(read_json(directory.joinpath("toolchain.json"))?, directory)
 
 
 pub def with_shipped_externs(externs: list[NativeCrate]) -> Result[list[NativeCrate], str]:

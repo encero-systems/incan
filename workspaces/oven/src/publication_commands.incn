@@ -1,0 +1,25 @@
+"""Run `oven publish` and `oven yank`, keeping a usage refusal apart from a refusal of the request itself."""
+
+from rust::std::env import current_exe
+from publish_command import parse_publish, publish_project
+from yank_command import parse_yank, yank_version
+from registry_mirror import PreparedPublication
+
+
+pub model PublicationRefusal:
+    """Why a publication command stopped; `usage` marks a command line that does not parse."""
+
+    pub reason: str
+    pub usage: bool = false
+
+
+pub def publication_command(command: str, arguments: list[str]) -> Result[PreparedPublication, PublicationRefusal]:
+    """Prepare `oven publish` or `oven yank`; the CLI prints its identity before the separate hand-off."""
+    if command == "yank":
+        request = parse_yank(arguments).map_err((reason) => PublicationRefusal(reason=reason, usage=true))?
+        return yank_version(request).map_err((reason) => PublicationRefusal(reason=reason))
+    request = parse_publish(arguments).map_err((reason) => PublicationRefusal(reason=reason, usage=true))?
+    # The verification build is this same Oven, run as its own `oven build`.
+    running = current_exe().map_err((error) => PublicationRefusal(reason=f"cannot locate the running Oven: {error}"))?
+    oven = str(running.to_string_lossy())
+    return publish_project(request, oven).map_err((reason) => PublicationRefusal(reason=reason))

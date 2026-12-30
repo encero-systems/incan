@@ -13,6 +13,7 @@ from release_memory import guarded_release_memory, release_launch_reserve, small
 from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, native_generations
 from std.fs import Path
 from release_relocation import audit_relocation
+from oven_test_step import oven_jobs, oven_test_arguments
 from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
     Installation,
@@ -21,8 +22,6 @@ from verify_installation import (
     builder_environment,
     census_jobs,
     installed_verification_failure,
-    oven_jobs,
-    oven_test_arguments,
     record_driver_identity_skip,
     require_lsp_contract,
     rust_facet_reservation,
@@ -280,6 +279,8 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
     assert arguments[6] == "4"
     assert arguments[7:] == ["--timeout", "7", "--keep-going"]
     assert oven_test_arguments(Path("/oven"), Path("/checkout"), Path("/run"), 4, 7, true)[6] == "1"
+    staged = oven_test_arguments(Path("/oven"), Path("/checkout"), Path("/run"), 2, 7, staged_feed="/lane/plan")
+    assert staged == arguments + ["--staged-feed", "/lane/plan"]
     assert small_release_host(15 * GIB)
     assert small_release_host(16 * GIB)
     assert not small_release_host(17 * GIB)

@@ -1,0 +1,45 @@
+"""Write small installed registries for tests in the one form this Oven reads."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import (
+    ClosureCompiler, ClosureDependency, ClosureExtern, ClosureResult, ClosureUnit, INSTALLED_REGISTRY,
+    InstalledRegistry, InstalledUnit,
+)
+from files import make_directory
+
+
+pub def fixture_unit(entry: str, artifact: str, dependencies: list[str] = []) -> ClosureUnit:
+    """One unit with only the facts linking reads: its entry, its library and its dependency entries."""
+    return ClosureUnit(
+        entry=entry, unit="", payload_digest="", loaf=f"crates-io/{entry}", version="1.0.0", registry="", revision=0,
+        checksum="", domain="target", kind="", profile="release", target="", name=entry, crate_hash="",
+        artifact=artifact, refusal=None, features=[],
+        dependencies=[ClosureDependency(entry=dependency) for dependency in dependencies],
+    )
+
+
+pub def fixture_closure(units: list[ClosureUnit], externs: list[ClosureExtern]) -> InstalledRegistry:
+    """A closure whose producers recorded every edge and which offers nothing."""
+    return InstalledRegistry(
+        closure=ClosureResult(
+            profile="", toolchain=ClosureCompiler(rustc="", target="", compiler=""), locks=[], units=units,
+            externs=externs, refused=[], release_roots=None,
+        ),
+        facts=[InstalledUnit(entry=unit.entry, modes=None, source="", recorded=true) for unit in units],
+        offers=Some([]),
+    )
+
+
+pub def write_registry(directory: Path, registry: InstalledRegistry) -> Result[Path, str]:
+    """Write a closure under its installed name in `directory` and return its path."""
+    make_directory(directory)?
+    path = directory.joinpath(INSTALLED_REGISTRY)
+    io_result(path.write_bytes(registry.comic()?))?
+    return Ok(path)
+
+
+pub def write_receipt(directory: Path, entry: str, path: str, digest: str) -> Result[Path, str]:
+    """Write a closure that attests one artifact: `path`, relative to `directory`, with a bare hexadecimal digest."""
+    attested = ClosureExtern(unit=entry, path=path, payload_digest="sha256:" + digest)
+    return write_registry(directory, fixture_closure([], [attested]))

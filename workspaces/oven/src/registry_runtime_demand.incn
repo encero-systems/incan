@@ -12,14 +12,19 @@ pub model RuntimeRegistryDemand:
     pub demand: RegistryDemand
     pub versions: Option[Dict[str, bool]]
 
-    pub def selected_version(self, mode: str) -> Result[Option[str], str]:
-        """Choose the version from the offer before considering which producer artifacts are present."""
+    pub def selected_version(self, mode: str, revoked: list[str]) -> Result[Option[str], str]:
+        """
+        Choose the version from the offer before considering which producer artifacts are present. The `revoked`
+        versions are not offered; with no other left there is none to choose.
+        """
         if mode == "":
             return Ok(None)
         match self.versions:
             None => return Ok(None)
             Some(versions) =>
-                candidates = sorted([version for version in versions.keys()])
+                candidates = sorted([version for version in versions.keys() if version not in revoked])
+                if len(candidates) == 0:
+                    return Ok(None)
                 mut selected = str(candidates[0])
                 for candidate in candidates[1:]:
                     order = compare_version_order(parse_version(candidate)?, parse_version(selected)?)

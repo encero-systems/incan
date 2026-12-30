@@ -68,7 +68,11 @@ pub def plan_add(
     mut requirement = version.clone()
     if requirement == "":
         match newest_published(units, loaf, "")?:
-            None => return Err(f"{loaf} is not published in the toolchain's registry")
+            None =>
+                refused = refused_version(units, loaf, "")?
+                if refused != "":
+                    return Err(refused)
+                return Err(f"{loaf} is not published in the toolchain's registry")
             Some(newest) => requirement = version_text(newest)
     else:
         _ = parse_requirement(requirement).map_err((reason) => f"`--version {requirement}`: {reason}")?
@@ -190,6 +194,16 @@ pub def newest_published(units: list[RegistryUnit], loaf: str, requirement: str)
     if len(newest) == 0:
         return Ok(None)
     return Ok(Some(newest[0]))
+
+
+def refused_version(units: list[RegistryUnit], loaf: str, requirement: str) -> Result[str, str]:
+    """Why a version of `loaf` that `requirement` admits is refused, any version when it is empty; else empty."""
+    for unit in units:
+        if unit.loaf != loaf or unit.refusal == "":
+            continue
+        if requirement == "" or requirement_matches(parse_requirement(requirement)?, parse_version(unit.version)?):
+            return Ok(unit.refusal)
+    return Ok("")
 
 
 pub def registry_dependencies(text: str, manifest: str) -> Result[list[RegistryDependency], str]:
@@ -315,7 +329,11 @@ def raised(dependency: RegistryDependency, units: list[RegistryUnit]) -> Result[
     if len(comparator.prerelease) > 0:
         return Ok(Raise(reason="its bound names a pre-release"))
     match newest_published(units, dependency.loaf, dependency.requirement)?:
-        None => return Ok(Raise(reason="no published version satisfies it"))
+        None =>
+            refused = refused_version(units, dependency.loaf, dependency.requirement)?
+            if refused != "":
+                return Ok(Raise(reason=refused))
+            return Ok(Raise(reason="no published version satisfies it"))
         Some(newest) =>
             if compare_versions(newest, named_version(comparator)) <= 0:
                 return Ok(Raise())

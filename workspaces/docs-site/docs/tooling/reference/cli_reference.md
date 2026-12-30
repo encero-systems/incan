@@ -15,6 +15,8 @@ oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
 oven trust list | add|remove publisher|loaf|project|repository VALUE | add|remove commit URL COMMIT
+oven publish [PATH] [--output DIR] [--mirror DIR] [--dry-run]
+oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]
 oven run [PATH] [UNIT OPTIONS] [--report json [--report-output PATH]] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
@@ -234,7 +236,7 @@ It runs only on a toolchain the project's `requires-incan` admits. This command 
 
 ## `oven compile-closure`
 
-`oven compile-closure LOCK... --profile debug|release --sources DIR --index DIR --out DIR` compiles the registry Loaves the locks name, from their source archives, into a registry closure. Each registry lock entry records the Loaf name and version, registry identity, adopted revision and issued source archive checksum. `--index` is a registry index checkout whose `keys/root` contains exactly one typed `RegistryRoot` record: `registry` is the bare registry identity, and `root` is its algorithm-prefixed base64 SubjectPublicKeyInfo public key. The typed index record and manifest for each Loaf version must agree with the lock. `--sources` holds the archives as `blobs/sha256/<hex>.tar`. An archive is admitted only when its bytes have the lock's digest and form a canonical source Loaf archive: an uncompressed tar whose entries are sorted by path, with modes 0644 or 0755 and zeroed times and owners.
+`oven compile-closure LOCK... --profile debug|release --sources DIR --index DIR --out DIR` compiles the registry Loaves the locks name, from their source archives, into a registry closure. Each registry lock entry records the Loaf name and version, registry identity, revision and issued source archive checksum. An adopted entry records `adopted = true` and its adopted revision, from 1; an authored version, which has no adopted revision, is recorded at revision 0 without `adopted`. An entry whose revision and `adopted` disagree is refused. An authored version is selected only when the registry's signed event feed (`audit/v2/`) verifies in the index, the statements beside its index file (`index/SCOPE/NAME.statement`) and beside its manifest (`SCOPE/NAME/VERSION/loaf.toml.statement`) cover those files, and its line records its publisher's workflow identity, `https://github.com/OWNER/REPOSITORY/.github/workflows/FILE@REF`. Neither that publisher nor the archive may be revoked, and a publisher or archive revocation that is not in its canonical form is refused as malformed. `--index` is a registry index checkout whose `keys/root` contains exactly one typed `RegistryRoot` record: `registry` is the bare registry identity, and `root` is its algorithm-prefixed base64 SubjectPublicKeyInfo public key. The typed index record and manifest for each Loaf version must agree with the lock. `--sources` holds the archives as `blobs/sha256/<hex>.tar`. An archive is admitted only when its bytes have the lock's digest and form a canonical source Loaf archive: an uncompressed tar whose entries are sorted by path, with modes 0644 or 0755 and zeroed times and owners.
 
 The command writes `--out`, which must not exist, holding the typed closure record `closure.comic` and an `entries/` directory. Every unit names the identity this Oven computed, its payload digest, the lock's registry, revision and archive checksum, its profile and features, and the entries it links. On success it prints `compiled N units into DIR; refused M` and exits `0`. A missing or mislabeled archive, a lock whose dependency graph differs from the one the manifests resolve, and two locks that bind one Loaf version to different revisions are refused before `--out` is written.
 
@@ -249,6 +251,24 @@ A [Git dependency](project_configuration.md#dependencies) has no registry publis
 The installed toolchain may carry default publisher entries; a release toolchain carries `incan` and `encero-systems`. They apply only while neither the user's nor the organization's `config.toml` has a `publishers` key in `[trust]`; that key, even an empty array, replaces them. They are listed as `toolchain VERSION` entries and are removable like other entries. A publisher entry in 0.6 matches the scope name; binding it to the registry-recorded publisher identity requires signed scope-claim records.
 
 Trust controls only whether unattended preparation and the language server may run compile-time code. It does not select or widen that code's execution mode. Explicit `run`, `build` and `test` requests execute as documented for those commands.
+
+## `oven publish`
+
+Prepares the source Loaf of the root project at or above `PATH`, which defaults to the current directory, checks that its packed bytes build on their own, and hands it to a local registry mirror. The command prints the name, version and archive digest before any hand-off.
+
+The project's name must be `SCOPE/NAME` with a SemVer version. A bare name, an adoption scope (`crates-io`, `c`) and the standard library's `std` scope are refused before any work. Whether a publisher may use any other scope, `incan` and `oven` included, is the registry's decision, from the trusted publishers it recorded for that scope. A path or Git dependency is refused, and so is an archive without a license file and a README (see [Source Loaves](project_configuration.md#publication)). The project's lock must exist and be current: a missing or stale lock is refused with the words `oven lock --check` uses, and the command never writes it.
+
+The archive holds exactly the files copy admission selects for the Loaf, with its closure lock. The verification build uses only the packed archive's files and closure. A file the build reads that the archive lacks is refused, naming the file, the Loaf and the required input declaration; any other failure is refused with the build's output. When the Loaf has an Incan library, the library's executable representation, `STEM.incnbody`, is added to the archive. The archive is written to `--output DIR`, by default the project's `target/publication/`, as `SCOPE/NAME/VERSION.tar`. The command prints `prepared NAME VERSION`, then the archive's path, digest, byte count, facets, member count and its executable representation member or `none`.
+
+`--mirror DIR` names a registry index checkout, with a typed `keys/root` and the typed sparse index `oven compile-closure` reads. A version its index already holds is refused before the build. The archive is placed at `blobs/sha256/HEX.tar`, and the command prints `handed to the mirror DIR: PATH`. The index line, the rendered manifest and the `publish` event are the registry's to write.
+
+Without `--mirror`, the command is a dry run unless the publishing workflow's OpenID Connect identity is available (`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`). A dry run prints `dry run: nothing was sent` and what would be sent, and exits `0`; `--dry-run` asks for one explicitly and does not take `--mirror`. With the identity and neither option, the command exits `1` before any work: this toolchain sends nothing to a hosted registry itself, and makes no signature. See [Prepare a Loaf for publication](../how-to/dependencies.md#prepare-a-loaf-for-publication) for workflow steps. A refusal exits `1`; a command line that does not parse exits `2`.
+
+## `oven yank`
+
+Writes the publisher's request to withdraw `NAME` `VERSION` from new resolutions, with `--reason TEXT`, which is required. The request is the registry contract's `YankRequest` record, one COMIC document, written to `--output DIR`, by default the current directory, as `SCOPE/NAME/VERSION.yank.comic`; the command prints its path and digest. The name follows `oven publish`'s rules and the version must be exact SemVer. A lock that already pins a yanked version keeps it; a new resolution skips it and refuses the yanked version.
+
+`--mirror DIR` refuses a version the mirror's index does not hold or already shows as yanked, and places the request at `content/sha256/HEX`, where the registry keeps it. The registry records the signed yank event and projects `yanked` into the index line. Without `--mirror`, the identity and dry-run rules of `oven publish` apply.
 
 ## `oven run`
 

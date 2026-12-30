@@ -31,7 +31,7 @@ def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, 
     receipt.counted = true
     receipt.counts = Counts(passed=8, failed=0, pending=0)
     receipt.oven_tested = true
-    receipt.oven_tests = OvenTestTotals(passed=141, failed=0, expected=141)
+    receipt.oven_tests = OvenTestTotals(passed=141, failed=0, expected=141, staged_feed_checked=true)
     receipt.baseline_parity = true
     receipt.reused_steps = ["bundle"]
     receipt.reused_step_records = [SHA]
@@ -67,13 +67,13 @@ def test_a_receipt_of_another_version_is_refused_by_name_with_the_release_that_w
     receipt = ReleaseReceipt(source_sha=SHA, host="aarch64-apple-darwin", outcome="passed", phase="complete")
     write_release_receipt(path, receipt)?
     current = read(path)?
-    assert "incan.ReleaseReceipt.v1" in current, current
-    for stored, named in [("incan.ReleaseReceipt", "of no version"), ("incan.ReleaseReceipt.v2", "of version 2")]:
-        write(path, current.replace("incan.ReleaseReceipt.v1", stored))?
+    assert "incan.ReleaseReceipt.v2" in current, current
+    for stored, named in [("incan.ReleaseReceipt", "of no version"), ("incan.ReleaseReceipt.v1", "of version 1")]:
+        write(path, current.replace("incan.ReleaseReceipt.v2", stored))?
         match read_release_receipt(path):
             Ok(_) => return Err(f"a receipt typed {stored} was read")
             Err(reason) =>
-                assert named in reason and "read version 1 only" in reason, reason
+                assert named in reason and "read version 2 only" in reason, reason
                 assert "rebuild the stage" in reason, reason
     return Ok(None)
 

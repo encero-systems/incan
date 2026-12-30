@@ -7,7 +7,7 @@ from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
 from closure_sources import LockedSource, SourceIndex, locked_source, stage_sources
-from closure_fixture import LOAVES_PUB, archived, index_record, rooted
+from closure_fixture import archived, index_record
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from files import make_directory, read, read_bytes, write
 from git_fixtures import GitFixture, route
@@ -28,6 +28,8 @@ from lock_format import (
 )
 from project_lock import LockCommand, ensure_project_lock, lock_project, locked_report, parse_lock_command
 from observation import observe
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from test_registry_feed_fixtures import sign_file, signed_index
 from scratch import scratch_directory
 from target_source_lock import TARGET_SOURCES, TargetSources, lock_target_sources, target_sources
 from pub::incan_registry_contract import (
@@ -223,7 +225,8 @@ def refresh_source_carrier(root: Path) -> Result[None, str]:
     """
     # 1. Source graph equality alone says nothing about the compiler that will publish it.
     app(root, "0.1.0")?
-    plan = TargetSources(index=SourceIndex(root=root, issuer="unused"), candidates=[])
+    _, trust = signed_index(root.parent().joinpath("feed"))?
+    plan = TargetSources(index=SourceIndex(root=root, issuer="unused", trust=trust), candidates=[])
     assert lock_target_sources(LockCommand(path=root.0), plan)?.changed
     path = lock_path(root)
     mut old = read_lock(path)?
@@ -449,9 +452,13 @@ pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env
 
 
 def revision_fixture(root: Path) -> Result[TargetSources, str]:
-    """Issue two immutable revisions with separate archives and explicit sparse manifest locators."""
+    """
+    Issue two signed immutable revisions with separate archives and explicit sparse manifest locators. The feed is a
+    test key's; the index is selected directly, as the operator's pin would select it.
+    """
     index = root.joinpath("index")
-    rooted(index)?
+    feed, trust = signed_index(index)?
+    issuer = "sha256:" + feed.root.registry
     mut records: list[IndexVersion] = []
     mut candidates: list[LockedSource] = []
     for revision in [1, 2]:
@@ -462,14 +469,16 @@ def revision_fixture(root: Path) -> Result[TargetSources, str]:
         text += "\n[project.features]\ndefault = []\n\n[rust]\nname = \"tiny_a\"\ntype = \"lib\"\nedition = \"2021\"\n"
         write(manifest, text)?
         checksum = archived(manifest.parent(), root.joinpath("sources"))?
+        sign_file(feed, index, relative, FileKind.Manifest, 2)?
         candidates.append(LockedSource(
-            loaf="crates-io/tiny-a", version="1.0.0", issuer=LOAVES_PUB, revision=revision, checksum=checksum,
+            loaf="crates-io/tiny-a", version="1.0.0", issuer=issuer, revision=revision, checksum=checksum,
         ))
         records.append(index_record("crates-io/tiny-a", "1.0.0", checksum, revision, relative))
     sparse = index.joinpath("index/crates-io/tiny-a")
     make_directory(sparse.parent())?
     io_result(sparse.write_bytes(PackageIndex.comic(records)?))?
-    return Ok(TargetSources(index=SourceIndex(root=index, issuer=LOAVES_PUB), candidates=candidates))
+    sign_file(feed, index, "index/crates-io/tiny-a", FileKind.Index, 2)?
+    return Ok(TargetSources(index=SourceIndex(root=index, issuer=issuer, trust=trust), candidates=candidates))
 
 
 def add_revision_dependency(root: Path) -> Result[None, str]:
@@ -568,23 +577,25 @@ pub def test_issued_revisions_choose_the_highest_for_an_added_dependency() -> Re
 
 
 def assert_target_source_root(mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
-    """A typed root identifies the plan's issuer; missing roots and malformed identities refuse admission."""
+    """
+    A plan's index is read only under a pinned registry: a root no installation or configuration pins, a malformed
+    identity and a missing root are each refused before any candidate is read.
+    """
     scratch = scratch_directory()?
     index = scratch.path().joinpath("index")
     make_directory(index.joinpath("keys"))?
+    fixture, _ = signed_index(index)?
     root = index.joinpath(ROOT_FILE)
-    issuer: str = LOAVES_PUB[7:]
-    io_result(root.write_bytes(RegistryRoot(registry=issuer, root="fixture-key").comic()?))?
+    encoded = fixture.encoded_root()?
+    io_result(root.write_bytes(RegistryRoot(registry=fixture.root.registry, root=encoded).comic()?))?
     plan = scratch.path().joinpath("plan")
     write(plan, '{"schema":"incan.target-sources/1","index":"' + index.0 + '","candidates":[] }')?
     env.set(TARGET_SOURCES, plan.0)
-    match target_sources()?:
-        None => return Err("the named target source plan was ignored")
-        Some(selected) => assert selected.index.issuer == "sha256:" + issuer
-    io_result(root.write_bytes(RegistryRoot(registry="invalid", root="fixture-key").comic()?))?
     match target_sources():
-        Ok(_) => return Err("an invalid root identity was accepted")
-        Err(message) => assert "no registry root identity" in message, message
+        Ok(_) => return Err("a plan whose index no configuration pins was admitted")
+        Err(message) => assert "register that registry's root key" in message, message
+    io_result(root.write_bytes(RegistryRoot(registry="invalid", root=encoded).comic()?))?
+    assert target_sources().is_err(), "an invalid root identity was accepted"
     io_result(root.unlink())?
     assert target_sources().is_err()
     return Ok(None)

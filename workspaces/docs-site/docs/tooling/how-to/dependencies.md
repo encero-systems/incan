@@ -94,6 +94,18 @@ The unit description lists active features, Loaves, Rust crates and native artif
 
 The [manifest reference](../reference/project_configuration.md) lists accepted fields and defaults.
 
+## Prepare a Loaf for publication
+
+Give the project a scoped name and SemVer version, registry dependencies, a license file and a README. List custom license paths in `[project] license-files` and a custom README path in `readme`. Save its current lock with `oven lock`, then prepare the archive:
+
+```bash
+oven publish . --dry-run
+```
+
+If verification reports a file that the Loaf reads while compiling but its archive omits, add that file to `[rust.source] inputs`, keeping any other inputs, and publish again. The diagnostic names the relative path and manifest. Check the prepared name, version and digest before sending the archive; a published name and version are permanent.
+
+For a hosted publishing workflow, prepare with `--dry-run`, attest the archive and hand it to the registry's authored publication route. This toolchain has no hosted transport. A local registry mirror accepts `oven publish . --mirror DIR` instead. See [`oven publish`](../reference/cli_reference.md#oven-publish) for options, destinations and refusals.
+
 ## Prepare source inputs for copying and publication
 
 Use paths relative to the containing C or Rust file for literal inputs, and keep the target inside the Loaf. Replace an input of the generated `oven.lock` with a separate authored file.

@@ -1,4 +1,4 @@
-"""Set collection features for Oven tests that require ordinary Unix permissions."""
+"""Set collection features for Oven tests that need something of the run: Unix permissions or a staged registry feed."""
 
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -6,6 +6,10 @@ from rust::std::string import String as RustString
 const PERMISSION_TEST_FILES: FrozenList[str] = [
     "test_bakery.incn", "test_intake.incn", "test_store_payloads.incn",
 ]
+# The one test that reads the registry's own whole feed, which only a staged index holds.
+const STAGED_FEED_SOURCE: str = "test_registry_feed_whole.incn"
+const STAGED_FEED_NAME: str = "test_the_staged_registry_feed_reads_whole_and_again_from_its_observation"
+pub const STAGED_FEED_TEST: str = STAGED_FEED_SOURCE + "::" + STAGED_FEED_NAME
 
 
 pub def tests_run_as_root() -> Result[bool, str]:
@@ -21,3 +25,17 @@ pub def permission_test_options(source: str, root: bool) -> list[str]:
     if root and source in PERMISSION_TEST_FILES:
         return ["--feature", "running-as-root"]
     return []
+
+
+pub def staged_feed_options(source: str, plan: str) -> list[str]:
+    """Collect the staged feed's test when the run names the `plan` of an index that holds one."""
+    if plan != "" and source == STAGED_FEED_SOURCE:
+        return ["--feature", "staged-registry-feed"]
+    return []
+
+
+pub def without_staged_feed(expected: list[str], plan: str) -> list[str]:
+    """The ids this run must pass: the staged feed's test is required exactly when the run names a `plan`."""
+    if plan != "":
+        return expected
+    return [test_id for test_id in expected if test_id != STAGED_FEED_TEST]

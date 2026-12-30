@@ -48,9 +48,18 @@ pub def verify_checkpoint(
             "the registry checkpoint is dated more than five minutes after this machine's clock; "
             + "check the clock, then fetch the registry again",
         )
-    if online and now - checkpoint.timestamp > max_age_seconds:
-        return Err("the registry checkpoint is older than the configured freshness bound")
+    if online:
+        require_recent(checkpoint, now, max_age_seconds)?
     return Ok(checkpoint)
+
+
+pub def require_recent(
+    checkpoint: Checkpoint, now: int, max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
+) -> Result[None, str]:
+    """Refuse a checkpoint older than the age bound: an old copy could hide a yank or a revocation."""
+    if now - checkpoint.timestamp > max_age_seconds:
+        return Err("the registry checkpoint is older than the configured freshness bound")
+    return Ok(None)
 
 
 def checkpoint_payload(checkpoint: Checkpoint) -> bytes:

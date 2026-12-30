@@ -4,6 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from registry_checksums import checked_offer_document, checksummed_closure, is_sha256
+from installed_registry_files import write_registry, write_selection
 from release_helpers import manifest_string, optional_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, required_items
@@ -17,7 +18,7 @@ const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
 
 
 pub model RegistryProducerSelection:
-    """One publisher result and its invocation identity; `seed` marks a result in the seed Oven's JSON form."""
+    """One publisher result and its invocation identity; `seed` marks a result the pinned seed wrote as JSON."""
 
     pub closure: Path
     pub lock_sha256: list[str]
@@ -81,7 +82,7 @@ pub def prepare_registry_generation(
         if key not in retired:
             products[key] = prior_entries[key].external
     for producer in producers:
-        # A seed Oven, which predates typed records, wrote the earlier JSON document.
+        # The release's published seed, which predates typed records, wrote the earlier JSON document.
         result = match producer.seed:
             true => read_json(producer.closure)?
             false => closure_document(read_closure(producer.closure)?)?
@@ -142,8 +143,8 @@ pub def prepare_registry_generation(
     place_registry_entries(root, old_closure.parent(), additions, prior_entries, retired)?
     new_closure = root.joinpath("closure.json")
     new_selection = root.joinpath("selected.json")
-    write_json(new_closure, closure)?
-    write_json(new_selection, selection)?
+    write_registry(new_closure, closure)?
+    write_selection(new_selection, selection)?
     return Ok(PreparedRegistryGeneration(
         manifest_sha256=manifest_digest,
         closure_sha256=digest(new_closure)?,
@@ -190,8 +191,8 @@ pub def select_publisher_view(toolchain: Path, generation: str, retired: set[str
     place_registry_entries(root, old_closure.parent(), {}, prior_entries, retired)?
     closure = root.joinpath("closure.json")
     selection = root.joinpath("selected.json")
-    write_json(closure, JsonValue.object(closure_fields))?
-    write_json(selection, JsonValue.object(selection_fields))?
+    write_registry(closure, JsonValue.object(closure_fields))?
+    write_selection(selection, JsonValue.object(selection_fields))?
     select_registry_generation(toolchain, generation, PreparedRegistryGeneration(
         manifest_sha256=digest(manifest)?, closure_sha256=digest(closure)?, selected_sha256=digest(selection)?,
         issued_entries=[],

@@ -1204,7 +1204,7 @@ def require_repacked_registry_archive(root: Path) -> Result[None, str]:
     upstream = "sha256:7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
     archive = "sha256:8aaf6eed3d6cbe70c2c20d5b5b7ae889dedcd02ae07b00de2bb3e1d988af4181"
     entry = "sha256:16f4219e30940fa4acc1615b954258d935cfb615db01d82097a7ed3526dd3c05"
-    identity = "\"loaf\":\"crates-io/hex\",\"version\":\"0.4.3\",\"entry\":\"" + entry + "\""
+    identity = "\"domain\":\"target\",\"loaf\":\"crates-io/hex\",\"version\":\"0.4.3\",\"entry\":\"" + entry + "\""
     provenance = "\"registry\":\"loaves.pub\",\"revision\":\"1\",\"checksum\":\"" + archive + "\""
     closure_text = "{\"schema\":\"incan.oven.closure/1\",\"externs\":{},\"units\":[{" + identity + "," + provenance + "}]}"
     pins_text = (

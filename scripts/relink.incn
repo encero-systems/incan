@@ -36,6 +36,7 @@ from native_build import (
     standard_profiles,
 )
 from oven_test_program import default_jobs, host_memory, shared_memory
+from installed_registry_files import own_seed_registry
 from registry_checksums import link_seed_entries
 from release_git import command_text
 from release_helpers import host_target
@@ -443,6 +444,8 @@ model BootstrapCompiler with BootstrapDriver:
             version = match seed_candidate_toolchain(self.seed, toolchain, private=true)?:
                 Some(named) => named
                 None => return Err("the seed toolchain manifest names no version")
+            # This tree's Oven runs in this home before its registry is prepared. A home that exists has its own.
+            own_seed_registry(toolchain)?
             bind_seed_version(toolchain, version)?
         driver = install_driver(toolchain, self.built.executable, self.built.companion, self.sysroot,
                                 DriverRustRecords(), self.schema)?

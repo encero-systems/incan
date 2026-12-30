@@ -1,0 +1,353 @@
+"""`oven publish` and `oven yank` against a local registry mirror (RFC 125), and the issued-source route's yank rule."""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import RecordCodec, YankRequest
+from pub::incan_registry_contract.handoffs import YankAction
+from test_authored_index_fixture import AuthoredRegistry, authored_record
+from closure_fixture import installed_oven
+from closure_sources import LockedSource, stage_sources
+from files import make_directory, read, read_bytes, write
+from lock_format import lock_path, read_lock
+from project_lock import LockCommand, lock_project
+from publish_command import PublishRequest, publication_path, publish_project, require_authored_name
+from publish_verification import REPRESENTATION_SUFFIX
+from registry_mirror import Mirror, content_digest
+from scratch import scratch_directory
+from source_loaf import read_source_loaf
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
+from target_source_lock import TargetSources, lock_target_sources
+from unix_source_mode import set_unix_source_mode
+from yank_command import YankCommand, yank_version
+
+const NAME: str = "incan/widgets"
+const VERSION: str = "0.1.0"
+const PUBLISHER: str = "https://github.com/incan/widgets/.github/workflows/publish.yml@refs/tags/v0.1.0"
+const IDENTITY_VARIABLES: FrozenList[str] = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+
+
+pub def test_a_published_loaf_reaches_the_mirror_a_consumer_lock_and_a_yank(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Publish `incan/widgets` (an Incan library with a Rust-backed function and one declared compile-time input) into
+       a local mirror: the archive is the checked source Loaf with its lock and executable representation, and
+       the reported facets include its Rust library even without an explicit library type. Its two license-files
+       and README are nested at the paths the manifest names, without root document names.
+    2. The test stands for the registry: it signs the manifest and the typed index line; a second
+       publish is refused.
+    3. A consumer locks the version from the mirror and stages its archive, checked against the published digest.
+    4. Yank: the request reads back as the contract's record; once the registry projects it, a new lock is refused
+       and the existing lock keeps the version.
+    """
+    for variable in IDENTITY_VARIABLES:
+        env.set(variable, "")
+    scratch = scratch_directory()?
+    root = scratch.path()
+    author = root.joinpath("widgets")
+    widgets(author, NAME)?
+    # Named documents need no root filename convention, and all listed licenses travel with the source.
+    make_directory(author.joinpath("legal"))?
+    make_directory(author.joinpath("guide"))?
+    write(author.joinpath("legal/MIT"), "MIT fixture license\n")?
+    write(author.joinpath("legal/NOTICE"), "Fixture attribution\n")?
+    write(author.joinpath("guide/introduction.txt"), "Widgets readme\n")?
+    io_result(author.joinpath("LICENSE").unlink())?
+    io_result(author.joinpath("README.md").unlink())?
+    manifest = author.joinpath("loaf.toml")
+    write(manifest, read(manifest)?.replace(
+        "[incan.source]",
+        'license-files = ["legal/MIT", "legal/NOTICE"]\nreadme = "guide/introduction.txt"\n\n[incan.source]',
+    ))?
+    _ = lock_project(LockCommand(path=author.0))?
+    mirror = root.joinpath("mirror")
+    registry = AuthoredRegistry.create(mirror)?
+    # 1. The mirror receives the content-addressed archive the verification build accepted.
+    request = PublishRequest(path=author.0, output=root.joinpath("out").0, mirror=mirror.0)
+    prepared = publish_project(request, installed_oven()?.0)?
+    lines = prepared.lines
+    assert not mirror.joinpath("blobs").exists(), "preparation handed the archive over before it was reported"
+    assert lines[0] == f"prepared {NAME} {VERSION}", "\n".join(lines)
+    archive = root.joinpath(f"out/{NAME}/{VERSION}.tar")
+    data = read_bytes(archive)?
+    digest = content_digest(data)
+    assert f"  digest: {digest}" in lines, "\n".join(lines)
+    assert "  facets: incan, rust" in lines, "\n".join(lines)
+    checked = read_source_loaf(archive, digest)?
+    for member in [
+        "legal/MIT", "legal/NOTICE", "guide/introduction.txt", "loaf.toml", "oven.lock",
+        "rust/src/lib.rs", "rust/src/width.txt",
+    ]:
+        assert member in checked.members, f"members: {checked.members}"
+    assert "src/lib.incn" in checked.members, f"members: {checked.members}"
+    represented = [member for member in checked.members if member.endswith(REPRESENTATION_SUFFIX)]
+    assert len(represented) == 1, f"the executable representation is missing: {checked.members}"
+    _ = prepared.handoff()?
+    assert read_bytes(mirror.joinpath(f"blobs/sha256/{digest[7:]}.tar"))? == data, "the mirror holds other bytes"
+    # 2. The registry, not Oven, writes the index line and the rendered manifest.
+    _ = registry.publish_manifest(NAME, VERSION, checked.manifest)?
+    record = authored_record(NAME, VERSION, digest, ["incan", "rust"], PUBLISHER)
+    registry.publish_line(record)?
+    match publish_project(request, installed_oven()?.0):
+        Ok(_) => return Err("a published version was published again")
+        Err(reason) => assert "already published" in reason and "permanent" in reason, reason
+    # 3. An authored version has no adopted revision: zero is its index lookup key.
+    source = LockedSource(loaf=NAME, version=VERSION, issuer=registry.issuer(), revision=0, checksum=digest)
+    plan = TargetSources(index=registry.index()?, candidates=[source])
+    consumer = root.joinpath("consumer")
+    consumer_project(consumer)?
+    _ = lock_target_sources(LockCommand(path=consumer.0), plan)?
+    pinned = [entry.checksum for entry in read_lock(lock_path(consumer))?.loaves if entry.name == NAME]
+    assert pinned == [digest], f"lock: {pinned}"
+    stage = root.joinpath("stage")
+    make_directory(stage)?
+    staged = stage_sources({source.key(): source}, mirror, plan.index, stage, set_unix_source_mode)?
+    assert read_bytes(staged[source.key()].root.joinpath("rust/src/width.txt"))? == b"21\n"
+    # 4. The yank request is the record the publisher's workflow attests.
+    yanked = yank_version(YankCommand(
+        name=NAME, version=VERSION, reason="widths overflow", output=root.0, mirror=mirror.0,
+    ))?
+    request_bytes = read_bytes(root.joinpath(f"{NAME}/{VERSION}.yank.comic"))?
+    yank = RecordCodec.one[YankRequest](request_bytes)?
+    assert yank.action == YankAction.Yank and yank.package == NAME and yank.reason == "widths overflow"
+    assert not mirror.joinpath("content").exists(), "preparation handed the yank over before it was reported"
+    _ = yanked.handoff()?
+    assert read_bytes(mirror.joinpath(f"content/sha256/{content_digest(request_bytes)[7:]}"))? == request_bytes
+    assert f"  digest: {content_digest(request_bytes)}" in yanked.lines, "\n".join(yanked.lines)
+    mut withdrawn = record.clone()
+    withdrawn.yanked = true
+    registry.publish_line(withdrawn)?
+    fresh = root.joinpath("fresh")
+    consumer_project(fresh)?
+    match lock_target_sources(LockCommand(path=fresh.0), plan):
+        Ok(_) => return Err("a new lock selected a yanked version")
+        Err(reason) => assert "yanked" in reason, reason
+    assert not lock_target_sources(LockCommand(path=consumer.0, check=true), plan)?.changed
+    match yank_version(YankCommand(name=NAME, version=VERSION, reason="again", output=root.0, mirror=mirror.0)):
+        Ok(_) => return Err("a yanked version was yanked again")
+        Err(reason) => assert "already yanked" in reason, reason
+    return Ok(None)
+
+
+pub def test_publication_refuses_an_adoption_scope_an_undeclared_input_and_a_hosted_send(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    An adoption scope is refused before any work; a compile-time input that source selection cannot see, because
+    its path is computed, and that `[rust.source] inputs` lacks is named by the packed build. Without a mirror the
+    command is a dry run, and with the publisher's identity it refuses, since this toolchain has no hosted transport.
+    """
+    for variable in IDENTITY_VARIABLES:
+        env.set(variable, "")
+    scratch = scratch_directory()?
+    root = scratch.path()
+    oven = installed_oven()?.0
+    adopted = root.joinpath("adopted")
+    widgets(adopted, "crates-io/widgets")?
+    match publish_project(PublishRequest(path=adopted.0), oven):
+        Ok(_) => return Err("an adoption scope took an authored publication")
+        Err(reason) => assert "adoption scope" in reason, reason
+    undeclared = root.joinpath("undeclared")
+    computed_input(undeclared)?
+    _ = lock_project(LockCommand(path=undeclared.0))?
+    match publish_project(PublishRequest(path=undeclared.0), oven):
+        Ok(_) => return Err("a source Loaf without its compile-time input was published")
+        Err(reason) =>
+            assert "`data/label.txt`" in reason and 'inputs = ["data/label.txt"] under [rust.source]' in reason, reason
+            assert not undeclared.joinpath("target/publication").exists(), "a refused publication was written"
+    author = root.joinpath("widgets")
+    widgets(author, NAME)?
+    _ = lock_project(LockCommand(path=author.0))?
+    for variable in IDENTITY_VARIABLES:
+        env.set(variable, "set")
+    match publish_project(PublishRequest(path=author.0), oven):
+        Ok(_) => return Err("a publication was sent without a transport")
+        Err(reason) => assert "no hosted transport" in reason and "--dry-run" in reason, reason
+    yank = YankCommand(name=NAME, version=VERSION, reason="widths overflow", output=root.0)
+    match yank_version(yank):
+        Ok(_) => return Err("a yank was sent without a transport")
+        Err(reason) => assert "no hosted transport" in reason, reason
+    assert not root.joinpath(f"{NAME}/{VERSION}.yank.comic").exists(), "a refused yank was written"
+    prepared = publish_project(PublishRequest(path=author.0, dry_run=true), oven)?
+    assert prepared.handoff()?.startswith("dry run: nothing was sent")
+    assert author.joinpath(f"target/publication/{NAME}/{VERSION}.tar").is_file()
+    # A Rust-only binary still has a Rust facet, without an explicit library type.
+    binary = root.joinpath("binary")
+    make_directory(binary.joinpath("src"))?
+    write(binary.joinpath("loaf.toml"), (
+        f'[project]\nname = "incan/widget-tool"\nversion = "{VERSION}"\n\n'
+        + '[[rust.bin]]\nname = "widget-tool"\npath = "src/tool.rs"\n'
+    ))?
+    write(binary.joinpath("src/tool.rs"), '/// Run the published tool.\nfn main() {}\n')?
+    write(binary.joinpath("README.md"), "# Widget tool\n")?
+    write(binary.joinpath("LICENSE"), "MIT fixture license\n")?
+    _ = lock_project(LockCommand(path=binary.0))?
+    tool = publish_project(PublishRequest(path=binary.0, dry_run=true), oven)?
+    assert "  facets: rust" in tool.lines, "\n".join(tool.lines)
+    assert "  executable representation: none" in tool.lines, "\n".join(tool.lines)
+    tool_archive = binary.joinpath(f"target/publication/incan/widget-tool/{VERSION}.tar")
+    tool_digest = content_digest(read_bytes(tool_archive)?)
+    assert "src/tool.rs" in read_source_loaf(tool_archive, tool_digest)?.members
+    return Ok(None)
+
+
+pub def test_publication_refuses_names_dependencies_documents_and_locks_a_consumer_cannot_use() -> Result[None, str]:
+    """
+    Before any build, publication refuses a bare name and the reserved scopes, a path or Git dependency, a Loaf without
+    its license or README, and a missing or stale lock. No refusal writes a file.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    # 1. A name no publisher may use, for a yank as for a publish.
+    for name in ["widgets", "c/widgets", "std/widgets", "crates-io/widgets"]:
+        match require_authored_name(name):
+            Ok(_) => return Err(f"{name} was accepted for publication")
+            Err(reason) => assert f"`{name}`" in reason, reason
+    bare = root.joinpath("bare")
+    widgets(bare, "widgets")?
+    refused(bare, "a bare name is never published")?
+    # 2. A dependency only this machine or a repository holds.
+    helper = root.joinpath("helper")
+    make_directory(helper.joinpath("src"))?
+    write(helper.joinpath("loaf.toml"), '[project]\nname = "incan/helper"\nversion = "0.1.0"\n')?
+    write(helper.joinpath("src/lib.incn"), 'pub def one() -> int:\n    """One."""\n    return 1\n')?
+    revision = "0123456789012345678901234567890123456789"
+    for declared in [
+        '{ path = "../helper" }', '{ git = "https://example.invalid/helper", rev = "' + revision + '" }',
+    ]:
+        author = root.joinpath("dependent")
+        widgets(author, NAME)?
+        manifest = author.joinpath("loaf.toml")
+        write(manifest, read(manifest)? + f"\n[dependencies]\nhelper = {declared}\n")?
+        refused(author, "is a path or Git dependency no consumer can resolve")?
+    # 3. The documents a published Loaf carries.
+    for document, expected in [("LICENSE", "carries a license file"), ("README.md", "carries a README")]:
+        author = root.joinpath("undocumented-" + document.lower())
+        widgets(author, NAME)?
+        _ = lock_project(LockCommand(path=author.0))?
+        io_result(author.joinpath(document).unlink())?
+        refused(author, expected)?
+    # 4. The committed lock, missing and then stale.
+    author = root.joinpath("unlocked")
+    widgets(author, NAME)?
+    refused(author, "oven lock")?
+    _ = lock_project(LockCommand(path=author.0))?
+    manifest = author.joinpath("loaf.toml")
+    write(manifest, read(manifest)?.replace(f'version = "{VERSION}"', 'version = "0.2.0"'))?
+    return refused(author, "oven lock")
+
+
+pub def test_a_mirror_takes_only_what_its_digests_and_index_allow() -> Result[None, str]:
+    """
+    A folder without a public root is no mirror. A mirror refuses bytes that do not have the printed digest, keeps a
+    place that holds other bytes, and takes no yank of a version its index lacks. Two Loaves never share a file.
+    A failed CLI hand-off still reports the prepared request and digest before the refusal.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    match Mirror.open(root):
+        Ok(_) => return Err("a folder without a public root was opened as a mirror")
+        Err(reason) => assert "no registry public root" in reason, reason
+    registry = AuthoredRegistry.create(root.joinpath("mirror"))?
+    mirror = Mirror.open(registry.root)?
+    digest = content_digest(b"archive")
+    match mirror.place_archive(b"changed", digest):
+        Ok(_) => return Err("bytes with another digest were handed over")
+        Err(reason) => assert f"do not have the printed digest {digest}" in reason, reason
+    assert not registry.root.joinpath("blobs").exists(), "refused bytes reached the mirror"
+    placed = mirror.place_archive(b"archive", digest)?
+    assert mirror.place_archive(b"archive", digest)? == placed
+    write(placed, "other bytes")?
+    match mirror.place_archive(b"archive", digest):
+        Ok(_) => return Err("a place with other bytes was accepted")
+        Err(reason) => assert "holds other bytes" in reason, reason
+    yank = YankCommand(name=NAME, version=VERSION, reason="never published", output=root.0, mirror=registry.root.0)
+    match yank_version(yank):
+        Ok(_) => return Err("a version the mirror does not hold was yanked")
+        Err(reason) => assert "is not published in" in reason, reason
+    assert not root.joinpath(NAME).exists(), "a refused yank was written"
+    assert publication_path(root, "out", "a-b/c", VERSION) != publication_path(root, "out", "a/b-c", VERSION)
+    for name in ["a-b/c", "a/b-c"]:
+        _ = yank_version(YankCommand(name=name, version=VERSION, reason="unused", output=root.0, dry_run=true))?
+        assert root.joinpath(f"{name}/{VERSION}.yank.comic").is_file(), name
+    # A hand-off refusal keeps the prepared identity and digest on stdout, before the CLI reports failure.
+    registry.publish_line(authored_record(NAME, VERSION, digest, ["rust"], PUBLISHER))?
+    _ = yank_version(YankCommand(
+        name=NAME, version=VERSION, reason="bad width", output=root.0, mirror=registry.root.0,
+    ))?
+    request_bytes = read_bytes(root.joinpath(f"{NAME}/{VERSION}.yank.comic"))?
+    request_digest = content_digest(request_bytes)
+    occupied = registry.root.joinpath(f"content/sha256/{request_digest[7:]}")
+    make_directory(occupied.parent())?
+    write(occupied, "other bytes")?
+    mut command = named_program(installed_oven()?.0, host_program("oven"))
+    command.args([
+        "yank", NAME, VERSION, "--reason", "bad width", "--output", root.0, "--mirror", registry.root.0,
+    ])
+    result = command.output().map_err((error) => str(error))?
+    assert result.status.code() == Some(1i32), "the CLI accepted the occupied hand-off path or used a usage status"
+    stdout = result.stdout.decode("utf-8", "strict").map_err((error) => str(error))?
+    stderr = result.stderr.decode("utf-8", "strict").map_err((error) => str(error))?
+    assert f"yank request {NAME} {VERSION}" in stdout and f"  digest: {request_digest}" in stdout, stdout
+    assert "holds other bytes" in stderr, stderr
+    return Ok(None)
+
+
+def refused(author: Path, expected: str) -> Result[None, str]:
+    """Require the publication of `author` to stop with `expected` in its reason, before anything is written."""
+    match publish_project(PublishRequest(path=author.0, dry_run=true), installed_oven()?.0):
+        Ok(_) => return Err(f"{author.0} was published, although `{expected}` was expected")
+        Err(reason) => assert expected in reason, reason
+    assert not author.joinpath("target/publication").exists(), "a refused publication was written"
+    return Ok(None)
+
+
+def widgets(root: Path, name: str) -> Result[None, str]:
+    """An Incan library whose one function calls its Rust facet, which reads one compile-time input."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("rust/src"))?
+    write(root.joinpath("loaf.toml"), (
+        f'[project]\nname = "{name}"\nversion = "{VERSION}"\nlicense = "MIT"\n\n[incan.source]\nroot = "src"\n\n'
+        + '[rust]\nname = "widgets_native"\nbuild-script = false\n\n[rust.source]\nroot = "rust"\n'
+        + 'inputs = ["rust/src/width.txt"]\n'
+    ))?
+    write(root.joinpath("src/lib.incn"), (
+        "from rust::widgets_native import width\n\n\npub def doubled_width() -> int:\n"
+        + '    """Twice the width the Rust facet reads from its compile-time input."""\n    return width() * 2\n'
+    ))?
+    write(root.joinpath("rust/src/lib.rs"), (
+        'pub fn width() -> i64 {\n    include_str!("width.txt").trim().parse().unwrap_or(0)\n}\n'
+    ))?
+    write(root.joinpath("rust/src/width.txt"), "21\n")?
+    write(root.joinpath("README.md"), "# Widgets\n")?
+    return write(root.joinpath("LICENSE"), "MIT fixture license\n")
+
+
+def computed_input(root: Path) -> Result[None, str]:
+    """A Rust library that reads a file by a computed path, without the declaration such a path needs."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), (
+        f'[project]\nname = "{NAME}"\nversion = "{VERSION}"\nlicense = "MIT"\n\n'
+        + '[rust]\nname = "widgets_native"\ntype = "lib"\nedition = "2024"\nbuild-script = false\n'
+    ))?
+    write(root.joinpath("src/lib.rs"), (
+        "/// The label in the packed data file.\npub fn label() -> &'static str {\n"
+        + '    include_str!(concat!("../data/", "label.txt"))\n}\n'
+    ))?
+    make_directory(root.joinpath("data"))?
+    write(root.joinpath("data/label.txt"), "widgets\n")?
+    write(root.joinpath("README.md"), "# Widgets\n")?
+    return write(root.joinpath("LICENSE"), "MIT fixture license\n")
+
+
+def consumer_project(root: Path) -> Result[None, str]:
+    """A program that depends on the published Loaf by its registry name."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), (
+        '[project]\nname = "widgets-consumer"\nversion = "0.1.0"\n\n[project.scripts]\nmain = "src/main.incn"\n\n'
+        + f'[dependencies]\nwidgets = {{ loaf = "{NAME}", version = "{VERSION}" }}\n'
+    ))?
+    return write(root.joinpath("src/main.incn"), (
+        "from pub::widgets import doubled_width\n\n\ndef main() -> None:\n"
+        + '    """Print the published width."""\n    println(doubled_width())\n'
+    ))

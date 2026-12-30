@@ -15,22 +15,23 @@ from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
 from bakery import bakery, claim
-from files import read_json
-from json_fields import array_value, field, required_flag, required_items, required_text, string_value, strings
+from json_fields import field, required_flag, required_text, strings
 from intake import ManifestReader, selected_lock
 from installed_registry_errors import binding_refusal
+from installed_registry_record import read_installed_registry, selected_entries
 from home import standard_artifact_dir, standard_library_dir
 from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, recorded_bindings
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput, native_bindings
 from native_references import NativeAnchors, closure_reference, native_anchors
-from observation import Observation, ObservationClock, observe, trace
+from observation import Observation, ObservationClock, now_seconds, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from registry_units import RegistryUnit, RegistrySelection, RegistryDemand, RegistryUnits
 from registry_binding import RegistryBindings
 from registry_runtime_demand import restrict_demands
+from registry_revocation_selection import without_revoked
 from registry_metadata import complete_legacy, completion_selection
 from registry_pages import (
     CompletionObservations, admit_catalog, question, recall_catalog_with_admission, retain_catalog,
@@ -44,14 +45,11 @@ from unit_publication import import_payload
 from registry_units import sole_library as registry_artifact
 from rust_test_edges import production_facet
 from frozen_inputs import REGISTRY_COMPLETION
-from error_text import json_result
 from target_link import foreign_host_units
 from target_selection import build_host, selected_target
-from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, RegistryOffer, read_offer
+from pub::incan_registry_contract import ClosureResult, ClosureUnit, InstalledUnit, unit_revision
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
-
-# The schema of the registry closure a toolchain ships.
-const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
 
 
 pub def read_registry_units(
@@ -98,7 +96,7 @@ def read_closure_units(
     host_products: bool = false,
 ) -> Result[RegistryUnits, str]:
     """
-    Registry units from a closure result (`incan.oven.closure/1`): every compiled unit and its store directory.
+    Registry units from an installed closure record: every compiled unit and its store directory.
 
     1. Read the typed page selected for this closure and compiler generation.
     2. Reconcile its exact directory and artifact observations.
@@ -146,22 +144,21 @@ def read_registry_catalog(path: Path, key: str, observed: Observation, host_prod
     mut filesystem = ObservationClock()
     mut products = CompletionObservations(proven=observed.retained(filesystem) != "")
     clock = begin()
-    document = read_json(path)?
-    schema = required_text(document, "schema")?
-    if schema != CLOSURE_SCHEMA:
-        return Err(f"{path.0}: expected {CLOSURE_SCHEMA}, found {schema}")
+    installed = read_installed_registry(path)?
     mut offers: list[RegistryOffer] = []
     if not host_products:
-        rows = required_items(document, DECLARED_SUPPLY).map_err((error) => f"{path.0}: {error}")?
-        offers = [read_offer(row)? for row in rows]
+        offers = match installed.offers:
+            Some(declared) => declared
+            None => return Err(f"{path.0}: the installed registry declares no supply")
     # 2. The store keeps all its entries side by side, so one extern's artifact path locates them all.
-    entries = entries_directory(document, path)?
+    mut entries = ""
+    if len(installed.closure.units) != 0:
+        entries = entries_directory(installed.closure, path)?
     # 3. Each unit knows its own artifact directory, and every such directory is searched for dependencies.
     mut units: list[RegistryUnit] = []
     closure_directory = path.parent()
-    for item in required_items(document, "units")?:
-        unit = registry_unit(item, entries, closure_directory)?
-        units.append(unit)
+    for index in range(len(installed.facts)):
+        units.append(registry_unit(installed.closure.units[index], installed.facts[index], entries, closure_directory))
     record_work(Operation.RegistryIndex, path.0, clock)
     completion_clock = begin()
     products.observe_units(units, filesystem)
@@ -216,9 +213,11 @@ pub def project_registry(
     """
     Apply the root project's validated oven.lock as the exact producer constraint for registry selection. Every read
     of a closure passes here, so this is where a target-domain unit compiled for another target than the selected one
-    leaves the registry (`RegistryUnits.for_target`): no selection, lock or release reuse can bind it.
+    leaves the registry (`RegistryUnits.for_target`), and where a unit a signed revocation names is refused
+    (`without_revoked`): no selection, lock or release reuse can bind either.
     """
-    registry = available.for_target(selected_target(), build_host())
+    targeted = available.for_target(selected_target(), build_host())
+    registry = without_revoked(targeted, available, now_seconds())?
     if not use_project_lock or project == "" or not Path(project).joinpath("loaf.toml").is_file():
         return Ok(registry)
     path = lock_path(Path(project))
@@ -257,106 +256,56 @@ def recorded_registry_bindings(units: list[RegistryUnit], source: Path) -> Resul
 
 
 def registry_record(units: list[RegistryUnit], path: Path) -> Result[list[Tuple[str, str]], str]:
-    """Validate a closure's exact entries and logical compilation domains before they can decide any root."""
-    document = read_json(path)?
-    if required_text(document, "schema")? != CLOSURE_SCHEMA:
-        return Err(f"{path.0}: expected {CLOSURE_SCHEMA}")
-    available = [unit.entry for unit in units]
-    mut bindings: list[Tuple[str, str]] = []
-    for item in required_items(document, "units")?:
-        entry = required_text(item, "entry")?
-        domain = required_text(item, "domain")?
+    """Validate a closure's exact entries before they can decide any root; the record admits only known domains."""
+    available = set([unit.entry for unit in units])
+    bindings = selected_entries(path)?
+    for _domain, entry in bindings:
         if entry not in available:
             return Err(f"recorded registry closure names absent entry {entry}")
-        if domain != "target" and domain != "host":
-            return Err(f"recorded registry closure names invalid domain {domain}")
-        bindings.append((domain, entry))
     return Ok(bindings)
 
 
-def entries_directory(document: JsonValue, path: Path) -> Result[str, str]:
+def entries_directory(closure: ClosureResult, path: Path) -> Result[str, str]:
     """The directory of the store's entries, three levels above the artifact of the first extern of a closure."""
-    externs = json_result(document.require("externs"))?
-    for name in externs.keys():
-        extern = json_result(externs.require(name))?
-        artifact = required_text(extern, "path")?
-        # An extern's path is absolute, or relative to the closure document (a packed toolchain's registry).
-        return Ok(Path(located(path.parent(), artifact)).parent().parent().parent().0)
-    return Err(f"{path.0} names no compiled unit")
+    if len(closure.externs) == 0:
+        return Err(f"{path.0} names no compiled unit")
+    # An extern's path is absolute, or relative to the closure's record (a packed toolchain's registry).
+    return Ok(Path(located(path.parent(), closure.externs[0].path)).parent().parent().parent().0)
 
 
-def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Result[RegistryUnit, str]:
+def registry_unit(unit: ClosureUnit, fact: InstalledUnit, entries: str, closure_directory: Path) -> RegistryUnit:
     """One compiled unit of a closure, with the artifact directory its store entry holds."""
-    entry = required_text(item, "entry")?
-    directory = Path(entries).joinpath(entry.replace(":", "-")).joinpath("artifacts").0
-    return Ok(
-        RegistryUnit(
-            loaf=required_text(item, "loaf")?,
-            version=required_text(item, "version")?,
-            registry=registry_text(item, "registry")?,
-            domain=required_text(item, "domain")?,
-            directory=directory,
-            features=registry_features(item)?,
-            entry=entry,
-            dependencies=registry_dependencies(item)?,
-            profile=registry_text(item, "profile")?,
-            recorded=item.get("dependencies") is not None,
-            name=registry_text(item, "name")?,
-            kind=registry_text(item, "kind")?,
-            crate_hash=registry_text(item, "crate_hash")?,
-            artifact=registry_artifact_path(item, closure_directory)?,
-            refusal=registry_text(item, "refusal")?,
-            source_archive=registry_source_path(item, closure_directory)?,
-            source_digest=registry_text(item, "checksum")?,
-            source_revision=registry_text(item, "revision")?,
-            resolved_modes=registry_modes(item)?,
-            target=registry_text(item, "target")?,
-        ),
+    mut artifact = ""
+    if unit.artifact != "":
+        artifact = located(closure_directory, unit.artifact)
+    mut source = ""
+    if fact.source != "":
+        source = located(closure_directory, fact.source)
+    refusal = match unit.refusal:
+        Some(reason) => reason
+        None => ""
+    return RegistryUnit(
+        loaf=unit.loaf,
+        version=unit.version,
+        registry=unit.registry,
+        domain=unit.domain,
+        directory=Path(entries).joinpath(unit.entry.replace(":", "-")).joinpath("artifacts").0,
+        features=unit.features,
+        entry=unit.entry,
+        dependencies=[edge.entry for edge in unit.dependencies],
+        profile=unit.profile,
+        recorded=fact.recorded,
+        name=unit.name,
+        kind=unit.kind,
+        crate_hash=unit.crate_hash,
+        artifact=artifact,
+        refusal=refusal,
+        source_archive=source,
+        source_digest=unit.checksum,
+        source_revision=unit_revision(unit),
+        resolved_modes=fact.modes,
+        target=unit.target,
     )
-
-
-def registry_modes(item: JsonValue) -> Result[Option[list[str]], str]:
-    """Read the modes authenticated by the release for this exact linked graph."""
-    if let Some(value) = item.get(RESOLVED_MODES):
-        modes = [string_value(entry)? for entry in array_value(value)?]
-        if modes != sorted(list(set(modes))) or len([mode for mode in modes if mode not in ["lowest", "newest"]]) > 0:
-            return Err("invalid compiled registry resolution modes")
-        return Ok(Some(modes))
-    return Ok(None)
-
-
-def registry_artifact_path(item: JsonValue, closure_directory: Path) -> Result[str, str]:
-    """Locate optional baked native metadata relative to its closure, preserving legacy null artifacts."""
-    match item.get("artifact"):
-        None => return Ok("")
-        Some(value) =>
-            if value.is_null():
-                return Ok("")
-            return Ok(located(closure_directory, string_value(value)?))
-
-
-def registry_source_path(item: JsonValue, closure_directory: Path) -> Result[str, str]:
-    """Locate an admitted source archive relative to its closure; legacy rows carry no source evidence."""
-    source = registry_text(item, "source")?
-    if source == "":
-        return Ok("")
-    return Ok(located(closure_directory, source))
-
-
-def registry_text(item: JsonValue, key: str) -> Result[str, str]:
-    """Allow a missing legacy field, while refusing a present field of the wrong type."""
-    match item.get(key):
-        None => return Ok("")
-        Some(value) => return string_value(value)
-
-
-def registry_dependencies(item: JsonValue) -> Result[list[str], str]:
-    """Read exact producer dependency entries; absent legacy metadata is completed separately."""
-    match item.get("dependencies"):
-        None => return Ok([])
-        Some(value) =>
-            records = array_value(value)?
-            return Ok([required_text(record, "entry")? for record in records])
 
 
 pub def selected_registry(

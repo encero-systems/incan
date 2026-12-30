@@ -1,0 +1,102 @@
+"""
+Read a segmented registry feed whole, then again from its observation.
+
+One feed is generated here with test keys. The other is the registry's own, from an index the home staged as a
+release's registry steps do. Its test runs with `--feature staged-registry-feed` and `INCAN_TARGET_SOURCES` naming that
+index's plan, and is skipped, never passed, without the feature.
+"""
+
+from std.fs import Path
+from std.testing import feature, skipif
+from pub::incan_platform.store import begin, commit, put
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_registry_contract import RecordCodec
+from pub::incan_registry_contract.audit_feed import FeedHead, SEGMENT_SIZE
+from files import read_bytes
+from registry_feed import FeedReader, VerifiedAudit, segment_file
+from test_registry_feed_fixtures import FeedFixture
+from registry_observation import retain_audit, retained_audit
+from scratch import scratch_directory
+from store_path_conversion import claim, snapshot
+from target_source_lock import TARGET_SOURCES, target_sources
+
+const SEALED: int = 3
+
+
+pub def test_a_generated_feed_reads_whole_and_again_from_its_observation() -> Result[None, str]:
+    """
+    1. A feed of several sealed segments and an open last one reads whole with no prior observation.
+    2. Read again, it opens the last segment alone, and so does a longer copy of it.
+    3. A home whose only observation is in an earlier form opens every sealed segment again: a damaged one, which its
+       current observation would never open, is refused, and the intact feed is then retained in the current form.
+    """
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path().joinpath("feed"))?
+    # 1. The fixture's first five events delegate both keys; statements fill the rest.
+    mut events = fixture.events[:5]
+    for sequence in range(6, SEALED * SEGMENT_SIZE + 4):
+        events.append(fixture.statement(sequence, sequence - 3)?)
+    head = fixture.publish(events, fixture.now)?
+    assert len(head.segments) == SEALED + 1 and head.segments[SEALED].count == 3
+    reader = FeedReader(root=fixture.root)
+    whole = reads_again_from_its_observation(reader, fixture.directory, fixture.now)?
+    assert whole.checkpoint.length == len(events) and len(whole.advisories) == 1
+    # 2. An advance inside the open segment still opens no sealed one.
+    next = len(events) + 1
+    events.append(fixture.statement(next, next - 3)?)
+    longer = fixture.publish(events, fixture.now)?
+    advanced = reader.verify(RecordCodec.comic([longer])?, (n) => open_segment(fixture.directory, longer, n),
+        Some(whole.observation), fixture.now)?
+    assert advanced.checkpoint.length == next
+    # 3. The current observation reads past the damage; the earlier form has nothing to skip it with.
+    current = scratch.path().joinpath("current")
+    _ = retain_audit(current, fixture.root, fixture.directory, fixture.now)?
+    earlier = scratch.path().joinpath("earlier")
+    key = f"incan.oven.registry-audit-observation/3:{fixture.root.registry}"
+    held = store_result(claim(earlier, key))?
+    view = store_result(snapshot(earlier))?
+    store_result(commit(put(begin(view), key, b"example/loaf 3\n")))?
+    sealed = fixture.directory.joinpath(segment_file(2))
+    intact = read_bytes(sealed)?
+    io_result(sealed.write_bytes(b"damaged"))?
+    assert retain_audit(current, fixture.root, fixture.directory, fixture.now)?.checkpoint.length == next
+    match retain_audit(earlier, fixture.root, fixture.directory, fixture.now):
+        Ok(_) => return Err("an observation in an earlier form stood in for a sealed segment")
+        Err(reason) => assert "segment bytes do not match" in reason, reason
+    io_result(sealed.write_bytes(intact))?
+    _ = retain_audit(earlier, fixture.root, fixture.directory, fixture.now)?
+    assert retained_audit(earlier, fixture.root, fixture.now)?.checkpoint.head == advanced.checkpoint.head
+    return Ok(None)
+
+
+@skipif(not feature("staged-registry-feed"), "no staged registry feed was given to this run")
+pub def test_the_staged_registry_feed_reads_whole_and_again_from_its_observation() -> Result[None, str]:
+    """
+    The feed of the index the selected plan names is verified under this home's own pin, then read whole with no
+    observation and again from its own. A run that asks for this test and names no plan fails it.
+    """
+    match target_sources()?:
+        None => return Err(f"no staged registry feed: {TARGET_SOURCES} names no plan")
+        Some(plan) =>
+            trust = plan.index.trust
+            whole = reads_again_from_its_observation(trust.reader, plan.index.root, trust.audit.checkpoint.timestamp)?
+            assert whole.checkpoint.head == trust.audit.checkpoint.head
+            println(f"checked the staged registry feed whole: {whole.checkpoint.length} envelopes")
+    return Ok(None)
+
+
+def reads_again_from_its_observation(reader: FeedReader, directory: Path, now: int) -> Result[VerifiedAudit, str]:
+    """Read every segment of the served feed, then require a second read to open no sealed segment."""
+    data = read_bytes(directory.joinpath("audit/v2/head.comic"))?
+    head = RecordCodec.one[FeedHead](data)?
+    whole = reader.verify(data, (n) => read_bytes(directory.joinpath(segment_file(n))), None, now, online=false)?
+    again = reader.verify(data, (n) => open_segment(directory, head, n), Some(whole.observation), now, online=false)?
+    assert again.checkpoint.head == whole.checkpoint.head and len(again.advisories) == len(whole.advisories)
+    return Ok(whole)
+
+
+def open_segment(directory: Path, head: FeedHead, number: int) -> Result[bytes, str]:
+    """Read a segment that may still grow, and refuse to open a sealed one."""
+    if head.segments[number - 1].count == SEGMENT_SIZE:
+        return Err(f"sealed segment {number} was opened again")
+    return read_bytes(directory.joinpath(segment_file(number)))

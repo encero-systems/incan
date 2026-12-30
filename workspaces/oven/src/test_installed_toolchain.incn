@@ -25,6 +25,7 @@ from scratch import scratch_directory
 from toolchain_archive import (
     ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command, stage_standard_source_closure,
 )
+from installed_registry_fixtures import fixture_closure, write_registry
 from toolchain import load_toolchain, load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
@@ -146,7 +147,7 @@ def staged_installation(stage: Path) -> Result[Path, str]:
             content = "{\"search\":[],\"externs\":[],\"macro_externs\":[]}"
         write(member, content)?
         record_payload(member, f"fixture producer of {name}")?
-    write(stage.joinpath("registry/closure.json"), "{\"externs\":{}}")?
+    write_registry(stage.joinpath("registry"), fixture_closure([], []))?
     write(
         stage.joinpath("toolchain.json"),
         "{\"schema\":\"incan.toolchain/1\",\"driver\":\"driver\",\"sysroot\":\"sysroot\"," + "\"rust_abi\":[\"std.rustabi\"],\"externs\":[]," + "\"search\":[],\"registry_units\":\"registry/closure.json\",\"codegraph_on_request\":true,\"graph_executable_crumb\":true}",

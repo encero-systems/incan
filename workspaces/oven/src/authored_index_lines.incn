@@ -1,0 +1,71 @@
+"""
+Authenticate authored registry versions before a lock or a build selects them (RFC 125).
+
+An authored version has no adopted revision; the registry contract makes revision 0 its lookup key. Its index file and
+manifest are read like every other version's, only under their signed statements and the verified event feed. It also
+counts only when an authored line records the identity that published it.
+"""
+
+from observation import now_seconds
+from registry_checkpoint import require_recent
+from registry_feed import VerifiedAudit
+from registry_index_reader import IndexPackage, IndexRow
+from registry_revocation import RevocationKind, VerifiedRevocation, require_not_revoked
+from revocation_targets import archive_digest, workflow_identity
+
+# The registry contract's lookup key for a version with no adopted revision.
+pub const AUTHORED_REVISION: int = 0
+
+
+pub model AuthoredVersion:
+    """One authored version a lock or a build selects, by its Loaf, version and issued archive digest."""
+
+    pub loaf: str
+    pub version: str
+    pub checksum: str
+
+
+pub def require_authored(
+    package: IndexPackage, version: AuthoredVersion, audit: VerifiedAudit, fresh: bool,
+) -> Result[None, str]:
+    """
+    Refuse a selected authored version that its package's verified index file does not offer.
+
+    1. A new selection needs a recent checkpoint, because an old copy could hide a yank; a replay of an existing lock
+       does not.
+    2. Require an authored line of the selected archive that names its publisher, with neither of them revoked.
+    """
+    label = f"{version.loaf} {version.version}"
+    # 1. The feed itself was verified when the index was selected.
+    if fresh:
+        require_recent(audit.checkpoint, now_seconds()).map_err((reason) => f"{label}: {reason}")?
+    # 2. The line must state what the lock records for an authored version.
+    line = authored_line(package, version, label)?
+    return require_trusted(line.publisher(), version.checksum, audit.revocations, label)
+
+
+def require_trusted(
+    publisher: str, archive: str, revocations: list[VerifiedRevocation], label: str,
+) -> Result[None, str]:
+    """
+    Refuse a version whose publisher or archive the registry revoked. The feed holds canonical entries only, so the
+    line's own publisher and archive must have the canonical form too.
+    """
+    if publisher == "":
+        return Err(f"{label}: the authored index line records no publisher identity")
+    if not workflow_identity(publisher):
+        return Err(f"{label}: the authored index line's publisher `{publisher}` is not a workflow identity")
+    if not archive_digest(archive):
+        return Err(f"{label}: `{archive}` is not a canonical archive digest")
+    require_not_revoked(RevocationKind.Publisher, publisher, revocations)?
+    return require_not_revoked(RevocationKind.Artifact, archive, revocations)
+
+
+def authored_line(package: IndexPackage, version: AuthoredVersion, label: str) -> Result[IndexRow, str]:
+    """The authored index line of `version` and its archive; an adopted line cannot stand in for it."""
+    for line in package.records:
+        if line.version()? == version.version and line.authored():
+            if line.checksum()? != version.checksum:
+                return Err(f"{label}: the authored index line names another archive")
+            return Ok(line)
+    return Err(f"{label}: the index has no authored line for this version")

@@ -61,7 +61,6 @@ from release_support import (
     record_tree_sample,
     require_candidate_census,
     release_rust_cache_root,
-    tree_bytes,
     verification_toolchain,
     verification_program,
 )
@@ -71,13 +70,13 @@ from reference_cache import (
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from registry_checksums import PreparedRegistrySupply, read_registry_supply
 from registry_pin_transition import RegistryPinTransition
-from release_registry_index import RegistryIndex
+from release_registry_index import RegistryIndex, stage_feed_index, staged_feed_plan
+from release_completion import complete_receipt, publishes
 from release_continuation import (
     DRIVER_FACTS,
     INSTALLED_VERIFICATION,
     bundle_record,
     candidate_compiler_record,
-    completed_record,
     clear_incomplete_step,
     adopted_bundle_record,
     complete_step,
@@ -113,9 +112,7 @@ from release_helpers import (
     host_target,
     install_program,
     reclaim_release_scratch,
-    record_release_tree_bytes,
     write_difference,
-    ReleaseTreeBytes,
 )
 from release_run import (
     Candidate,
@@ -133,7 +130,7 @@ from build_toolchain_pin import PIN_FILE, read_pin
 from release_fixed_point import record_fixed_point_candidate, retained_fixed_point_candidate
 from bundle_sizes import RECORDS, report_bundle_sizes
 from release_pin import adopt_pinned_bundle, require_pinned_source
-from release_seed import STAGE_INSTALLED, pinned_source, projected_seed_source, select_release_seed, stage_installation
+from release_seed import pinned_source, projected_seed_source, select_release_seed, stage_installation
 from release_receipts import (
     FIXED_POINT_PHASE,
     FIXED_POINT_RESUME,
@@ -142,13 +139,12 @@ from release_receipts import (
     phase,
     refused,
     write_fixed_point_receipt,
-    write_receipt,
 )
-from release_gate_totals import CENSUS_COUNTS, OVEN_TEST_TOTALS, OvenTestTotals
-from release_receipt_record import RELEASE_RECEIPT, ReceiptDriver, ReceiptInstallation, write_census_counts
+from release_gate_totals import CENSUS_COUNTS
+from release_receipt_record import RELEASE_RECEIPT, ReceiptInstallation, write_census_counts
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import (
-    fixed_point_before_verification, fixed_point_retirement, packed_build_scratch, remove_passing_work_trees,
+    fixed_point_before_verification, fixed_point_retirement, packed_build_scratch,
     verification_bakery,
     verified_installation,
 )
@@ -158,7 +154,9 @@ from relink import Relink, release_relink, withdraw_support_providers
 from relink_driver_build import DriverBuild, select_candidate_tools
 from release_tool_protocols import seed_writes_earlier_receipts, tool_protocol_changes
 from verify_fixed_point import prove_fixed_point
-from verification_options import RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY
+from verification_options import (
+    RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY, STAGED_FEED_PLAN,
+)
 
 
 def main() -> None:
@@ -471,7 +469,11 @@ def adopt_candidate(run: ReleaseRun) -> Result[Candidate, str]:
     run.admit_bundle()?
     oven = run.paths.bundle.joinpath(program_name("incan"))
     lsp = run.paths.bundle.joinpath(program_name("incan-lsp"))
-    return Ok(Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=lsp))
+    context = native_context(run, oven, run.paths.home)
+    if publishes(run.options):
+        # This run built nothing, so no earlier step staged the registry index its verification must read.
+        stage_feed_index(context, read_registry_supply(run.paths.source, run.root)?.pins)?
+    return Ok(Candidate(context=context, oven=oven, lsp=lsp))
 
 
 def build_candidate(
@@ -1047,6 +1049,9 @@ def finish_preparation(
     # Oven selects the installed compiler and native inputs before looking up each unit's full key.
     environment["INCAN_BUILDER_BAKERY"] = reuse
     environment["INCAN_BUILDER_SOURCE"] = run.paths.source.0
+    environment[str(STAGED_FEED_PLAN)] = match staged_feed_plan(run.paths.lane):
+        Some(plan) => io_result(plan.resolve())?.0
+        None => ""
     return Ok(PreparedInstallation(verification=verification, home=home, environment=environment, inputs=inputs))
 
 
@@ -1227,62 +1232,3 @@ def reclaim(run: ReleaseRun, label: str, paths: list[Path]) -> Result[None, str]
     """Reclaim one completed phase's exact scratch roots and retain the measured byte reduction."""
     span = run.trace.begin(f"reclaim/{label}")?
     return run.trace.finish_result(span, reclaim_release_scratch(run.paths.output, label, paths))
-
-
-pub def complete_receipt(
-    run: ReleaseRun, counts: Option[Counts], installation: ReceiptInstallation, driver: ReceiptDriver,
-) -> Result[None, str]:
-    """Measure the full run, remove passing-only work trees unless retained, and publish final evidence."""
-    mut oven_tests: Option[OvenTestTotals] = None
-    # A stage installs its archive without installed CI, so its output has no `ci` folder to read.
-    if not run.options.build_stage:
-        runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
-        if len(runs) == 1 and runs[0].joinpath(OVEN_TEST_TOTALS).is_file():
-            oven_tests = Some(OvenTestTotals.read(runs[0].joinpath(OVEN_TEST_TOTALS))?)
-            _ = io_result(
-                runs[0].joinpath(OVEN_TEST_TOTALS).copy(run.paths.output.joinpath(OVEN_TEST_TOTALS), true, true),
-            )?
-    before_cleanup = measure_release_tree_bytes(run)?
-    record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "before-cleanup/", before_cleanup)?
-    phase(run, "cleanup")?
-    if not run.options.keep_trees:
-        remove_passing_work_trees(run.paths, run.options.retain_verified_home or run.options.build_stage)?
-    retained = measure_release_tree_bytes(run)?
-    record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "", retained)?
-    mut reached = "complete"
-    if run.options.build_stage:
-        reached = STAGE_INSTALLED
-    elif counts.is_none():
-        reached = "packed"
-    write_receipt(run, reached, "passed", Some(0), counts, oven_tests, Some(retained), installation, driver)?
-    # A passed release that recorded its steps has nothing left to continue; a new invocation on it is refused.
-    if has_step_records(run.paths.output):
-        return complete_step(run, completed_record())
-    return Ok(None)
-
-
-def measure_release_tree_bytes(run: ReleaseRun) -> Result[ReleaseTreeBytes, str]:
-    """Walk each release-owned output tree once and return its logical regular-file bytes."""
-    build_home = tree_bytes(run.paths.home)?
-    source = tree_bytes(run.paths.source)?
-    verification_source = tree_bytes(run.paths.output.joinpath("verification-source"))?
-    # The relocated Rust lives inside the verification home; each byte is counted once.
-    relocated_rust = tree_bytes(release_rust_cache_root(run.paths.output.joinpath("verification-home")))?
-    verification_home = tree_bytes(run.paths.output.joinpath("verification-home"))? - relocated_rust
-    lane = tree_bytes(run.paths.lane)?
-    bundle = tree_bytes(run.paths.bundle)?
-    ci = tree_bytes(run.paths.output.joinpath("ci"))?
-    total = build_home + source + verification_source + verification_home + relocated_rust + lane + bundle + ci
-    return Ok(
-        ReleaseTreeBytes(
-            build_home=build_home,
-            source=source,
-            verification_source=verification_source,
-            verification_home=verification_home,
-            relocated_rust=relocated_rust,
-            lane=lane,
-            bundle=bundle,
-            ci=ci,
-            total=total,
-        ),
-    )

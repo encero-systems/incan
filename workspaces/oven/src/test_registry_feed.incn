@@ -20,12 +20,17 @@ from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS
 from registry_revocation import RevocationKind as TrustRevocationKind, require_not_revoked
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import begin, commit, put
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from std.primitives.crumb.typed_value import encode_bytes, operation_budget
+from std.primitives.crumb.values import Value
 from registry_observation import retain_audit, retained_audit
 from store_path_conversion import claim, snapshot
 from registry_observation_record import ObservationRecord
 from registry_trust import StatementKind, statement_payload
+from closure_fixture import ADOPTER
 from registry_feed import FeedReader, VerifiedAudit, segment_file
-from test_registry_feed_fixtures import FeedFixture, verify_line_form
+from test_registry_feed_fixtures import FeedFixture, REVOKED_ARTIFACT, TestKey, verify_line_form
 from registry_feed_lines import FeedEnvelope
 from scratch import scratch_directory
 
@@ -240,12 +245,29 @@ pub def test_segmented_feed_advisory_revocation_and_reason_bounds() -> Result[No
     active = reader.read(fixture.directory, None, fixture.now)?
     assert audit_advisories("example/loaf", "1.2.3", active.advisories).is_err()
     assert audit_advisories("example/loaf", "1.2.4", active.advisories).is_ok()
-    assert require_not_revoked(TrustRevocationKind.Artifact, "fixture-artifact", active.revocations).is_err()
+    assert require_not_revoked(TrustRevocationKind.Artifact, REVOKED_ARTIFACT, active.revocations).is_err()
     mut publisher_events = fixture.events.clone()
-    publisher_events[3] = fixture.revocation(4, WireRevocationKind.Publisher)?
+    publisher_events[3] = fixture.revocation(4, WireRevocationKind.Publisher, ADOPTER)?
     _ = fixture.publish(publisher_events, fixture.now)?
     publisher = reader.read(fixture.directory, None, fixture.now)?
-    assert require_not_revoked(TrustRevocationKind.Publisher, "fixture-artifact", publisher.revocations).is_err()
+    assert require_not_revoked(TrustRevocationKind.Publisher, ADOPTER, publisher.revocations).is_err()
+    # An artifact spelled in a form nothing is compared by would revoke nothing, so the feed is refused.
+    for target in [REVOKED_ARTIFACT[7:], REVOKED_ARTIFACT.upper(), "sha256:cc"]:
+        mut malformed = fixture.events.clone()
+        malformed[3] = fixture.revocation(4, target=target)?
+        _ = fixture.publish(malformed, fixture.now)?
+        refused(reader.read(fixture.directory, None, fixture.now),
+            f"artifact revocation at sequence 4 is malformed: `{target}`")?
+    # So is a publisher spelled as neither a workflow run nor a repository's maintainers.
+    for target in [
+        REVOKED_ARTIFACT, "fixture", "fixture/registry", "fixture/registry  maintainers", "/registry maintainers",
+        "https://github.com/fixture/registry/.github/workflows/publish.yml",
+    ]:
+        mut malformed = fixture.events.clone()
+        malformed[3] = fixture.revocation(4, WireRevocationKind.Publisher, target)?
+        _ = fixture.publish(malformed, fixture.now)?
+        refused(reader.read(fixture.directory, None, fixture.now),
+            f"publisher revocation at sequence 4 is malformed: `{target}`")?
     mut events = fixture.events.clone()
     events[3] = fixture.advisory(4, AdvisoryAction.Withdraw, "fixed", withdraws=Some(PUBLISHED))?
     _ = fixture.publish(events, fixture.now)?
@@ -306,18 +328,86 @@ pub def test_segmented_feed_skips_sealed_predecessors_and_checks_partial_prefix(
 
 
 pub def test_segmented_feed_observation_in_the_earlier_form_is_not_found() -> Result[None, str]:
-    """An observation under the earlier form's key is never read: the home has none and walks the feed again."""
+    """
+    An observation in either earlier form is never read: the home has none and walks the feed again. `/2` is the
+    first form; `/3` held the package positions as text lines.
+    """
     scratch = scratch_directory()?
     fixture = FeedFixture.create(scratch.path())?
     store = scratch.path().joinpath("bakery")
-    earlier = f"incan.oven.registry-audit-observation/2:{fixture.root.registry}"
-    held = store_result(claim(store, earlier))?
-    view = store_result(snapshot(store))?
-    store_result(commit(put(begin(view), earlier, b"an observation in the earlier form")))?
+    for form, body in [(2, b"an observation in the first form"), (3, b"example/loaf 3\n")]:
+        earlier = f"incan.oven.registry-audit-observation/{form}:{fixture.root.registry}"
+        held = store_result(claim(store, earlier))?
+        view = store_result(snapshot(store))?
+        store_result(commit(put(begin(view), earlier, body)))?
     assert retained_audit(store, fixture.root, fixture.now).is_err()
+    # Damaged earlier records supply no floor: the shorter, independently verified feed is accepted.
+    _ = fixture.publish(fixture.events[:5], fixture.now)?
     first = retain_audit(store, fixture.root, fixture.directory, fixture.now)?
+    assert first.checkpoint.length == 5
     assert retained_audit(store, fixture.root, fixture.now)?.checkpoint.head == first.checkpoint.head
     return Ok(None)
+
+
+pub def test_a_readable_earlier_observation_keeps_the_feed_length_it_proves() -> Result[None, str]:
+    """
+    A home that verified a feed in either earlier form has no observation now, yet its first read refuses a feed
+    shorter than that record proves and accepts the whole one.
+    """
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path().joinpath("feed"))?
+    whole = FeedReader(root=fixture.root).read(fixture.directory, None, fixture.now)?.observation
+    mut work = operation_budget().map_err((error) => error.message())?
+    head = encode_bytes[FeedHead](whole.head, work).map_err((error) => error.message())?
+    layout = model_description(b"regaud\x00", "incan.oven.registry-audit-observation/2", [
+        ModelField(identity=b"floor_", name="transition_floor", storage="string"),
+        ModelField(identity=b"head__", name="head", storage="binary"),
+        ModelField(identity=b"secure", name="security", storage="binary"),
+    ])
+    first_form = encode_graph_row(b"regaud\x00", layout, [
+        required_value(b"floor_", Value.Text(whole.transition_floor)),
+        required_value(b"head__", Value.Binary(head)),
+        required_value(b"secure", Value.Binary(b"")),
+    ])?
+    third_layout = model_description(b"regaud\x00", "incan.oven.registry-audit-observation/3", [
+        ModelField(identity=b"floor_", name="transition_floor", storage="string"),
+        ModelField(identity=b"head__", name="head", storage="binary"),
+        ModelField(identity=b"secure", name="security", storage="binary"),
+        ModelField(identity=b"posits", name="positions", storage="string"),
+    ])
+    third_form = encode_graph_row(b"regaud\x00", third_layout, [
+        required_value(b"floor_", Value.Text(whole.transition_floor)),
+        required_value(b"head__", Value.Binary(head)),
+        required_value(b"secure", Value.Binary(b"")),
+        required_value(b"posits", Value.Text("example/loaf 6\n")),
+    ])?
+    forms = [(2, first_form), (3, third_form), (3, ObservationRecord.write(whole)?)]
+    later_key = TestKey.create(scratch.path(), "later")?
+    for index in range(len(forms)):
+        form, body = forms[index]
+        store = scratch.path().joinpath(f"bakery-{index}")
+        earlier = f"incan.oven.registry-audit-observation/{form}:{fixture.root.registry}"
+        held = store_result(claim(store, earlier))?
+        view = store_result(snapshot(store))?
+        store_result(commit(put(begin(view), earlier, body)))?
+        assert retained_audit(store, fixture.root, fixture.now).is_err()
+        _ = fixture.publish(fixture.events[:5], fixture.now)?
+        refused(retain_audit(store, fixture.root, fixture.directory, fixture.now), "short of the 6 envelopes")?
+        assert retained_audit(store, fixture.root, fixture.now).is_err()
+        _ = fixture.publish(fixture.events, fixture.now)?
+        accepted = retain_audit(store, fixture.root, fixture.directory, fixture.now)?
+        assert accepted.checkpoint.length == 6
+        # A current observation wins over a readable earlier record that would raise the first-read floor.
+        longer = fixture.events + [fixture.delegation(7, later_key)?]
+        _ = fixture.publish(longer, fixture.now)?
+        later = FeedReader(root=fixture.root).read(fixture.directory, None, fixture.now)?.observation
+        latest = store_result(snapshot(store))?
+        store_result(commit(put(begin(latest), earlier, ObservationRecord.write(later)?)))?
+        _ = fixture.publish(fixture.events, fixture.now)?
+        assert retained_audit(store, fixture.root, fixture.now)?.checkpoint.head == accepted.checkpoint.head
+        assert retain_audit(store, fixture.root, fixture.directory, fixture.now)?.checkpoint.length == 6
+    return Ok(None)
+
 
 pub def test_segmented_feed_observation_is_atomic_typed_and_offline() -> Result[None, str]:
     """A refused newer response leaves the prior typed observation readable without opening any feed document."""

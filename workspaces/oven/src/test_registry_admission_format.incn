@@ -1,41 +1,51 @@
-"""Expose the typed closure writer and compiled registry reader disagreement before three-route parity (#3536)."""
+"""The installed registry's writer and the compiled registry reader share one typed record."""
 
 from rust::incan_std_testing import TestEnv
-from std.testing import xfail
 from pub::incan_platform.error_text import io_result
-from pub::incan_registry_contract import ClosureCompiler, ClosureResult, RecordCodec
+from pub::incan_registry_contract import ClosureExtern, RecordCodec, registry_document
+from files import json_text, make_directory, write
+from installed_registry_fixtures import fixture_closure, write_registry
+from installed_registry_record import registry_links
 from rust_registry import read_registry_units
-from rust_target import compiler_version, target_configuration
 from scratch import scratch_directory
-from toolchain import load_toolchain, rust_compiler
-from unit_freshness import compiler_fingerprint
 
 
-@xfail("#3536: closure_output writes typed ClosureResult records but rust_registry still opens JSON")
 pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestEnv) -> Result[None, str]:
     """
-    1. Write a typed empty closure with the production writer's exact model and codec.
-    2. Require the compiled registry reader to consume it without a JSON compatibility projection.
-
-    No native producer is fabricated here. This isolates the format disagreement that prevents the complete route
-    comparison; it is not evidence that registry producer receipts or compiler records have been admitted.
-    The existing file-statement case separately authenticates these typed payloads, so xfail cannot hide that check.
+    1. Write a typed empty registry with the production writer's exact model and codec, and read it.
+    2. Refuse a missing record by its name, also when an earlier Oven's JSON document lies beside it, and a producer's
+       bare closure result.
+    3. Refuse a payload digest in any spelling no artifact's digest equals, naming the record, the unit and the field.
     """
     scratch = scratch_directory()?
     root = scratch.path()
     env.set("INCAN_BAKERY", root.joinpath("registry-bakery").0)
-    # 1. closure_output.write_result uses this exact typed codec, with no older JSON alternative.
-    toolchain = load_toolchain()?
-    rustc = rust_compiler(toolchain)
-    configuration = target_configuration(rustc)?
-    document = ClosureResult(profile="release", toolchain=ClosureCompiler(
-        rustc=compiler_version(rustc)?.split("\n")[0].strip(), target=configuration.triple,
-        compiler=compiler_fingerprint(toolchain)?,
-    ), locks=[], units=[], externs=[], refused=[], release_roots=None)
-    encoded = RecordCodec.comic([document])?
-    closure = root.joinpath("closure.comic")
-    io_result(closure.write_bytes(encoded))?
-    # 2. A typed writer and its production reader must agree before root-by-root parity can be tested.
+    # 1. No native producer is fabricated here; the admission route test installs a real one.
+    empty = fixture_closure([], [])
+    closure = write_registry(root.joinpath("registry"), empty)?
     registry = read_registry_units(closure, use_project_lock=false)?
     assert len(registry.units) == 0, "an empty closure admitted a native producer"
+    # 2. Nothing stands in for the record.
+    earlier = root.joinpath("earlier")
+    make_directory(earlier)?
+    write(earlier.joinpath("closure.json"), json_text(registry_document(empty)?)?)?
+    absent = earlier.joinpath(closure.name())
+    match read_registry_units(absent, use_project_lock=false):
+        Ok(_) => return Err("a registry without its typed record was read")
+        Err(reason) => assert absent.0 in reason, reason
+    bare = root.joinpath("bare.comic")
+    io_result(bare.write_bytes(RecordCodec.comic([empty.closure])?))?
+    assert read_registry_units(bare, use_project_lock=false).is_err(), "a producer's result was read as a registry"
+    # 3. Dropping it would admit any library under this entry.
+    digest = "".join(list.repeat("a", 64))
+    for spelling in [digest.clone(), "sha256:" + digest.upper(), "sha512:" + digest]:
+        attested = ClosureExtern(unit="sha256:one", path="entries/one/libone.rlib", payload_digest=spelling)
+        damaged = root.joinpath("damaged.comic")
+        io_result(damaged.write_bytes(RecordCodec.comic([fixture_closure([], [attested])])?))?
+        match registry_links(damaged):
+            Ok(_) => return Err(f"the payload digest {spelling} was read as one that was never recorded")
+            Err(reason) =>
+                assert damaged.0 in reason and "extern sha256:one" in reason, reason
+                assert f"payload_digest `{spelling}`" in reason, reason
+        assert read_registry_units(damaged, use_project_lock=false).is_err()
     return Ok(None)

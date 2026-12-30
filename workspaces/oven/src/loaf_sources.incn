@@ -153,13 +153,18 @@ pub def rust_source_trees_from_names(
 
 
 pub def named_documents(parsed: TomlValue) -> list[str]:
-    """The license file and README a manifest names by path; a boolean `readme` names none."""
-    mut named: list[str] = []
-    for key in ["project.license-file", "project.readme"]:
-        match parsed.get_optional[str](key):
-            Ok(Some(path)) => named.append(path)
-            _ => pass
+    """The manifest's `license-files` and named README paths; a boolean `readme` names no file."""
+    mut named = named_license_files(parsed)
+    if let Ok(Some(path)) = parsed.get_optional[str]("project.readme"):
+        named.append(path)
     return named
+
+
+pub def named_license_files(parsed: TomlValue) -> list[str]:
+    """The exact paths `[project] license-files` lists; absent or non-path metadata selects no license files."""
+    match parsed.get_optional[list[str]]("project.license-files"):
+        Ok(Some(paths)) => return paths
+        _ => return []
 
 
 pub def loaf_sources(selection: LoafSelection) -> Result[LoafSources, str]:
@@ -390,7 +395,7 @@ pub def order_source_entries(mut entries: list[TarEntry]) -> Result[None, str]:
     return Ok(None)
 
 
-def require_source_directory(root: Path, directory: Path) -> Result[None, str]:
+pub def require_source_directory(root: Path, directory: Path) -> Result[None, str]:
     """Apply the archive's lexical owner boundary before enumerating an Incan or Rust source directory."""
     if not same_place(directory.0, root.0):
         _ = source_archive_name(root, directory.0)?
@@ -408,7 +413,7 @@ def source_archive_name(root: Path, path: str) -> Result[str, str]:
             )
 
 
-def root_documents(root: Path, names: SourceFileNames) -> Result[list[str], str]:
+pub def root_documents(root: Path, names: SourceFileNames) -> Result[list[str], str]:
     """The license and README files at a Loaf's root, matched by name prefix without regard to case (RFC 125)."""
     mut found: list[str] = []
     for entry in names.children(root.0)?:

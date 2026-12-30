@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_registry_contract import INSTALLED_REGISTRY
 from error_text import json_result
 from json_fields import required_text
 from native_closure_input import NativeClosureInput
@@ -72,14 +73,14 @@ pub model RegistryBindings:
     def binding(mut self, units: Borrowed[list[RegistryUnit]], recorded: Path) -> Result[RegistryBinding, str]:
         """Require the selected catalog to attest the recorded entry's exact payload."""
         if let Some((store, entry)) = registry_entry_location(recorded):
-            receipt = store.parent().joinpath("closure.json")
+            receipt = store.parent().joinpath(INSTALLED_REGISTRY)
             expected = match self.payload(receipt, entry)?:
                 Some(digest) => digest
                 None => return Ok(RegistryBinding.Missing(receipt.0))
             if entry not in self.entries:
                 return Err(f"recorded registry entry {entry} with payload {expected} is absent from the catalog")
             slot = self.entries[entry].clone()
-            selected_receipt = Path(units[slot].directory).parent().parent().parent().joinpath("closure.json")
+            selected_receipt = Path(units[slot].directory).parent().parent().parent().joinpath(INSTALLED_REGISTRY)
             selected = match self.payload(selected_receipt, entry)?:
                 Some(digest) => digest
                 None => return Err(f"selected registry store receipt is missing: {selected_receipt.0}")
@@ -93,7 +94,7 @@ pub model RegistryBindings:
         if closure.0 not in self.externs:
             if closure.0 in self.missing:
                 return Ok(None)
-            match self.readings.read_if_present(closure)?:
+            match self.readings.registry_if_present(closure)?:
                 Some(receipt) => self.externs[closure.0] = json_result(receipt.require("externs"))?
                 None =>
                     self.missing.add(closure.0)

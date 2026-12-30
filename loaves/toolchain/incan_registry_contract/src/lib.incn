@@ -26,6 +26,11 @@ pub from oven_unit import ClosureDependency, ClosureUnit
 pub from oven_closure import (
     ClosureCompiler, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots,
 )
+pub from installed_registry import (
+    INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry, InstalledSelection, InstalledUnit, SelectedUnit,
+    unit_revision,
+)
+pub from installed_registry_document import registry_document, selection_document
 pub from oven_resolution import OvenResolution, ResolutionRoots, ResolutionUnit
 
 pub from record_reader import RecordTypeReader

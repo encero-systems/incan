@@ -235,6 +235,10 @@ pub model IssuedSourceCandidate:
     pub loaf: str
     pub version: str
     pub root: Path
+    # Why this version cannot be selected; empty for one that can.
+    pub refusal: str = ""
+    # Whether the lock being kept records this version, so its refusal stops the lock instead of moving it.
+    pub recorded: bool = false
 
 
 pub model IssuedSourceSelection:

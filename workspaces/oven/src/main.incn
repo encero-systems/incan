@@ -49,6 +49,7 @@ from rust_manifest import rust_facet
 from rust_testing import build_rust_test_units
 from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
 from dependency_commands import dependency_command, parse_dependency_command
+from publication_commands import publication_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import installed_libraries, load_toolchain, readmit_relinked_installation, rust_compiler
@@ -126,6 +127,8 @@ const INSTALLATION_COMMANDS: FrozenList[str] = [
     "dependency",
     "update",
     "trust",
+    "publish",
+    "yank",
 ]
 # Where each operand of an internal Rust unit request sits: its facet, inputs, output and job pool, then its options.
 const FACET_OPERAND: int = 0
@@ -433,6 +436,19 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
         return true
     if command in ["lock", "add", "dependency", "update"]:
         lock(command, rest)
+        return true
+    if command in ["publish", "yank"]:
+        match publication_command(command, rest):
+            Err(refusal) =>
+                if refusal.usage:
+                    syntax_error(command, refusal.reason)
+                fail(f"oven {command}: {refusal.reason}", 1)
+            Ok(prepared) =>
+                for line in prepared.lines:
+                    println(line)
+                match prepared.handoff():
+                    Err(reason) => fail(f"oven {command}: {reason}", 1)
+                    Ok(line) => println(line)
         return true
     if command == "compile-closure":
         match closure_options(rest):

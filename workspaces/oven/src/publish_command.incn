@@ -1,0 +1,221 @@
+"""
+`oven publish` (RFC 118, RFC 125): prepare one authored source Loaf from the root project, verify that its packed
+bytes build on their own, and hand it to a local mirror or, without one, report what the publishing workflow sends.
+"""
+
+from std.fs import Path
+from cli_help import refused_option
+from loaf_identity import STANDARD_SCOPE, is_adopted_scope, validate_loaf_identity
+from loaf_sources import SourceArchiveKind, named_license_files, root_documents
+from project_lock import LockCommand, lock_project, root_project
+from publish_verification import verified_representation
+from registry_mirror import Mirror, PreparedPublication, PublicationKind, hosted_handoff
+from semver_req import parse_version
+from source_archive_codec import checked_paths, write_archive
+from source_file_names import SourceFileNames
+from source_loaf import SelectedArchive, select_source_loaf, write_source_loaf
+
+pub const PUBLISH_USAGE: str = "oven publish [PATH] [--output DIR] [--mirror DIR] [--dry-run]"
+# The scope of C sources, which the registry adopts as `crates-io` adopts crates.
+const C_SCOPE: str = "c"
+# Tells a README from a license file among the documents source selection finds at a Loaf's root.
+const README_PREFIX: str = "readme"
+
+
+pub model PublishRequest:
+    """One `oven publish` invocation."""
+
+    pub path: str = "."
+    pub output: str = ""
+    pub mirror: str = ""
+    pub dry_run: bool = false
+
+
+pub def parse_publish(arguments: list[str]) -> Result[PublishRequest, str]:
+    """Parse `oven publish [PATH] [--output DIR] [--mirror DIR] [--dry-run]`."""
+    mut request = PublishRequest()
+    mut path_seen = false
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument in ["--output", "--mirror"]:
+            if index + 1 >= len(arguments) or arguments[index + 1] == "" or arguments[index + 1].startswith("-"):
+                return Err(f"`{argument}` needs a directory")
+            if argument == "--output":
+                request.output = arguments[index + 1]
+            else:
+                request.mirror = arguments[index + 1]
+            index += 2
+            continue
+        if argument == "--dry-run":
+            request.dry_run = true
+        elif argument.startswith("-"):
+            return Err(refused_option(argument))
+        elif path_seen:
+            return Err(f"one PATH is published at a time; `{argument}` is a second")
+        else:
+            request.path = argument
+            path_seen = true
+        index += 1
+    if request.dry_run and request.mirror != "":
+        return Err("`--dry-run` sends nothing; it does not take `--mirror`")
+    return Ok(request)
+
+
+pub def publish_project(request: PublishRequest, oven: str) -> Result[PreparedPublication, str]:
+    """
+    Prepare and verify the root project's source Loaf; `oven` builds it. The caller reports its identity before
+    calling the prepared publication's `handoff`.
+
+    1. Select the archive copy admission selects, and refuse a name, dependency, document or lock the registry or a
+       consumer cannot take, before any build.
+    2. Build the packed bytes alone, and carry the executable representation that build produced.
+    3. Write the source Loaf and retain its name, version and digest for reporting before any hand-off.
+    """
+    # 1. One selection: the published archive is the admitted one, plus publication products.
+    root = match root_project(Path(request.path))?:
+        Some(found) => found
+        None => return Err(f"{request.path}: no loaf.toml in this directory or above it")
+    mut selected = select_source_loaf(root, None, SourceArchiveKind.Published)?
+    intent = selected.selection.intent
+    require_authored_name(intent.name)?
+    _ = parse_version(intent.version).map_err((reason) => f"{intent.name}: version `{intent.version}`: {reason}")?
+    require_registry_dependencies(selected)?
+    require_documents(root, selected)?
+    # The carried lock is the committed one: a missing or stale lock is refused, never written here.
+    _ = lock_project(LockCommand(path=root.0, check=true))?
+    # Where it goes is settled before the build: a mirror that holds the version, or an identity this toolchain has no
+    # transport for, refuses the request first.
+    output = publication_path(root, request.output, intent.name, intent.version)
+    mut mirror: Option[Mirror] = None
+    mut hosted = ""
+    if request.mirror != "":
+        opened = Mirror.open(Path(request.mirror))?
+        opened.require_new(intent.name, intent.version)?
+        mirror = Some(opened)
+    else:
+        hosted = hosted_handoff(request.dry_run, output)?
+    # 2. A file the compile reads that the archive lacks fails here, naming its declaration.
+    kinds = facets(selected)
+    members = [entry.path for entry in selected.entries]
+    mut archive = write_archive(selected.entries)?
+    mut entries = selected.entries
+    mut representation = "none"
+    if let Some(product) = verified_representation(archive, intent.name, root, members, oven)?:
+        representation = product.path.clone()
+        entries.append(product)
+        entries = checked_paths(entries)?
+        archive = write_archive(entries)?
+    # 3. Keep the verified bytes when no representation extends them, and report before the hand-off.
+    published = write_source_loaf(output, archive, entries, selected.manifest, selected.lock)?
+    lines = [
+        f"prepared {intent.name} {intent.version}",
+        f"  source Loaf: {output.0}",
+        f"  digest: {published.digest}",
+        f"  bytes: {len(archive)}",
+        f"  facets: {listed(kinds)}",
+        f"  members: {len(published.members)}",
+        f"  executable representation: {representation}",
+    ]
+    return Ok(PreparedPublication(
+        lines=lines,
+        data=archive,
+        digest=published.digest,
+        kind=PublicationKind.SourceLoaf,
+        mirror=mirror,
+        hosted=hosted,
+    ))
+
+
+pub def require_authored_name(name: str) -> Result[None, str]:
+    """
+    RFC 125's client-side rules for an authored name. Whether the publisher may use the scope is the registry's
+    decision, from the trusted publishers it recorded; an adoption scope and the standard library's scope take no
+    authored publication from anyone.
+    """
+    validate_loaf_identity(name)?
+    parts = name.split("/")
+    if len(parts) != 2:
+        return Err(f"`{name}`: a published Loaf is named SCOPE/NAME; a bare name is never published")
+    scope = parts[0]
+    if is_adopted_scope(scope) or scope == C_SCOPE:
+        return Err(
+            f"`{name}`: `{scope}` is an adoption scope, reserved for the registry; it takes no authored publication",
+        )
+    if scope == STANDARD_SCOPE:
+        return Err(f"`{name}`: the `{scope}` scope is the toolchain's standard library, which no registry serves")
+    return Ok(None)
+
+
+def require_registry_dependencies(selected: SelectedArchive) -> Result[None, str]:
+    """A consumer resolves a published Loaf's dependencies from the registry; paths and Git sources it cannot."""
+    intent = selected.selection.intent
+    mut refused: list[str] = intent.dependency_paths()
+    for dependency in intent.dependencies:
+        if dependency.git is not None:
+            refused.append(dependency.alias)
+    if len(refused) > 0:
+        return Err(
+            f"{intent.name}: a published Loaf depends on registry Loaves only; "
+            + f"{listed(refused)} is a path or Git dependency no consumer can resolve",
+        )
+    return Ok(None)
+
+
+def require_documents(root: Path, selected: SelectedArchive) -> Result[None, str]:
+    """Require a license and README at the root or at the paths `license-files` and `readme` name (RFC 125)."""
+    at_root = root_documents(root, SourceFileNames())?
+    named_licenses = named_license_files(selected.snapshot.parsed)
+    named_readme = optional_text(selected, "project.readme")
+    mut license = false
+    mut readme = false
+    for entry in selected.entries:
+        document = entry.path in at_root
+        describes = entry.path.lower().startswith(README_PREFIX)
+        if entry.path in named_licenses or (document and not describes):
+            license = true
+        if entry.path == named_readme or (document and describes):
+            readme = true
+    name = selected.selection.intent.name
+    if not license:
+        return Err(f"{name}: a published Loaf carries a license file at its root, or lists one in license-files")
+    if not readme:
+        return Err(f"{name}: a published Loaf carries a README at its root, or names one as readme")
+    return Ok(None)
+
+
+def optional_text(selected: SelectedArchive, key: str) -> str:
+    """A manifest string the publication reads, or empty when absent or not a string."""
+    match selected.snapshot.parsed.get_optional[str](key):
+        Ok(Some(value)) => return value
+        _ => return ""
+
+
+def listed(values: list[str]) -> str:
+    """`values` as one comma-separated phrase."""
+    return ", ".join(values)
+
+
+def facets(selected: SelectedArchive) -> list[str]:
+    """The facet kinds the Loaf declares, as the registry's index line lists them."""
+    intent = selected.selection.intent
+    library = Path(selected.selection.source_root).joinpath("lib.incn")
+    mut kinds: list[str] = []
+    if library.is_file() or len(intent.scripts) > 0:
+        kinds.append("incan")
+    if selected.has_rust_crates:
+        kinds.append("rust")
+    if intent.c_facet is not None:
+        kinds.append("c")
+    return kinds
+
+
+pub def publication_path(root: Path, output: str, name: str, version: str) -> Path:
+    """
+    Where the source Loaf is written below `--output DIR` or the project's `target/publication`: `SCOPE/NAME/VERSION`,
+    as the registry's index lays its versions out, so that no two Loaves share a file.
+    """
+    directory = match output:
+        "" => root.joinpath("target/publication")
+        _ => Path(output)
+    return directory.joinpath(name).joinpath(f"{version}.tar")

@@ -5,10 +5,11 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, write
+from release_completion import complete_receipt, require_staged_feed
 from release_fixed_point import FixedPointCandidate, record_fixed_point_candidate, retained_fixed_point_candidate
+from release_gate_totals import OvenTestTotals
 from release_git import command_text
 from release_helpers import host_target
-from release_program import complete_receipt
 from release_receipts import (
     FIXED_POINT_PHASE,
     FIXED_POINT_RESUME,
@@ -201,6 +202,26 @@ def test_a_stage_receipt_completes_without_installed_ci() -> Result[None, str]:
     match complete_receipt(qualified, None, ReceiptInstallation(), ReceiptDriver()):
         Ok(_) => return Err("a qualified release completed its receipt without installed CI")
         Err(message) => assert "ci" in message, message
+    return Ok(None)
+
+
+def test_a_release_that_publishes_needs_the_staged_feed_read_whole() -> Result[None, str]:
+    """
+    The run that verifies the signed bundle is refused without a passed staged-feed test. Every other release only
+    records in its receipt whether that test ran.
+    """
+    signed = parse_release_options([SHA, "/out", "--verify-installed", "/signed"])?
+    pinned = parse_release_options([SHA, "/out", "--verify-pinned", "/bundle"])?
+    ordinary = parse_release_options([SHA, "/out"])?
+    checked = OvenTestTotals(passed=2, expected=2, staged_feed_checked=true)
+    unchecked = OvenTestTotals(passed=2, expected=2)
+    require_staged_feed(signed, Some(checked))?
+    for totals in [Some(unchecked), None]:
+        match require_staged_feed(signed, totals):
+            Ok(_) => return Err("a publishing release finished without reading the staged feed")
+            Err(reason) => assert "staged feed was not checked" in reason, reason
+        require_staged_feed(pinned, totals)?
+        require_staged_feed(ordinary, totals)?
     return Ok(None)
 
 

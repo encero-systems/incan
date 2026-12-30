@@ -7,7 +7,11 @@ from std.toml import TomlValue
 from archive_registry_generation import (
     RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
 )
-from check_support import json_result, make_directory, read, required_items, required_text, toml_result, write
+from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION
+from installed_registry_files import installed_registry, installed_selection
+from check_support import (
+    io_result, json_result, make_directory, read, required_items, required_text, toml_result, write,
+)
 from native_build import NativeContext, common_environment, require_native_step, step
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition, registry_pin_transition
@@ -30,6 +34,18 @@ const VERSION: str = "1.0.0"
 const MOVED: str = "crates-io/typenum"
 const LINKED: str = "crates-io/sha2"
 const UNCHANGED: str = "crates-io/hex"
+
+
+pub def assert_paired_registry(registry: Path) -> Result[None, str]:
+    """Require a home's JSON documents and its typed records to describe the same closure and producer choices."""
+    document = read_json(registry.joinpath("closure.json"))?
+    record = io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?
+    assert installed_registry(document)?.comic()? == record, f"{registry.0}: the two closure files differ"
+    if registry.joinpath("selected.json").is_file():
+        choices = read_json(registry.joinpath("selected.json"))?
+        chosen = io_result(registry.joinpath(INSTALLED_SELECTION).read_bytes())?
+        assert installed_selection(choices)?.comic()? == chosen, f"{registry.0}: the two selection files differ"
+    return Ok(None)
 
 
 pub def assert_stage_registry_pin_transition(
@@ -120,6 +136,8 @@ pub def assert_stage_registry_pin_transition(
         selected = read_json(candidate.joinpath(generation).joinpath(document))?
         entries = [required_text(row, "entry")? for row in required_items(selected, "units")?]
         assert sorted(entries) == sorted(expected), document
+    assert_paired_registry(candidate.joinpath("registry"))?
+    assert_paired_registry(candidate.joinpath(generation))?
     installed = candidate.joinpath(generation).joinpath("entries")
     assert installed.joinpath(f"sha256-{reused_entry[7:]}").is_symlink()
     for entry in transition.entries.keys():

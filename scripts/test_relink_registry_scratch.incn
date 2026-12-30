@@ -57,7 +57,10 @@ def test_staged_registry_rows_supply_alternatives_and_exact_archive_revisions() 
 }"""))?)?
     selected, sources = pins.select(root, "sha256:fixture-issuer", read_index_root(root, "sha256:fixture-issuer")?)?
     assert len(selected.alternatives["example/app@1.0.0"]) == 1
-    assert pins.members()?[0] == "keys"
+    # Oven reads each page and manifest only under its statement and the feed, so staging takes both.
+    members = pins.members()?
+    assert members[:2] == ["keys", "audit/v2"], f"{members}"
+    assert "index/example/lib.statement" in members and "index/example/app.statement" in members, f"{members}"
     assert len(selected.packages["example/lib"].records) == 4
     match pins.select(root, "sha256:another", read_index_root(root, "sha256:fixture-issuer")?):
         Ok(_) => return Err("selection admitted another registry root")

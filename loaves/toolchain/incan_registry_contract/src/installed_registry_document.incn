@@ -1,0 +1,75 @@
+"""
+The JSON documents of an installed registry, projected from its typed records.
+
+They exist for homes an earlier Oven reads, which knows no typed record. Every field an earlier writer left out stays
+out, so the text is the one that writer produced.
+"""
+
+from std.json import JsonValue
+from declared_supply import DECLARED_SUPPLY, RESOLVED_MODES
+from installed_registry import InstalledRegistry, InstalledSelection, InstalledUnit, unit_revision
+from oven_unit import ClosureUnit
+
+pub const INSTALLED_DOCUMENT_SCHEMA: str = "incan.oven.closure/1"
+
+
+pub def registry_document(registry: InstalledRegistry) -> Result[JsonValue, str]:
+    """The closure document of `registry`, with bare hexadecimal payload digests on its externs."""
+    registry.admit()?
+    mut externs: Dict[str, JsonValue] = {}
+    for row in registry.closure.externs:
+        mut fields = {"path": JsonValue.string(row.path)}
+        if row.payload_digest != "":
+            fields["payload_digest"] = JsonValue.string(row.payload_digest[7:])
+        externs[row.unit] = JsonValue.object(fields)
+    mut units: list[JsonValue] = []
+    for index in range(len(registry.facts)):
+        units.append(unit_row(registry.closure.units[index], registry.facts[index]))
+    mut document = {
+        "schema": JsonValue.string(INSTALLED_DOCUMENT_SCHEMA), "units": JsonValue.array(units),
+        "externs": JsonValue.object(externs),
+    }
+    if let Some(offers) = registry.offers:
+        document[DECLARED_SUPPLY] = JsonValue.array([offer.to_json() for offer in offers])
+    return Ok(JsonValue.object(document))
+
+
+def unit_row(unit: ClosureUnit, fact: InstalledUnit) -> JsonValue:
+    """One unit's row; a fact its producer never recorded is absent, and a missing library is null."""
+    refusal = match unit.refusal:
+        Some(reason) => reason
+        None => ""
+    mut row = {key: JsonValue.string(value) for key, value in [
+        ("entry", unit.entry), ("loaf", unit.loaf), ("version", unit.version), ("registry", unit.registry),
+        ("domain", unit.domain), ("kind", unit.kind), ("profile", unit.profile), ("name", unit.name),
+        ("crate_hash", unit.crate_hash), ("artifact", unit.artifact), ("refusal", refusal),
+    ]}
+    if unit.artifact == "":
+        row["artifact"] = JsonValue.null()
+    for key, value in [
+        ("unit", unit.unit), ("payload_digest", unit.payload_digest), ("revision", unit_revision(unit)),
+        ("checksum", unit.checksum), ("target", unit.target), ("source", fact.source),
+    ]:
+        if value != "":
+            row[key] = JsonValue.string(value)
+    row["features"] = JsonValue.array([JsonValue.string(feature) for feature in unit.features])
+    if fact.recorded:
+        row["dependencies"] = JsonValue.array([
+            JsonValue.object({"entry": JsonValue.string(edge.entry)}) for edge in unit.dependencies
+        ])
+    if let Some(modes) = fact.modes:
+        row[RESOLVED_MODES] = JsonValue.array([JsonValue.string(mode) for mode in modes])
+    return JsonValue.object(row)
+
+
+pub def selection_document(selection: InstalledSelection) -> JsonValue:
+    """The document of an installation's producer choices, in their selection order."""
+    mut document = {
+        "schema": JsonValue.string(INSTALLED_DOCUMENT_SCHEMA),
+        "units": JsonValue.array([JsonValue.object({
+            "domain": JsonValue.string(unit.domain), "entry": JsonValue.string(unit.entry),
+        }) for unit in selection.units]),
+    }
+    if selection.producer != "":
+        document["producer"] = JsonValue.string(selection.producer)
+    return JsonValue.object(document)

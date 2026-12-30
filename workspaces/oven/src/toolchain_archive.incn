@@ -53,6 +53,11 @@ from native_references import (
     closure_reference,
     native_anchors,
 )
+from installed_registry_record import read_installed_registry, read_installed_selection
+from pub::incan_registry_contract import (
+    ClosureDependency, ClosureExtern, ClosureUnit, INSTALLED_REGISTRY, INSTALLED_SELECTION, InstalledRegistry,
+    InstalledSelection, InstalledUnit, registry_document, selection_document,
+)
 from rust_registry import read_registry_units
 from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name, macro_sdk_receipt
 from target_selection import cross_target, host_program
@@ -242,7 +247,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     for key, relative in c_tools:
         description = replaced(description, key, JsonValue.string(relative))?
     if toolchain.registry_lock != "":
-        write_json(stage.joinpath("registry/selected.json"), shipped_lock(Path(toolchain.registry_lock), shipped)?)?
+        stage_selection(stage, shipped_lock(Path(toolchain.registry_lock), shipped)?)?
         description = replaced(description, "registry_lock", JsonValue.string("registry/selected.json"))?
     # The installed compiler keeps the capabilities it was relinked with.
     if toolchain.codegraph_on_request:
@@ -345,59 +350,66 @@ pub class ToolchainStage:
         for unit in registry.units:
             if ships(unit, shipped) and Path(unit.directory).is_dir():
                 self.directory(Path(unit.directory))?
-        # 2. The closure document names each extern relative to the toolchain, not to the machine that packed it. Its
-        # externs are keyed by registry entry, so an entry that stays behind takes its extern along.
-        document = read_json(source)?
-        mut externs: Dict[str, JsonValue] = {}
-        table = json_result(document.require("externs"))?
-        for name in table.keys():
-            if name.startswith("sha256:") and name not in shipped:
+        # 2. The record names each extern relative to the toolchain, not to the machine that packed it. Its externs are
+        # keyed by registry entry, so an entry that stays behind takes its extern along.
+        mut portable = read_installed_registry(source)?
+        installed = portable.closure.clone()
+        settled = portable.facts.clone()
+        portable.closure.externs = []
+        for native in installed.externs:
+            if native.unit.startswith("sha256:") and native.unit not in shipped:
                 continue
-            value = json_result(table.require(name))?
-            artifact = required_text(value, "path")?
-            path = Path(located(source.parent(), artifact))
+            path = Path(located(source.parent(), native.path))
             relative = self.artifact(path)?
             _, payload = publication(path)?
-            portable = replaced(value, "path", JsonValue.string(from_registry(relative)))?
-            externs[name] = replaced(portable, "payload_digest", JsonValue.string(payload))?
-        mut units: list[JsonValue] = []
-        records = required_items(document, "units")?
-        for index in range(len(records)):
+            portable.closure.externs.append(
+                ClosureExtern(unit=native.unit, path=from_registry(relative), payload_digest="sha256:" + payload),
+            )
+        portable.closure.units = []
+        portable.facts = []
+        for index in range(len(settled)):
             completed = registry.units[index]
-            if required_text(records[index], "entry")? != completed.entry:
+            if settled[index].entry != completed.entry:
                 return Err("registry closure changed while packing")
             if ships(completed, shipped):
-                units.append(self.registry_unit(source, records[index], completed)?)
-        portable = replaced(document, "externs", JsonValue.object(externs))?
-        write_json(self.path.joinpath("registry/closure.json"), replaced(portable, "units", JsonValue.array(units))?)?
+                unit, fact = self.registry_unit(source, installed.units[index], settled[index], completed)?
+                portable.closure.units.append(unit)
+                portable.facts.append(fact)
+        stage_registry(self.path, portable)?
         # 3. The shipped entries also decide which search directories and lock selections travel with the closure.
         return Ok(shipped)
 
-    pub def registry_unit(mut self, source: Path, document: JsonValue, unit: RegistryUnit) -> Result[JsonValue, str]:
-        """Bake one producer record and rewrite its optional artifacts at the toolchain archive boundary."""
-        return self.portable_unit(source, baked_registry_unit(document, unit)?)
-
-    def portable_unit(mut self, source: Path, unit: JsonValue) -> Result[JsonValue, str]:
-        """Name the unit and dependency artifacts relative to the staged registry."""
-        staged = self.registry_artifact(source, unit)?
-        portable = staged_source_archive(source, staged, self.path)?
-        match portable.get("dependencies"):
-            None => return Ok(portable)
-            Some(listed) =>
-                mut dependencies: list[JsonValue] = []
-                for dependency in array_value(listed)?:
-                    dependencies.append(self.registry_artifact(source, dependency)?)
-                return replaced(portable, "dependencies", JsonValue.array(dependencies))
-
-    def registry_artifact(mut self, source: Path, record: JsonValue) -> Result[JsonValue, str]:
-        """Rewrite a record's artifact to its staged path; a record without an artifact stays as it is."""
-        match record.get("artifact"):
-            None => return Ok(record)
-            Some(value) =>
-                if value.is_null():
-                    return Ok(record)
-                relative = self.artifact(Path(located(source.parent(), string_value(value)?)))?
-                return replaced(record, "artifact", JsonValue.string(from_registry(relative)))
+    pub def registry_unit(
+        mut self, source: Path, unit: ClosureUnit, fact: InstalledUnit, completed: RegistryUnit,
+    ) -> Result[Tuple[ClosureUnit, InstalledUnit], str]:
+        """
+        Ship the native facts already established by the producer, including exact legacy dependency completion, and
+        name the unit's library and source archive relative to the staged registry.
+        """
+        mut baked = unit.clone()
+        baked.name = completed.name
+        baked.crate_hash = completed.crate_hash
+        baked.kind = completed.kind
+        baked.registry = completed.registry
+        baked.checksum = completed.source_digest
+        baked.refusal = None
+        if completed.refusal != "":
+            baked.refusal = Some(completed.refusal)
+        mut settled = fact.clone()
+        settled.source = ""
+        if completed.source_archive != "" and completed.source_digest == "":
+            return Err(f"registry source archive for {completed.entry} has no checksum")
+        baked.artifact = ""
+        if completed.artifact != "":
+            relative = self.artifact(Path(located(source.parent(), completed.artifact)))?
+            baked.artifact = from_registry(relative)
+        if completed.source_archive != "":
+            archive = Path(located(source.parent(), completed.source_archive))
+            settled.source = staged_source_archive(archive, completed.source_digest, self.path)?
+        if completed.recorded:
+            baked.dependencies = [ClosureDependency(entry=entry) for entry in completed.dependencies]
+            settled.recorded = true
+        return Ok((baked, settled))
 
     pub def externs(mut self, externs: list[NativeCrate]) -> Result[list[JsonValue], str]:
         """Stage each native crate's library; the crates as the portable description names them."""
@@ -854,57 +866,36 @@ pub def archive(stage: Path, output: Path, payloads: ArchivePayloads = ArchivePa
     return Ok(None)
 
 
-def shipped_lock(lock: Path, shipped: set[str]) -> Result[JsonValue, str]:
+def shipped_lock(lock: Path, shipped: set[str]) -> Result[InstalledSelection, str]:
     """The registry lock restricted to the selections of shipped units."""
-    document = read_json(lock)?
-    mut selections: list[JsonValue] = []
-    for selection in required_items(document, "units")?:
-        if required_text(selection, "entry")? in shipped:
-            selections.append(selection)
-    return replaced(document, "units", JsonValue.array(selections))
+    mut selection = read_installed_selection(lock)?
+    selection.units = [unit for unit in selection.units if unit.entry in shipped]
+    return Ok(selection)
 
 
-def baked_registry_unit(document: JsonValue, unit: RegistryUnit) -> Result[JsonValue, str]:
-    """Ship the native facts already established by the producer, including exact legacy dependency completion."""
-    mut baked = without_fields(document, ["source", "checksum"])?
-    for name, value in [
-        ("name", unit.name),
-        ("crate_hash", unit.crate_hash),
-        ("kind", unit.kind),
-        ("registry", unit.registry),
-        ("artifact", unit.artifact),
-        ("refusal", unit.refusal),
-    ]:
-        baked = replaced(baked, name, JsonValue.string(value))?
-    if unit.source_archive != "":
-        if unit.source_digest == "":
-            return Err(f"registry source archive for {unit.entry} has no checksum")
-        baked = replaced(baked, "source", JsonValue.string(unit.source_archive))?
-    if unit.source_digest != "":
-        baked = replaced(baked, "checksum", JsonValue.string(unit.source_digest))?
-    if unit.artifact == "":
-        baked = replaced(baked, "artifact", JsonValue.null())?
-    if unit.recorded:
-        dependencies = [JsonValue.object({"entry": JsonValue.string(entry)}) for entry in unit.dependencies]
-        baked = replaced(baked, "dependencies", JsonValue.array(dependencies))?
-    return Ok(baked)
+def stage_registry(stage: Path, registry: InstalledRegistry) -> Result[None, str]:
+    """Write the staged closure's typed record and the JSON document of the same value beside it."""
+    directory = stage.joinpath("registry")
+    make_directory(directory)?
+    io_result(directory.joinpath(INSTALLED_REGISTRY).write_bytes(registry.comic()?))?
+    # Homes an earlier Oven reads know only the JSON document.
+    return write_json(directory.joinpath("closure.json"), registry_document(registry)?)
 
 
-def staged_source_archive(source: Path, record: JsonValue, stage: Path) -> Result[JsonValue, str]:
+def stage_selection(stage: Path, selection: InstalledSelection) -> Result[None, str]:
+    """Write the staged producer choices' typed record and the JSON document of the same value beside it."""
+    directory = stage.joinpath("registry")
+    make_directory(directory)?
+    io_result(directory.joinpath(INSTALLED_SELECTION).write_bytes(selection.comic()?))?
+    # Homes an earlier Oven reads know only the JSON document.
+    return write_json(directory.joinpath("selected.json"), selection_document(selection))
+
+
+def staged_source_archive(archive: Path, digest: str, stage: Path) -> Result[str, str]:
     """Stage one admitted source archive under its digest and express it from the registry closure."""
-    mut archive = ""
-    match record.get("source"):
-        None => return Ok(record)
-        Some(value) =>
-            if value.is_null():
-                return Ok(record)
-            archive = string_value(value)?
-    digest = required_text(record, "checksum")?
-    archive_name = source_archive_name(digest)?
-    origin = Path(located(source.parent(), archive))
-    destination = stage.joinpath("registry/sources").joinpath(archive_name)
-    link_file(origin, destination)?
-    return replaced(record, "source", JsonValue.string(from_registry("registry/sources/" + destination.name())))
+    destination = stage.joinpath("registry/sources").joinpath(source_archive_name(digest)?)
+    link_file(archive, destination)?
+    return Ok(from_registry("registry/sources/" + destination.name()))
 
 
 pub def source_archive_name(digest: str) -> Result[str, str]:
@@ -1046,15 +1037,6 @@ def replaced(document: JsonValue, key: str, value: JsonValue) -> Result[JsonValu
     for name in document.keys():
         fields[name] = json_result(document.require(name))?
     fields[key] = value
-    return Ok(JsonValue.object(fields))
-
-
-def without_fields(document: JsonValue, omitted: list[str]) -> Result[JsonValue, str]:
-    """Return one object without optional fields that the completed producer does not carry."""
-    mut fields: Dict[str, JsonValue] = {}
-    for name in document.keys():
-        if name not in omitted:
-            fields[name] = json_result(document.require(name))?
     return Ok(JsonValue.object(fields))
 
 

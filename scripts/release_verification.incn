@@ -6,6 +6,7 @@ from release_receipt_record import VERIFIED_INSTALLATION, ReceiptInstallation
 from reference_cache import CensusInputs
 from release_git import command_text
 from release_helpers import manifest_string, read_json
+from release_registry_index import STAGED_INDEX, STAGED_PLAN, STAGED_SUPPLY, staged_feed_plan
 from release_run import ReleasePaths
 from release_support import ReleaseOptions, digest, verification_toolchain
 from check_support import io_result
@@ -32,11 +33,12 @@ pub def fixed_point_before_verification(options: ReleaseOptions) -> bool:
 
 pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]) -> Result[list[Path], str]:
     """
-    The build's source, lane and home, whose last reader is the fixed point when it runs, else the packing: preserve
-    only a verifier-selected Bakery under the home.
+    The build's source, lane and home, whose last reader is the fixed point when it runs, else the packing. A verifier
+    that follows still reads the staged registry index in the lane, and the Bakery it selects when that is the home's.
     """
     mut retired = [paths.lane, paths.source]
     if let Some(selected) = verifier_bakery:
+        retired = retired_lane(paths.lane)? + [paths.source]
         match place_in(selected, paths.home.0):
             Some(place) =>
                 if place == "bakery":
@@ -46,6 +48,16 @@ pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]
             None => pass
     retired.append(paths.home)
     return Ok(retired)
+
+
+def retired_lane(lane: Path) -> Result[list[Path], str]:
+    """The lane's entries but the staged registry index and the plan that names it; the whole lane without one."""
+    if let Some(plan) = staged_feed_plan(lane):
+        staged = plan.parent()
+        retired = [entry for entry in io_result(lane.iterdir())? if entry.name() != STAGED_SUPPLY]
+        kept = [str(STAGED_INDEX), str(STAGED_PLAN)]
+        return Ok(retired + [entry for entry in io_result(staged.iterdir())? if entry.name() not in kept])
+    return Ok([lane])
 
 
 pub def packed_build_scratch(

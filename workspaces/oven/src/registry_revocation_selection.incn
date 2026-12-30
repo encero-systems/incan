@@ -1,0 +1,79 @@
+"""
+Signed artifact revocations take the resident registry units they name out of selection (RFC 125).
+
+A revocation is a signed registry event; a unit already resident in the Bakery stays where it is, under the Bakery's
+own collection rules, but no selection binds it again. A new selection takes its version among the others; a lock that
+records the unit, or a requirement nothing else satisfies, is refused with the revocation's reason.
+"""
+
+from home_paths import installation_catalog
+from registry_default import default_registries
+from registry_feed import VerifiedAudit
+from registry_observation import observed_registries
+from registry_revocation import RevocationKind, VerifiedRevocation
+from registry_units import RegistryUnit, RegistryUnits
+
+# The spellings of a unit whose producer recorded no registry id: its registry is the installation's default.
+const UNNAMED_REGISTRIES: FrozenList[str] = ["", "loaves.pub"]
+
+
+pub def without_revoked(selected: RegistryUnits, installed: RegistryUnits, now: int) -> Result[RegistryUnits, str]:
+    """
+    The `selected` units of an `installed` registry, with those a revocation this home has verified names refused.
+
+    The installation's default registry is consulted first, then every other registry a unit names. The id a unit
+    records is the pin, so no registration is needed; a registry this home has not observed contributes nothing.
+    """
+    defaults = default_registries(installed)
+    named = set([unit.registry for unit in selected.units if unit.registry not in UNNAMED_REGISTRIES])
+    registries = defaults + sorted([registry for registry in named if registry not in defaults])
+    if len(registries) == 0:
+        return Ok(selected)
+    ids = [registry[7:] for registry in registries if registry.startswith("sha256:")]
+    return Ok(revoked_units(selected, observed_registries(installation_catalog()?, ids, now)?, defaults))
+
+
+pub def revoked_units(registry: RegistryUnits, audits: list[VerifiedAudit], defaults: list[str]) -> RegistryUnits:
+    """
+    These units, with every unit that an authenticated artifact revocation of its own registry names refused.
+
+    An artifact is named by its digest: a unit's source archive, which revokes every unit built from it, or the unit's
+    own identity. A unit that records no registry id is one of the `defaults`' units. A publisher revocation acts where
+    a source is selected, since an installed unit records no publisher.
+    """
+    mut revoked: Dict[str, VerifiedRevocation] = {}
+    for audit in audits:
+        for revocation in audit.revocations:
+            if revocation.kind == RevocationKind.Artifact:
+                revoked[revocation_key(f"sha256:{audit.registry}", revocation.target)] = revocation
+    if len(revoked) == 0:
+        return registry
+    mut selected = registry.clone()
+    selected.units = [refused(unit, revoked, defaults) for unit in registry.units]
+    return selected
+
+
+def refused(
+    unit: RegistryUnit, revoked: Borrowed[Dict[str, VerifiedRevocation]], defaults: Borrowed[list[str]],
+) -> RegistryUnit:
+    """`unit` refused with the revocation that names its source archive or its identity, else unchanged."""
+    mut registries = [unit.registry]
+    if unit.registry in UNNAMED_REGISTRIES:
+        registries = defaults.clone()
+    for registry in registries:
+        for target in [unit.source_digest, unit.entry]:
+            if target == "":
+                continue
+            if let Some(revocation) = revoked.get(revocation_key(registry, target)):
+                mut kept = unit.clone()
+                kept.revoked = true
+                kept.refusal = (f"{unit.loaf} {unit.version}: artifact {target} is revoked by registry {registry} "
+                    + f"at feed sequence {revocation.sequence}: {revocation.reason}; lock another version of "
+                    + unit.loaf)
+                return kept
+    return unit
+
+
+def revocation_key(registry: str, target: str) -> str:
+    """Key a revoked artifact by its registry and digest without a delimiter collision."""
+    return f"{len(registry)}:{registry}{target}"

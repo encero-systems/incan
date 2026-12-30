@@ -2,7 +2,8 @@
 
 from rust::std::process import Command
 from std.fs import Path
-from std.encoding.hex import hexlify
+from std.encoding.base64 import b64encode
+from std.encoding.hex import hexlify, unhexlify
 from std.hash import sha256
 from pub::registry_fixtures import FeedWriter
 from pub::incan_registry_contract import FileStatement, RecordCodec, Event, EventFile
@@ -14,13 +15,19 @@ from pub::incan_registry_contract.audit_feed import (
     KeyRevocation, Revocation, RevocationKind as WireRevocationKind, SEGMENT_SIZE, SegmentSummary,
     Statement, Transition,
 )
+from closure_sources import IndexTrust
+from registry_feed import FeedReader
 from registry_feed_lines import FeedEnvelope, FeedTransition, transition_seed
 from registry_trust import (
     Key, KeyKind as TrustKeyKind, Root, StatementKind, delegation_payload, pin,
     root_revocation_payload, statement_payload,
 )
 from files import make_directory, read_bytes
+from error_text import encoding_result
 from pub::incan_platform.error_text import io_result
+
+# The artifact the fixture's own revocation names.
+pub const REVOKED_ARTIFACT: str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
 
 pub class TestKey:
@@ -90,6 +97,11 @@ pub class FeedFixture:
         _ = fixture.publish(fixture.events, fixture.now)?
         return Ok(fixture)
 
+    pub def encoded_root(self) -> Result[str, str]:
+        """The root key as operator configuration and a projection's root record spell it, `ed25519:` and base64 DER."""
+        header = encoding_result(unhexlify("302a300506032b6570032100"))?
+        return Ok("ed25519:" + b64encode(header + self.root_key.public))
+
     pub def delegation(self, sequence: int, signer: TestKey) -> Result[Envelope, str]:
         """Authorize a test online key directly under the independent root."""
         key = Key(kind=TrustKeyKind.Ed25519, material=signer.public)
@@ -113,34 +125,39 @@ pub class FeedFixture:
 
     pub def advisory(
         self, sequence: int, action: AdvisoryAction, reason: str, position: int = 0,
-        withdraws: Option[str] = None,
+        withdraws: Option[str] = None, target: Option[Subject] = None,
     ) -> Result[Envelope, str]:
-        """Sign the established advisory preimage; a withdrawal is its own event naming the advisory it clears."""
+        """
+        Sign the established advisory preimage about one package version, by default the fixture's; a withdrawal is
+        its own event naming the advisory it clears.
+        """
         mut letter = "b"
         if withdraws is not None:
             letter = "d"
         identifier = "".join(list.repeat(letter, 64))
-        mut text = ("incan-registry-advisory-v1\nid=" + identifier + "\npackage=example/loaf\nversion=1.2.3\n"
-            + "action=" + action.value() + "\nreason=" + reason + "\n")
+        about = target.unwrap_or(subject())
+        package = f"{about.scope}/{about.name}"
+        mut text = ("incan-registry-advisory-v1\nid=" + identifier + "\npackage=" + package + "\nversion="
+            + about.version + "\naction=" + action.value() + "\nreason=" + reason + "\n")
         if let Some(withdrawn) = withdraws:
             text += "withdraws=" + withdrawn[7:] + "\n"
         signed = statement_payload(self.root.registry, self.online.identity(), StatementKind.Event, sequence,
             hexlify(sha256.digest(text.encode("utf-8"))))?
         return Ok(Envelope.Advisory(Advisory(sequence=sequence, key=self.online.identity(),
-            file=event_name(sequence, position, "advisory"), event_id="sha256:" + identifier,
-            subject=subject(), action=action, reason=reason, signature=self.online.sign(signed)?,
+            file=event_name(sequence, position, "advisory", Some(about.clone())), event_id="sha256:" + identifier,
+            subject=about, action=action, reason=reason, signature=self.online.sign(signed)?,
             withdraws=withdraws)))
 
     pub def revocation(
-        self, sequence: int, kind: WireRevocationKind = WireRevocationKind.Artifact,
+        self, sequence: int, kind: WireRevocationKind = WireRevocationKind.Artifact, target: str = REVOKED_ARTIFACT,
     ) -> Result[Envelope, str]:
-        """Authenticate a publisher or artifact withdrawal with the unchanged delegated preimage."""
+        """Authenticate a publisher or artifact withdrawal of `target` with the unchanged delegated preimage."""
         payload = ("incan-registry-revocation-v1\nkind=" + kind.value()
-            + "\ntarget=fixture-artifact\nreason=fixture removal\n").encode("utf-8")
+            + "\ntarget=" + target + "\nreason=fixture removal\n").encode("utf-8")
         signed = statement_payload(self.root.registry, self.online.identity(), StatementKind.Event, sequence,
             hexlify(sha256.digest(payload)))?
         return Ok(Envelope.Revoke(Revocation(sequence=sequence, key=self.online.identity(),
-            kind=kind, target="fixture-artifact", reason="fixture removal",
+            kind=kind, target=target, reason="fixture removal",
             signature=self.online.sign(signed)?)))
 
     pub def key_revocation(self, sequence: int, target: TestKey) -> Result[Envelope, str]:
@@ -190,12 +207,26 @@ pub def sign_file(
     return Ok(None)
 
 
-def event_name(sequence: int, position: int, kind: str) -> str:
+pub def signed_index(index: Path) -> Result[tuple[FeedFixture, IndexTrust], str]:
+    """
+    Serve a test-key registry feed at `index`, verified as a selected projection's feed is; its files are signed with
+    `sign_file`. The issuer a test names is its own: no fixture signs for a real registry.
+    """
+    fixture = FeedFixture.create(index)?
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(index, None, fixture.now, online=false)?
+    return Ok((fixture, IndexTrust(reader=reader, audit=audit)))
+
+
+def event_name(sequence: int, position: int, kind: str, about: Option[Subject] = None) -> str:
     """Number an event file by its log position, by default the sequence after one leading delegation."""
+    named = match about:
+        Some(value) => f"{value.scope}-{value.name}-{value.version}"
+        None => "example-loaf-1.2.3"
     mut number = str(sequence - 1)
     if position > 0:
         number = str(position)
-    return "".join(list.repeat("0", 6 - len(number))) + number + "-" + kind + "-example-loaf-1.2.3.comic"
+    return "".join(list.repeat("0", 6 - len(number))) + number + "-" + kind + "-" + named + ".comic"
 
 
 def subject() -> Subject:

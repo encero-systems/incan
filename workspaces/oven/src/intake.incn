@@ -15,7 +15,7 @@ from jec import begin, record
 from loaf_identity import crate_name
 from local_admission import admit_local
 from lock_format import OvenLock, lock_path, read_lock
-from loaf_sources import source_root_for
+from loaf_sources import require_source_directory, source_root_for
 from observation import FileMetadata, Observation, ObservationClock, observe
 from rust::incan_loaf_names import native_crate_name
 from rust::std::rc import Rc
@@ -39,6 +39,7 @@ from error_text import intake_result, toml_result
 from overlay_location import OverlayLocation
 from workspace_version import ResolvedVersion, VersionDocument, VersionLookup, resolve_version, resolve_version_with
 from pub::incan_platform.path_components import path_within
+from pub::incan_platform.path_places import folded_path
 
 
 pub model LocalProject:
@@ -209,7 +210,9 @@ model ManifestStore:
             self.git.select_workspace(root, version.membership)?
             self.adopt_root_lock(root)
         mut intent = intent_from_snapshot(snapshot, issued, standard, Some(version.value))?
-        require_disjoint_sources(root, snapshot)?
+        if issued:
+            require_issued_roots(root, snapshot)?
+        require_disjoint_sources(root, snapshot, issued)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
         library = Path(source_root_for(root, intent)).joinpath("lib.incn")
@@ -602,23 +605,51 @@ pub def read_project(
     return held.deref_mut().project(root, snapshot, issued, standard, Some(version))
 
 
-def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
-    """Compare separately declared facet roots by physical path before either facet discovers sources."""
+def require_issued_roots(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
+    """
+    Refuse an issued manifest whose Incan or Rust source root lies outside its Loaf, by the rule a local Loaf's source
+    selection applies. The build table's source-root names the same Incan root and follows this boundary too.
+    The sources are not beside the manifest yet, so no later file check would see it.
+    """
+    for field in [["incan", "source", "root"], ["rust", "source", "root"], ["build", "source-root"]]:
+        if let Ok(Some(declared)) = snapshot.parsed.get_optional[str](".".join(field)):
+            require_source_directory(root, root.joinpath(declared)).map_err(
+                (reason) => refusal(snapshot.evidence.path, field, IntakeErrorKind.Invalid, reason),
+            )?
+    return Ok(None)
+
+
+def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot, issued: bool) -> Result[None, IntakeError]:
+    """
+    Compare separately declared facet roots by physical path before either facet discovers sources.
+
+    An issued manifest is compared by its folded places: a lock reads it without its sources, and the registry
+    archive it stands for holds no links, so the places are the physical paths.
+    """
     if let Ok(Some(incan)) = snapshot.parsed.get_optional[str]("incan.source.root"):
         if let Ok(Some(native)) = snapshot.parsed.get_optional[str]("rust.source.root"):
             field = ["rust", "source", "root"]
             manifest = snapshot.evidence.path
-            incan_path = root.joinpath(incan).resolve().map_err(
-                (error) => refusal(manifest, ["incan", "source", "root"], IntakeErrorKind.Invalid, error.message()),
-            )?.0
-            rust_path = root.joinpath(native).resolve().map_err(
-                (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
-            )?.0
+            incan_path = source_place(root, incan, issued).map_err(
+                (error) => refusal(manifest, ["incan", "source", "root"], IntakeErrorKind.Invalid, error),
+            )?
+            rust_path = source_place(root, native, issued).map_err(
+                (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error),
+            )?
             if path_within(incan_path, rust_path) or path_within(rust_path, incan_path):
                 return Err(refusal(
                     manifest, field, IntakeErrorKind.Invalid, "the Incan and Rust source roots overlap",
                 ).with_source(snapshot.evidence.source))
     return Ok(None)
+
+
+def source_place(root: Path, declared: str, issued: bool) -> Result[str, str]:
+    """A declared facet root's place: folded for an issued manifest, resolved for a local tree."""
+    if issued:
+        return Ok(folded_path(root.0, declared))
+    match root.joinpath(declared).resolve():
+        Ok(resolved) => return Ok(resolved.0)
+        Err(error) => return Err(error.message())
 
 
 pub def has_explicit_incan_root(document: TomlValue) -> Result[bool, str]:

@@ -1,0 +1,114 @@
+"""The signed audit as a project sees it: operator pins, findings on a lock, and the report's coverage."""
+
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_registry_contract.audit_feed import AdvisoryAction
+from files import make_directory, read_bytes, write
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, read_lock, write_lock
+from registry_audit_selection import NO_REGISTRY_ORIGIN, audit_json, audit_locked_registries
+from registry_configuration import read_registries
+from registry_feed import FeedReader
+from test_registry_feed_fixtures import FeedFixture
+from scratch import scratch_directory
+
+const PUBLISHED: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+pub def test_a_user_pin_that_conflicts_with_the_organization_pin_is_refused() -> Result[None, str]:
+    """A user's registration of an alias the organization pins to another root is refused, naming both files."""
+    scratch = scratch_directory()?
+    organization_keys = FeedFixture.create(scratch.path().joinpath("organization-keys"))?
+    user_keys = FeedFixture.create(scratch.path().joinpath("user-keys"))?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    organization = scratch.path().joinpath("organization.toml")
+    user = scratch.path().joinpath("user.toml")
+    write(organization, registration(organization_keys, "https://registry.invalid")?)?
+    write(user, registration(user_keys, "https://mirror.invalid")?)?
+    match read_registries(user, Some(organization), project):
+        Ok(_) => return Err("a user pin replaced the organization's registry root")
+        Err(reason) =>
+            assert f"{user.0}: registry fixture conflicts with the root pinned by {organization.0}" in reason, reason
+    # The same root from both layers is one registry with both endpoints.
+    write(user, registration(organization_keys, "https://mirror.invalid")?)?
+    assert len(read_registries(user, Some(organization), project)?) == 1
+    return Ok(None)
+
+
+pub def test_a_withdrawal_clears_the_lock_report_and_leaves_the_lock_unchanged() -> Result[None, str]:
+    """
+    1. A published advisory is a finding on the locked version.
+    2. Its withdrawal, read incrementally, clears the finding; the version stays covered and the lock's bytes stay.
+    """
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path().joinpath("feed"))?
+    reader = FeedReader(root=fixture.root)
+    path = scratch.path().joinpath("oven.lock")
+    write_lock(path, fixture_lock("sha256:" + fixture.root.registry)?)?
+    before = read_bytes(path)?
+    # 1. Delegation, statement, advisory, revocation, delegation: the online key still signs.
+    mut events = fixture.events[:5]
+    _ = fixture.publish(events, fixture.now)?
+    published = reader.read(fixture.directory, None, fixture.now)?
+    report = audit_locked_registries(read_lock(path)?, [published])?
+    assert len(report.advisories) == 1 and report.advisories[0].package == "example/loaf"
+    # 2. The withdrawal names the published advisory's event.
+    events.append(fixture.advisory(6, AdvisoryAction.Withdraw, "fixed", 3, Some(PUBLISHED))?)
+    _ = fixture.publish(events, fixture.now)?
+    cleared = reader.read(fixture.directory, Some(published.observation), fixture.now)?
+    after = audit_locked_registries(read_lock(path)?, [cleared])?
+    assert len(after.advisories) == 0, "a withdrawn advisory stayed a finding"
+    assert len([row for row in after.coverage if row.covered]) == 1
+    assert read_bytes(path)? == before, "the audit changed the lock"
+    return Ok(None)
+
+
+pub def test_the_audit_report_states_origin_and_package_coverage() -> Result[None, str]:
+    """The report names each uncovered origin kind, each locked package's coverage and the checkpoint it used."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    registry = "sha256:" + fixture.root.registry
+    audit = FeedReader(root=fixture.root).read(fixture.directory, None, fixture.now)?
+    report = audit_locked_registries(fixture_lock(registry)?, [audit])?
+    document = JsonValue.parse(audit_json(report)?).map_err((error) => error.message())?
+    origins = document.require("origin_coverage").map_err((error) => error.message())?
+    for origin in ["template", "mix", "asset"]:
+        coverage = origins.require(origin).and_then((value) => value.expect_str()).map_err((e) => e.message())?
+        assert coverage == "not covered", origin
+    packages = document.require("package_coverage").and_then((value) => value.expect_array())
+        .map_err((error) => error.message())?
+    mut seen: Dict[str, Tuple[bool, str]] = {}
+    for row in packages:
+        origin = row.require("origin").and_then((value) => value.expect_str()).map_err((e) => e.message())?
+        covered = row.require("covered").and_then((value) => value.expect_bool()).map_err((e) => e.message())?
+        reason = row.require("reason").and_then((value) => value.expect_str()).map_err((e) => e.message())?
+        seen[origin] = (covered, reason)
+    assert seen["registry"] == (true, "") and seen["path"] == (false, NO_REGISTRY_ORIGIN), f"{seen}"
+    checkpoint = document.require("checkpoints").and_then((value) => value.require(registry))
+        .and_then((value) => value.require("head")).and_then((value) => value.expect_str())
+        .map_err((error) => error.message())?
+    assert checkpoint == audit.checkpoint.head
+    return Ok(None)
+
+
+def registration(fixture: FeedFixture, endpoint: str) -> Result[str, str]:
+    """One operator registration of alias `fixture` pinned to the fixture's root."""
+    key = fixture.encoded_root()?
+    return Ok('[registries.fixture]\nkind = "loaf"\ntrust = "require-signature"\n'
+        + f'id = "sha256:{fixture.root.registry}"\nroot-keys = ["{key}"]\n'
+        + f'endpoints = ["{endpoint}"]\n')
+
+
+def fixture_lock(registry: str) -> Result[OvenLock, str]:
+    """A checked lock with the fixture's advised version from `registry` and a path Loaf no registry covers."""
+    leaves = [
+        LockLoaf(name="example/loaf", version="1.2.3", origin="registry", registry=registry, entry="registry"),
+        LockLoaf(name="example/local", version="0.1.0", origin="path", path="local", entry="path"),
+    ]
+    root = LockLoaf(name="fixture", version="1.0.0", origin="root", dependencies=[
+        LockDependency(key=leaf.entry, loaf=leaf.name, version=leaf.version, entry=leaf.entry) for leaf in leaves
+    ])
+    mut lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="0.6.0"),
+        loaves=[root] + leaves)
+    lock.graph = graph_identity(lock)?
+    return Ok(lock)

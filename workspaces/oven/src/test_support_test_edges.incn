@@ -11,6 +11,7 @@ from intake import ManifestReader
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput
 from observation import file_digest
+from installed_registry_fixtures import write_receipt
 from registry_units import RegistrySelection, RegistryUnit, RegistryUnits
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_registry import installed_source_registry, resolve_registry
@@ -124,11 +125,7 @@ def registry_product(catalog: Path, name: str, digit: str, payload: str) -> Resu
     artifact = catalog.joinpath(relative)
     make_directory(artifact.parent())?
     write(artifact, payload)?
-    external = JsonValue.object(
-        {"path": JsonValue.string(relative), "payload_digest": JsonValue.string(file_digest(artifact)?)},
-    )
-    receipt = JsonValue.object({"externs": JsonValue.object({entry: external})})
-    write(catalog.joinpath("closure.json"), json_text(receipt)?)?
+    write_receipt(catalog, entry, relative, file_digest(artifact)?)?
     return Ok(
         RegistryUnit(
             loaf=f"crates-io/{name}", version="1.0.0", domain="target", directory=artifact.parent().0, entry=entry,

@@ -2,15 +2,27 @@
 
 from std.fs import Path
 from closure_legacy_selection import installed_selection
-from closure_sources import SourceIndex
+from closure_sources import IndexTrust, SourceIndex
+from home_paths import written_installation_catalog
+from observation import now_seconds
 from registry_index_reader import IndexReader, index_root_member
+from registry_default import installed_archive_writers
 from registry_configuration import configured_registries, configured_root
+from registry_feed import FeedReader
+from registry_observation import retain_audit
+from registry_trust import Root
 from registry_units import RegistryUnits
 from pub::incan_platform.error_text import io_result
 
 
-pub def selected_operator_index(index: str, admitted: RegistryUnits) -> Result[SourceIndex, str]:
-    """Join the operator's explicit index to an installed issued root or independent operator registration."""
+pub def selected_operator_index(
+    index: str, admitted: RegistryUnits, clock: Option[int] = None,
+) -> Result[SourceIndex, str]:
+    """
+    Join the operator's explicit index to an installed issued root or independent operator registration, then verify
+    the index's feed under that pin before any other file of it is read. `clock` replaces this machine's clock.
+    """
+    now = clock.unwrap_or(now_seconds())
     root = io_result(Path(index).resolve())?
     keys = root.joinpath("keys")
     if not keys.is_dir() or keys.is_symlink():
@@ -22,25 +34,31 @@ pub def selected_operator_index(index: str, admitted: RegistryUnits) -> Result[S
     reader = IndexReader.open(root)?
     issuer = "sha256:" + reader.authority.registry
     verified = configured_root(issuer, reader.authority.root)?
+    # The projection's own root only names the registry; trust comes from the installed or configured pin.
     if installed_loaves_pub(issuer, admitted)?:
-        return Ok(SourceIndex(root=root, issuer=issuer, allow_legacy=true, reader=Some(reader)))
+        return Ok(SourceIndex(root=root, issuer=issuer, trust=index_trust(root, verified, now)?, allow_legacy=true))
     for registration in configured_registries(root)?:
         if registration.root.registry == verified.registry:
-            return Ok(SourceIndex(root=root, issuer=issuer, reader=Some(reader)))
-    return Err(f"{document.0}: no admitted registry root for the explicitly selected publisher index")
+            return Ok(SourceIndex(root=root, issuer=issuer, trust=index_trust(root, registration.root, now)?))
+    return Err(f"{document.0}: the index names registry {issuer}, which neither this toolchain's installed registry "
+        + "nor Oven's registry configuration pins; register that registry's root key, or select its pinned index")
+
+
+def index_trust(root: Path, pinned: Root, now: int) -> Result[IndexTrust, str]:
+    """
+    Verify the projection's feed under the pinned root, offline, against this home's observation of the registry.
+
+    A projection is a fixed copy, so no age bound applies; a feed older than what this home has already verified is
+    refused as a rollback.
+    """
+    audit = retain_audit(written_installation_catalog()?, pinned, root, now, online=false)
+        .map_err((reason) => f"{root.0}: the index's registry feed does not verify: {reason}")?
+    return Ok(IndexTrust(reader=FeedReader(root=pinned), audit=audit))
 
 
 def installed_loaves_pub(issuer: str, admitted: RegistryUnits) -> Result[bool, str]:
     """The release's selected archive writer entry supplies the canonical Loaves.pub root."""
-    candidates = [
-        unit
-        for unit in admitted.units
-        if (
-            unit.loaf == "crates-io/ar_archive_writer" and unit.version == "0.5.3" and unit.registry == issuer
-            and unit.domain == "target" and unit.source_digest != "" and unit.recorded
-            and (unit.domain, unit.entry) in admitted.installation_bindings
-        )
-    ]
+    candidates = [unit for unit in installed_archive_writers(admitted) if unit.registry == issuer]
     if len(candidates) == 0:
         return Ok(false)
     if len(candidates) != 1:

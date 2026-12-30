@@ -4,6 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result
+from installed_registry_files import write_registry, write_selection
 from native_build import NativeContext
 from registry_checksums import (
     PreparedRegistrySupply, checksummed_closure, prepare_seed_registry, read_registry_supply, seed_registry_pins,
@@ -95,7 +96,7 @@ pub def prepare_tree_registry(
     mut stage = prepare_seed_registry(toolchain, stage_pins.unwrap_or(supply.pins), supply.offers, target)?
     if host_only:
         stage = host_registry(stage)?
-        replace_json(toolchain.joinpath("registry/closure.json"), stage)?
+        write_registry(toolchain.joinpath("registry/closure.json"), stage)?
         retain_host_selection(toolchain)?
     return registry_pin_transition(stage, supply.pins)
 
@@ -108,7 +109,7 @@ def retain_host_selection(toolchain: Path) -> Result[None, str]:
     if selected == "":
         return Ok(None)
     selection = host_registry(read_json(toolchain.joinpath(selected))?)?
-    replace_json(toolchain.joinpath("registry/selected.json"), selection)?
+    write_selection(toolchain.joinpath("registry/selected.json"), selection)?
     mut fields = json_result(manifest.expect_object())?
     fields["registry_lock"] = JsonValue.string("registry/selected.json")
     return replace_json(path, JsonValue.object(fields))

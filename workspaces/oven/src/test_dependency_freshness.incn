@@ -42,6 +42,7 @@ from freshness_fixtures import (
     verify_library_consumers, write,
 )
 from dependency_freshness_archive import verify_archive_members
+from installed_registry_fixtures import write_receipt
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -1080,14 +1081,7 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     view = directory.joinpath("registry")
     make_directory(view)?
     folder_name(seed.joinpath("entries").0, view.joinpath("entries").0)?
-    selected_registry = JsonValue.object({
-        "path": JsonValue.string(relative),
-        "payload_digest": JsonValue.string(file_digest(original)?),
-    })
-    write(
-        view.joinpath("closure.json"),
-        json_text(JsonValue.object({"externs": JsonValue.object({identity: selected_registry})}))?,
-    )?
+    write_receipt(view, identity, relative, file_digest(original)?)?
     document = JsonValue.object(
         {"schema": JsonValue.string("incan.toolchain/1"), "driver": JsonValue.string(toolchain.driver), "sysroot": JsonValue.string(
             toolchain.sysroot,

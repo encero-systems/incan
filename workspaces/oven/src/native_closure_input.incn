@@ -6,6 +6,7 @@ from rust::std::rc import Rc
 from std.fs import Path
 from std.json import JsonValue
 from files import read_json
+from installed_registry_record import registry_links
 from observation import Observation, ObservationClock, file_metadata
 from frozen_inputs import observation as frozen_observation
 from json_fields import array_value, string_value
@@ -45,7 +46,12 @@ pub model NativeClosureInput:
         3. Retain it only if the file did not change during the read.
         """
         mut held = self.state.as_ref().borrow_mut()
-        return reading(path, held.deref_mut())
+        return reading(path, held.deref_mut(), read_json)
+
+    pub def registry_if_present(self, path: Path) -> Result[Option[JsonValue], str]:
+        """Read each unchanged installed registry record once, with the same reconciliation as a native closure."""
+        mut held = self.state.as_ref().borrow_mut()
+        return reading(path, held.deref_mut(), registry_links)
 
 
 pub def native_bindings(path: Path, readings: NativeClosureInput) -> Result[list[Tuple[str, str]], str]:
@@ -69,7 +75,9 @@ pub def native_binding_pairs(document: JsonValue, key: str, origin: str) -> Resu
             return Ok(result)
 
 
-def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[Option[JsonValue], str]:
+def reading(
+    path: Path, mut store: BorrowedMut[Readings], decode: Callable[(Path) -> Result[JsonValue, str]],
+) -> Result[Option[JsonValue], str]:
     """Keep validation at each existing consumer while sharing the exact published input it validates."""
     # 1. Replacement and in-place edits both change the observed generation.
     observed = match closure_observation(path)?:
@@ -81,7 +89,7 @@ def reading(path: Path, mut store: BorrowedMut[Readings]) -> Result[Option[JsonV
             return Ok(Some(previous.fields))
     # 2. Retain the linking fields and leave the rest of the publication out of the shared reading.
     stamp = observed.retained(store.clock)
-    document = read_json(path)?
+    document = decode(path)?
     mut fields: Dict[str, JsonValue] = {}
     for name in ["search", "externs", "macro_externs"]:
         match document.get(name):
