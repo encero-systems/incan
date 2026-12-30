@@ -158,7 +158,7 @@ impl<'a> Parser<'a> {
             path.push(segment);
         }
 
-        Ok(current_rust_crate_path(crate_name, path))
+        Ok((crate_name, path))
     }
 
     /// Parse optional `@ "version"` and `with ["feature"]` specifiers for rust imports.
@@ -360,20 +360,4 @@ impl<'a> Parser<'a> {
 
         Ok(items)
     }
-}
-
-/// The crate and module 0.5.1 spelled the standard testing crate with (`rust::incan_stdlib::testing`, where `TestEnv`
-/// lived). The standard Loaf's `testing` facet provides those items now.
-const EARLIER_TESTING_PATH: (&str, &str) = ("incan_stdlib", "testing");
-
-/// A Rust import path in its current spelling: the earlier testing path names the standard testing facet. Every reader
-/// of the import (checking, Rust facts, native reach, lowering) then sees the crate a test links, so a file in that
-/// spelling checks, builds and tests as one in the current spelling does, wherever that spelling is accepted.
-fn current_rust_crate_path(crate_name: String, path: Vec<Ident>) -> (String, Vec<Ident>) {
-    let (earlier_crate, earlier_module) = EARLIER_TESTING_PATH;
-    if crate_name == earlier_crate && path.first().is_some_and(|module| module == earlier_module) {
-        let rest = path.into_iter().skip(1).collect();
-        return (incan_lang::lang::stdlib::facets::TESTING.to_owned(), rest);
-    }
-    (crate_name, path)
 }

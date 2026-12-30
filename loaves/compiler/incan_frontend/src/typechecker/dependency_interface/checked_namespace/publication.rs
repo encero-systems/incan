@@ -127,9 +127,10 @@ impl CheckedNamespaceInterface {
 }
 
 impl CheckedNamespaceInterface {
-    /// Derive the missing library contribution from this admitted namespace's retained declaration facts. An older
-    /// row without those facts stays absent, so its established rebuild diagnostic remains the consumer's refusal.
-    /// The caller publishes the returned interface after its physical native owners complete; no checker body runs.
+    /// Derive and encode the missing library contribution from this admitted namespace's retained declaration facts. An
+    /// older row without those facts stays absent, so its established rebuild diagnostic remains the consumer's
+    /// refusal. The caller publishes the returned interface after its physical native owners complete; no checker
+    /// body runs.
     pub fn with_derived_publication(
         &self,
         loaves: &Arc<crate::loaf_index::LoafIndex>,
@@ -159,10 +160,10 @@ impl CheckedNamespaceInterface {
         super::rows::admit_publication(&value, &self.module_path).map_err(String::from)?;
         let mut derived = self.clone();
         derived.publication_inputs = None;
-        derived.publication = Some(super::NamespacePublication {
-            value: Arc::new(value),
-            encoded: Vec::new(),
-        });
+        derived.publication = Some(super::NamespacePublication::checked(
+            Arc::new(value),
+            &self.module_name,
+        )?);
         Ok(Some(derived))
     }
 }
