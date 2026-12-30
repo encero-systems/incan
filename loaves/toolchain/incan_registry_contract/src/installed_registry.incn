@@ -36,9 +36,13 @@ pub model InstalledRegistry:
 
     pub def admit(self) -> Result[None, str]:
         """
-        Require one fact row for every unit, in the units' order, with valid resolution modes; one row for each unit
-        and extern; and payload digests that are empty or in the one spelling artifacts are compared by.
+        1. Require one ordered fact row per unit, valid resolution modes and unique unit entries.
+        2. Require canonical recorded digests, unique extern entries and nonempty digests for every extern path.
+        3. Bind every library to its nonempty digest and one extern with the same entry, artifact path and digest.
+
+        Artifactless units need no digest or extern. Extern-only receipts may attest payloads without unit rows.
         """
+        # 1. Keep each release fact attached to its own unique unit.
         if len(self.facts) != len(self.closure.units):
             return Err("the installed registry needs one fact row for every unit")
         for index in range(len(self.facts)):
@@ -57,12 +61,32 @@ pub model InstalledRegistry:
                 return Err(f"the installed registry repeats unit {unit.entry}")
             entries.add(unit.entry)
             payload_digest(f"unit {unit.entry}", unit.payload_digest)?
-        mut attested: set[str] = set()
-        for row in self.closure.externs:
+        # 2. Index each extern once, keeping row positions instead of copying payload records.
+        mut attested: Dict[str, int] = {}
+        for index in range(len(self.closure.externs)):
+            row = self.closure.externs[index]
             if row.unit in attested:
-                return Err(f"the installed registry repeats extern {row.unit}")
-            attested.add(row.unit)
+                return Err(payload_refusal(row.unit, "repeats extern"))
+            attested[row.unit] = index
             payload_digest(f"extern {row.unit}", row.payload_digest)?
+            if row.path != "" and row.payload_digest == "":
+                return Err(payload_refusal(row.unit, "has no payload_digest on its extern"))
+        # 3. A library's own row and attestation must agree before any reader can import its bytes.
+        for unit in self.closure.units:
+            if unit.artifact == "":
+                continue
+            if unit.payload_digest == "":
+                return Err(payload_refusal(unit.entry, "has no payload_digest for its library"))
+            index = match attested.get(unit.entry):
+                Some(value) => value
+                None => return Err(payload_refusal(unit.entry, "has no extern for its library"))
+            row = self.closure.externs[index]
+            if row.payload_digest == "":
+                return Err(payload_refusal(unit.entry, "has no payload_digest on its extern"))
+            if row.path != unit.artifact:
+                return Err(payload_refusal(unit.entry, "names another artifact on its extern"))
+            if row.payload_digest != unit.payload_digest:
+                return Err(payload_refusal(unit.entry, "names another payload_digest on its extern"))
         return Ok(None)
 
     @staticmethod
@@ -128,6 +152,12 @@ def payload_digest(record: str, value: str) -> Result[None, str]:
             if character not in "0123456789abcdef":
                 valid = false
     if not valid:
-        return Err(f"the installed registry's {record} has the malformed payload_digest `{value}`; expected `sha256:` "
-            + "and 64 lowercase hexadecimal digits")
+        return Err(f"INCAN-REGISTRY-PAYLOAD: the installed registry's {record} has the malformed "
+            + f"payload_digest `{value}`; regenerate it with `sha256:` and 64 lowercase hexadecimal digits")
     return Ok(None)
+
+
+def payload_refusal(entry: str, reason: str) -> str:
+    """Name the invalid attestation and require its producer to rebuild a complete installed record."""
+    return (f"INCAN-REGISTRY-PAYLOAD: the installed registry entry {entry} {reason}; "
+        + "regenerate the installed registry from the producer with one matching extern and library payload_digest")

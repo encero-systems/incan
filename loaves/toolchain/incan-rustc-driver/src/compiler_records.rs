@@ -178,12 +178,12 @@ fn build_export(installed: &Path, output: &Path) -> Result<(), Box<dyn std::erro
         let marker = fs::read(&path)?;
         let manifest_digest = format!("{:x}", Sha256::digest(&marker));
         let name = LibraryPublicationHeader::decode(&marker)?.name;
-        let profile = path
+        let directory = path
             .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("manifest has no UTF-8 profile directory: {}", path.display()))?;
-        let catalog = matches!(profile, "debug" | "release").then(|| catalogs.entry(profile.to_owned()).or_default());
+            .ok_or_else(|| format!("manifest has no directory: {}", path.display()))?;
+        let scope = incan_frontend::library_manifest::record_scope::record_scope(directory)?;
+        let profile = scope.namespace.as_ref();
+        let catalog = scope.standard.then(|| catalogs.entry(profile.to_owned()).or_default());
         export_manifest(
             output,
             profile,
@@ -348,7 +348,47 @@ mod export_tests {
         let refusal = export(&obsolete).err().ok_or("obsolete index flag was accepted")?;
         assert!(refusal.to_string().starts_with("usage:"));
         assert!(!output.join("index.json").exists());
+        verify_registry_namespace(parent.path())?;
         verify_exclusive_publish(parent.path())
+    }
+
+    /// One registry library keeps its entry namespace and cannot change the standard contribution roster.
+    fn verify_registry_namespace(parent: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        use incan_frontend::library_manifest::{LibraryManifest, capabilities};
+        use std::collections::BTreeSet;
+
+        let installed = parent.join("scoped-installation");
+        for relative in ["loaves/probe/release", "registry/entries/sha256-producer/artifacts"] {
+            let directory = installed.join(relative);
+            fs::create_dir_all(&directory)?;
+            let library = LibraryManifest::from_checked_exports("probe", "0.1.0", &[]);
+            library.write_checked_interface(&directory.join("probe.incnlib"))?;
+        }
+        let output = parent.join("scoped-export");
+        export(&[
+            installed.to_string_lossy().into_owned(),
+            output.to_string_lossy().into_owned(),
+        ])?;
+        let members = internal_models::decode_compiler_export(&fs::read(output.join("index.crumb"))?)?;
+        assert!(
+            members
+                .iter()
+                .any(|row| row.key.starts_with("loaf/registry-sha256-producer/probe/metadata/"))
+        );
+        assert!(
+            members
+                .iter()
+                .any(|row| row.key.starts_with("loaf/release/probe/metadata/"))
+        );
+        let roster = BTreeSet::from(["probe".to_owned()]);
+        let expected = capabilities::key("release", &roster);
+        let catalogs: Vec<_> = members
+            .iter()
+            .filter(|row| row.key.contains("/@compiler/capabilities/"))
+            .collect();
+        assert_eq!(catalogs.len(), 1);
+        assert_eq!(catalogs[0].key, expected);
+        Ok(())
     }
 
     /// Every existing destination is refused and left as it was: an empty directory, a file and a directory with

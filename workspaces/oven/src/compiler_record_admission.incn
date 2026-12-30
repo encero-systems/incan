@@ -10,6 +10,7 @@ from std.tempfile import TemporaryDirectory
 from pub::internal_models.compiler_export import CompilerExportMember, decode_compiler_export
 from pub::incan_platform.store import begin, commit, stage_put
 from files import read_bytes
+from compiler_record_sources import shipped_manifests
 from json_fields import required_text, string_value
 from observation import file_digest
 from sealed_set import AdmissionLimits, Profile, Record, SetSpec, export_set, verify_content_revisions
@@ -25,8 +26,6 @@ const COMPILER_RECORD_ORIGIN: str = "installed-toolchain"
 # Index verification releases each frame's scratch. The manifest's whole decoded selection and admission's staged
 # writes/receipt still retain whole-set state, so their reservations remain until those APIs can stream it.
 const COMPILER_RECORD_WORK_BYTES: int = 2 * 1024 * 1024 * 1024
-# The directory, beside the installed Loaves, where a toolchain archive ships their compiler records as exported.
-pub const SHIPPED_RECORDS: str = "compiler-record-export"
 
 
 pub model CompilerRecordPin:
@@ -48,23 +47,24 @@ pub def convert(
     driver: str, installed: Path, installation: Path, portable: bool = false,
 ) -> Result[CompilerRecordPin, str]:
     """
-    Admit the installed Loaves' compiler records as one sealed set, converting nothing when the toolchain ships them.
+    Export the selected libraries with the candidate compiler, then publish their records as one sealed set.
 
-    An archive `incan toolchain pack` wrote ships the candidate compiler's record export beside its Loaves; only an
-    archive without one has the compiler export the records here. The compiler owns semantic decoding and the record
-    split. Oven publishes the sealed transport and the selector the compiler reads. Scratch exports never become
-    a selectable cache, and a shipped export is removed once its records are sealed.
-    Packing also uses the sealed set's digest to name the first publication in its selector store.
+    1. Ask the compiler to export the selected library publications.
+    2. Check each exported value against its recorded content identity.
+    3. Seal the verified values and publish their authenticated selector.
+
+    Only the compiler verifies library publications and splits their records. An archive's unsealed export is not
+    authority for those libraries and is never read. Packing calls this with its plain-file companion view; an
+    installation without a sealed pin constructs the same view first. Scratch exports never become selectable.
     """
+    # 1. Only the compiler can produce records for this library selection.
     temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
-    shipped = installed.joinpath(SHIPPED_RECORDS)
-    mut converted = shipped.clone()
-    if not shipped.joinpath("index.crumb").is_file():
-        converted = temporary.path().joinpath("converted")
-        pack_stage = match portable:
-            true => Some(installation)
-            false => None
-        export_records(driver, installed, converted, pack_stage)?
+    converted = temporary.path().joinpath("converted")
+    pack_stage = match portable:
+        true => Some(installation)
+        false => None
+    export_records(driver, installed, converted, pack_stage)?
+    # 2. A transport name is evidence only after its value has been checked.
     members = read_export(converted)?
     source = temporary.path().joinpath("source")
     mut source_records = begin(store_result(snapshot(source))?)
@@ -80,6 +80,7 @@ pub def convert(
         stage_put(source_records, key, value)
         records.append(Record(key=key, revision=revision, payloads=[], references=[]))
         receipt.append(f"{key}\t{revision}")
+    # 3. The sealed set and its selector are published from the same verified membership.
     view = store_result(commit(source_records))?
     profile = compiler_record_profile()
     spec = SetSpec(
@@ -94,9 +95,6 @@ pub def convert(
     relative = "compiler-records"
     transport = installation.joinpath(relative)
     digest = store_result(export_set(view, spec, transport, compiler_record_limits()))?
-    # The sealed set now holds every shipped object, so the input export can be released.
-    if shipped.is_dir():
-        remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
     top = publish_directory(transport, digest, records, portable)?
     return Ok(CompilerRecordPin(root=relative, digest=digest, directory=top))
 
@@ -168,9 +166,14 @@ pub def installed_records(
             if previous.is_dir():
                 remove_dir_all(previous.0).map_err((error) => f"cannot remove predecessor selector: {error}")?
             return Ok(CompilerRecordPin(root=pin.root, digest=pin.digest, directory=top))
-        if pin.directory != "":
-            return Err(f"missing sealed manifest for the shipped compiler directory {pin.directory}")
-    return convert(driver, installation, installation)
+        return Err(
+            f"OVEN-ADMISSION-PIN: pinned compiler records `{pin.root}` ({pin.digest}) have no sealed manifest; "
+            + "install an archive containing the complete sealed set named by its compiler pin",
+        )
+    temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
+    manifests = temporary.path().joinpath("manifests")
+    shipped_manifests(installation, manifests)?
+    return convert(driver, manifests, installation)
 
 
 pub def shipped_pin(document: JsonValue) -> Result[Option[CompilerRecordPin], str]:

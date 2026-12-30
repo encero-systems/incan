@@ -1,0 +1,59 @@
+"""Canonical graph and declaration-set filenames, independent of installed-home selection."""
+
+from std.fs import Path
+from pub::internal_models.rust_fact_sets import RUST_FACT_SET_LAYOUT
+
+# The extensions of a fact set's files, in the order they are published: records, receipt, and last the marker.
+const FACT_SET_EXTENSIONS = [".incnrecords", ".incnfacts", ".incnlib"]
+
+
+pub def graph_fact_set_suffix() -> str:
+    """
+    What a graph's fact set marker adds to the graph's name: the layout of the compiler's Rust facts, the number the
+    compiler writes them by, so a toolchain finds only the sets of the layout it reads.
+    """
+    return f".{RUST_FACT_SET_LAYOUT}.incnlib"
+
+
+pub def declaration_set(graph: Path) -> Path:
+    """The marker of the declaration set emitted alongside a graph by the same driver invocation."""
+    return Path(graph.0 + graph_fact_set_suffix())
+
+
+pub def graph_fact_set_file(path: str) -> bool:
+    """Whether `path` is a file of a graph's declaration set: its marker, receipt or records."""
+    stem = f".incngraph.{RUST_FACT_SET_LAYOUT}"
+    for extension in FACT_SET_EXTENSIONS:
+        if path.endswith(stem + str(extension)):
+            return true
+    return false
+
+
+pub def declaration_set_files(graph: Path) -> list[Path]:
+    """
+    The files of a graph's declaration set, a library publication, in the order they are published: its records,
+    their receipt, and last its marker, which a reader opens first.
+    """
+    stem = f"{graph.0}.{RUST_FACT_SET_LAYOUT}"
+    return [Path(stem + str(extension)) for extension in FACT_SET_EXTENSIONS]
+
+
+pub def mixed_rust_graph(output: Path) -> Path:
+    """The Rust graph emitted beside a checked mixed artifact, separate from its Incan graph."""
+    return Path(output.0 + ".rust.incngraph")
+
+
+pub def artifact_graph(artifact: Path, crate_name: str) -> Path:
+    """Select a mixed graph when present, otherwise the graph of the artifact's published crate name."""
+    mixed = mixed_rust_graph(artifact)
+    if mixed.is_file():
+        return mixed
+    return artifact.parent().joinpath(artifact_crate(artifact, crate_name) + ".incngraph")
+
+
+pub def artifact_crate(artifact: Path, crate_name: str) -> str:
+    """Keep the published crate name from a library archive, using the recorded name for other artifact forms."""
+    name = artifact.name().split(".")[0].split("-")[0]
+    return match name.startswith("lib"):
+        true => name[3:]
+        false => crate_name

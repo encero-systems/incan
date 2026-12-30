@@ -1,21 +1,27 @@
 """A pack seals the compiler records of the Loaves it ships, whatever else its home holds."""
 
 from pub::incan_platform.names import immutable_file_name
+from pub::incan_registry_contract import ClosureUnit
 from std.fs import Path
 from files import make_directory, read, write
 from scratch import scratch_directory
-from toolchain_archive import shipped_manifests, stage_installed_source
+from compiler_record_sources import shipped_manifests
+from toolchain_archive import stage_installed_source
 from pub::incan_platform.error_text import io_result
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_registry
+from rust_graph_paths import declaration_set_files, mixed_rust_graph
 
 
 pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[None, str]:
     """
     A builder home may hold a Loaf its pack leaves behind, such as a runtime an earlier compiler built.
 
-    1. A home holds a standard Loaf, two runtimes, and a standard Rust crate record set; the stage links in the
-       standard Loaf, one runtime, and the standalone crate set, as packing does.
-    2. The export reads the two shipped manifests and their sidecars as plain files at their shipped paths.
+    1. Stage a standard Loaf, one of two runtimes and an independently admitted Rust crate record set.
+    2. Add a registry entry and read its companions under its entry namespace, preserving all library bytes.
        The independently admitted crate set stays in its own archive directory.
+    3. Keep co-located Loaves under their entry namespaces in either closure order.
+    4. Keep repeated versions, feature sets and host/target units under their own entry namespaces.
+    5. Refuse unclaimed companions, conflicting profiles, escaping profiles or a missing typed registry.
     """
     scratch = scratch_directory()?
     home = scratch.path().joinpath("home")
@@ -43,12 +49,108 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
         io_result(home.joinpath(relative).chmod(true))?
         immutable_file_name(home.joinpath(relative).0, stage.joinpath(relative).0)?
     write(stage.joinpath("toolchain.json"), "{}")?
-    # 2. The export reads exactly what ships.
+    # 2. Registry placement names an entry; its typed closure supplies the compiler profile.
+    entry = "entries/sha256-producer/artifacts"
+    registry_members = [f"{entry}/fixture.{suffix}" for suffix in ["incnlib", "incnbody", "incnfacts", "incnrecords"]]
+    for relative in registry_members:
+        make_directory(stage.joinpath("registry").joinpath(relative).parent())?
+        write(stage.joinpath("registry").joinpath(relative), f"artifact {relative}")?
+    mut selected = fixture_unit("sha256:producer", entry + "/libfixture.rlib")
+    selected.loaf = "fixture"
+    record = write_registry(stage.joinpath("registry"), fixture_closure([selected], []))?
     shipped_manifests(stage, view)?
-    assert manifests(view, view)? == sorted(shipped), "the export did not keep exactly the shipped compiler inputs"
+    expected = shipped + [
+        "registry/" + relative for relative in registry_members
+    ]
+    assert manifests(view, view)? == sorted(expected), "the export did not keep the registry entry placement"
     for relative in shipped:
         assert not view.joinpath(relative).is_symlink(), "the compiler's export skips a linked manifest"
         assert read(view.joinpath(relative))? == f"artifact {relative}"
+    for relative in registry_members:
+        copied = view.joinpath("registry").joinpath(relative)
+        assert read(copied)? == f"artifact {relative}", "the registry compiler view changed library bytes"
+    # 3. Co-located Loaves retain the entry placement, independently of profile or closure order.
+    mut other = fixture_unit("sha256:other", entry + "/libother.rlib")
+    other.loaf = "other"
+    other.profile = "debug"
+    for suffix in ["incnlib", "incnbody", "incnfacts", "incnrecords"]:
+        write(stage.joinpath("registry").joinpath(entry + "/other." + suffix), suffix)?
+    for index, units in enumerate([[selected, other], [other, selected]]):
+        plain_graph = stage.joinpath("registry").joinpath(entry + "/fixture.incngraph")
+        mixed_graph = mixed_rust_graph(stage.joinpath("registry").joinpath(entry + "/libother.rlib"))
+        write(mixed_graph, "graph naming marker")?
+        mut graph_members: list[str] = []
+        for graph, profile in [(plain_graph, "release"), (mixed_graph, "debug")]:
+            for member in declaration_set_files(graph):
+                write(member, "graph records " + member.name())?
+                graph_members.append("registry/" + entry + "/" + member.name())
+        _ = write_registry(stage.joinpath("registry"), fixture_closure(units, []))?
+        colocated = scratch.path().joinpath("colocated-" + str(index))
+        shipped_manifests(stage, colocated)?
+        assert manifests(colocated, colocated)? == sorted(expected + graph_members + [
+            "registry/" + entry + "/other." + suffix
+            for suffix in ["incnlib", "incnbody", "incnfacts", "incnrecords"]
+        ])
+    # 4. One Loaf/profile can have versions, feature sets and host/target units in the same closure.
+    compare_repeated_entries(stage, scratch.path().joinpath("repeated-view"), selected, other)?
+    # 5. An unclaimed companion cannot inherit an entry's namespace merely by being placed below it.
+    for relative in [entry + "/unclaimed.incnfacts", "entries/sha256-orphan/artifacts/unclaimed.incnlib"]:
+        extra = stage.joinpath("registry").joinpath(relative)
+        make_directory(extra.parent())?
+        write(extra, "no unit claims these bytes")?
+        match shipped_manifests(stage, scratch.path().joinpath("unclaimed-" + extra.name())):
+            Ok(_) => return Err("an unclaimed registry companion was exported")
+            Err(reason) =>
+                assert "OVEN-ADMISSION-COMPANION" in reason and extra.name() in reason, reason
+                assert relative.split("/")[1] in reason and "publish" in reason, reason
+        io_result(extra.unlink())?
+    # Contradictory claims and untrusted profile components are refused before export.
+    mut conflict = other
+    conflict.loaf = "fixture"
+    _ = write_registry(stage.joinpath("registry"), fixture_closure([selected, conflict], []))?
+    assert shipped_manifests(stage, scratch.path().joinpath("conflicting-view")).is_err()
+    for index, profile in enumerate(["../escaped", "debug/release", "debug\\release", "", ".", "..", "NUL", "release."]):
+        mut damaged = fixture_unit("sha256:producer", entry + "/libfixture.rlib")
+        damaged.loaf = "fixture"
+        damaged.profile = profile
+        _ = write_registry(stage.joinpath("registry"), fixture_closure([damaged], []))?
+        assert shipped_manifests(stage, scratch.path().joinpath("refused-" + str(index))).is_err()
+    io_result(record.unlink())?
+    assert shipped_manifests(stage, scratch.path().joinpath("absent-view")).is_err()
+    return Ok(None)
+
+
+def compare_repeated_entries(stage: Path, view: Path, selected: ClosureUnit, other: ClosureUnit) -> Result[None, str]:
+    """Keep every version, feature set and host/target companion under its own entry, with unchanged bytes."""
+    mut variants = [selected, other]
+    selections: list[tuple[int, str, str, list[str]]] = [
+        (0, "1.0.0", "target", []),
+        (1, "2.0.0", "target", []),
+        (2, "2.0.0", "host", []),
+        (3, "2.0.0", "target", ["extra"]),
+    ]
+    for index, version, domain, features in selections:
+        entry = "entries/sha256-repeated-" + str(index) + "/artifacts"
+        mut repeated = fixture_unit("sha256:repeated-" + str(index), entry + "/libfixture.rlib")
+        repeated.loaf = selected.loaf
+        repeated.profile = selected.profile
+        repeated.version = version
+        repeated.domain = domain
+        repeated.features = features
+        variants.append(repeated)
+        make_directory(stage.joinpath("registry").joinpath(entry))?
+        for suffix in ["incnlib", "incnbody", "incnfacts", "incnrecords"]:
+            relative = "registry/" + entry + "/fixture." + suffix
+            write(stage.joinpath(relative), relative)?
+    # Retain only the expected names after the registry takes ownership of the unit list.
+    mut companions: list[str] = []
+    for unit in variants:
+        for suffix in ["incnlib", "incnbody", "incnfacts", "incnrecords"]:
+            companions.append("registry/" + Path(unit.artifact).parent().joinpath(unit.loaf + "." + suffix).0)
+    _ = write_registry(stage.joinpath("registry"), fixture_closure(variants, []))?
+    shipped_manifests(stage, view)?
+    for relative in companions:
+        assert read(view.joinpath(relative))? == read(stage.joinpath(relative))?, "an entry lost its own records"
     return Ok(None)
 
 

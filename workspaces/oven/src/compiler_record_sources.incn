@@ -1,0 +1,147 @@
+"""The one plain-file companion selection used by packing and installation to export compiler records."""
+
+from std.fs import Path
+from rust::incan_loaf_names import artifact_stem
+from pub::incan_platform.archive_entries import ArchiveNames
+from pub::incan_platform.path_places import folded_path, relative_place
+from pub::incan_registry_contract import InstalledRegistry
+from rust_graph_paths import artifact_graph, declaration_set
+from compiler_facts import SIGNATURE_CELLS
+from files import make_directory
+from installed_registry_record import read_installed_registry
+from pub::incan_registry_contract import INSTALLED_REGISTRY
+
+# Independently admitted Rust facts are not part of the installed Loaf record export.
+pub const PACKED_RUST_FACTS: str = "rust-abi"
+
+const PROFILE_COMPONENT_CODE: str = "OVEN-ADMISSION-PROFILE"
+
+
+pub class CompilerRecordSources:
+    """One stage's profile placements and admitted export names; no library bytes or records are retained here."""
+
+    stage: Path
+    profiles: Dict[str, str] = {}
+    names: ArchiveNames = ArchiveNames()
+
+    @staticmethod
+    pub def select(stage: Path, registry: Option[InstalledRegistry]) -> Result[CompilerRecordSources, str]:
+        """Bind each entry's authored and graph companions to its recorded profile, retaining every unit."""
+        mut selected = CompilerRecordSources(stage=stage)
+        if let Some(registry) = registry:
+            for unit in registry.closure.units:
+                if unit.artifact != "":
+                    # Each registry entry already isolates versions, features and host/target units.
+                    artifact = stage.joinpath("registry").joinpath(unit.artifact)
+                    authored = artifact.parent().joinpath(artifact_stem(unit.loaf))
+                    graph = declaration_set(artifact_graph(artifact, unit.name))
+                    for companion in [authored, graph.parent().joinpath(graph.stem())]:
+                        selected.bind(companion, unit.profile)?
+        return Ok(selected)
+
+    def bind(mut self, companion: Path, profile: str) -> Result[None, str]:
+        """Retain one profile per physical companion stem, never resolve contradictory claims by unit order."""
+        admit_profile(profile, companion)?
+        key = folded_path("", companion.0)
+        if let Some(previous) = self.profiles.get(key):
+            if previous != profile:
+                return Err(
+                    f"{PROFILE_COMPONENT_CODE}: registry companion `{companion.0}` "
+                    + f"has conflicting profiles `{previous}` and `{profile}`; "
+                    + "publish each profile's artifacts in a separate directory",
+                )
+        self.profiles[key] = profile
+        return Ok(None)
+
+    pub def destination(mut self, entry: Path, view: Path) -> Result[Path, str]:
+        """
+        Keep the physical placement that both compiler export and installed record selection use.
+
+        The compiler owns the shared namespace rule: registry entries select their own records, while standard
+        profile directories select standard records. This view preserves those directories and exact producer
+        bytes. A registry companion must belong to a selected unit. Archive-name admission refuses escaping or
+        colliding destinations before the file is written.
+        """
+        relative = relative_place(self.stage.0, entry.0)?
+        companion = entry.parent().joinpath(entry.stem())
+        if relative.startswith("registry/entries/") and folded_path("", companion.0) not in self.profiles:
+            owner = relative.split("/")[2]
+            return Err(
+                f"OVEN-ADMISSION-COMPANION: registry entry `{owner}` has unclaimed companion `{entry.0}`; "
+                + "publish a complete typed unit naming the library and its canonical compiler companions",
+            )
+        self.names.admit(relative, false)?
+        return Ok(view.joinpath(relative))
+
+
+def admit_profile(profile: str, companion: Path) -> Result[None, str]:
+    """Require one portable component before a registry claim can select the export namespace."""
+    if "/" in profile or "\\" in profile:
+        return Err(
+            f"{PROFILE_COMPONENT_CODE}: profile `{profile}` for registry companion `{companion.0}` "
+            + "contains a path separator; publish the entry again with one portable profile name",
+        )
+    mut names = ArchiveNames()
+    names.admit(profile, false).map_err((reason) => (
+        f"{PROFILE_COMPONENT_CODE}: invalid profile `{profile}` for registry companion `{companion.0}`: "
+        + reason + "; publish the entry again with one portable profile name"
+    ))?
+    return Ok(None)
+
+
+pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
+    """
+    Copy the same shipped library companions for packing and installation, preserving entry namespaces.
+
+    1. Retain the shared signature atlas when present.
+    2. Index the typed registry's companion claims.
+    3. Materialize only selected library companions, leaving independently admitted Rust facts separate.
+
+    The compiler exports the records of each manifest below one directory and follows no link. The packing home may
+    hold Loaves the archive leaves behind, such as a runtime an earlier compiler built, so the sealed set is exported
+    from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
+    which already authenticates each record set's files.
+    """
+    make_directory(view)?
+    # 1. The atlas and library companions must be read from the same shipped selection.
+    cells = stage.joinpath("loaves").joinpath(SIGNATURE_CELLS)
+    if cells.is_file():
+        copy_companion(cells, view.joinpath("loaves").joinpath(SIGNATURE_CELLS))?
+    # 2. The typed closure is the only authority for registry companion membership.
+    registry = stage.joinpath("registry").joinpath(INSTALLED_REGISTRY)
+    mut declared: Option[InstalledRegistry] = None
+    if registry.parent().is_dir():
+        declared = Some(read_installed_registry(registry)?)
+    mut sources = CompilerRecordSources.select(stage, declared)?
+    # 3. One traversal copies each selected file once, without following directory links.
+    mut pending = [stage]
+    mut index = 0
+    rust_facts = stage.joinpath(PACKED_RUST_FACTS)
+    while index < len(pending):
+        directory = pending[index]
+        index += 1
+        for entry in directory.iterdir().map_err((error) => f"staged toolchain: cannot {error.message()}")?:
+            if entry.is_dir():
+                if entry.0 != rust_facts.0 and not entry.is_symlink():
+                    pending.append(entry)
+            elif (
+                entry.name().endswith(".incnlib")
+                or entry.name().endswith(".incnbody")
+                or entry.name().endswith(".incnfacts")
+                or entry.name().endswith(".incnrecords")
+            ):
+                copy = sources.destination(entry, view)?
+                copy_companion(entry, copy)?
+    return Ok(None)
+
+
+def copy_companion(source: Path, destination: Path) -> Result[None, str]:
+    """Materialize one exact companion as a plain export input, releasing its scratch bytes after writing."""
+    make_directory(destination.parent())?
+    contents = source.read_bytes().map_err((error) => (
+        f"OVEN-ADMISSION-COPY: cannot read `{source.0}`: {error.message()}; restore the entry's compiler companion"
+    ))?
+    destination.write_bytes(contents).map_err((error) => (
+        f"OVEN-ADMISSION-COPY: cannot write `{destination.0}`: {error.message()}; retry with a writable export view"
+    ))?
+    return Ok(None)

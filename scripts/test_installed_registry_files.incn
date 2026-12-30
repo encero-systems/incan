@@ -8,7 +8,8 @@ from pub::incan_registry_contract import (
 )
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 from installed_registry_files import (
-    own_receipt, own_seed_registry, select_seed_registry, unit_owners, write_registry, write_selection,
+    installed_registry, own_receipt, own_seed_registry, select_seed_registry, unit_owners, write_registry,
+    write_selection,
 )
 from registry_checksums import prepare_seed_registry
 from release_helpers import read_json
@@ -21,12 +22,17 @@ const CLOSURE: str = """{
 "req":"^1","version":"1.0.0"}],
 "externs":{"sha256:1111111111111111111111111111111111111111111111111111111111111111":{"path":
 "entries/one/artifacts/libone.rlib","payload_digest":
-"4444444444444444444444444444444444444444444444444444444444444444"}},
+"4444444444444444444444444444444444444444444444444444444444444444"},
+"sha256:2222222222222222222222222222222222222222222222222222222222222222":{"path":
+"entries/two/artifacts/libtwo.rlib","payload_digest":
+"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
 "schema":"incan.oven.closure/1","units":[
 {"artifact":"entries/one/artifacts/libone.rlib","checksum":
 "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","crate_hash":"a","dependencies":[],
 "domain":"target","entry":"sha256:1111111111111111111111111111111111111111111111111111111111111111","features":
-["std"],"kind":"","loaf":"crates-io/itoa","name":"itoa","profile":"release","refusal":"","registry":"",
+["std"],"kind":"","loaf":"crates-io/itoa","name":"itoa","payload_digest":
+"sha256:4444444444444444444444444444444444444444444444444444444444444444",
+"profile":"release","refusal":"","registry":"",
 "resolved_modes":["lowest","newest"],"version":"1.0.0"},
 {"artifact":"entries/two/artifacts/libtwo.rlib","checksum":
 "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","crate_hash":"b","dependencies":[{"entry":
@@ -59,6 +65,7 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     1. Every fact of every kind of unit survives in the typed record, and its document has the original's exact text.
     2. A later write replaces both files, through a link too, and never what the link names.
     3. A document the typed record cannot describe is refused before either file changes.
+    4. A seed unit may inherit its matching extern's recorded digest, never one for another artifact or entry.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     registry = temporary.path().joinpath("registry")
@@ -91,6 +98,27 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     assert write_registry(registry.joinpath("closure.json"), unknown, {}).is_err()
     assert read(registry.joinpath("closure.json"))? == kept
     assert_paired_registry(registry)?
+    # 4. Carry recorded evidence forward without inspecting a library or trusting its present bytes.
+    earlier_text = CLOSURE.replace(f'"payload_digest":\n"sha256:{BARE}",', "")
+    earlier = registry.joinpath("earlier.json")
+    write(earlier, earlier_text)?
+    owned = registry.joinpath("owned")
+    make_directory(owned)?
+    own_receipt(earlier, owned)?
+    assert_paired_registry(owned)?
+    inherited = InstalledRegistry.read(io_result(owned.joinpath(INSTALLED_REGISTRY).read_bytes())?)?
+    assert inherited.closure.units[0].payload_digest == "sha256:" + BARE
+    assert inherited.closure.units[0].payload_digest == inherited.closure.externs[0].payload_digest
+    for damaged in [
+        earlier_text.replace('"path":\n"entries/one/artifacts/libone.rlib"', '"path":"entries/other/libone.rlib"'),
+        earlier_text.replace('"externs":{"sha256:111', '"externs":{"sha256:999'),
+        CLOSURE.replace(f'"sha256:{BARE}",', '"sha256:' + "".join(list.repeat("b", 64)) + '",'),
+    ]:
+        match installed_registry(json_result(JsonValue.parse(damaged))?, {}):
+            Ok(_) => return Err("a seed library inherited unrelated payload evidence")
+            Err(reason) =>
+                assert "INCAN-REGISTRY-PAYLOAD" in reason and "regenerate" in reason, reason
+                assert inherited.closure.units[0].entry in reason, reason
     return Ok(None)
 
 

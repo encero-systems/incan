@@ -281,10 +281,9 @@ fn range_value<T: DeserializeOwned>(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let key = format!("loaf/{profile}/{name}/{}", record_key(family, member));
     let mut cached = selections(&set).lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(value) = cached.get(&key) {
@@ -337,10 +336,9 @@ pub(super) fn installed_docstring(dir: &Path, name: &str, anchor: &str) -> Resul
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|part| part.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/{DOCUMENTATION}/");
     let hash = format!("{:x}", Sha256::digest(anchor.as_bytes()));
     let entries = set
@@ -379,10 +377,9 @@ fn read_surface_in(
     dir: &Path,
     name: &str,
 ) -> Result<Option<(Arc<ExecutableSurface>, String)>, LoafIndexError> {
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/");
     if let Some(found) = set.surfaces.lock().unwrap_or_else(PoisonError::into_inner).get(&prefix) {
         return Ok(Some(found.clone()));
@@ -526,10 +523,9 @@ fn read_group(
     name: &str,
     projection: Projection,
 ) -> Result<Option<(Arc<LibraryManifest>, String)>, LoafIndexError> {
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/");
     if let Some(group) = set.admitted(&prefix, projection) {
         tracing::trace!(target: "incan::invocation", phase = "reuse", loaf = name);
@@ -954,10 +950,9 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|part| part.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/vocabulary/");
     if let Some(found) = set
         .vocabularies

@@ -32,10 +32,9 @@ pub(super) fn read_runtime_bindings_in(
     dir: &Path,
     name: &str,
 ) -> Result<Option<(Arc<Vec<RuntimeCallableBinding>>, String)>, LoafIndexError> {
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/{RUNTIME_BINDINGS}/");
     if let Some(found) = set.bindings.lock().unwrap_or_else(PoisonError::into_inner).get(&prefix) {
         return Ok(Some(found.clone()));

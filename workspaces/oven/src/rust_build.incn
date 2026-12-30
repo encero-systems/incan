@@ -714,8 +714,8 @@ def shipped_build(
 
 
 def admitted_shipped(unit: ShippedHostUnit) -> Result[str, str]:
-    """A shipped build, admitted under the closure entry that produced it, so units linking it keep their identity."""
-    import_payload(Path(unit.artifact), unit.entry)?
+    """Verify a shipped build against its recorded payload and producer, so links keep that admitted identity."""
+    import_payload(Path(unit.artifact), unit.entry, unit.payload_digest[7:])?
     return Ok(unit.artifact)
 
 

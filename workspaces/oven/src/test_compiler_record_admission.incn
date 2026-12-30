@@ -9,7 +9,7 @@ from pub::internal_models.compiler_contributors import CompilerContributors, dec
 from pub::internal_models.compiler_export import CompilerExportMember, decode_compiler_export, encode_compiler_export
 from rust::std::env::consts import EXE_SUFFIX
 from scratch import scratch_directory
-from compiler_record_admission import CompilerRecordPin, SHIPPED_RECORDS, compiler_record_profile, convert, installed_records
+from compiler_record_admission import CompilerRecordPin, compiler_record_profile, convert, installed_records
 from pub::incan_platform.store import begin, commit, stage_put
 from sealed_set import Record, SetSpec, export_set, verify
 from store_path_conversion import snapshot
@@ -20,21 +20,24 @@ from error_text import hash_result
 from pub::incan_platform.error_text import io_result, store_result
 from files import read_bytes
 
+# An archive's unsealed compiler export is untrusted input, never a selector.
+const SHIPPED_RECORDS: str = "compiler-record-export"
+
 
 pub def test_shipped_compiler_records_are_admitted_without_running_a_compiler() -> Result[None, str]:
     """
-    A toolchain that ships its record export installs with a driver that cannot run.
+    A toolchain that ships a sealed set installs with a driver that cannot run.
 
-    1. Ship one record object and the export index beside the toolchain.
-    2. Convert with a driver file that is not executable: only admission may happen.
-    3. The sealed set and its pin exist.
+    1. Export one record through the sealed-set producer API.
+    2. Admit its pin with a non-executable driver: only verification may happen.
+    3. The sealed set and its authenticated selector exist.
     """
     verify_contributor_crumb()?
     scratch = scratch_directory()?
     installed = scratch.path().joinpath("toolchain")
-    # 1. and 2. One content-named object, the index that names it, and a driver that would fail to run.
-    driver = ship_one_record(installed)?
-    pin = convert(driver.0, installed, installed)?
+    # 1. and 2. A real sealed transport and a driver that cannot execute an export.
+    driver, shipped = ship_one_record(installed)?
+    pin = installed_records(driver.0, installed, Some(shipped))?
     # 3. Admission published the set the pin names.
     assert pin.root == "compiler-records", "the pin names the installed set"
     assert pin.directory != "", "the installed pin names its authenticated selector"
@@ -66,13 +69,13 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     scratch = scratch_directory()?
     installed = scratch.path().joinpath("toolchain")
     # 1. The sealed set and selector an archive carries.
-    driver = ship_one_record(installed)?
-    sealed = convert(driver.0, installed, installed, portable=true)?
+    driver, shipped = ship_one_record(installed)?
     repeated = scratch.path().joinpath("repeated")
-    repeated_driver = ship_one_record(repeated)?
-    _ = convert(repeated_driver.0, repeated, repeated, portable=true)?
+    repeated_driver, repeated_pin = ship_one_record(repeated)?
+    assert shipped.digest == repeated_pin.digest, "the same sealed input changed identity"
     for member in ["compiler-records", "compiler-record-store"]:
         assert inventory(installed.joinpath(member), "")? == inventory(repeated.joinpath(member), "")?, member
+    sealed = installed_records(driver.0, installed, Some(shipped))?
     transport = installed.joinpath(sealed.root)
     before = inventory(transport, "")?
     assert not installed.joinpath("compiler-record-store").exists(), "packing created a second record store"
@@ -82,10 +85,13 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     assert pin.digest == sealed.digest, "the shipped pin is kept"
     assert inventory(transport, "")? == before, "admission changed the transported set"
     assert not installed.joinpath("compiler-record-store").exists(), "admission created a second record store"
-    missing = CompilerRecordPin(root="missing-transport", digest=sealed.digest, directory=sealed.directory)
-    match installed_records(driver.0, installed, Some(missing)):
-        Ok(_) => return Err("a pinned incomplete compiler directory was re-created")
-        Err(reason) => assert reason == "missing sealed manifest for the shipped compiler directory " + sealed.directory
+    for directory in [sealed.directory, ""]:
+        missing = CompilerRecordPin(root="missing-transport", digest=sealed.digest, directory=directory)
+        match installed_records(driver.0, installed, Some(missing)):
+            Ok(_) => return Err("a pinned incomplete compiler directory was re-created")
+            Err(reason) =>
+                assert "OVEN-ADMISSION-PIN" in reason and missing.root in reason, reason
+                assert missing.digest in reason and "install" in reason, reason
     assert read_directory(installed.0, "malformed.page", sealed.digest, [""], None, false, 1).is_err()
     legacy = installed_records(driver.0, installed, Some(CompilerRecordPin(root=sealed.root, digest=sealed.digest)))?
     assert classed_directory(legacy.directory), "a transport without a selector gets a classed directory"
@@ -123,7 +129,7 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
     """A general transport can be sound while its origin, producer or value identity differs from the compiler contract."""
     scratch = scratch_directory()?
     installation = scratch.path().joinpath("installed")
-    driver = ship_one_record(installation)?
+    driver, _ = ship_one_record(installation)?
     expected_producer = hexlify(hash_result(file_digest(driver, "sha256"))?)
     value = b"actual bytes"
     actual = hexlify(sha256.digest(value))
@@ -212,10 +218,8 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
 
 
 pub def test_current_compiler_indexes_refuse_malformed_membership() -> Result[None, str]:
-    """Round-trip the current roster, refuse damaged current bytes, and never select an old-form export."""
+    """Round-trip the exporter protocol, refuse malformed bytes, and never adopt an archive's unsealed roster."""
     scratch = scratch_directory()?
-    current = scratch.path().joinpath("current")
-    driver = ship_one_record(current)?
     revision = hexlify(sha256.digest(b"shipped record"))
     member = CompilerExportMember(key=f"loaf/debug/probe/metadata/00000000/{revision}", revision=revision)
     frame = encode_compiler_export([member])?
@@ -230,34 +234,28 @@ pub def test_current_compiler_indexes_refuse_malformed_membership() -> Result[No
     repeated_key = paged[4095].key.clone()
     paged[4096] = CompilerExportMember(key=repeated_key, revision=revision)
     assert encode_compiler_export(paged).is_err(), "duplicate key at the page boundary accepted"
-    index = current.joinpath(SHIPPED_RECORDS).joinpath("index.crumb")
-    io_result(index.write_bytes(frame[:16]))?
-    assert convert(driver.0, current, current).is_err(), "corrupt current index was not refused"
-    io_result(index.write_bytes(frame))?
-    pin = convert(driver.0, current, current)?
-    directory = current.joinpath(pin.root).joinpath("selection").0
-    found = read_directory(
-        directory, pin.directory, pin.digest, ["loaf/debug/probe/metadata/"], Some(revision), false, 1,
-    )?
-    assert len(found.members) == 1 and found.members[0].key == member.key and found.members[0].revision == revision, f"directory read {len(found.members)} members"
+    assert decode_compiler_export(frame[:16]).is_err(), "corrupt current index was not refused"
     return verify_old_export_is_absent(scratch.path().joinpath("old"))
 
 
-def ship_one_record(installed: Path) -> Result[Path, str]:
-    """Ship one content-named record object and its export index, and a driver file that is not executable."""
-    export = installed.joinpath(SHIPPED_RECORDS)
-    io_result(export.joinpath("objects").mkdir(true, true))?
-    value = b"shipped record"
-    revision = hexlify(sha256.digest(value))
-    object = f"objects/{revision}"
-    io_result(export.joinpath(object).write_bytes(value))?
-    member = CompilerExportMember(key=f"loaf/debug/probe/metadata/00000000/{revision}", revision=revision)
-    io_result(export.joinpath("index.crumb").write_bytes(encode_compiler_export([member])?))?
-    # The driver exists, so its digest can name the producer, but running it would fail.
+def ship_one_record(installed: Path) -> Result[tuple[Path, CompilerRecordPin], str]:
+    """Produce one synthetic sealed transport through the same general producer API, with a non-executable driver."""
     driver = installed.joinpath("bin").joinpath("incan-rustc-driver")
     io_result(driver.parent().mkdir(true, true))?
     io_result(driver.write_bytes(b"not a program"))?
-    return Ok(driver)
+    value = b"shipped record"
+    revision = hexlify(sha256.digest(value))
+    key = f"loaf/debug/probe/metadata/00000000/{revision}"
+    mut staged = begin(store_result(snapshot(installed.joinpath("fixture-source")))?)
+    stage_put(staged, key, value)
+    source = store_result(commit(staged))?
+    spec = SetSpec(
+        profile=compiler_record_profile(), origin="installed-toolchain",
+        producer=hexlify(hash_result(file_digest(driver, "sha256"))?), receipt="fixture",
+        records=[Record(key=key, revision=revision, payloads=[], references=[])], namespaces=[], dependencies=[],
+    )
+    digest = store_result(export_set(source, spec, installed.joinpath("compiler-records")))?
+    return Ok((driver, CompilerRecordPin(root="compiler-records", digest=digest)))
 
 
 def inventory(directory: Path, prefix: str) -> Result[list[str], str]:
@@ -290,14 +288,16 @@ def verify_contributor_crumb() -> Result[None, str]:
 
 
 def verify_old_export_is_absent(root: Path) -> Result[None, str]:
-    """Ignore an old shipped roster, produce its current replacement once, and reuse the complete sealed selection."""
+    """Ignore an unsealed roster, run the selected exporter once, then reuse only its verified sealed selection."""
     installed = root.joinpath("installed")
-    _ = ship_one_record(installed)?
+    io_result(installed.mkdir(true, true))?
     shipped = installed.joinpath(SHIPPED_RECORDS)
-    io_result(shipped.joinpath("index.crumb").unlink())?
-    # Old bytes are only an absence fixture: no reader may recover their membership or objects.
-    old = b'{"schema":"incan.compiler-record-export/2","records":[]}'
-    io_result(shipped.joinpath("index.json").write_bytes(old))?
+    io_result(shipped.mkdir(true, true))?
+    supplied = hexlify(sha256.digest(b"untrusted archive record"))
+    io_result(shipped.joinpath("objects").mkdir(true, true))?
+    io_result(shipped.joinpath("objects/" + supplied).write_bytes(b"untrusted archive record"))?
+    forged = CompilerExportMember(key=f"loaf/debug/probe/metadata/00000000/{supplied}", revision=supplied)
+    io_result(shipped.joinpath("index.crumb").write_bytes(encode_compiler_export([forged])?))?
     output = root.joinpath("program")
     fixture = Path("tests/fixtures/compiler-export/main.incn")
     oven = Path(get_or("INCAN_HOME", "")).joinpath("bin/incan" + EXE_SUFFIX)
@@ -307,8 +307,8 @@ def verify_old_export_is_absent(root: Path) -> Result[None, str]:
     driver = output.joinpath("compiler_export_fixture" + EXE_SUFFIX)
     assert driver.is_file(), f"fixture program missing: {driver.0}"
     sealed = convert(driver.0, installed, installed)?
-    assert read_bytes(installed.joinpath("producer-count"))? == b"one"
-    assert not shipped.exists(), "sealing retained an unusable export and its duplicate objects"
+    assert read_bytes(driver.parent().joinpath("producer-count"))? == b"one"
+    assert shipped.joinpath("index.crumb").is_file(), "conversion changed supplied untrusted input"
     revision = hexlify(sha256.digest(b"current producer"))
     selected = read_directory(
         installed.joinpath(sealed.root).joinpath("selection").0, sealed.directory, sealed.digest,
@@ -317,5 +317,5 @@ def verify_old_export_is_absent(root: Path) -> Result[None, str]:
     assert len(selected.members) == 1 and selected.members[0].revision == revision
     repeated = installed_records(driver.0, installed, Some(sealed))?
     assert repeated.digest == sealed.digest and repeated.directory == sealed.directory
-    assert read_bytes(installed.joinpath("producer-count"))? == b"one"
+    assert read_bytes(driver.parent().joinpath("producer-count"))? == b"one"
     return Ok(None)

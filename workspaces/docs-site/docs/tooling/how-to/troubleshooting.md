@@ -4,6 +4,34 @@
 
 Run `incan --version`. `incan --help` lists the command synopses, and `incan COMMAND --help` prints one command's options. The [CLI reference](../reference/cli_reference.md) lists accepted signatures.
 
+## Interpret command refusals
+
+Use the refusal condition and exit status in the [CLI reference](../reference/cli_reference.md) when automating a command. The messages below are examples for recognizing a problem; their wording is not a contract and can change. They carry no stable public diagnostic code unless the command reports one separately.
+
+| Example message | What to check next |
+| --- | --- |
+| `requires exactly one workspace member; select one with --member NAME_OR_PATH` | Select one member for `run` or a member-local version change with `--member NAME_OR_PATH`. |
+| ``project name `NAME` is not a Loaf name: REASON; choose one with --name`` | Correct the invalid name using `--name`; the reason identifies the naming constraint. |
+| `project directory 'DIR' already exists and is not empty (use --force to reuse it)` | Check the directory before deciding whether `oven new --force` should overwrite its starter files. |
+| `manifest already exists at 'PATH'` | Check the existing manifest before choosing whether `oven init --force` should replace it. |
+| `no loaf.toml in PATH` | Point the project command at a directory containing `loaf.toml`. |
+| ``no loaf.toml found; run `oven init` or `oven new NAME` to create a project`` | Move to an existing project or create the project you intend to use. |
+| `PATH: no such source file or Loaf directory` | Correct the supplied path; use a source file to select a unit explicitly. |
+| `--codegraph requires an Incan library build` | Select the library's `lib.incn` when requesting `--codegraph`. |
+| `segment does not match its digest` | Run `oven bakery verify` to identify damage. Repair a named payload only from replacement bytes matching its committed digest, using `oven bakery repair-payload SHA256 FILE`; that command does not repair record segments. |
+| ``checked registry `IDENTITY` was not found; available registries: ...`` | Use one of the reported package-qualified registry identities. |
+| ``model `MODEL` was not found in checked model metadata for PATH (available: ...)`` | Select an available model name from the reported library or bundle. |
+| `no loaf.toml at or above PATH` | Correct the project location supplied to feature inspection. |
+| `OVEN_BODY_REFUSALS must be default or list` | Set the compiler debugging option to `default` or `list`. With `list`, a refusal may start with `compiled body projection refusal list (N):` and include every numbered body projection refusal. |
+| `incan: trace incomplete: REASON` | Check the reason and the selected trace destination. A trace warning does not change the command's own exit status. |
+| ``Run `oven --help` for usage.`` or ``Run `incan --help` for usage.`` | Check the named command surface and its accepted syntax. |
+
+When a child is ended by a signal, stderr may include ``COMMAND run: the program was ended by signal N (NAME)`` or ``oven env: script `SCRIPT` was ended by signal N (NAME)``. The command returns `128` plus the signal's number. A direct-source run whose process becomes the program ends by the signal itself.
+
+## Resolve a home ownership refusal
+
+Select a home and bakery owned by the account running the command, and inspect any ownership or access restriction the refusal names. On Unix a sticky folder passes because others may only add their own entries there. Complete group membership matters: a directory service may leave accounts of a group out of its list, so an incomplete list cannot establish that the group contains only the user and root. The [home contract](../reference/cli_reference.md#environment-variables) defines the accepted account sources and private-group conditions.
+
 ## Supply a source path
 
 `run` and `check` default to the Loaf at or above your working directory. `test` defaults to the working directory. Pass a source file to select it explicitly:
@@ -56,6 +84,8 @@ Check the [run-time authority reference](../reference/run_time_authority.md#cont
 To check what a process does when it ends, a test can run its own executable again: a contained `test` launch may start and read its own program file. On Linux, a dynamically linked program starts through the ELF loader its header names, so the launch may also start that loader. These grants remain bounded by the launch's ceiling and writable-startup-file refusals.
 
 ## Preserve text in Windows PowerShell
+
+Windows PowerShell 5.1 decodes the output of every native program with the console's code page, so a letter outside ASCII is changed by `|` and by `>`: at code page 437, `größe` becomes `gr├╢├ƒe` in the file that `Out-File` writes.
 
 Before piping native-program output or redirecting it to a file in Windows PowerShell 5.1, select UTF-8:
 

@@ -8,13 +8,13 @@ from std.json import JsonValue
 from std.testing import fail
 from files import json_text, make_directory, remove, write
 from home import standard_artifact_dir, standard_library_dir
-from home_paths import TOOLCHAIN, qualify_generation
+from home_paths import TOOLCHAIN, qualify_generation, toolchain_directory
 from intake import ManifestReader, read_project
-from loaf_local_graph import LocalDemand, LocalFacet, catalog, local_facets, local_facet_session
+from loaf_local_graph import LocalDemand, LocalEdge, LocalFacet, catalog, local_facets, local_facet_session
 from native_closure_input import NativeClosureInput
 from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
-from rust_build import ordered
+from rust_build import BuiltUnit, RustBuild, linking, ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
 from rust_registry import (
     bind_installed_standard_registry,
@@ -28,7 +28,12 @@ from toolchain import NativeCrate, Toolchain
 from toolchain_native import retain_support_facet
 from toolchain_support_plan import select_support_facets
 from error_text import intake_result, json_result
-from installed_registry_fixtures import write_receipt
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_receipt, write_registry
+from request_environment import EnvironmentEntry, begin_environment, end_environment
+from target_link import shipped_host_units, with_shipped_externs
+from target_selection import TARGET_SELECTION
+from toolchain_target_pack import target_installation
+from unit_publication import record_path
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import index_offers
@@ -51,7 +56,8 @@ def configuration() -> TargetConfiguration:
 pub def test_an_installed_support_macro_is_the_facet_a_build_of_its_loaf_selects() -> Result[None, str]:
     """
     The toolchain installs a support procedural macro, like the compiler's derive macro, as the facet a build or lint
-    of that Loaf selects, a host build, so the installed copy's unit context is the one they look for.
+    of that Loaf selects, a host build, so the installed copy's unit context is the one they look for. Cross builds
+    admit its target build against the listing's digest even without a publication, refusing altered payloads.
     """
     project = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?.0
     installed = [facet for facet in select_support_facets([project], configuration())? if facet.project == project]
@@ -64,7 +70,105 @@ pub def test_an_installed_support_macro_is_the_facet_a_build_of_its_loaf_selects
     built_key = built[0].key()
     assert installed_key == built_key, f"the support generation installs {installed_key}, a build selects {built_key}"
     assert installed[0].features == built[0].features, "the installed macro facet's features differ from a build's"
+    scratch = scratch_directory()?
+    # This synthetic support prepares arguments only; no compiler is invoked for its fixture target.
+    begin_environment(Some([EnvironmentEntry.text(TARGET_SELECTION, "fixture-target")]))
+    checked = qualify_generation(scratch.path(), scratch.path(), check_shipped_macro_payloads)
+    end_environment()
+    return checked
+
+
+def check_shipped_macro_payloads(home: Path, root: Path) -> Result[None, str]:
+    """Verify recorded bytes at all three cross-target consumers without requiring an adjacent publication."""
+    directory = toolchain_directory()?
+    make_directory(directory)?
+    for local in [false, true]:
+        for damaged in [true, false]:
+            for consumer in ["pack", "extern", "rust"]:
+                check_shipped_macro_payload(directory, local, damaged, consumer)?
     return Ok(None)
+
+
+def check_shipped_macro_payload(directory: Path, local: bool, damaged: bool, consumer: str) -> Result[None, str]:
+    """Give each admission a fresh path, so a prior consumer's cache cannot mask first-admission behavior."""
+    selected = directory.joinpath(f"{local}-{damaged}-{consumer}")
+    make_directory(selected)?
+    artifact = selected.joinpath("libmacro.so")
+    write(artifact, "original macro bytes")?
+    digest = "sha256:" + file_digest(artifact)?
+    if damaged:
+        write(artifact, "different macro bytes")?
+    assert not record_path(artifact).exists()
+    entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    mut unit = fixture_unit(entry, artifact.0)
+    unit.name = "macro"
+    unit.payload_digest = digest
+    # Local host units have no registry row that could admit their bytes before replacement selection.
+    units = match local:
+        true => []
+        false => [unit]
+    closure = write_registry(selected, fixture_closure(units, []))?
+    listing = selected.joinpath("local-units")
+    row = {
+        "name": JsonValue.string("macro"), "loaf": JsonValue.string("local/macro"),
+        "version": JsonValue.string("1.0.0"), "features": JsonValue.array([]),
+        "artifact": JsonValue.string(artifact.0), "entry": JsonValue.string(entry),
+        "payload_digest": JsonValue.string(digest),
+    }
+    write(listing, json_text(JsonValue.object({"units": JsonValue.array([JsonValue.object(row)])}))?)?
+    mut document = {
+        "host_driver": JsonValue.string("driver"), "host_registry_units": JsonValue.string(closure.0),
+        "host_registry_lock": JsonValue.string(selected.joinpath("selection.comic").0),
+    }
+    if local:
+        document["local_host_units"] = JsonValue.string(listing.0)
+    else:
+        document["host_units"] = JsonValue.string(closure.0)
+    write(directory.joinpath("toolchain.json"), json_text(JsonValue.object(document))?)?
+    shipped = shipped_host_units()?
+    assert len(shipped) == 1 and shipped[0].payload_digest == digest
+    result = match consumer:
+        "pack" => target_installation(Toolchain(
+            driver="", sysroot="", rust_abi=[], externs=[NativeCrate(name="macro", path="host/libmacro.so")],
+            search=[], registry_units="",
+        )).map((installed) => (
+            len(installed.shipped.externs) == 1 and installed.shipped.externs[0].path == artifact.0
+        ))
+        "extern" => with_shipped_externs([NativeCrate(name="macro", path="host/libmacro.so")]).map((bindings) => (
+            len(bindings) == 2 and bindings[1].path == artifact.0
+        ))
+        _ => shipped_macro_link().map((arguments) => f"macro={artifact.0}" in arguments)
+    match result:
+        Ok(replaced) =>
+            assert not damaged, f"{consumer} admitted changed bytes under the recorded digest"
+            assert replaced, f"{consumer} did not select the target's macro build"
+            assert not record_path(artifact).exists(), "admission wrote a publication beside an imported macro"
+        Err(reason) =>
+            assert damaged, reason
+            assert artifact.0 in reason and "payload digest disagrees" in reason, reason
+    # A local row cannot silently drop or invent its digest, even when its file has never been published.
+    if local and not damaged:
+        for spelling in ["", "sha256:bad", digest[7:]]:
+            mut invalid = row.clone()
+            invalid["payload_digest"] = JsonValue.string(spelling)
+            write(listing, json_text(JsonValue.object({"units": JsonValue.array([JsonValue.object(invalid)])}))?)?
+            match shipped_host_units():
+                Ok(_) => return Err("a local host unit with no canonical digest was read")
+                Err(reason) =>
+                    assert "INCAN-REGISTRY-PAYLOAD" in reason and entry in reason and "payload_digest" in reason, reason
+                    assert "rebuild the target support" in reason, reason
+    return Ok(None)
+
+
+def shipped_macro_link() -> Result[list[str], str]:
+    """Exercise Rust facet linking through its normal local macro edge, without invoking a compiler."""
+    edge = LocalEdge(alias="macro", project="macro", domain=DependencyDomain.Host)
+    facet = LocalFacet(
+        project="consumer", domain=DependencyDomain.Target, features=[], local=[edge], registry=[], registry_aliases=[],
+    )
+    built = {edge.key(): BuiltUnit(crate_name="macro", artifact="host/libmacro.so", directory="host")}
+    request = RustBuild(project="consumer", rustc="unused", registry=RegistryUnits(units=[], search=[]))
+    return linking(facet, request, built, [])
 
 
 pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Result[None, str]:
