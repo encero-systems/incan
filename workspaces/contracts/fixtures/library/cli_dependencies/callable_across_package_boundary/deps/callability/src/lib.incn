@@ -1,9 +1,10 @@
-"""Publish callable values, partial defaults, mutable inputs, and a decorated native reference container."""
+"""Publish callable contracts, native reference containers and independent callback-frame owners."""
 
 from rust::std::vec import Vec as ProviderHandle
 from rust::std::sync import Mutex
 pub from transforms import Payload, plus_one, map_owned, inspect_payload
 pub from counting import Counter, grow, new_counter
+pub from cycle_value import Value, independent, optional, listed
 pub from custom_callable import Adder, apply_custom
 pub from std.traits.callable import Callable as Unary
 pub from trait_contracts import ForwardedUnary

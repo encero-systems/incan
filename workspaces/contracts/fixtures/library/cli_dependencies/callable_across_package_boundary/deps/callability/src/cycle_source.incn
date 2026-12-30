@@ -1,0 +1,25 @@
+"""Name the owner's type in two signatures without retaining a value of that type."""
+
+from cycle_value import Value
+
+
+pub model PendingSource:
+    """Store independent callbacks rather than the values in their signatures."""
+
+    pub callback: Callable[(Value) -> None]
+    pub second: Callable[(Option[Value]) -> None]
+
+
+pub def pending() -> PendingSource:
+    """Use named functions with no captured borrowed environment."""
+    return PendingSource(callback=ignore, second=ignore_optional)
+
+
+def ignore(value: Value) -> None:
+    """Accept a value only when the callback is invoked."""
+    pass
+
+
+def ignore_optional(value: Option[Value]) -> None:
+    """Accept an optional value only when the second callback is invoked."""
+    pass

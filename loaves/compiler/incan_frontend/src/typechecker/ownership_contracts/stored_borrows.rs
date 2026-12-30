@@ -6,7 +6,7 @@
 //! into the module's interface under their carrier keys, because no reader imports them.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{NOMINAL_CARRIER_KEY_PREFIX, nominal_carrier_key};
@@ -254,7 +254,15 @@ impl TypeChecker {
         if drafts.is_empty() {
             return;
         }
-        let named = self.named_private_types(module_ast, |name| Some(drafts.get(name)?.2.stored.clone()));
+        let carrier_names = drafts
+            .iter()
+            .map(|(name, (_, key, _))| (key.as_str(), *name))
+            .collect::<HashMap<_, _>>();
+        let named = self.named_private_types(module_ast, |name| {
+            let spelling = carrier_names.get(name).copied().unwrap_or(name);
+            let (name, (_, _, layout)) = drafts.get_key_value(spelling)?;
+            Some((*name, layout.stored.as_slice()))
+        });
         for name in drafts.keys().filter(|name| !named.contains(**name)) {
             self.symbols.restore_current_scope_binding(name, None);
         }
@@ -280,12 +288,14 @@ impl TypeChecker {
         }
     }
 
-    /// The private types that the public declarations of a collected module name, directly or in the stored types of
-    /// another such type. `stored` gives those types for a private name, and nothing for any other name.
-    fn named_private_types(
+    /// The private declarations reachable from the module's public surface, each visited once. `stored` resolves a
+    /// source spelling or a canonical carrier key to the same declaration name and borrowed layout. Native generic
+    /// arguments already carry canonical identities during collection; losing those layouts would manufacture views
+    /// before the component's complete storage graph can settle.
+    fn named_private_types<'layout>(
         &self,
         module_ast: &Program,
-        stored: impl Fn(&str) -> Option<Vec<ResolvedType>>,
+        stored: impl Fn(&str) -> Option<(&'layout str, &'layout [ResolvedType])>,
     ) -> HashSet<String> {
         let names = RecordedNames::default();
         for name in module_ast
@@ -306,13 +316,15 @@ impl TypeChecker {
             let Some(name) = names.0.borrow_mut().pop() else {
                 return named;
             };
-            if named.contains(&name) {
+            let Some((declaration, types)) = stored(&name) else {
+                continue;
+            };
+            if !named.insert(declaration.to_string()) {
                 continue;
             }
-            for mut ty in stored(&name).into_iter().flatten() {
-                Self::remap_resolved_type_with_import_aliases(&mut ty, &names);
+            for ty in types {
+                Self::remap_resolved_type_with_import_aliases(&mut ty.clone(), &names);
             }
-            named.insert(name);
         }
     }
 
