@@ -4,6 +4,9 @@ from std.testing import fail
 from command_help import command_help, usage, version_text
 from graph_mcp import options as mcp_options
 from surfaces import misplaced
+from explanations import entry_document, parse_explain
+from error_text import json_result
+from std.json import JsonValue
 
 
 def assert_help(surface: str, commands: list[tuple[str, str]]) -> None:
@@ -122,7 +125,7 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
     return Ok(None)
 
 
-pub def test_each_surface_runs_only_its_own_commands() -> None:
+pub def test_each_surface_runs_only_its_own_commands() -> Result[None, str]:
     """
     A command only the other surface runs has no help there and is refused: an Oven command is unknown to `incan`, and
     `oven` names the `incan` command that runs a language command. The project commands run on both, and `--version`
@@ -152,3 +155,29 @@ pub def test_each_surface_runs_only_its_own_commands() -> None:
         assert misplaced("incan", command, []) == None and misplaced("oven", command, []) == None
     assert version_text("oven").startswith("oven 0.6.")
     assert version_text("incan").startswith("incan 0.6.")
+    assert_explanation_fields()?
+    return Ok(None)
+
+
+def assert_explanation_fields() -> Result[None, str]:
+    """Keep authored headings inside the explanation and read only the final catalog lists as JSON fields."""
+    body = "A borrowed value is still in use.\n\nExamples:\n\nborrow(value)\n\nDocumentation: source text"
+    for code in ["INCAN-T0001", "E0505"]:
+        assert parse_explain([code]) == Ok((code, "text"))
+        assert parse_explain([code, "--format", "json"]) == Ok((code, "json"))
+        mut text = f"{code}: Borrowed value\nSeverity: error\nPhase: rustc\n\nBorrowed value\n\n{body}\n"
+        text += "\nExamples:\n\nCommon causes:\n\nFixes:\n"
+        document = entry_document(text)?
+        assert json_result(document.require("code"))?.equals(JsonValue.string(code))
+        assert json_result(document.require("explanation"))?.equals(JsonValue.string(body))
+        assert json_result(document.require("docs_url"))?.equals(JsonValue.null())
+        for field in ["examples", "common_causes", "fixes"]:
+            assert json_result(document.require(field))?.equals(JsonValue.array([]))
+    mut catalog = "INCAN-T0001: Type error\nSeverity: error\nPhase: typecheck\n\nSummary\n\nExplanation\n"
+    catalog += "\nExamples:\nexample()\n\nCommon causes:\nMissing name\n\nFixes:\nDefine it\n"
+    catalog += "\nDocumentation: https://example.invalid/diagnostic\n"
+    document = entry_document(catalog)?
+    for field, value in [("examples", "example()"), ("common_causes", "Missing name"), ("fixes", "Define it")]:
+        assert json_result(document.require(field))?.equals(JsonValue.array([JsonValue.string(value)]))
+    assert json_result(document.require("docs_url"))?.equals(JsonValue.string("https://example.invalid/diagnostic"))
+    return Ok(None)

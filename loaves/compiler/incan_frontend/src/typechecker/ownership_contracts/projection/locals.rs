@@ -1,5 +1,7 @@
 //! Project a checked local loan into its existing storage dependency without inventing a reference-valued owner.
 
+use std::collections::BTreeMap;
+
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 
@@ -7,6 +9,40 @@ use super::{CheckedInputBody, CheckedInputSource, calls};
 use crate::ast::{Expr, Spanned};
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeCheckInfo;
+
+/// Borrowed local environments and reusable-view classifications, derived once for one immutable checked body.
+/// The index accelerates lookup only; retained capture events remain the source of ownership authority.
+pub(in crate::typechecker::ownership_contracts) struct ClosureLocals<'a> {
+    records: BTreeMap<&'a CanonicalSymbolId, (&'a super::flow::ClosureCaptures, bool)>,
+}
+
+impl<'a> ClosureLocals<'a> {
+    /// Classify each named environment once, borrowing its identity and payload until this body view is released.
+    pub(super) fn new(facts: &TypeCheckInfo, graph: &'a super::flow::Graph) -> Self {
+        let mut records = BTreeMap::new();
+        for (span, closure) in &graph.closures {
+            if let Some(local) = &closure.local {
+                records
+                    .entry(local)
+                    .or_insert_with(|| (closure, facts.reusable_closure(graph, *span, closure)));
+            }
+        }
+        Self { records }
+    }
+
+    /// Select a named environment by its complete checked identity, without rescanning the body.
+    pub(super) fn captures(&self, local: &CanonicalSymbolId) -> Option<&'a super::flow::ClosureCaptures> {
+        self.records.get(local).map(|(closure, _)| *closure)
+    }
+
+    /// Projected fields are independent storage, never the reusable view held by the local itself.
+    fn reusable(&self, place: &super::flow::Place) -> bool {
+        let super::flow::Root::Binding(local) = &place.root else {
+            return false;
+        };
+        place.projection.is_empty() && self.records.get(local).is_some_and(|(_, reusable)| *reusable)
+    }
+}
 
 impl TypeCheckInfo {
     /// Read the captured owners the invocation transfers. A projected field consumes its capture's environment
@@ -16,6 +52,46 @@ impl TypeCheckInfo {
             .filter_map(|place| match &place.root {
                 super::flow::Root::Binding(identity) => Some(identity),
                 _ => None,
+            })
+    }
+
+    /// Whether an owned input of a native call receives a reusable Callable, whose name stays usable after the call.
+    pub(in crate::typechecker::ownership_contracts) fn reusable_callable_argument(
+        &self,
+        closures: &ClosureLocals<'_>,
+        call: HirSourceSpan,
+        argument: &super::flow::InvocationArgument,
+    ) -> bool {
+        argument.access == IncanInputAccess::Owned
+            && argument.loan.is_none()
+            && self
+                .protocols
+                .explicit_input_calls
+                .get(&call)
+                .is_some_and(|call| call.kind == super::super::InputCallKind::Native)
+            && argument.source.as_ref().is_some_and(|place| closures.reusable(place))
+    }
+
+    /// Classify one environment from its authenticated captures and deferred effects. Both the source producer
+    /// and immutable body index use this rule: no loan, boxed storage, consuming invocation or non-Copy capture.
+    pub(in crate::typechecker::ownership_contracts) fn reusable_closure(
+        &self,
+        graph: &super::flow::Graph,
+        span: HirSourceSpan,
+        closure: &super::flow::ClosureCaptures,
+    ) -> bool {
+        closure.loans.is_empty()
+            && !self.rust.closure_storage.contains_key(&span)
+            && self.closure_transfers(span).next().is_none()
+            && closure.reads.iter().all(|(_, node)| {
+                matches!(
+                    graph.nodes.get(*node).map(|node| &node.event),
+                    Some(super::flow::Event::Access {
+                        access: super::flow::Access::Read,
+                        through: None,
+                        ..
+                    })
+                )
             })
     }
 

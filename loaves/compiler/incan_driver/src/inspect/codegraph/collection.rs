@@ -447,7 +447,7 @@ pub(super) fn render_diagnostics(diagnostics: &[StableDiagnostic]) -> String {
     let mut output = String::from("codegraph export failed because the checked graph has diagnostics");
     for diagnostic in diagnostics {
         output.push_str("\n- ");
-        output.push_str(diagnostic.code);
+        output.push_str(&diagnostic.code);
         output.push_str(": ");
         output.push_str(&diagnostic.message);
     }

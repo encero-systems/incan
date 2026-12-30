@@ -2,6 +2,7 @@
 //! Borrowed captures remain dependencies; the call's existing result relation decides whether they survive the call.
 
 use super::super::retained_results::RetainedResult;
+use super::super::{Path, Place, Root};
 use super::{Access, Builder, Event, Expr, InputEvaluation, InvocationArgument, Spanned, Unavailable};
 use crate::typechecker::ownership_contracts::InputCallKind;
 use incan_lang::interop::capabilities::CallableReceiver;
@@ -22,6 +23,80 @@ impl Builder<'_> {
         matches!(expression.node, Expr::Closure(..))
             && (kind == InputCallKind::Native
                 || self.checker.closure_receiver(expression.span) == CallableReceiver::Consuming)
+    }
+
+    /// The place of a named Callable, or of its alias, that a native call boxes from a copy of its reusable view.
+    pub(in crate::typechecker::ownership_contracts::source) fn reusable_callable_input(
+        &self,
+        kind: InputCallKind,
+        expression: &Spanned<Expr>,
+    ) -> Option<Path> {
+        let expression = Self::closure_input_expression(expression);
+        if kind != InputCallKind::Native || !matches!(expression.node, Expr::Ident(_)) {
+            return None;
+        }
+        let identity = self.checker.type_info.resolved_identity(expression.span)?;
+        let alias = self.aliases.get(identity);
+        let local = match alias {
+            Some(path) if path.place.projection.is_empty() => match &path.place.root {
+                Root::Binding(local) => local,
+                _ => return None,
+            },
+            Some(_) => return None,
+            None => identity,
+        };
+        if !self.closures.get(local).is_some_and(|closure| closure.reusable) {
+            return None;
+        }
+        // Only a selected reusable view needs an owned path for its retained source event.
+        Some(alias.cloned().unwrap_or_else(|| Path {
+            place: Place {
+                root: Root::Binding(identity.clone()),
+                projection: Vec::new(),
+            },
+            through: None,
+        }))
+    }
+
+    /// Read a reusable Callable where a native call boxes it. The name and its aliases keep the view they hold.
+    pub(in crate::typechecker::ownership_contracts::source) fn reusable_callable_argument(
+        &mut self,
+        path: Path,
+        expression: &Spanned<Expr>,
+        position: (usize, usize),
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, InvocationArgument), Unavailable> {
+        let source = match &path.place.root {
+            Root::Binding(identity) => self.root(identity, expression.span)?,
+            _ => path.place,
+        };
+        let start_node = self.graph.nodes.len();
+        let incoming = self.event(incoming, Event::Nothing, expression.span);
+        let source_node = self.graph.nodes.len();
+        let read = Event::Access {
+            place: source.clone(),
+            access: Access::Read,
+            through: path.through,
+        };
+        let incoming = self.event(incoming, read, Self::closure_input_expression(expression).span);
+        let end_node = self.graph.nodes.len();
+        let incoming = self.event(incoming, Event::Nothing, expression.span);
+        let argument = InvocationArgument {
+            span: expression.span,
+            slot: position.0,
+            written_position: position.1,
+            access: IncanInputAccess::Owned,
+            loan: None,
+            source: Some(source),
+            dependencies: Vec::new(),
+            closed_enum_parameter_observer: false,
+            evaluation: InputEvaluation {
+                start_node,
+                end_node,
+                source_node: Some(source_node),
+            },
+        };
+        Ok((incoming, argument))
     }
 
     /// Admit the selected owned input before generic place evaluation. Native checking has already proved its

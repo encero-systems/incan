@@ -18,6 +18,8 @@ pub(super) struct BoundClosure {
     pub(super) expression: Span,
     pub(super) borrowed: Vec<Path>,
     pub(super) consumes_environment: bool,
+    /// Cached at construction from the retained capture events; native arguments do not rescan environments.
+    pub(super) reusable: bool,
     /// A local bound method has a checked receiver loan to use at every invocation.
     method_receiver: bool,
 }
@@ -63,6 +65,7 @@ impl Builder<'_> {
                 .dependent_locals
                 .insert(local.clone(), captured.loans.iter().map(|(_, loan)| *loan).collect());
         }
+        let mut reusable = false;
         if method_receiver {
             // A bound receiver is a stored dependency. Lexical closure records would require an exclusive
             // capture to be a reborrow of a previously declared local alias.
@@ -80,6 +83,10 @@ impl Builder<'_> {
                 reads: captured.reads,
                 snapshot_candidates: captured.snapshot_candidates,
             };
+            reusable = self
+                .checker
+                .type_info
+                .reusable_closure(&self.graph, closure.span, &record);
             self.graph.closures.insert(closure.span, record);
         }
         if captured.consumes_environment {
@@ -92,6 +99,7 @@ impl Builder<'_> {
                 borrowed: captured.borrowed,
                 consumes_environment: captured.consumes_environment,
                 method_receiver,
+                reusable,
             },
         );
         Ok(captured.incoming)

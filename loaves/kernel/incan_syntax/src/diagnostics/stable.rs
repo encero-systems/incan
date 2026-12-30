@@ -7,6 +7,7 @@
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::native_positions::{SourceCoordinate, scalar_column};
 use serde::Serialize;
+use std::borrow::Cow;
 
 use crate::ast::{Declaration, Program, Span};
 
@@ -18,7 +19,7 @@ pub(super) use catalog::{
     BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE, LOCAL_TYPE_NOT_INFERRED_CODE, RESERVED_HOST_CAPABILITY_CODE,
     RUST_BOUND_STATIC_CALL_CODE,
 };
-pub use catalog::{CONSTRAINED_SCALAR_VALUE_CODE, TYPECHECK_CODE, catalog_entries, explain};
+pub use catalog::{CONSTRAINED_SCALAR_VALUE_CODE, RUST_SOURCE_REFUSED_CODE, TYPECHECK_CODE, catalog_entries, explain};
 use catalog::{IMPORT, PARSER_SYNTAX, TOOLING, TYPECHECK};
 
 /// Schema version for machine-readable diagnostic reports.
@@ -50,6 +51,8 @@ pub enum DiagnosticOrigin {
     Typechecker,
     /// CLI or surrounding tooling.
     Tooling,
+    /// The pinned Rust compiler analyzing the unit's authored Rust facet.
+    Rust,
     /// The producer is not known precisely enough yet.
     Unknown,
 }
@@ -63,6 +66,7 @@ impl DiagnosticOrigin {
             DiagnosticOrigin::ImportResolver => "import_resolver",
             DiagnosticOrigin::Typechecker => "typechecker",
             DiagnosticOrigin::Tooling => "tooling",
+            DiagnosticOrigin::Rust => "rust",
             DiagnosticOrigin::Unknown => "unknown",
         }
     }
@@ -213,8 +217,8 @@ pub struct DiagnosticRelatedDeclaration {
 /// Machine-readable diagnostic payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StableDiagnostic {
-    /// Stable public diagnostic code selected from the catalog.
-    pub code: &'static str,
+    /// Stable catalog code, or the owned native code supplied by the Rust compiler.
+    pub code: Cow<'static, str>,
     /// Concrete severity for this diagnostic instance.
     pub severity: &'static str,
     /// Compiler or tooling phase that produced this diagnostic.
@@ -243,6 +247,35 @@ pub struct StableDiagnostic {
     pub related_declarations: Vec<DiagnosticRelatedDeclaration>,
     /// Command users can run to read the catalog explanation for `code`.
     pub explain: String,
+}
+
+impl StableDiagnostic {
+    /// Project an authored Rust diagnostic through the same public payload as Incan diagnostics. Native codes are
+    /// owned by this request; uncoded diagnostics use the specific Rust-source catalog entry. Rust does not report
+    /// an Incan pipeline phase, so its phase stays unknown while its origin names the Rust compiler.
+    pub fn from_rust(
+        code: Option<String>,
+        severity: &'static str,
+        message: String,
+        primary_span: DiagnosticSpan,
+    ) -> Self {
+        let code = code.map_or(Cow::Borrowed(RUST_SOURCE_REFUSED_CODE), Cow::Owned);
+        Self {
+            explain: format!("incan explain {code}"),
+            code,
+            severity,
+            phase: DiagnosticPhase::Unknown,
+            origin: DiagnosticOrigin::Rust,
+            message,
+            primary_span,
+            notes: Vec::new(),
+            hints: Vec::new(),
+            expected: None,
+            actual: None,
+            related_spans: Vec::new(),
+            related_declarations: Vec::new(),
+        }
+    }
 }
 
 /// Select the stable public code for a compiler diagnostic.
@@ -302,7 +335,7 @@ pub fn stable_diagnostic(
         ErrorKind::Lint => "hint",
     };
     StableDiagnostic {
-        code,
+        code: Cow::Borrowed(code),
         severity,
         phase,
         origin: origin_for_phase(phase),

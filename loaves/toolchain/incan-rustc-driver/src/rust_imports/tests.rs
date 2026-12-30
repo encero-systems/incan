@@ -5,6 +5,25 @@ use incan_driver::modules::SourceFileSurface;
 use incan_frontend::parsed_module::ParsedModule;
 use std::path::Path;
 
+/// A program's written model has the name its checked declaration has, package included, as a library's does. Only a
+/// library publishes it.
+#[test]
+fn a_written_model_keeps_its_package_in_a_program_and_a_library() -> Result<(), Box<dyn std::error::Error>> {
+    let modules = [parsed(
+        "pub model Score:\n    pub value: int\n\n\npub def whole() -> int:\n    return 1\n",
+    )?];
+    let loaves = std::sync::Arc::default();
+    let written = |package, publishes| super::mixed_declarations(&modules, &loaves, "pair_native", package, publishes);
+    let library = written(Some("pair"), true)?.plan;
+    let program = written(Some("pair"), false)?.plan;
+    let script = written(None, false)?.plan;
+    assert_eq!(program.models[0].name, library.models[0].name);
+    assert_ne!(program.models[0].name, script.models[0].name);
+    assert!(library.models[0].public && !library.exports.is_empty());
+    assert!(program.exports.is_empty());
+    Ok(())
+}
+
 /// Written request facts and collection digests survive body edits but change with dependency syntax.
 #[test]
 fn typed_imports_and_surfaces_preserve_collection_identity() -> Result<(), Box<dyn std::error::Error>> {

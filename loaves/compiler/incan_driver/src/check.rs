@@ -516,6 +516,20 @@ impl DiagnosticReport {
         }
     }
 
+    /// Append the native session's diagnostics without changing the report envelope or re-rendering its console
+    /// output. Native refusals are never replayable; the mixed source reader has not certified native replay.
+    /// `failure` preserves the native invocation's refusal message without rendering its diagnostics twice.
+    pub fn with_native_diagnostics(mut self, diagnostics: Vec<StableDiagnostic>, failure: Option<String>) -> Self {
+        let source_error = diagnostics.iter().any(|diagnostic| diagnostic.severity == "error");
+        self.ok &= failure.is_none() && !source_error;
+        self.diagnostics.extend(diagnostics);
+        self.reproducible &= failure.is_none() && !source_error;
+        if self.human_message.is_none() {
+            self.human_message = failure;
+        }
+        self
+    }
+
     /// This report with the editor document of the unit's root module.
     pub fn with_editor_document(self, editor_document: Option<EditorDocument>) -> Self {
         Self {

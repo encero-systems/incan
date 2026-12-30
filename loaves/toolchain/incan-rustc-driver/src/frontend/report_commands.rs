@@ -9,16 +9,18 @@
 /// reaches. A declared program selection requires main, while a module selection does not. Every module is still
 /// checked. A declared program that selected test dependencies still checks authored program source, not generated test
 /// case entries. With `document`, the report carries the editor document of the unit's root module.
+///
+/// A unit with its own Rust crate is checked in the rustc session its build uses, `sysroot`'s, which supplies the
+/// crate's signatures and analyzes its bodies too.
 pub(crate) fn check_through_build(
     mut unit: UnitDescription,
-    dependencies: Dependencies,
+    mut dependencies: Dependencies,
+    sysroot: &Path,
     resident: bool,
     entry: Option<check_observation::CheckSelection>,
     document: bool,
     document_module: Option<PathBuf>,
 ) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
-    use incan_driver::check::{CheckOutput, DiagnosticReport};
-
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
     if dependencies.library {
         unit.kind = UnitKind::Library;
@@ -26,6 +28,10 @@ pub(crate) fn check_through_build(
     // A script declaration selects program semantics even when its filename selected the test dependency environment.
     if unit.kind == UnitKind::Test && matches!(&entry, Some(check_observation::CheckSelection::Program(_))) {
         unit.kind = UnitKind::Program;
+    }
+    let observation = check_observation::CheckObservation::new(entry, document, document_module);
+    if let Some(source) = dependencies.mixed_rust.take() {
+        return unit_compilation::check_mixed(unit, dependencies, sysroot, resident, source, observation);
     }
     let project_root = unit.project_root.clone();
     let rust = dependencies.rust_facts();
@@ -39,15 +45,9 @@ pub(crate) fn check_through_build(
         false,
         None,
         None,
-        Some(check_observation::CheckObservation::new(
-            entry,
-            document,
-            document_module,
-        )),
+        Some(observation),
     );
-    let mut observation = checked.observation.unwrap_or_default();
-    let bodies = std::mem::take(&mut observation.bodies);
-    let report = match checked.result {
+    let checked_source = match checked.result {
         Ok(checked_program::CheckedProduct::Check(mut planning)) => {
             if let (Some(pages), Some(output), Some(planning)) = (
                 &dependencies.namespace_pages,
@@ -57,29 +57,72 @@ pub(crate) fn check_through_build(
                 let written = pages.publish_checked_layouts(planning, &project_root, output)?;
                 tracing::debug!(target: "incan::invocation", written, "incan_driver::checked_planning_companions");
             }
+            Ok(())
+        }
+        Ok(checked_program::CheckedProduct::Program(_)) => return Err("a check prepared an executable program".into()),
+        Err(failure) => Err(failure),
+    };
+    checked_report(checked_source, checked.observation.unwrap_or_default())
+}
+
+/// The presentation of a finished check and the bodies it restored or checked: what `checked` ended with, held
+/// against the entry and editor document its observation was asked for.
+fn checked_report(
+    checked: Result<(), CheckFailure>,
+    observation: check_observation::CheckObservation,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    checked_report_with_native(checked, observation, Vec::new(), None)
+}
+
+/// Join the authored native diagnostics to the Incan report once the shared session has ended. The ordinary Rust
+/// emitter already printed these diagnostics; only the structured report is extended here.
+fn checked_report_with_native(
+    checked: Result<(), CheckFailure>,
+    mut observation: check_observation::CheckObservation,
+    native: Vec<incan_frontend::diagnostics::StableDiagnostic>,
+    mut native_failure: Option<String>,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    use incan_driver::check::{CheckOutput, DiagnosticReport};
+
+    let bodies = std::mem::take(&mut observation.bodies);
+    let report = match checked {
+        Ok(()) => {
             let mut warnings = std::mem::take(&mut observation.warnings);
             observation.retain_reported(&mut warnings);
             if observation.missing_entry {
-                return missing_program_entry_check(&mut observation, bodies, warnings);
+                return missing_program_entry_check(&mut observation, bodies, warnings, native, native_failure);
             }
             DiagnosticReport::passed(&warnings, bodies)
         }
-        Ok(checked_program::CheckedProduct::Program(_)) => return Err("a check prepared an executable program".into()),
         Err(CheckFailure::Diagnostics(mut failure)) => {
             observation.retain_reported(&mut failure.diagnostics);
             observation.retain_reported(&mut failure.warnings);
             if failure.diagnostics.is_empty() {
                 if observation.missing_entry {
-                    return missing_program_entry_check(&mut observation, bodies, failure.warnings);
+                    return missing_program_entry_check(
+                        &mut observation,
+                        bodies,
+                        failure.warnings,
+                        native,
+                        native_failure,
+                    );
                 }
                 DiagnosticReport::passed(&failure.warnings, bodies)
             } else {
                 DiagnosticReport::refused(*failure, bodies)
             }
         }
-        Err(CheckFailure::Refused(message)) => return Ok((CheckOutput::refused(message, 1, Vec::new()), bodies)),
+        Err(CheckFailure::Refused(message)) if native.is_empty() => {
+            return Ok((CheckOutput::refused(message, 1, Vec::new()), bodies));
+        }
+        Err(CheckFailure::Refused(message)) => {
+            native_failure.get_or_insert(message);
+            DiagnosticReport::passed(&observation.warnings, bodies)
+        }
     };
-    let report = report.with_editor_document(observation.editor_document.take());
+    let report = report
+        .with_native_diagnostics(native, native_failure)
+        .with_editor_document(observation.editor_document.take());
     let output = report.presentation(Vec::new())?;
     Ok((output, report.into_bodies()))
 }
@@ -90,6 +133,8 @@ fn missing_program_entry_check(
     observation: &mut check_observation::CheckObservation,
     bodies: incan_driver::check::CheckedBodies,
     warnings: Vec<incan_driver::diagnostics::CliDiagnostic>,
+    native: Vec<incan_frontend::diagnostics::StableDiagnostic>,
+    native_failure: Option<String>,
 ) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
     use incan_driver::check::DiagnosticReport;
     use incan_frontend::diagnostics::{CompileError, DiagnosticPhase};
@@ -105,7 +150,9 @@ fn missing_program_entry_check(
         DiagnosticPhase::Typecheck,
     );
     failure.warnings = warnings;
-    let report = DiagnosticReport::refused(failure, bodies).with_editor_document(observation.editor_document.take());
+    let report = DiagnosticReport::refused(failure, bodies)
+        .with_native_diagnostics(native, native_failure)
+        .with_editor_document(observation.editor_document.take());
     let mut output = report.presentation(Vec::new())?;
     output.human_message = Some(message);
     Ok((output, report.into_bodies()))

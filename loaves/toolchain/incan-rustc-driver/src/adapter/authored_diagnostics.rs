@@ -12,8 +12,11 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+mod collected;
+pub(crate) use collected::CollectedDiagnostics;
+
 /// Install after rustc creates the session. Preserve the existing hook used to bind dependency observations.
-pub(super) fn configure(config: &mut Config) {
+pub(super) fn configure(config: &mut Config, collected: Option<CollectedDiagnostics>) {
     let track = config.track_state.take();
     config.track_state = Some(Box::new(move |session| {
         if let Some(track) = track {
@@ -23,6 +26,7 @@ pub(super) fn configure(config: &mut Config) {
         session.dcx().set_emitter(Box::new(AuthoredEmitter {
             inner: emitter(&session.opts, &map),
             map,
+            collected,
         }));
     }));
 }
@@ -83,6 +87,7 @@ fn emitter(options: &Options, map: &Arc<SourceMap>) -> Box<DynEmitter> {
 struct AuthoredEmitter {
     map: Arc<SourceMap>,
     inner: Box<DynEmitter>,
+    collected: Option<CollectedDiagnostics>,
 }
 
 impl AuthoredEmitter {
@@ -127,6 +132,9 @@ impl Emitter for AuthoredEmitter {
     /// Emit one diagnostic after resolving the original line and excerpt.
     fn emit_diagnostic(&mut self, diagnostic: DiagInner) {
         let diagnostic = self.remap(diagnostic);
+        if let Some(collected) = &self.collected {
+            collected.observe(&diagnostic, &self.map);
+        }
         self.inner.emit_diagnostic(diagnostic);
     }
 

@@ -56,6 +56,8 @@ pub(crate) struct CheckObservation {
     captured: Option<(EditorDocument, PathBuf)>,
     /// The root module's completed editor document.
     pub(crate) editor_document: Option<EditorDocument>,
+    /// Whether the unit's own Rust crate is analyzed after its Incan bodies are checked, which reads them lowered.
+    pub(crate) analyzes_rust: bool,
 }
 
 impl CheckObservation {
@@ -70,6 +72,17 @@ impl CheckObservation {
                 (module, physical)
             }),
             ..Self::default()
+        }
+    }
+
+    /// Select a library session for a source-module check of program-shaped source. Such a check has no process ABI,
+    /// but its Rust crate must still analyze the lowered Incan declarations rather than stop for a missing main.
+    /// Library and test units retain their existing native contracts.
+    pub(crate) fn native_analysis_kind(&self, kind: incan_driver::unit::UnitKind) -> incan_driver::unit::UnitKind {
+        use incan_driver::unit::UnitKind;
+        match (&self.entry, kind) {
+            (Some(CheckSelection::Module(_)), UnitKind::Program) => UnitKind::Library,
+            _ => kind,
         }
     }
 

@@ -95,7 +95,7 @@ impl KeptModules<'_> {
             analysis,
             entry,
         };
-        if request.observation.is_some() {
+        if request.stops_after_checking() {
             analyzed
                 .session
                 .check_analysis_inputs(&analyzed.modules, &mut analyzed.analysis)

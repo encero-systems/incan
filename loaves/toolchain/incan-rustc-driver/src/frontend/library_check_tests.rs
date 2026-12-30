@@ -2,7 +2,7 @@
 //! its checked owners, reports in either format with its body report, and answers for one requested entry.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::check_observation::CheckSelection;
 use super::provider_count_tests::test_sysroot;
@@ -121,7 +121,15 @@ impl SharedLibrary {
         let dependencies = super::dependencies_with_check_products(&unit, &arguments[2..], true)?;
         let root = fs::canonicalize(self.scratch.path())?;
         let document_module = document_module.map(|file| root.join(file));
-        super::check_through_build(unit, dependencies, false, entry, document, document_module)
+        super::check_through_build(
+            unit,
+            dependencies,
+            Path::new(&self.sysroot),
+            false,
+            entry,
+            document,
+            document_module,
+        )
     }
 }
 
@@ -487,5 +495,182 @@ fn verify_requested_planning_companions() -> Result<(), Failure> {
             "the check left {source} without its planning companion"
         );
     }
+    Ok(())
+}
+
+/// A check of a unit with its own Rust crate checks each call against the signature that crate declares: a wrong
+/// call is an ordinary, reproducible refusal at the call, never a missing type. A source-module check without main
+/// still completes Rust analysis; selecting that source as a declared program retains its entry refusal.
+#[test]
+fn a_check_reads_its_own_rust_crate() -> Result<(), Failure> {
+    let program = SharedLibrary::create_unit(
+        "program",
+        (
+            "main.incn",
+            "from rust::pair_native import from_rust\n\n\npub def from_incan() -> int:\n    return 17\n\n\n\
+             def main() -> None:\n    println(from_rust(\"two\"))\n",
+        ),
+        &[],
+    )?;
+    let root = fs::canonicalize(program.scratch.path())?;
+    let native = root.join("native.rs");
+    fs::write(
+        &native,
+        "pub fn from_rust(added: i64) -> i64 {\n    crate::from_incan() + added\n}\n",
+    )?;
+    let mut request = internal_models::MixedRustRequest {
+        root: root.display().to_string(),
+        source: native.display().to_string(),
+        name: "pair_native".into(),
+        edition: "2024".into(),
+        arguments: Vec::new(),
+        environment: Vec::new(),
+        dependencies: Some(program.directory("private")?.join("analysis.d").display().to_string()),
+        analysis_only: true,
+        graph: None,
+        incan_graph: None,
+    };
+    let path = root.join("request.crumb");
+    fs::write(&path, internal_models::encode_mixed_rust_request(&request)?)?;
+    let unit = incan_driver::unit::UnitDescription::read(&program.unit).map_err(|error| error.message)?;
+    let options = ["--mixed-rust-request".to_owned(), path.display().to_string()];
+    let dependencies = super::dependencies_with_check_products(&unit, &options, true)?;
+    let entry = Some(CheckSelection::Program(root.join("main.incn")));
+    let sysroot = Path::new(&program.sysroot);
+    let (output, _) = super::check_through_build(unit, dependencies, sysroot, false, entry, false, None)?;
+    let report = output.json.ok_or("the wrong call has no JSON report")?;
+    assert!(output.exit_code == 1 && output.reproducible, "{report}");
+    let report: serde_json::Value = serde_json::from_str(&report)?;
+    let refusal = &report["diagnostics"][0];
+    assert_eq!(refusal["code"], "INCAN-T0001", "{report}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("from_rust")),
+        "{report}"
+    );
+    assert_eq!(refusal["primary_span"]["start"]["line"], 9, "{report}");
+
+    // A module needs no process entry, but its Rust half must still finish analysis.
+    request.dependencies = Some(root.join("private/module-analysis.d").display().to_string());
+    fs::write(&path, internal_models::encode_mixed_rust_request(&request)?)?;
+    fs::write(root.join("main.incn"), "pub def from_incan() -> int:\n    return 17\n")?;
+    let run = |selection| -> Result<_, Failure> {
+        let unit = incan_driver::unit::UnitDescription::read(&program.unit).map_err(|error| error.message)?;
+        let dependencies = super::dependencies_with_check_products(&unit, &options, true)?;
+        Ok(super::check_through_build(unit, dependencies, sysroot, false, Some(selection), false, None)?.0)
+    };
+    let module = run(CheckSelection::Module(root.join("main.incn")))?;
+    assert_eq!(module.exit_code, 0, "{:?}", module.human_message);
+    assert!(
+        root.join("private/module-analysis.d").is_file(),
+        "the module never finished its shared Rust session"
+    );
+    let declared = run(CheckSelection::Program(root.join("main.incn")))?;
+    assert_missing_entry_report(&declared)?;
+
+    verify_native_check_diagnostics(&root, &native, run)
+}
+
+/// The same request-local collector keeps Rust codes, multiple authored files, uncoded errors and warning severity.
+fn verify_native_check_diagnostics(
+    root: &Path,
+    native: &Path,
+    run: impl Fn(CheckSelection) -> Result<incan_driver::check::CheckOutput, Failure>,
+) -> Result<(), Failure> {
+    fs::write(
+        native,
+        "pub fn from_rust(added: i64) -> i64 {\n    crate::from_incan() + missing\n}\n",
+    )?;
+    let refused = run(CheckSelection::Module(root.join("main.incn")))?;
+    assert_eq!(refused.exit_code, 1, "the module skipped Rust analysis");
+    assert!(!refused.reproducible, "a Rust refusal must not authorize replay");
+    let report: serde_json::Value = serde_json::from_str(&refused.json.ok_or("Rust errors have no JSON report")?)?;
+    assert_eq!(report["schema_version"], 2, "{report}");
+    assert_eq!(report["ok"], false, "{report}");
+    let diagnostics = report["diagnostics"]
+        .as_array()
+        .ok_or("Rust diagnostics are not an array")?;
+    let error = diagnostics
+        .iter()
+        .find(|item| item["code"] == "E0425")
+        .ok_or("E0425 was discarded")?;
+    assert_eq!(error["explain"], "incan explain E0425", "{report}");
+    assert_eq!(error["severity"], "error", "{report}");
+    assert_eq!(error["primary_span"]["file"], native.display().to_string(), "{report}");
+    assert_eq!(error["primary_span"]["start"]["line"], 2, "{report}");
+
+    // Separate authored Rust files and a code-less macro error keep their own places and messages.
+    fs::write(native, "mod other;\npub fn from_rust(_: i64) -> i64 { missing_root }\n")?;
+    let other_source = "\u{feff}// α\r\npub fn other() -> i64 {\r\n    missing_other\r\n}\r\n";
+    fs::write(root.join("other.rs"), other_source)?;
+    let output = run(CheckSelection::Module(root.join("main.incn")))?;
+    let report: serde_json::Value = serde_json::from_str(&output.json.ok_or("two Rust files have no report")?)?;
+    let errors: Vec<_> = report["diagnostics"]
+        .as_array()
+        .ok_or("missing diagnostics")?
+        .iter()
+        .filter(|item| item["code"] == "E0425")
+        .collect();
+    assert_eq!(errors.len(), 2, "{report}");
+    for (file, line) in [(native, 2), (root.join("other.rs").as_path(), 3)] {
+        assert!(
+            errors
+                .iter()
+                .any(|item| item["primary_span"]["file"] == file.display().to_string()
+                    && item["primary_span"]["start"]["line"] == line),
+            "{report}"
+        );
+    }
+    let other = errors
+        .iter()
+        .find(|item| item["primary_span"]["file"] == root.join("other.rs").display().to_string())
+        .ok_or("the second file's diagnostic was discarded")?;
+    assert_eq!(other["primary_span"]["start"]["column"], 5, "{report}");
+    assert_eq!(
+        other["primary_span"]["start"]["offset"],
+        other_source.find("missing_other").ok_or("no token")?,
+        "{report}"
+    );
+    fs::write(
+        native,
+        "compile_error!(\"repair this Rust source\");\npub fn from_rust(_: i64) -> i64 { 0 }\n",
+    )?;
+    let output = run(CheckSelection::Module(root.join("main.incn")))?;
+    let report: serde_json::Value = serde_json::from_str(&output.json.ok_or("code-less Rust error has no report")?)?;
+    let error = &report["diagnostics"][0];
+    assert_eq!(error["code"], "INCAN-R0001", "{report}");
+    assert_eq!(error["message"], "repair this Rust source", "{report}");
+    assert_eq!(error["primary_span"]["start"]["line"], 1, "{report}");
+
+    // A type mismatch is diagnosed during Rust body analysis, after the Incan continuation has succeeded.
+    fs::write(native, "pub fn from_rust(_: i64) -> i64 { \"wrong\" }\n")?;
+    let output = run(CheckSelection::Module(root.join("main.incn")))?;
+    assert_eq!(output.exit_code, 1);
+    assert!(!output.reproducible);
+    let report: serde_json::Value = serde_json::from_str(&output.json.ok_or("Rust analysis has no report")?)?;
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .ok_or("missing diagnostics")?
+            .iter()
+            .any(|item| item["code"] == "E0308"),
+        "{report}"
+    );
+
+    // An uncoded warning is still a warning, and a later check owns a fresh collection.
+    fs::write(native, "pub fn from_rust(added: i64) -> i64 { 0 }\n")?;
+    let output = run(CheckSelection::Module(root.join("main.incn")))?;
+    let report: serde_json::Value = serde_json::from_str(&output.json.ok_or("Rust warning has no report")?)?;
+    assert_eq!(report["ok"], true, "{report}");
+    let warnings = report["diagnostics"].as_array().ok_or("missing warnings")?;
+    assert!(
+        warnings.iter().any(|item| item["severity"] == "warning"
+            && item["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("unused variable"))),
+        "{report}"
+    );
+    assert!(warnings.iter().all(|item| item["severity"] != "error"), "{report}");
     Ok(())
 }

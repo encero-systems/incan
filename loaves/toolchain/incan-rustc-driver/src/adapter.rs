@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 mod active_plan;
 mod authored_diagnostics;
+pub(crate) use authored_diagnostics::CollectedDiagnostics;
 mod callbacks;
 mod compilation_session;
 mod completed_codegen;

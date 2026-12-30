@@ -46,6 +46,22 @@ pub(super) struct PreparedCheckedNative {
     pub(super) body_evaluations: usize,
 }
 
+impl PreparedCheckedNative {
+    /// Hand the settled bodies to the rustc session that also compiles the unit's own Rust crate.
+    pub(super) fn into_mixed(self, archive: Option<crate::adapter::MixedArchive>) -> crate::adapter::MixedBodies {
+        crate::adapter::MixedBodies {
+            checked: self.native,
+            report: self.report,
+            products: self.products.map(|records| records.root),
+            staging: Some(self.staging),
+            source_texts: self.captured_texts,
+            native_documentation: self.native_documentation,
+            published_sources: self.published_sources,
+            archive,
+        }
+    }
+}
+
 #[cfg(test)]
 impl PreparedCheckedNative {
     /// Exercise the worker's admission of the declarations and settled bodies against the fixture's sealed extents.

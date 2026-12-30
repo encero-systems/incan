@@ -12,6 +12,7 @@ use crate::typechecker::TypeChecker;
 pub(super) fn validate_invocation_events(
     facts: &TypeCheckInfo,
     graph: &flow::Graph,
+    closures: &super::locals::ClosureLocals<'_>,
     span: HirSourceSpan,
     invocation: &flow::Invocation,
     parameters: &[CallableParam],
@@ -71,7 +72,9 @@ pub(super) fn validate_invocation_events(
         let value_type = facts
             .checked_function_input(&parameter.ty)
             .map_or(&parameter.ty, |(_, value)| value);
+        let reusable = facts.reusable_callable_argument(closures, span, argument);
         let expected = if argument.access == IncanInputAccess::Owned
+            && !reusable
             && !facts.checked_input_copy_value(&graph.owner, value_type)?
         {
             flow::Access::Move
@@ -96,7 +99,7 @@ pub(super) fn validate_invocation_events(
             let ty = facts
                 .expr_type(argument.span)
                 .ok_or("stored argument has no checked value type")?;
-            let source_copy = facts.checked_input_copy_value(&graph.owner, ty)?;
+            let source_copy = reusable || facts.checked_input_copy_value(&graph.owner, ty)?;
             if (expected == flow::Access::Move) != (argument.access == IncanInputAccess::Owned && !source_copy) {
                 return Err("stored argument Copy semantics differ from its selected parameter");
             }

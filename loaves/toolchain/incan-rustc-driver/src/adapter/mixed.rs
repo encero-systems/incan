@@ -75,6 +75,7 @@ pub(crate) struct MixedCompiler {
     environment: std::collections::BTreeMap<String, String>,
     extern_names: BTreeSet<String>,
     analysis_only: bool,
+    diagnostics: Option<super::CollectedDiagnostics>,
 }
 
 impl MixedCompiler {
@@ -131,7 +132,13 @@ impl MixedCompiler {
             extern_names: inputs.externs.iter().map(|(name, _)| name.clone()).collect(),
             graph,
             analysis_only: inputs.source.analysis_only,
+            diagnostics: None,
         })
+    }
+
+    /// Attach this check's diagnostic collector to the emitter of its single native session. Builds leave it absent.
+    pub(crate) fn collect_diagnostics(&mut self, diagnostics: super::CollectedDiagnostics) {
+        self.diagnostics = Some(diagnostics);
     }
 
     /// Run resolution, the Incan body continuation, analysis, and linking in one pinned session. The continuation
@@ -180,6 +187,7 @@ impl MixedCompiler {
             environment: self.environment,
             extern_names: self.extern_names,
             analysis_only: self.analysis_only,
+            diagnostics: self.diagnostics,
         };
         *super::FAILURE.lock().map_err(|_| DriverError::State)? = None;
         let _locations = super::native_caller_locations::Scope::begin();
@@ -224,6 +232,7 @@ struct Mixed<F> {
     environment: std::collections::BTreeMap<String, String>,
     extern_names: BTreeSet<String>,
     analysis_only: bool,
+    diagnostics: Option<super::CollectedDiagnostics>,
 }
 
 impl<F> rustc_driver::Callbacks for Mixed<F>
@@ -232,7 +241,7 @@ where
 {
     /// Keep the authored Rust root and install the plan queries only for this native unit.
     fn config(&mut self, config: &mut Config) {
-        super::authored_diagnostics::configure(config);
+        super::authored_diagnostics::configure(config, self.diagnostics.take());
         config.opts.unstable_opts.threads = None;
         config.file_loader = Some(Box::new(self.scope.clone()));
         config.opts.logical_env.extend(std::mem::take(&mut self.environment));
