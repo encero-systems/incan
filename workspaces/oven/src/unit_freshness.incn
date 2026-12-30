@@ -59,8 +59,9 @@ from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
-from target_link import platform_identity
-from target_selection import output_profile, targets_apple
+from target_link import platform_identity, planned_link
+from link_scope import local_link_scope
+from target_selection import compile_only, output_profile, targets_apple
 
 const UNIT_DOMAIN: str = "incan.oven.unit/4"
 const INVOKE: bytes = b"invoke\x00"
@@ -760,6 +761,13 @@ pub def unit_key_with(
             compiler, described, source_contents(unit, project, graph, false)?,
             checking + native_dependencies, content_description, vocabulary, generated,
         )?.digest
+    # A plan and an executable publish different products but compile the same symbols and checked bodies.
+    if executable and compile_only() and not unit.vocabulary:
+        mut scope: list[str] = []
+        if planned_link()? is None:
+            scope = local_link_scope()?
+        key.digest = "sha256:" + fingerprint([key.digest, "compile-only-link-plan/1"] + scope)?
+        key.parts.append("compile-only-link-plan/1")
     mut descriptor = descriptor_digest(unit)?
     if unit.kind == "library":
         # Every library publishes receipts, including those without an optional checked-product profile.

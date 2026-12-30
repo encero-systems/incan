@@ -149,6 +149,7 @@ def compiler_arguments(
     arguments.extend(captured_source_arguments(toolchain))
     arguments.extend(compiled_arguments(
         unit.profile, key.codegen, unit.project_root, not library, dependency_source_roots(unit), toolchain.sysroot,
+        host_tool=unit.vocabulary,
     )?)
     arguments.extend(anchor_arguments(toolchain.closure_anchors)?)
     arguments.extend(archive_arguments(unit.c_archives))

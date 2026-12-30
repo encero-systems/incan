@@ -5,23 +5,27 @@ A target other than the host links against the platform files its support compon
 the published glibc sysroot. The link runs the managed Clang the support component carries for this build host, with
 that Clang's own `ld.lld`: one Clang release on every host, so only the platform files differ by target. A target
 whose final link needs platform files or a linker this host does not hold is refused before anything runs; its
-libraries and Loaf units still compile with `build --no-link`. Where the target's support record says the target host
-links (a Windows target), such a build records each omitted link as a plan the target host links from.
+libraries and Loaf units still compile with `build --no-link`. Every compile-only build records each omitted final
+link as a plan with its inputs. A target-host link keeps the support's typed platform contract; a link available here
+keeps its ordinary linker and argument order.
 """
 
 from std.fs import Path
 from rust::std::path import Path as RustPath
 from std.json import JsonValue
 from files import read_json
+from core_process import issuing_oven
 from home_paths import release_directory, toolchain_directory
 from toolchain_types import NativeCrate
 from unit_publication import import_payload
-from target_selection import COMPILE_ONLY_OPTION, build_host, compile_only, cross_target, toolchain_host
+from target_selection import (
+    COMPILE_ONLY_OPTION, build_host, compile_only, cross_target, toolchain_host, toolchain_linker, selected_target,
+)
 from pub::incan_platform.target_support import FinalLink, TargetSupportRecord
 from pub::incan_platform.target_names import DYNAMIC_LIBRARY_SUFFIXES, is_any_dynamic_library
 
-# The link argument that puts the link companion in plan mode (`incan-link`'s `PLAN_ARGUMENT`).
-pub const PLAN_ARGUMENT: str = "--incan-link-plan"
+pub from link_policy import PLAN_ARGUMENT
+from link_policy import RECORDED_LINKER_ARGUMENT, TARGET_HOST_LINK_ARGUMENT
 
 
 pub model TargetPlatform:
@@ -72,74 +76,147 @@ pub model CrossLink:
     pub tools: list[Path]
     pub platform: str
     pub recorded: bool = false
+    # The ordinary linker whose invocation the plan retains; empty for an ordinary link.
+    pub linker: str = ""
+    pub recorder: str = ""
+    pub stable_linker: str = ""
 
 
 pub def cross_link() -> Result[Option[CrossLink], str]:
     """
-    The final link of a build: none for a host build that links, a link here, a recorded link, or a refusal.
-
-    1. `--no-link` (`compile_only()`) records each final link as the plan the target host links from. It is refused
-       for a target that links here: a recording no host links from is no product.
-    2. Without it, a target whose support record says the target host links is refused, naming `--no-link`.
-    3. Only a target whose support record says it links here (a Linux GNU target) links on this host: its support
-       component names its sysroot and the managed Clang that links for it here. A support without a record is
-       refused like any other target whose link needs a licensed SDK.
-    4. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
+    1. Read the selected target's support once; the host needs no component record.
+    2. Own that selection while choosing its ordinary or recorded final link.
     """
-    target = cross_target()
-    mut record: Option[TargetSupportRecord] = None
-    if target != "":
-        record = TargetSupportRecord.read(toolchain_directory()?)?
-    target_host = match record:
-        Some(found) => found.final_link == FinalLink.TargetHost
-        None => false
-    # 1. A recorded link runs no linker and needs no platform files; its record is the target host's plan.
+    # 1. Both final-link variants inspect one admitted support value.
+    selection = LinkSelection.current()?
+    # 2. The returned command owns its metadata after this selection is released.
     if compile_only():
-        if not target_host:
-            linked_by = match target:
-                "" => "this host"
-                _ => target
-            return Err(
-                f"{COMPILE_ONLY_OPTION} records the link plan of a target whose support says the target host links; "
-                + f"{linked_by} links here, so build it without {COMPILE_ONLY_OPTION}",
-            )
-        return Ok(Some(recorded_link()?))
-    if target == "":
-        return Ok(None)
-    # 2. The target host links from the plan a compile-only build records.
-    if target_host:
-        return Err(
-            refused_link(target, "the target host, which links from the plan this host records")
-            + f"\n  libraries and Loaf units can still be built: build --target {target} {COMPILE_ONLY_OPTION}",
-        )
-    # 3. Licensed platform files are used where they are licensed and never distributed.
-    linked_here = match record:
-        Some(found) => found.final_link == FinalLink.Here
-        None => false
-    if not linked_here:
-        return Err(refused_link(target, "the SDK and runtime libraries of that platform, which are licensed per host"))
-    # The sysroot and the linker are part of the target's support, never discovered on the host.
-    platform = match target_platform()?:
-        Some(selected) => selected
-        None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
-    if platform.linker == "" or not Path(platform.linker).is_file():
-        return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
-    # 4. Clang finds the `ld.lld` installed beside it.
-    driver = Path(platform.linker)
-    lld = driver.parent().joinpath("ld.lld")
-    if not lld.is_file():
-        return Err(refused_link(target, f"the managed Clang's ld.lld, which is missing from {lld.0}"))
-    return Ok(Some(CrossLink(
-        arguments=[
-            "-C", f"linker={driver.0}",
-            "-C", f"link-arg=--target={target}",
-            "-C", f"link-arg=--sysroot={platform.sysroot.0}",
-            "-C", "link-arg=-fuse-ld=lld",
-        ],
-        tools=[driver, lld],
-        platform=platform.identity,
-    )))
+        return Ok(Some(selection.recorded()?))
+    return selection.ordinary()
 
+
+class LinkSelection:
+    """Own one target's support record while both final-link variants borrow that same selection."""
+
+    target: str
+    record: Option[TargetSupportRecord]
+
+    @staticmethod
+    pub def current() -> Result[LinkSelection, str]:
+        """Own the current target and its support with one component read and a private constructor."""
+        target = cross_target()
+        mut record: Option[TargetSupportRecord] = None
+        if target != "":
+            record = TargetSupportRecord.read(toolchain_directory()?)?
+        return Ok(LinkSelection(target=target, record=record))
+
+    pub def ordinary(self) -> Result[Option[CrossLink], str]:
+        """
+        Use the selection's already read support record for an ordinary link, without reopening that component.
+
+        1. The host uses its ordinary linker selection.
+        2. A target whose support record says the target host links is refused, naming `--no-link`.
+        3. A target whose support record says it links here (a Linux GNU target) uses its support
+           component's sysroot and the managed Clang that links for it here. A support without a record is
+           refused like any other target whose link needs a licensed SDK.
+        4. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
+        """
+        target = self.target
+        let record: Borrowed[Option[TargetSupportRecord]] = self.record
+        target_host = match record:
+            Some(found) => found.final_link == FinalLink.TargetHost
+            None => false
+        if target == "":
+            return Ok(None)
+        # 2. The target host links from the plan a compile-only build records.
+        if target_host:
+            return Err(
+                refused_link(target, "the target host, which links from the plan this host records")
+                + f"\n  libraries and Loaf units can still be built: build --target {target} {COMPILE_ONLY_OPTION}",
+            )
+        # 3. Licensed platform files are used where they are licensed and never distributed.
+        linked_here = match record:
+            Some(found) => found.final_link == FinalLink.Here
+            None => false
+        if not linked_here:
+            return Err(refused_link(
+                target, "the SDK and runtime libraries of that platform, which are licensed per host",
+            ))
+        # The sysroot and the linker are part of the target's support, never discovered on the host.
+        platform = match target_platform()?:
+            Some(selected) => selected
+            None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
+        if platform.linker == "" or not Path(platform.linker).is_file():
+            return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
+        # 4. Clang finds the `ld.lld` installed beside it.
+        driver = Path(platform.linker)
+        lld = driver.parent().joinpath("ld.lld")
+        if not lld.is_file():
+            return Err(refused_link(target, f"the managed Clang's ld.lld, which is missing from {lld.0}"))
+        return Ok(Some(CrossLink(
+            arguments=[
+                "-C", f"linker={driver.0}",
+                "-C", f"link-arg=--target={target}",
+                "-C", f"link-arg=--sysroot={platform.sysroot.0}",
+                "-C", "link-arg=-fuse-ld=lld",
+            ],
+            tools=[driver, lld],
+            platform=platform.identity,
+        )))
+
+    pub def recorded(self) -> Result[CrossLink, str]:
+        """
+        1. Select the issuing Oven's recorder and the installed development companion.
+        2. Retain the ordinary invocation's platform arguments and linker flavor from this same selection.
+        3. Carry the target-host resource policy without reopening the support record.
+        """
+        target = self.target
+        let record: Borrowed[Option[TargetSupportRecord]] = self.record
+        # 1. The recorder itself is an already linked host tool.
+        release = release_directory()?
+        document = read_json(release.joinpath("toolchain.json"))?
+        driver = required_text(document, "driver", selected_target())?
+        stable = link_companion(located(release, driver))
+        companion = Path(issuing_oven()?)
+        if not companion.is_file():
+            return Err(f"cannot record the final link: the issuing Oven {companion.0} is missing")
+        # 2. Replace the selected final linker after keeping its ordinary invocation.
+        mut arguments: list[str] = []
+        mut tools = [companion]
+        mut platform = ""
+        mut linker = "cc"
+        mut available_here = target == ""
+        mut target_host = false
+        if let Some(support) = record:
+            available_here = support.final_link == FinalLink.Here
+            target_host = support.final_link == FinalLink.TargetHost
+            if target_host:
+                # The command owns this small linker name after the borrowed support record is released.
+                linker = support.linker.clone()
+        if available_here:
+            if let Some(selected) = self.ordinary()?:
+                arguments = selected.arguments
+                tools += selected.tools
+                platform = selected.platform
+            else:
+                sysroot = located(release, required_text(document, "sysroot", selected_target())?)
+                if let Some(selected) = toolchain_linker(sysroot.0, selected_target())?:
+                    arguments = ["-C", f"linker={selected}", "-C", "linker-flavor=msvc-lld"]
+                    tools.append(Path(selected))
+        for index in range(0, len(arguments), 2):
+            if arguments[index + 1].startswith("linker="):
+                linker = arguments[index + 1][len("linker="):]
+                arguments[index + 1] = f"linker={companion.0}"
+        if f"linker={companion.0}" not in arguments:
+            arguments += ["-C", f"linker={companion.0}"]
+        arguments += ["-C", f"link-arg={PLAN_ARGUMENT}", "-C", f"link-arg={RECORDED_LINKER_ARGUMENT}{linker}"]
+        # 3. The restricted worker receives this policy as an explicit private flag.
+        if target_host:
+            arguments += ["-C", f"link-arg={TARGET_HOST_LINK_ARGUMENT}"]
+        return Ok(CrossLink(
+            arguments=arguments, tools=tools, platform=platform, recorded=true, linker=linker, recorder=companion.0,
+            stable_linker=stable.0,
+        ))
 
 pub def planned_link() -> Result[Option[TargetSupportRecord], str]:
     """The support record of the target whose final links this build records as plans (`--no-link`), if it does."""
@@ -163,24 +240,6 @@ pub def target_code_options(host_domain: bool) -> Result[list[str], str]:
     match TargetSupportRecord.read(toolchain_directory()?)?:
         Some(record) => return Ok(record.code_options())
         None => return Ok([])
-
-
-def recorded_link() -> Result[CrossLink, str]:
-    """The link that runs the selected toolchain's link companion in plan mode in place of a linker."""
-    release = release_directory()?
-    document = read_json(release.joinpath("toolchain.json"))?
-    text = document.require("driver").and_then((found) => found.expect_str()).map_err(
-        (error) => f"driver: {error.message()}",
-    )?
-    companion = link_companion(located(release, text))
-    if not companion.is_file():
-        return Err(f"cannot record the final link: the link companion {companion.0} is missing")
-    return Ok(CrossLink(
-        arguments=["-C", f"linker={companion.0}", "-C", f"link-arg={PLAN_ARGUMENT}"],
-        tools=[companion],
-        platform="",
-        recorded=true,
-    ))
 
 
 pub def link_companion(driver: Path) -> Path:

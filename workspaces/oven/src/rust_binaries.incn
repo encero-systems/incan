@@ -15,6 +15,13 @@ from codegen import (
 )
 from darwin_executable import normalize_release_executable
 from files import remove
+from local_link_plan import write_local_link_plan
+from link_scope import local_link_scope
+from target_link import planned_link
+from target_link_plan import write_link_plan
+from view_directory import replace_view_directory, view_directory
+from target_selection import PLAN_SUFFIX, compile_only, plan_inputs
+from pub::incan_platform.target_names import TargetNames
 from loaf_local_graph import LocalFacet
 from compiler_facts import fact_identity
 from observation import trace, trace_boundary
@@ -26,7 +33,7 @@ from rust_macro_files import macro_receipt_name, macro_sdk_receipt, place_macro_
 from rust_freshness import compilation_observations, dependency_arguments, inputs_unchanged, library_key
 from rust_freshness import relocate_dependencies
 from rust_bakery import claim_rust, rust_claim, rust_store, rust_unit_name, view_prior_evidence
-from bakery import fact_member, find, seal, staging, view
+from bakery import fact_member, find, has_files_under, seal, staging, view
 from bakery_records import Fact
 from generated_members import MEMBER_FORMAT, producer_identity, reusable_members
 from bakery_registration import Registration, lease_build_unit
@@ -120,7 +127,17 @@ model PreparedRustBinary:
             Some(staged.joinpath(f"{self.output_name}.{macro_receipt_name()}")),
         )?
         trace_boundary(f"rust-binary.{self.output_name}.emitted-linked")
-        normalize_release_executable(staged_binary, request.profile)?
+        if link.recorded:
+            if let Some(support) = planned_link()?:
+                names = TargetNames(triple=support.target)
+                root = Path(toolchain.sysroot)
+                write_link_plan(staged_binary, support, [
+                    root.joinpath(names.runtime_folder()), root.joinpath(f"lib/rustlib/{support.target}/lib"),
+                ])?
+            else:
+                write_local_link_plan(staged_binary, link.linker, link.platform)?
+        else:
+            normalize_release_executable(staged_binary, request.profile)?
         link.require_current(self.name)?
         current = binary_key(
             self.directory, staged_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
@@ -188,6 +205,8 @@ pub def compile_binary(
     mut output_name = name.clone()
     if testing:
         output_name = component(f"{test_role}-{name}-tests")
+    if compile_only() and not testing and facet.domain != DependencyDomain.Host:
+        output_name += PLAN_SUFFIX
     receipt = output_name + "." + macro_receipt_name()
     for file in [output_name, output_name + ".d", output_name + ".oven-unit", receipt,
                  macro_sdk_receipt(Path(receipt)).name()]:
@@ -209,7 +228,7 @@ pub def compile_binary(
     dependencies = directory.joinpath(f"{output_name}.d")
     # The output guard serializes the dependency scan and both views across producer keys and Bakeries.
     placement = io_result(binary.lock_exclusive())?
-    link = select_executable_link(request, environment, libraries)?
+    link = select_executable_link(request, environment, libraries, facet.domain == DependencyDomain.Host)?
     store = rust_store()?
     unit_name = rust_unit_name("binary", output_name, "")
     context = artifact_context(facet, declared, request.profile)?
@@ -268,6 +287,8 @@ pub def compile_binary(
 def place_unbaked_binary(staged_binary: Path, staged_dependencies: Path, binary: Path, dependencies: Path) -> Result[None, str]:
     """Place the local outputs and withdraw any earlier reusable producer records."""
     place(staged_binary, binary)?
+    if plan_inputs(staged_binary).is_dir():
+        replace_view_directory(plan_inputs(staged_binary), plan_inputs(binary))?
     place(staged_dependencies, dependencies)?
     for output in [binary, dependencies]:
         record = record_path(output)
@@ -325,6 +346,9 @@ def view_binary(
         if verification_execution_root()? is not None:
             _ = require_short_test_path(launch)?
     view(store, fact, output, launch, Some(origins))?
+    inputs = plan_inputs(Path(output)).0
+    if has_files_under(fact, inputs):
+        view_directory(store, fact, plan_inputs(binary), inputs)?
     dependencies = f"{output}.d"
     view(store, fact, dependencies, directory.joinpath(dependencies), Some(origins))?
     receipt = f"{output}.{macro_receipt_name()}"
@@ -484,6 +508,8 @@ def binary_key(
         test_source=test_source,
     )?
     if key.digest != "":
+        if link.recorded and planned_link()? is None:
+            key.digest = "sha256:" + fingerprint([key.digest] + local_link_scope()?)?
         key.digest = "sha256:" + producer_identity([key.digest, output_name])?
         key.parts.append(f"members {MEMBER_FORMAT} {output_name}")
     if link.refusal != "":

@@ -57,8 +57,7 @@ pub def selected_target() -> str:
 
 # A link plan is placed under its program's name with this added, and the files its link reads beside it, under the
 # plan's name with `PLAN_INPUTS_SUFFIX` added.
-pub const PLAN_SUFFIX: str = ".link-plan"
-pub const PLAN_INPUTS_SUFFIX: str = ".inputs"
+pub from link_policy import PLAN_SUFFIX, PLAN_INPUTS_SUFFIX
 
 
 pub def plan_inputs(plan: Path) -> Path:

@@ -1,0 +1,35 @@
+"""Shared link-protocol and deterministic-output constants, independent of build preparation."""
+
+# The private argument through which rustc selects Oven's compile-only recorder.
+pub const PLAN_ARGUMENT: str = "--incan-link-plan"
+# The UUID salt supplied by Oven to ordinary native links.
+pub const DARWIN_UUID_SALT: str = "incan.native.uuid/1"
+
+# The output-plan suffix and its adjacent retained-input directory suffix.
+pub const PLAN_SUFFIX: str = ".link-plan"
+pub const PLAN_INPUTS_SUFFIX: str = ".inputs"
+# Private recorder inputs: the target-host resource policy and the ordinary linker replaced by the recorder.
+pub const TARGET_HOST_LINK_ARGUMENT: str = "--incan-link-target-host"
+pub const RECORDED_LINKER_ARGUMENT: str = "--incan-record-linker="
+# The controller-owned publication slot survives a native compiler's private incremental output name.
+pub const PLAN_OUTPUT_ARGUMENT: str = "--incan-link-output="
+pub const RECORDED_LINK_MARKER: bytes = b"incan.recorded-link/1\n"
+
+
+pub def records_final_link(arguments: list[str]) -> bool:
+    """Recognize the recorder selection in rustc's packed or two-argument code-generation option spelling."""
+    return f"-Clink-arg={PLAN_ARGUMENT}" in arguments or f"link-arg={PLAN_ARGUMENT}" in arguments
+
+
+pub def records_target_host_link(arguments: list[str]) -> bool:
+    """Whether the omitted final link uses the installed target-host SDK contract."""
+    return records_final_link(arguments) and (
+        f"-Clink-arg={TARGET_HOST_LINK_ARGUMENT}" in arguments
+        or f"link-arg={TARGET_HOST_LINK_ARGUMENT}" in arguments
+    )
+
+
+pub const LINK_ENVIRONMENT_NAMES: FrozenList[str] = [
+    "PATH", "SystemRoot", "LIB", "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "COMPILER_PATH", "LIBRARY_PATH",
+    "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS", "LC_ALL", "ZERO_AR_DATE", "RC_UUID_SALT", "VSLANG",
+]

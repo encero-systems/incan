@@ -196,7 +196,7 @@ pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_lo
 
 pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, str]:
     """
-    1. Build a consumer against its workspace member's public helper.
+    1. Compile a consumer without its final link, retaining the workspace vocabulary's executable desugarer.
     2. Remove the helper re-export with the provider and consumer still using the same Bakery.
     3. Require a refusal of the removed export exactly once.
     """
@@ -210,8 +210,12 @@ pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, s
         "deps/recipes/src/facade.incn", "deps/recipes/src/implementation.incn",
         "deps/recipes/vocabulary/entry.incn",
     ])?
-    before = build_vocabulary_consumer(project, store)?
+    before = build_vocabulary_consumer(project, store, compile_only=true)?
     assert before.succeeded, before.errors
+    assert "compiled, not linked" in before.output
+    output = project.joinpath(f"target/incan/release/bin/{host_program('main')}.link-plan")
+    assert output.is_file() and Path(output.0 + ".inputs").is_dir()
+    assert not output.parent().joinpath(host_program("main")).exists()
     # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
     exports = project.joinpath("deps/recipes/src/lib.incn")
     original = read(exports)?
@@ -227,10 +231,12 @@ pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, s
     return Ok(None)
 
 
-def build_vocabulary_consumer(project: Path, store: Path) -> Result[Run, str]:
+def build_vocabulary_consumer(project: Path, store: Path, compile_only: bool = false) -> Result[Run, str]:
     """Build the same executable entry against the same physical store across a provider edit."""
     mut command = Command.new(engine_binary())
     command.current_dir(project.0).args(["build", "src/main.incn", "--profile", "release"])
+    if compile_only:
+        command.arg("--no-link")
     return run(command, store)
 
 

@@ -78,7 +78,7 @@ from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from preparation_evidence import PreparationCause, record_compiler_refusal
 from rust_registry import selected_registry
 from target_link import cross_link
-from target_selection import baked_selection
+from target_selection import compile_only, baked_selection
 from rust_read_evidence import READ_SOURCE_MEMBER, record_read_sources
 from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_build import (
@@ -889,7 +889,10 @@ pub def library_compile_arguments(
     if request.publisher is not None:
         unit_options = ["--cap-lints", "allow"]
     # A procedural macro or other shared library compiled for another target links against that target's files.
-    if declared.kind in ["proc-macro", "dylib", "cdylib"] and "--target" in linked:
+    if (
+        (not compile_only() or facet.domain != DependencyDomain.Host)
+        and declared.kind in ["proc-macro", "dylib", "cdylib"] and "--target" in linked
+    ):
         if let Some(link) = cross_link()?:
             unit_options = unit_options + link.arguments
     return Ok(

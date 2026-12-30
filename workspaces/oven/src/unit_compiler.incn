@@ -76,7 +76,10 @@ from error_text import json_result
 from json_fields import required_int, required_text
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.target_names import TargetNames
-from target_link import planned_link
+from link_policy import PLAN_OUTPUT_ARGUMENT
+from target_selection import compile_only
+from target_link import cross_link, planned_link
+from local_link_plan import write_local_link_plan
 from target_link_plan import write_link_plan
 
 
@@ -219,14 +222,19 @@ pub def compile_prepared_unit_completion(
         return Ok(PreparedUnitCompletion(code=outcome.code, rejection=outcome.rejection))
     verify_mixed_rust(unit, toolchain, output)?
     # A recorded final link leaves its plan at the output, for the target host to link (RFC 163).
-    if executable:
+    if executable and compile_only() and not unit.vocabulary:
         if let Some(support) = planned_link()?:
             names = TargetNames(triple=support.target)
             sysroot = Path(toolchain.sysroot)
             runtime = [sysroot.joinpath(names.runtime_folder()), sysroot.joinpath(f"lib/rustlib/{support.target}/lib")]
             write_link_plan(output, support, runtime)?
         else:
-            normalize_release_executable(output, unit.profile)?
+            link = match cross_link()?:
+                Some(selected) => selected
+                None => return Err("a compile-only build has no link recorder")
+            write_local_link_plan(output, link.linker, link.platform, link.stable_linker)?
+    elif executable:
+        normalize_release_executable(output, unit.profile)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":
         if let Some(checked_output) = options.library_checked_output:
             if let Err(reason) = checker_record_counts(checked_output, issued_unit=Some(path)):
@@ -274,12 +282,15 @@ def prepared_native_arguments(
         dependency_source_roots(unit),
         toolchain.sysroot,
         source_prefix,
+        host_tool=unit.vocabulary,
     )? + anchor_arguments(toolchain.closure_anchors)? + shared_arguments(
         unit,
         toolchain,
         options.development,
         options.shared_store.clone(),
     )? + archive_arguments(unit.c_archives)
+    if executable and compile_only() and not unit.vocabulary:
+        native += ["--rustc-arg", f"-Clink-arg={PLAN_OUTPUT_ARGUMENT}{output.0}"]
     # Generated adapters retain their project-relative debug filenames when their physical output owner changes.
     if unit.vocabulary:
         if let Some(directory) = unit.build_output:

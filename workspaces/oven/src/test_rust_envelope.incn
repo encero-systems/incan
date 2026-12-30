@@ -6,8 +6,8 @@ from std.encoding.hex import hexlify, unhexlify
 from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from std.testing import fail
-from rust::std::process import Command, Output, id
-from files import make_directory, write as write_file
+from rust::std::process import Command, Output
+from files import make_directory, read, write as write_file
 from error_text import encoding_result
 from home_paths import home
 from registry_configuration import read_registries
@@ -121,22 +121,36 @@ pub def test_rust_facet_local_native_linkage_names_the_supported_boundary() -> N
 pub def test_rust_facet_core_host_and_feature_selection() -> Result[None, str]:
     """
     1. Require plain and scoped compile requests to name only the pinned rustc or driver.
-    2. Build and run with a registry dependency while the configured registry route is unreachable.
-    3. Disable defaults and explicitly select the feature, requiring the corresponding program results.
+    2. Lock, build and run with a registry dependency while the configured registry route is unreachable.
+    3. Refuse a stale locked selection, then select features without rewriting the existing lock.
     4. Refuse an unavailable dependency by name without consulting the configured registry.
     """
     # 1. The launcher exposes command requests, not a persisted child-program inventory.
     require_direct_compilers()?
     mut sample = fixture()?
     sample.configure_unavailable_registry()?
-    # 2. A fresh owner uses the admitted registry supply, not the unreachable endpoint.
-    sample.build([])?
+    # 2. Locked builds require a lock; creating it uses the admitted supply, not the unreachable endpoint.
+    missing = sample.invoke(["--locked"])?
+    missing_diagnostic = decoded(missing.stdout) + decoded(missing.stderr)
+    assert not missing.status.success(), missing_diagnostic
+    assert "oven.lock" in missing_diagnostic and "oven lock" in missing_diagnostic, missing_diagnostic
+    assert not sample.project.joinpath("oven.lock").exists(), "a build wrote the missing lock"
+    locked = sample.invoke([], "lock")?
+    assert locked.status.success(), decoded(locked.stdout) + decoded(locked.stderr)
+    lock = read(sample.project.joinpath("oven.lock"))?
+    sample.build(["--locked"])?
     sample.require_value("42")?
-    # 3. Both command-line feature selections use the same source and manifest.
+    assert read(sample.project.joinpath("oven.lock"))? == lock, "a locked build rewrote the lock"
+    # 3. A changed selection needs a new lock; ordinary feature selections leave the old lock intact.
+    stale = sample.invoke(["--locked", "--no-default-features"])?
+    stale_diagnostic = decoded(stale.stdout) + decoded(stale.stderr)
+    assert not stale.status.success(), stale_diagnostic
+    assert "would change" in stale_diagnostic and "oven lock" in stale_diagnostic, stale_diagnostic
     sample.build(["--no-default-features"])?
     sample.require_value("7")?
     sample.build(["--no-default-features", "--features", "chosen"])?
     sample.require_value("42")?
+    assert read(sample.project.joinpath("oven.lock"))? == lock, "feature selection rewrote the lock"
     # 4. A registry miss must stay a named refusal rather than attempting an online fallback.
     manifest = PROJECT + BINARY + DEPENDENCY.replace("=1.0.151", "=999.0.0")
     sample.write("loaf.toml", manifest)?
@@ -149,10 +163,31 @@ pub def test_rust_facet_core_host_and_feature_selection() -> Result[None, str]:
 
 
 pub def test_rust_facet_core_cache_reuse() -> Result[None, str]:
-    """A second ordinary build of the same Loaf compiles no Rust unit and keeps a runnable product."""
+    """
+    1. Give fresh owners distinct cold source bytes; reuse a Loaf after inert Cargo files and build scripts change.
+    2. Recompile an edited library and run its new value, then reuse the original result when its source returns.
+    """
     mut sample = fixture()?
+    # 1. Fresh owners need distinct cold sources; inert Cargo files must not invalidate an admitted compile.
+    other = fixture()?
+    original = read(sample.project.joinpath("src/lib.rs"))?
+    assert original != read(other.project.joinpath("src/lib.rs"))?, "fresh Rust owners shared the same cold source"
     cold = sample.build([])?
     assert "compiled envelope" in cold, cold
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    sample.write("Cargo.toml", "this is not valid TOML or a Loaf manifest\n")?
+    sample.write("Cargo.lock", "this is not a Cargo lock\n")?
+    sample.write("build.rs", "compile_error!(\"Oven must not compile a build script\");\n")?
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    # 2. Unlike those inert files, an authored library edit changes the compilation and runnable result.
+    sample.write("src/lib.rs", original.replace('"42"', '"43"'))?
+    edited = sample.build([])?
+    assert "compiled envelope" in edited, edited
+    sample.require_value("43")?
+    sample.require_reuse([])?
+    sample.write("src/lib.rs", original)?
     sample.require_reuse([])?
     sample.require_value("42")?
     return Ok(None)
@@ -160,18 +195,22 @@ pub def test_rust_facet_core_cache_reuse() -> Result[None, str]:
 
 pub def test_rust_facet_core_relocation() -> Result[None, str]:
     """
-    1. Build the Loaf and move its complete source and view to a different directory.
-    2. Rebuild through the public entry point and require reuse and the same runnable result.
+    1. Lock and build the Loaf and move its complete source, lock and view to a different directory.
+    2. Rebuild in locked mode and require reuse, unchanged lock bytes and the same runnable result.
     """
     mut sample = fixture()?
     # 1. Rename the whole owner, including its view, without changing its authored inputs.
-    sample.build([])?
+    locked = sample.invoke([], "lock")?
+    assert locked.status.success(), decoded(locked.stdout) + decoded(locked.stderr)
+    lock = read(sample.project.joinpath("oven.lock"))?
+    sample.build(["--locked"])?
     moved = sample.scratch.path().joinpath("moved")
     io_result(sample.project.rename(moved))?
     sample.project = moved
     # 2. The physical checkout path is not a compilation input.
-    sample.require_reuse([])?
+    sample.require_reuse(["--locked"])?
     sample.require_value("42")?
+    assert read(sample.project.joinpath("oven.lock"))? == lock, "relocation rewrote the lock"
     return Ok(None)
 
 
@@ -194,15 +233,17 @@ model RustExample:
     product: Option[str] = None
     configured_home: Option[Path] = None
 
-    def invoke(self, arguments: list[str]) -> Result[Output, str]:
+    def invoke(self, arguments: list[str], action: str = "build") -> Result[Output, str]:
         """Run the selected Oven with the fixture's owner and inherit its clone-only home and tools."""
         oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
         mut command = Command.new(oven)
-        command.args(["build", self.project.0] + arguments).current_dir(self.project.0).env("OVEN_OWNER", "off")
+        command.args([action, self.project.0] + arguments).current_dir(self.project.0).env("OVEN_OWNER", "off")
+        # This standalone Rust Loaf uses installed standard artifacts, not the test harness's checkout overlay.
+        command.env_remove("INCAN_STDLIB")
         if let Some(selected) = self.configured_home:
             command.env("INCAN_HOME", selected.0)
         return command.output()
-            .map_err((error) => f"cannot build Rust envelope fixture: {error}")
+            .map_err((error) => f"cannot {action} Rust envelope fixture: {error}")
 
     def configure_unavailable_registry(mut self) -> Result[None, str]:
         """Give this fixture its own operator config while sharing the selected installation's admitted units."""
@@ -261,15 +302,19 @@ model RustExample:
 
 
 def fixture() -> Result[RustExample, str]:
-    """Create a fresh library and binary Loaf with one default feature and an installed registry dependency."""
+    """Create a fresh Rust Loaf with a default feature, installed registry dependency and inert Cargo files."""
     scratch = scratch_directory()?
     project = scratch.path().joinpath("original")
     features = "[project.features]\ndefault=['chosen']\nchosen=[]\n"
     example = RustExample(scratch=scratch, project=project)
     example.write("loaf.toml", PROJECT + features + BINARY + DEPENDENCY)?
-    # Each test process supplies new source bytes, so an earlier test cannot stand in for its cold build.
-    example.write("src/lib.rs", f"// fixture instance {id()}\n" + LIBRARY)?
+    # Each fresh scratch owner supplies new source bytes, including for fixtures in the same process.
+    example.write("src/lib.rs", f"// fixture instance {example.scratch.path().name()}\n" + LIBRARY)?
     example.write("src/main.rs", PROGRAM)?
+    # Even a cold build must ignore neighboring Cargo metadata and never compile this script.
+    example.write("Cargo.toml", "[this is invalid Cargo metadata\n")?
+    example.write("Cargo.lock", "[this is not a Cargo lock\n")?
+    example.write("build.rs", "compile_error!(\"a build script is not an Oven unit\");\n")?
     return Ok(example)
 
 
