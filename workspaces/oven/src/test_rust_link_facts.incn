@@ -1,12 +1,15 @@
 """A build fact's link work (RFC 119 rule 6) compiles its C objects with the declared, owner-resolved compiler."""
 
 from rust::std::env::consts import OS
+from rust::incan_std_testing import TestEnv
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
+from closure_compile import ClosureOptions
 from closure_fixture import archived, indexed, installed_oven, items, produce_closure, registry_entry, rooted, text
+from closure_launcher_binding import run_compile_closure
 from files import make_directory, parse_json, read, write
 from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
 from observation import file_digest
@@ -43,9 +46,9 @@ library = { kind = "static", name = "twice" }
 """
 
 
-def link_owner_identity(compiler_digest: str) -> str:
-    """The owner inventory identity of the fixture's compiler and its two empty typed directories."""
-    inventory = f"file\t{COMPILER_PATH}\tsha256:{compiler_digest}\ndir\tresource\t\ndir\tsdk\t\n"
+def link_owner_identity(compiler_digest: str, resources: str = "") -> str:
+    """The owner inventory identity of the fixture's compiler, its typed directories and any `resources` lines."""
+    inventory = f"file\t{COMPILER_PATH}\tsha256:{compiler_digest}\ndir\tresource\t\n{resources}dir\tsdk\t\n"
     return "sha256:" + hexlify(sha256.digest(inventory.encode("utf-8")))
 
 
@@ -121,11 +124,25 @@ def linked_library(result: Path) -> Result[tuple[Path, str], str]:
     return Ok(libraries[0])
 
 
+def linked_unit(result: Path) -> Result[str, str]:
+    """The unit identity the closure document gives `crates-io/linked`."""
+    document = parse_json(read(result.joinpath("closure.json"))?)?
+    for unit in items(document, "units")?:
+        if text(unit, "loaf")? == "crates-io/linked":
+            return text(unit, "unit")
+    return Err(f"{result.0}: no linked unit")
+
+
 def defines_twice(library: Path) -> Result[bool, str]:
     """Whether the library carries the C object's `incan_twice` definition, as the static archive bundled it."""
+    return defines(library, "incan_twice")
+
+
+def defines(library: Path, symbol: str) -> Result[bool, str]:
+    """Whether the library's archive defines the C `symbol`."""
     listed = Command.new("nm").args(["-g", "--defined-only", library.0]).output().map_err((error) => str(error))?
     symbols = str(from_utf8(listed.stdout).map_err((error) => str(error))?)
-    return Ok(" T _incan_twice" in symbols or " T incan_twice" in symbols)
+    return Ok(f" T _{symbol}\n" in symbols or f" T {symbol}\n" in symbols)
 
 
 pub def test_a_link_fact_builds_its_static_library_with_the_owner_s_verified_compiler() -> Result[None, str]:
@@ -188,3 +205,117 @@ pub def test_a_link_fact_builds_its_static_library_with_the_owner_s_verified_com
     assert not local.status.success(), "a local project ran registry link work"
     assert "outside local intake" in local_stderr, local_stderr
     return Ok(None)
+
+
+pub def test_a_named_substitute_owner_compiles_a_link_fact_recorded_under_another_owner(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    The local owner has the recorded roles and compiler but one more resource, so its identity differs:
+
+    1. As an offered owner it is refused, and so is a substitute without the recorded SDK role.
+    2. As the named substitute it compiles the fact.
+    3. The recorded owner, once offered, goes before the substitute and gets a unit of its own.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    rustc = rust_compiler(load_toolchain()?)
+    recorded = root.joinpath("recorded")
+    compiler_digest = stage_link_owner(recorded)?
+    recorded_identity = link_owner_identity(compiler_digest)
+    local = root.joinpath("local")
+    _ = stage_link_owner(local)?
+    write(local.joinpath("resource/extra"), "local\n")?
+    loaf = linked_loaf(root, rustc, recorded_identity, compiler_digest)?
+    sources, index, lock = published(root, loaf, host_triple(rustc)?)?
+
+    # 1. An offered owner must be the recorded one, and a substitute must have its roles.
+    offered = root.joinpath("offered")
+    offered_refusal = refused_owner(publish_under(env, lock, sources, index, offered, local.0, ""))
+    assert f"no configured link owner matches {recorded_identity}" in offered_refusal, offered_refusal
+    without_sdk = root.joinpath("without-sdk")
+    _ = stage_link_owner(without_sdk)?
+    io_result(without_sdk.joinpath("sdk").rmdir())?
+    incomplete = root.joinpath("incomplete")
+    incomplete_refusal = refused_owner(publish_under(env, lock, sources, index, incomplete, "", without_sdk.0))
+    assert "sdk: the compiler owner has no such member" in incomplete_refusal, incomplete_refusal
+    assert not offered.exists() and not incomplete.exists(), "a refused owner published a closure"
+
+    # 2. The substitute compiles the fact.
+    named = root.joinpath("named")
+    publish_under(env, lock, sources, index, named, "", local.0)?
+    named_library, _named_payload = linked_library(named)?
+    assert defines_twice(named_library)?, f"{named_library.0} lacks the linked C object"
+
+    # 3. The same objects under the recorded owner are another unit, in the same Bakery.
+    proven = root.joinpath("proven")
+    publish_under(env, lock, sources, index, proven, recorded.0, local.0)?
+    assert linked_unit(proven)? != linked_unit(named)?, "the substitute's unit answered the recorded owner's request"
+    return Ok(None)
+
+
+pub def test_the_offered_owner_decides_between_facts_of_one_binding(mut env: TestEnv) -> Result[None, str]:
+    """
+    A registry keeps one fact for each compiler owner of a binding. The two owners here differ in one resource, and
+    each fact compiles its C function under a name of its own:
+
+    1. Each owner, offered alone, selects its own fact, whatever substitute is named.
+    2. A substitute alone, no owner and both owners select nothing: the refusal names both owners and publishes nothing.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    rustc = rust_compiler(load_toolchain()?)
+    first = root.joinpath("first")
+    compiler_digest = stage_link_owner(first)?
+    second = root.joinpath("second")
+    _ = stage_link_owner(second)?
+    write(second.joinpath("resource/extra"), "second\n")?
+    first_identity = link_owner_identity(compiler_digest)
+    extra = file_digest(second.joinpath("resource/extra"))?
+    second_identity = link_owner_identity(compiler_digest, f"file\tresource/extra\tsha256:{extra}\n")
+    loaf = linked_loaf(root, rustc, first_identity, compiler_digest)?
+    manifest = read(loaf.joinpath("loaf.toml"))?
+    facts = "[[rust.facts]]" + manifest.split("[[rust.facts]]")[1]
+    other_fact = facts.replace(first_identity, second_identity).replace("-O2", "-Dincan_twice=incan_second")
+    write(loaf.joinpath("loaf.toml"), manifest + "\n" + other_fact)?
+    sources, index, lock = published(root, loaf, host_triple(rustc)?)?
+
+    # 1. The offered directory proves exactly one of the two.
+    for name, offered, other, symbol in [
+        ("under-first", first, second, "incan_twice"), ("under-second", second, first, "incan_second"),
+    ]:
+        out = root.joinpath(name)
+        publish_under(env, lock, sources, index, out, offered.0, other.0)?
+        library, _payload = linked_library(out)?
+        assert defines(library, symbol)?, f"{name}: the library does not define {symbol}"
+
+    # 2. Nothing else chooses between them.
+    for owners, substitute, count in [("", second.0, 0), ("", "", 0), (f"{first.0}:{second.0}", "", 2)]:
+        out = root.joinpath("undecided")
+        refusal = refused_owner(publish_under(env, lock, sources, index, out, owners, substitute))
+        assert f"proves {count} of them" in refusal, refusal
+        assert first_identity in refusal and second_identity in refusal, refusal
+        assert not out.exists(), "an undecided fact published a closure"
+    return Ok(None)
+
+
+def publish_under(
+    mut env: BorrowedMut[TestEnv], lock: Path, sources: Path, index: Path, out: Path, owners: str, substitute: str,
+) -> Result[None, str]:
+    """Publish the lock's Loaf with this tree's producer, under an invocation that names these link owners."""
+    env.set("INCAN_OVEN_LINK_OWNERS", owners)
+    env.set("INCAN_OVEN_LINK_OWNER_SUBSTITUTE", substitute)
+    options = ClosureOptions(
+        locks=[lock.0], profile="release", sources=sources.0, index=index.0, out=out.0,
+    )
+    _ = run_compile_closure(options)?
+    return Ok(None)
+
+
+def refused_owner(outcome: Result[None, str]) -> str:
+    """The producer's refusal; a publication fails the case."""
+    match outcome:
+        Ok(_) =>
+            assert false, "an owner that decides nothing was accepted"
+            return ""
+        Err(reason) => return reason

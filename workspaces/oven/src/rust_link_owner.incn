@@ -23,6 +23,7 @@ from pub::incan_platform.error_text import io_result
 const ENTRY_KIND_FIELD: int = 0
 const ENTRY_VALUE_FIELD: int = 2
 
+pub const LINK_OWNERS: str = "INCAN_OVEN_LINK_OWNERS"
 pub const LINK_OWNER_SUBSTITUTE: str = "INCAN_OVEN_LINK_OWNER_SUBSTITUTE"
 
 
@@ -49,9 +50,7 @@ pub def select_link_owner(link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
     """Look only at the publisher operator's explicit candidates and prove each under the same recorded fact."""
     resource, sysroot = owner_representation(link)?
     mut refused: list[str] = []
-    for directory in get_or("INCAN_OVEN_LINK_OWNERS", "").split(":"):
-        if directory == "":
-            continue
+    for directory in offered_owners():
         match verify_link_owner(PublisherOwner(root=Path(directory), resource=resource, sysroot=sysroot), link, false):
             Ok(verified) => return Ok(verified)
             Err(reason) => refused.append(f"{directory}: {reason}")
@@ -59,6 +58,32 @@ pub def select_link_owner(link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
     if substitute != "":
         return verify_link_owner(PublisherOwner(root=Path(substitute), resource=resource, sysroot=sysroot), link, true)
     return Err(f"{link.name}: no configured link owner matches {link.executable.owner}\n{"\n".join(refused)}")
+
+
+pub def owner_mismatches(link: LinkRecord) -> Result[Option[list[str]], str]:
+    """
+    Why no offered directory holds exactly the owner this link records, one line each, or nothing when one does. The
+    substitute is not asked. A directory whose compiler is another file is passed over without reading its inventory.
+    """
+    resource, sysroot = owner_representation(link)?
+    mut refused: list[str] = []
+    for directory in offered_owners():
+        executable = Path(directory).joinpath(link.executable.path)
+        if not executable.is_file():
+            refused.append(f"{directory}: it has no {link.executable.path}")
+            continue
+        if "sha256:" + file_digest(executable)? != link.executable.digest:
+            refused.append(f"{directory}: its compiler is not the one of {link.executable.owner}")
+            continue
+        match verify_link_owner(PublisherOwner(root=Path(directory), resource=resource, sysroot=sysroot), link, false):
+            Ok(_) => return Ok(None)
+            Err(reason) => refused.append(f"{directory}: {reason}")
+    return Ok(Some(refused))
+
+
+def offered_owners() -> list[str]:
+    """The owner directories the publisher's operator offers, in their order."""
+    return [directory for directory in get_or(LINK_OWNERS, "").split(":") if directory != ""]
 
 
 def owner_representation(link: LinkRecord) -> Result[Tuple[str, str], str]:
@@ -157,6 +182,8 @@ def inventoried(root: Path, relative: str, mut entries: Dict[str, str], mut link
         entries[relative] = f"symlink\t{relative}\t{target}"
         links[relative] = target
         return Ok(None)
+    if not location.exists():
+        return Err(f"{relative}: the compiler owner has no such member")
     physical = io_result(location.resolve())?
     expected = root.joinpath(without_dot(relative))
     if physical.0 != expected.0 and relative != ".":
