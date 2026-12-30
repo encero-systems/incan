@@ -467,7 +467,8 @@ pub(crate) fn prepare_frame_declaration(
     } else {
         (declared_type, Ok(None))
     };
-    let program_entry = is_program_entry(module, body);
+    // The test unit leaves process setup to its harness, even when it has not collected its first test yet.
+    let program_entry = !program.test_unit && is_program_entry(module, body);
     // An async test's executor runner installs the same hook, which keeps the capture this entry selects; a generator
     // body is never a test's entry.
     let test_entry = !program_entry

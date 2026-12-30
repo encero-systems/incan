@@ -1,6 +1,11 @@
-from main import shown
+from main import main, shown
 
 
 pub def doubled() -> int:
     """Double the value that the program's entry module names."""
     return shown() * 2
+
+
+pub def call_entry() -> None:
+    """Call the public main from the module that imports its helper."""
+    main()

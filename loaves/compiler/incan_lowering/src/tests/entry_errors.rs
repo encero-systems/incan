@@ -99,6 +99,17 @@ fn unit_results_admit_reportable_union_members() {
     }
     carriers[1].variants[0].fields[0] = PlanType::String;
     assert!(!crate::frame_instances::entry_result(&module, &output, &carriers));
+
+    // An authored call constructs main's future with its ordinary output, without running a process executor.
+    let mut asynchronous = super::bodies::empty_body("main");
+    asynchronous.is_async = true;
+    asynchronous.return_type =
+        incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int);
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    assert!(
+        crate::async_::source_future_storage(&constructors, &module, &asynchronous, &[], &[], false)
+            .is_ok_and(|(captures, output)| captures.is_empty() && output == PlanType::Int)
+    );
 }
 
 /// A unit of an unknown kind is refused, and the refusal renders exactly the text the corpus records for it.
@@ -159,7 +170,12 @@ fn selected_test_roster_keeps_checked_order_and_async_wrappers() -> Result<(), S
     use crate::program_entries::PlanEntries;
 
     let mut context = BodyIrModule::declarations_only("entry".into());
-    for (name, async_) in [("test_sync", false), ("test_async", true), ("test_ignored", false)] {
+    for (name, async_) in [
+        ("main", false),
+        ("test_sync", false),
+        ("test_async", true),
+        ("test_ignored", false),
+    ] {
         let mut body = super::bodies::empty_body(name);
         body.canonical = Some(CanonicalSymbolId::module_declaration(
             vec!["entry".into()],
@@ -170,6 +186,38 @@ fn selected_test_roster_keeps_checked_order_and_async_wrappers() -> Result<(), S
         body.is_async = async_;
         context.bodies.push(body);
     }
+    context.program_entrypoints.push(
+        context.bodies[0]
+            .canonical
+            .clone()
+            .ok_or("test fixture main has no checked identity")?,
+    );
+    // Compilation and the refusal census select the same unit kind at their shared layout boundary.
+    for kind in ["test", "program", "library"] {
+        let constructors = std::sync::Arc::new(crate::native_type_identity::constructor_index(&[]));
+        let program = crate::lowering::initial_plan_roots(
+            constructors,
+            body_index(&context),
+            &context,
+            "entry.incn",
+            &mut Vec::new(),
+            &[],
+            kind,
+            &[],
+            true,
+            false,
+            &mut crate::lowering::Inventories::default(),
+            &crate::RecordedLayouts::default(),
+            None,
+        )?;
+        assert_eq!(program.test_unit, kind == "test");
+    }
+    assert!(crate::program_entries::ordinary_body(
+        &context,
+        &context.bodies[0],
+        &crate::program_entries::no_emitted_frames(),
+        "test",
+    ));
     let span = source_span("entry.incn", 1, 1);
     let functions = context
         .bodies

@@ -1,0 +1,10 @@
+"""A test may call its own unit-returning main."""
+
+def main() -> None:
+    """The program entry is also an ordinary local callable."""
+    pass
+
+
+def test_entry_call() -> None:
+    """Call the same source function as a normal local function."""
+    main()
