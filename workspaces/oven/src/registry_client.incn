@@ -28,6 +28,7 @@ from registry_download import Download, FetchFailureKind, fetch, fetch_required
 from registry_feed import (
     FeedReader, HEAD_BYTES, SEGMENT_BYTES, STATEMENT_BYTES, VerifiedAudit, bounded_read, segment_file,
 )
+from registry_index_reader import IndexRow
 from registry_observation import observe_audit, observed_length
 from scratch import scratch_directory
 
@@ -88,6 +89,15 @@ pub class RegistryClient:
                 if row.version == entry.version and row.cksum == entry.checksum:
                     return Ok(Some(row))
         return Ok(None)
+
+    pub def adopting_rows(mut self, entry: LockLoaf) -> Result[list[IndexVersion], str]:
+        """The signed rows whose archive the registry adopted from the archive this entry records."""
+        mut rows: list[IndexVersion] = []
+        if let Some(page) = self.package(entry.name)?:
+            for row in page.records.values():
+                if row.version == entry.version and IndexRow.from_typed(row).upstream() == entry.checksum:
+                    rows.append(row)
+        return Ok(rows)
 
     pub def read_pages(mut self, loaves: list[str]) -> Result[None, str]:
         """Fetch and verify the pages of these Loaves that this client has not read, in one batch."""

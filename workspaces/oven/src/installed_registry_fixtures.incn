@@ -35,7 +35,9 @@ pub def fixture_closure(units: list[ClosureUnit], externs: list[ClosureExtern]) 
             externs=externs, refused=[], release_roots=None,
         ),
         facts=[
-            InstalledUnit(entry=unit.entry, modes=None, source="", recorded=true, publisher="") for unit in units
+            InstalledUnit(
+                entry=unit.entry, modes=None, source="", recorded=true, publisher="", adopted_archives=[],
+            ) for unit in units
         ],
         offers=Some([]),
     )

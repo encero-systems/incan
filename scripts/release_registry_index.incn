@@ -6,6 +6,7 @@ from std.primitives.reflection import ShapeInfo
 from pub::incan_registry_contract import FileStatement, RecordTypeReader, RegistryRequest
 from registry_index_reader import IndexPackage, IndexReader, IndexRow
 from check_support import io_result, json_result, read, required_items, write
+from installed_registry_files import IndexOrigins
 from native_build import NativeContext
 from release_archive_writer import ArchiveUnit, archive_unit, read_index_root, stage_registry_index
 from release_helpers import manifest_string, read_json
@@ -50,12 +51,15 @@ pub model RegistryIndex:
                 units.append(unit)
         return Ok(units)
 
-    pub def publishers(self) -> Result[Dict[tuple[str, str, int], str], str]:
-        """The publisher the index records for each version and revision of the pinned packages."""
-        mut named: Dict[tuple[str, str, int], str] = {}
+    pub def origins(self) -> Result[IndexOrigins, str]:
+        """What the index records of each version of the pinned packages: its publisher, archive and adopted archive."""
+        mut named = IndexOrigins()
         for loaf in self.packages.keys():
             for record in self.packages[loaf].records:
-                named[(loaf, record.version()?, record.revision()?)] = record.publisher()
+                named.add(
+                    loaf, record.version()?, record.revision()?, record.checksum()?, record.upstream(),
+                    record.publisher(),
+                )
         return Ok(named)
 
     pub def refuse_stale_pins(self) -> Result[None, str]:
@@ -113,7 +117,8 @@ pub class RegistryIndexPins:
     pub def members(self) -> Result[list[str], str]:
         """
         Name the files this release must authenticate in the pinned index commit: the root, the audit feed, and each
-        package page and version with the signed statements Oven verifies them by before reading them.
+        package page, version and version manifest with the signed statements Oven verifies them by before reading
+        them. A missing one is refused here, before any build.
         """
         mut members: list[str] = ["keys", "audit/v2"]
         for loaf in self.names:
@@ -122,6 +127,7 @@ pub class RegistryIndexPins:
         for loaf in sorted(self.packages.keys()):
             for version in sorted(json_result(self.packages[loaf].expect_object())?.keys()):
                 members.append(f"{loaf}/{version}")
+                members.append(f"{loaf}/{version}/loaf.toml.statement")
         return Ok(members)
 
     pub def select(

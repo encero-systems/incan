@@ -2,7 +2,7 @@
 
 from rust::incan_std_testing import TestEnv
 from std.fs import Path
-from pub::incan_registry_contract import FactSummary
+from pub::incan_registry_contract import FactSummary, IndexVersion
 from pub::incan_registry_contract.audit_feed import AdvisoryAction, Envelope
 from pub::incan_registry_contract.common import Subject
 from pub::incan_registry_contract.registry_models import FactStatus
@@ -88,12 +88,15 @@ pub class ServedRegistry:
 
     pub def publish(
         self, versions: list[str], details: Dict[str, RowDetail] = {}, name: str = PACKAGE,
-        links: Dict[str, str] = {},
+        links: Dict[str, str] = {}, additional_rows: list[IndexVersion] = [],
     ) -> Result[list[LockedSource], str]:
-        """Publish these versions of a package, signed at the feed's present length, and serve every file of them."""
+        """
+        Publish these versions of a package, signed at the feed's present length, and serve every file of them.
+        `additional_rows` extend the signed page without publishing another manifest or archive.
+        """
         length = len(self.fixture.events)
         sources = publish_version(
-            self.root, self.mirror, self.fixture, versions, length, name, links, details,
+            self.root, self.mirror, self.fixture, versions, length, name, links, details, additional_rows,
         )?
         mut files = [f"index/{name}"]
         files.extend([f"{name}/{version}/loaf.toml" for version in versions])
@@ -120,7 +123,7 @@ pub class ServedRegistry:
     pub def audit(self, offline: bool = false) -> Result[LockedRegistryAudit, str]:
         """Audit the project against the served registry alone: no test asks the canonical one."""
         lock = read_lock(lock_path(self.project))?
-        return audited_lock(lock, [], configured_registries(self.project)?, offline, now_seconds())
+        return audited_lock(lock, [], [], configured_registries(self.project)?, offline, now_seconds())
 
 
 pub def test_an_audit_reads_the_issuing_registry_over_https(mut env: TestEnv) -> Result[None, str]:
@@ -148,7 +151,7 @@ pub def test_an_audit_reads_the_issuing_registry_over_https(mut env: TestEnv) ->
     yanked = served.audit()?
     assert f"{PACKAGE} 1.0.0: yanked" in audit_text(yanked), audit_text(yanked)
     assert not refused_by(yanked, []) and refused_by(yanked, ["yanked"])
-    unknown = audited_lock(read_lock(lock_path(served.project))?, [], [], false, now_seconds())?
+    unknown = audited_lock(read_lock(lock_path(served.project))?, [], [], [], false, now_seconds())?
     assert f"{PACKAGE} 1.0.0: unknown" in audit_text(unknown), audit_text(unknown)
     assert not refused_by(unknown, []) and refused_by(unknown, ["unknown"]), audit_text(unknown)
     _ = served.publish(["1.1.0"])?
@@ -562,7 +565,7 @@ def locked_from_toolchain(root: Path, registry: str, checksum: str) -> Result[No
 def refused_audit(served: Borrowed[ServedRegistry], expected: str) -> Result[None, str]:
     """Require that auditing the served registry's project is refused with `expected` in the reason."""
     registrations = configured_registries(served.project)?
-    match audited_project(served.project, [], registrations, false, now_seconds()):
+    match audited_project(served.project, [], [], registrations, false, now_seconds()):
         Ok(report) => return Err(f"the audit answered, but `{expected}` was expected: " + audit_text(report))
         Err(reason) => assert expected in reason, reason
     return Ok(None)

@@ -320,6 +320,7 @@ def registry_unit(unit: ClosureUnit, fact: InstalledUnit, entries: str, closure_
         source_digest=unit.checksum,
         source_revision=unit_revision(unit),
         publisher=fact.publisher,
+        adopted_archives=fact.adopted_archives,
         resolved_modes=fact.modes,
         target=unit.target,
     )

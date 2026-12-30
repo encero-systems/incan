@@ -1,7 +1,7 @@
 """A local signed registry mirror of small packages, and a project that depends on one."""
 
 from pub::incan_registry_contract import FactSummary, IndexVersion, PackageIndex
-from pub::incan_registry_contract.registry_models import IndexDependency
+from pub::incan_registry_contract.registry_models import AdoptedProvenance, IndexDependency
 from pub::incan_registry_contract.statement import StatementKind as FileKind
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
@@ -18,20 +18,22 @@ pub const PAGE: str = "index/incan/widgets"
 
 
 pub model RowDetail:
-    """What one version's signed row says beside its archive; an empty publisher is the fixture's own."""
+    """What one version's signed row says beside its archive; an absent publisher or adoption is the fixture's own."""
 
     pub publisher: str = ""
     pub yanked: bool = false
     pub facts: list[FactSummary] = []
+    pub adopted: Option[AdoptedProvenance] = None
 
 
 pub def publish_version(
     root: Path, mirror: Path, fixture: FeedFixture, versions: list[str], sequence: int, name: str = PACKAGE,
-    links: Dict[str, str] = {}, details: Dict[str, RowDetail] = {},
+    links: Dict[str, str] = {}, details: Dict[str, RowDetail] = {}, additional_rows: list[IndexVersion] = [],
 ) -> Result[list[LockedSource], str]:
     """
     Publish `versions` of the package `name` in the mirror, each manifest and the page signed at `sequence`. `links`
     gives a version's requirement on `PACKAGE`, for one that depends on it, and `details` what its row says.
+    `additional_rows` extend the signed page only, for audits that read index revisions without fetching archives.
     """
     issuer = "sha256:" + fixture.root.registry
     mut rows: list[IndexVersion] = []
@@ -61,10 +63,13 @@ pub def publish_version(
         if let Some(detail) = details.get(version):
             row.yanked = detail.yanked
             row.facts = detail.facts
+            if detail.adopted is not None:
+                row.adopted = detail.adopted
             if detail.publisher != "":
                 row.publisher = detail.publisher
         rows.append(row)
         sources.append(LockedSource(loaf=name, version=version, issuer=issuer, revision=1, checksum=checksum))
+    rows.extend(additional_rows)
     page_name = f"index/{name}"
     page = mirror.joinpath(page_name)
     make_directory(page.parent())?

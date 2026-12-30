@@ -5,8 +5,8 @@ A home's registry is read by programs of two generations while a relink or a rel
 that conducts a step and the ones it builds. An earlier Oven reads the JSON documents that `toolchain.json` names; this
 tree's Oven reads only the typed record beside each. Every writer here takes one in-memory document and writes both, so
 the two files of a home never describe different closures. Only the typed record names the compiler owners of a unit's
-native libraries and its publisher, so a writer also takes those `TypedFacts`, from the record beside the closure it
-started from (`typed_facts`).
+native libraries, its publisher and its adopted archives, so a writer also takes those `TypedFacts`, from the record
+beside the closure it started from (`typed_facts`).
 """
 
 from std.fs import Path
@@ -32,6 +32,7 @@ pub model TypedFacts:
 
     pub owners: Dict[str, list[NativeOwner]] = {}
     pub publishers: Dict[str, str] = {}
+    pub adopted_archives: Dict[str, list[str]] = {}
 
     pub def add_owners(mut self, units: list[ClosureUnit]) -> None:
         """Name the compiler owners each of these units records beside those already known."""
@@ -58,6 +59,8 @@ pub def typed_facts(closure: Path) -> Result[TypedFacts, str]:
             for row in registry.facts:
                 if row.publisher != "":
                     facts.publishers[row.entry] = row.publisher
+                if len(row.adopted_archives) > 0:
+                    facts.adopted_archives[row.entry] = row.adopted_archives
     return Ok(facts)
 
 
@@ -72,35 +75,99 @@ pub def other_contract_remedy(reason: str) -> str:
         + "the toolchain BUILD_TOOLCHAIN names, or from a home relinked with this contract")
 
 
-pub def record_publishers(closure: Path, issuer: str, publishers: Dict[tuple[str, str, int], str]) -> Result[bool, str]:
+pub model IndexOrigin:
+    """The publisher of one version, and the registry archives adopted from the archive a unit was compiled from."""
+
+    pub publisher: str
+    pub archives: list[str]
+
+
+pub model IndexOrigins:
+    """What a registry's index records of each version it issues, by revision and by the archive it adopted."""
+
+    issued: Dict[tuple[str, str, int], str] = {}
+    adopted: Dict[tuple[str, str, str], IndexOrigin] = {}
+
+    pub def add(
+        mut self, loaf: str, version: str, revision: int, archive: str, upstream: str, publisher: str,
+    ) -> None:
+        """Record one index row. `upstream` is the digest of the archive `archive` was adopted from, if it was."""
+        self.issued[(loaf, version, revision)] = publisher
+        if upstream == "":
+            return
+        key = (loaf, version, upstream)
+        mut archives = [archive]
+        if let Some(earlier) = self.adopted.get(key):
+            archives = sorted(list(set(earlier.archives + archives)))
+        self.adopted[key] = IndexOrigin(publisher=publisher, archives=archives)
+
+    pub def of(self, unit: Borrowed[ClosureUnit], issuer: str) -> Option[IndexOrigin]:
+        """
+        The origin of a unit `issuer` issued, or of one without a registry whose archive `issuer` adopted under the
+        same Loaf and version. None means no matching statement; a present empty publisher replaces an inherited name.
+        """
+        if unit.registry == issuer:
+            if let Some(publisher) = self.issued.get((unit.loaf, unit.version, unit.revision)):
+                return Some(IndexOrigin(publisher=publisher, archives=[]))
+        if unit.registry == "":
+            if let Some(origin) = self.adopted.get((unit.loaf, unit.version, unit.checksum)):
+                return Some(origin)
+        return None
+
+
+pub model PublisherRecord:
+    """What naming publishers left: whether a row changed, the adopted units, and those without any publisher."""
+
+    pub changed: bool
+    pub adopted: int
+    pub unnamed: list[str]
+
+
+pub def record_publishers(
+    closure: Path, issuer: str, origins: Borrowed[IndexOrigins],
+) -> Result[PublisherRecord, str]:
     """
-    Name the publisher of every unit `issuer` issued, from its index's `publishers` by Loaf, version and revision, in
-    the typed record beside `closure`. A unit the index does not carry keeps the name it has. Returns whether a row
-    changed. An issued unit that ends without a publisher is refused before the record is replaced, since a revocation
-    of its publisher could not reach it.
+    Name the publisher of every unit in the typed record beside `closure` from the index of `issuer`.
+
+    1. A unit names the publisher of its version and revision, or keeps the name it has. A unit compiled from another
+       registry's archive names no registry, and Oven judges it as one of this registry's: it takes the publisher that
+       adopted the same archive, and the digests of the archives that did, which an artifact revocation names.
+    2. An issued unit without a publisher is refused before the record is replaced, since a revocation of its
+       publisher could not reach it. A unit without a registry is only reported.
     """
     record = closure.parent().joinpath(INSTALLED_REGISTRY)
     mut registry = InstalledRegistry.read(io_result(record.read_bytes())?).map_err((reason) => f"{record.0}: {reason}")?
     mut changed = false
+    mut adopted = 0
+    mut refused: list[str] = []
     mut unnamed: list[str] = []
+    # 1. Revisions of one version share their origin; the page lists the newest last, and its publisher counts.
     for position in range(len(registry.facts)):
         unit = registry.closure.units[position]
-        if unit.registry != issuer:
-            continue
-        if let Some(publisher) = publishers.get((unit.loaf, unit.version, unit.revision)):
-            if publisher != registry.facts[position].publisher:
-                registry.facts[position].publisher = publisher
+        if let Some(origin) = origins.of(unit, issuer):
+            if origin.publisher != registry.facts[position].publisher:
+                registry.facts[position].publisher = origin.publisher
                 changed = true
-        if registry.facts[position].publisher == "":
-            unnamed.append(f"{unit.loaf} {unit.version} revision {unit.revision}")
-    if len(unnamed) > 0:
+            if len(origin.archives) > 0 and origin.archives != registry.facts[position].adopted_archives:
+                registry.facts[position].adopted_archives = origin.archives
+                changed = true
+        if len(registry.facts[position].adopted_archives) > 0:
+            adopted += 1
+        if registry.facts[position].publisher != "":
+            continue
+        if unit.registry == issuer:
+            refused.append(f"{unit.loaf} {unit.version} revision {unit.revision}")
+        else:
+            unnamed.append(f"{unit.loaf} {unit.version}")
+    # 2. The record stays as it was when a unit is refused.
+    if len(refused) > 0:
         return Err(
-            f"{record.0}: the index of registry {issuer} names no publisher for {", ".join(unnamed)}; pin an index "
+            f"{record.0}: the index of registry {issuer} names no publisher for {", ".join(refused)}; pin an index "
                 + "commit that issues them, or publish the units again from versions it issues",
         )
     if changed:
         replace_bytes(record, registry.comic()?)?
-    return Ok(changed)
+    return Ok(PublisherRecord(changed=changed, adopted=adopted, unnamed=unnamed))
 
 
 pub def write_registry(path: Path, document: JsonValue, facts: TypedFacts) -> Result[None, str]:
@@ -225,6 +292,7 @@ pub def installed_registry(document: JsonValue, typed: TypedFacts) -> Result[Ins
         facts.append(InstalledUnit(
             entry=entry, modes=resolved_modes(row)?, source=optional_string(row, "source")?,
             recorded=row.get("dependencies").is_some(), publisher=typed.publishers.get(entry).unwrap_or(""),
+            adopted_archives=typed.adopted_archives.get(entry).unwrap_or([]),
         ))
     # 3. The canonical admission contract still checks every populated field.
     mut registry = InstalledRegistry(

@@ -98,9 +98,19 @@ pub def publish_registry_supply(
             "issued_entries": JsonValue.array(prepared.issued_entries),
         }))?
     final = selected_closure(toolchain)?
-    named = record_publishers(final, index.issuer, index.publishers()?)?
+    named = name_publishers(final, index)?
     record_link_owners(final, context.evidence)?
     return Ok(changed or named)
+
+
+def name_publishers(closure: Path, index: RegistryIndex) -> Result[bool, str]:
+    """Name every unit's publisher from the index and print how many have none. Returns whether any row changed."""
+    named = record_publishers(closure, index.issuer, index.origins()?)?
+    println(f"registry publishers: {named.adopted} units are compiled from archives the registry adopted")
+    println(f"registry publishers: {len(named.unnamed)} units have no publisher a revocation could name")
+    for unit in sorted(named.unnamed):
+        println(f"  {unit}")
+    return Ok(named.changed)
 
 
 def selected_closure(toolchain: Path) -> Result[Path, str]:
@@ -179,7 +189,7 @@ pub def refresh_registry_pins(
         "published_entries": JsonValue.array(prepared.issued_entries),
     }))?
     final = selected_closure(toolchain)?
-    _ = record_publishers(final, index.issuer, index.publishers()?)?
+    _ = name_publishers(final, index)?
     record_link_owners(final, context.evidence)?
     return Ok(index)
 

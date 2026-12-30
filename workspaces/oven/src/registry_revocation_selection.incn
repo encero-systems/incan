@@ -16,6 +16,8 @@ from registry_units import RegistryUnit, RegistryUnits
 
 # The spellings of a unit whose producer recorded no registry id: its registry is the installation's default.
 pub const UNNAMED_REGISTRIES: FrozenList[str] = ["", "loaves.pub"]
+# Says why a revocation of a registry archive refuses a unit that archive was not compiled into.
+const ADOPTED_UNIT: str = "; the unit was taken over from crates.io, compiled from the archive this one adopts"
 
 
 pub def without_revoked(selected: RegistryUnits, installed: RegistryUnits, now: int) -> Result[RegistryUnits, str]:
@@ -42,7 +44,8 @@ pub def revoked_units(registry: RegistryUnits, audits: list[VerifiedAudit], defa
     These units, with every unit that an authenticated revocation of its own registry names refused.
 
     An artifact is named by its digest: a unit's source archive, which revokes every unit built from it, or the unit's
-    own identity. A publisher is named by the identity the unit's installed row records for its version; a unit without
+    own identity. A unit compiled from the crates.io archive that the registry adopted is named by its adopted archives
+    too. A publisher is named by the identity the unit's installed row records for its version; a unit without
     one is out of a publisher revocation's reach. A unit that records no registry id is one of the `defaults`' units. A
     unit that links a refused unit, directly or through others, is refused with it.
     """
@@ -89,25 +92,39 @@ def refuse_linking(units: list[RegistryUnit]) -> list[RegistryUnit]:
 def refused(
     unit: RegistryUnit, revoked: Borrowed[Dict[str, VerifiedRevocation]], defaults: Borrowed[list[str]],
 ) -> RegistryUnit:
-    """`unit` refused with the revocation that names its source archive, identity or publisher, else unchanged."""
+    """`unit` refused with the revocation that names one of its archives, its identity or publisher, else unchanged."""
     mut registries = [unit.registry]
     if unit.registry in UNNAMED_REGISTRIES:
         registries = defaults.clone()
     for registry in registries:
-        for kind, target in [
-            (RevocationKind.Artifact, unit.source_digest), (RevocationKind.Artifact, unit.entry),
-            (RevocationKind.Publisher, unit.publisher),
-        ]:
+        for kind, target, origin in [
+            (RevocationKind.Artifact, unit.source_digest, ""), (RevocationKind.Artifact, unit.entry, ""),
+            (RevocationKind.Publisher, unit.publisher, ""),
+        ] + [(RevocationKind.Artifact, archive, ADOPTED_UNIT) for archive in unit.adopted_archives]:
             if target == "":
                 continue
             if let Some(revocation) = revoked.get(revocation_key(registry, kind, target)):
                 mut kept = unit.clone()
                 kept.revoked = true
                 kept.refusal = (f"{unit.loaf} {unit.version}: {kind.value()} {target} is revoked by registry "
-                    + f"{registry} at feed sequence {revocation.sequence}: {revocation.reason}"
+                    + f"{registry} at feed sequence {revocation.sequence}: {revocation.reason}{origin}"
                     + another_version(unit.loaf))
                 return kept
     return unit
+
+
+pub def revocation_reason(unit: RegistryUnit) -> str:
+    """Why a refused unit is withdrawn, without its own name and remedy, for a report that states both itself."""
+    mut reason = unit.refusal.clone()
+    named = f"{unit.loaf} {unit.version}"
+    if reason.startswith(named):
+        reason = reason[len(named):]
+    if reason.startswith(":"):
+        reason = reason[1:]
+    remedy = another_version(unit.loaf)
+    if reason.endswith(remedy):
+        reason = reason[:len(reason) - len(remedy)]
+    return reason.strip()
 
 
 pub def another_version(loaf: str) -> str:

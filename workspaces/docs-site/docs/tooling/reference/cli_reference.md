@@ -305,12 +305,12 @@ The registries are those the locked packages come from: the one a package record
 
 | State | Meaning | Fails the audit |
 | --- | --- | --- |
-| `revoked` | A signed revocation names the package's source archive, its compiled unit or its publisher. | Always |
+| `revoked` | A build refuses the package: a signed revocation names its source archive, its compiled unit or its publisher, or it links such a package. For a package the toolchain compiled from the crates.io archive, this includes the registry archives adopted from that archive. | Always |
 | `vulnerable` | A signed advisory that has not been withdrawn names this version. | Always |
 | `yanked` | The publisher withdrew this version from new resolutions. | With `--deny yanked` |
 | `unknown` | The package names a registry that is neither registered nor pinned by the toolchain, or its registry's signed index has no entry for this version. | With `--deny unknown` |
 
-`--offline` fetches nothing and uses the feeds this home has already verified. It does not check yanked versions or revoked publishers, and says so. A registry this home has never read, or whose feed is older than its `checkpoint-max-age`, is an error.
+`--offline` fetches nothing and uses the feeds this home has already verified. It does not check yanked versions. Of revoked publishers it checks those of the packages that the installed toolchain records, and it says so. A registry this home has never read, or whose feed is older than its `checkpoint-max-age`, is an error.
 
 Each finding prints as `NAME VERSION: STATE: REASON`, a vulnerable one as `NAME VERSION: vulnerable (ADVISORY): REASON`. Each locked package then has a line with the registry and the checkpoint it was checked at, or why it was not checked: a path or Git dependency comes from no registry. The command exits `0` when no finding fails the audit and `1` otherwise. This command is available only as `oven audit`.
 
