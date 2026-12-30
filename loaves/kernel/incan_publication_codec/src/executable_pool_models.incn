@@ -38,7 +38,11 @@ pub def checked_pool_root(kind: str) -> Result[str, str]:
 
 pub def checked_pool_identity(storage: str) -> bytes:
     """A sharing pool is selected by its declared logical type, never by a stored field-name string."""
-    return sha256.digest(("compiler.library.typed-pool/1\x00" + storage).encode("utf-8"))[0:6] + b"\x00"
+    digest = sha256.digest(f"compiler.library.typed-pool/1\x00{storage}".encode("utf-8"))
+    # The seed compiles this Loaf, and its `bytes` cannot be joined or appended to.
+    mut identity: list[u8] = [byte.saturating_resize[u8]() for byte in digest[0:6]]
+    identity.append(0u8)
+    return identity
 
 
 pub def checked_pool_descriptions() -> Result[list[Description], str]:
@@ -77,12 +81,13 @@ pub def checked_pool_descriptions() -> Result[list[Description], str]:
 
     # 3. Each group is one independently admitted typed Crumb item, so unused types cost no record fields or reads.
     mut selected: set[bytes] = set()
-    for storage, node in types.items():
+    for storage in types.keys():
+        node = types[storage].clone()
         key = checked_pool_identity(storage)
         if key in selected:
             return Err("checked pool selector collision")
         selected.add(key)
-        stored.append(model_description(key, "compiler.library.typed-pool/1/" + storage, [
+        stored.append(model_description(key, f"compiler.library.typed-pool/1/{storage}", [
             ModelField(identity=b"values", name="values", storage="list<" + pooled_storage(node, storage) + ">"),
         ]))
     for kind in ["index", "declaration", "body", "catalog", "module"]:

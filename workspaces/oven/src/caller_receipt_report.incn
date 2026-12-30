@@ -39,16 +39,18 @@ pub def caller_receipt_document(receipt: Borrowed[CallerReceipt]) -> Result[Json
         document["dynamic_plugins"] = JsonValue.string("unsupported")
         document["allocator"] = JsonValue.string("host")
         document["items"] = strings(library.items)
-        document["source_map"] = JsonValue.object({name: anchor_document(anchor)
-            for name, anchor in library.source_map.items()})
+        document["source_map"] = JsonValue.object({name: anchor_document(library.source_map[name])
+            for name in library.source_map.keys()})
     let standard_facts: Borrowed[Option[StandardCallerReceipt]] = receipt.standard
     if let Some(standard) = standard_facts:
         document["callees"] = JsonValue.object({name: JsonValue.object({
-            "callee_unit": JsonValue.string(callee.unit), "callee_payload": JsonValue.string(callee.payload),
-        }) for name, callee in standard.callees.items()})
-        document["source_map"] = JsonValue.object({name: anchor_document(anchor)
-            for name, anchor in standard.source_map.items()})
-        document["modes"] = JsonValue.object({name: JsonValue.string(mode) for name, mode in standard.modes.items()})
-        document["host_capabilities"] = JsonValue.object({name: JsonValue.string(capability)
-            for name, capability in standard.host_capabilities.items()})
+            "callee_unit": JsonValue.string(standard.callees[name].unit),
+            "callee_payload": JsonValue.string(standard.callees[name].payload),
+        }) for name in standard.callees.keys()})
+        document["source_map"] = JsonValue.object({name: anchor_document(standard.source_map[name])
+            for name in standard.source_map.keys()})
+        document["modes"] = JsonValue.object({name: JsonValue.string(standard.modes[name])
+            for name in standard.modes.keys()})
+        document["host_capabilities"] = JsonValue.object({name: JsonValue.string(standard.host_capabilities[name])
+            for name in standard.host_capabilities.keys()})
     return Ok(JsonValue.object(document))

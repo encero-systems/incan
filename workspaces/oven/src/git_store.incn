@@ -749,7 +749,7 @@ def source_directories(root: Path, records: bool = false) -> Result[list[Path], 
             names.add(path.name()[:-len(SOURCE_RECORD_SUFFIX)])
         elif path.is_symlink() or path.is_dir():
             names.add(path.name())
-    return Ok([root.joinpath(name) for name in sorted(names)])
+    return Ok([root.joinpath(name) for name in sorted(list(names))])
 
 
 def source_directory_present(root: Path) -> Result[bool, str]:

@@ -1,6 +1,5 @@
 """Public graph command contracts, including warm-query equality and wire-format agreement."""
 
-from rust::incan_semantics_core::generated_names import component
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -781,14 +780,20 @@ def published_graphs(project: Path, provider: Path) -> list[Path]:
     """Find the consumer and provider copies so corruption cannot fall through to an intact publication."""
     mut graphs: list[Path] = []
     for root in [project, provider]:
-        directory = root.joinpath("target/incan/loaves").joinpath(component("graph_checked"))
-        graph = directory.joinpath("debug").joinpath("graph_checked.incngraph")
-        if graph.is_file():
-            # A linked-view contract can leave an intermediate symlink whose referent is being retired. It is not a
-            # publication until the file can be read through that view.
-            match read_bytes(graph):
-                Ok(_) => graphs.append(graph)
-                Err(_) => pass
+        directories = match root.joinpath("target/incan/loaves").iterdir():
+            Ok(found) => found
+            Err(_) => []
+        for directory in directories:
+            # The Loaf's folder is its name, with a digest behind it in a toolchain that bounds folder names.
+            if directory.name().split("-")[0] != "graph_checked":
+                continue
+            graph = directory.joinpath("debug").joinpath("graph_checked.incngraph")
+            if graph.is_file():
+                # A linked-view contract can leave an intermediate symlink whose referent is being retired. It is not a
+                # publication until the file can be read through that view.
+                match read_bytes(graph):
+                    Ok(_) => graphs.append(graph)
+                    Err(_) => pass
     return graphs
 
 

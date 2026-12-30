@@ -42,6 +42,8 @@ const PREFIX: str = "\"incan."
 # Once every seed's tree has this file, `seed_writes_earlier_receipts`, its callers' argument and
 # `SEED_ERA_MACRO_RECEIPT` go, with the retention option it selects in `toolchain_native`.
 const TYPED_RECEIPT_SOURCE: str = "loaves/compiler/internal_models/src/native_handoff_records.incn"
+# This codec and the current native argument writer arrived together; keep its path until earlier seeds retire.
+const TYPED_NATIVE_REQUEST_SOURCE: str = "loaves/compiler/internal_models/src/native_compile_requests.incn"
 
 
 pub def protocol_names(text: str) -> list[str]:
@@ -105,6 +107,19 @@ pub def seed_writes_earlier_receipts(source: Path, seed: str) -> Result[bool, st
     if seed == "":
         return Ok(false)
     return Ok(git(source, ["ls-tree", "--name-only", seed, "--", TYPED_RECEIPT_SOURCE])?.strip() == "")
+
+
+pub def seed_writes_earlier_native_arguments(source: Path, seed: str) -> Result[bool, str]:
+    """
+    Whether the seed predates typed native requests and writes the earlier native argument sidecar.
+
+    The codec at TYPED_NATIVE_REQUEST_SOURCE and the current writer arrived together. Keep that path stable while
+    earlier seeds are supported; remove this selection when every seed writes the current form. An unnamed seed
+    uses only the current form, and leftover sidecars never decide the protocol.
+    """
+    if seed == "":
+        return Ok(false)
+    return Ok(git(source, ["ls-tree", "--name-only", seed, "--", TYPED_NATIVE_REQUEST_SOURCE])?.strip() == "")
 
 
 def schema_source(path: str) -> bool:

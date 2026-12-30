@@ -1,0 +1,48 @@
+"""The seed check runs every program the seed compiles and names each one it refuses."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from bootstrap_io import io_result, make_directory, write
+from check_seed import refused_checks, seed_checks
+from release_git import command_text
+from seed_scripts import CHECK_ENTRIES, CONTRACT_RUNNER_ENTRY, OVEN_TESTS_ENTRY, RELEASE_ENTRY
+
+
+def test_every_seed_compiled_program_is_checked_once() -> Result[None, str]:
+    """The launcher's programs are found by their entry function, and each projected entry has its own check."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repo = temporary.path()
+    launcher = repo.joinpath("scripts/relink_start")
+    make_directory(launcher)?
+    write(launcher.joinpath("added.incn"), '"""A program."""\n\n\ndef main() -> None:\n    pass\n')?
+    write(launcher.joinpath("library.incn"), '"""No program."""\n')?
+    names = [check.name for check in seed_checks(repo)?]
+    assert names[0] == "scripts/relink_start/added.incn", str(names)
+    projected = [name for name in names if name.startswith("--seed-scripts check ")]
+    assert len(projected) == len(names) - 1 and len(set(names)) == len(names), str(names)
+    for entry in [str(RELEASE_ENTRY), str(OVEN_TESTS_ENTRY), str(CONTRACT_RUNNER_ENTRY)]:
+        assert f"--seed-scripts check {entry}" in projected, str(projected)
+    for entry in CHECK_ENTRIES:
+        assert f"--seed-scripts check {entry}" in projected, str(projected)
+    return Ok(None)
+
+
+def test_a_refusal_is_counted_and_the_other_checks_still_run() -> Result[None, str]:
+    """Every check runs with the selected seed's own command, also after one that was refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    launcher = root.joinpath("scripts/relink_start")
+    make_directory(launcher)?
+    for name in ["accepted.incn", "refused.incn"]:
+        write(launcher.joinpath(name), '"""A program."""\n\n\ndef main() -> None:\n    pass\n')?
+    seed = root.joinpath("home/bin/incan")
+    make_directory(seed.parent())?
+    write(seed, '#!/bin/sh\n[ "$INCAN_HOME/bin/incan" = "$0" ] || exit 9\necho "$*" >> "$INCAN_HOME/calls"\n'
+        + 'case "$*" in *refused.incn) exit 1;; esac\n')?
+    _ = command_text("chmod", ["755", seed.0])?
+    checks = seed_checks(root)?
+    assert refused_checks(root, root.joinpath("home"), checks)? == 1
+    calls = io_result(root.joinpath("home/calls").read_text("utf-8", "strict"))?.strip().split("\n")
+    assert len(calls) == len(checks), str(calls)
+    assert calls[0] == "check scripts/relink_start/accepted.incn", calls[0]
+    return Ok(None)

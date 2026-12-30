@@ -78,7 +78,7 @@ model ManifestReading:
     generation: ManifestGeneration
 
 
-model FileLock:
+model ReadLock:
     """A lock file's parsed content and the file generation it was parsed from."""
 
     lock: OvenLock
@@ -94,7 +94,7 @@ model ManifestStore:
     # The lock a command resolved in memory for each root whose oven.lock is missing or stale, by lock path.
     pub resolved_locks: Dict[str, OvenLock] = {}
     # Each lock file this preparation parsed, by path, so a selection parses one file generation once.
-    file_locks: Dict[str, FileLock] = {}
+    file_locks: Dict[str, ReadLock] = {}
     # The commit each Git dependency's revision is pinned to, and the trees this preparation handed out.
     pub git: GitPins = GitPins()
     # The preparation's root, which is read in place and never admitted, even when a path edge names it.
@@ -167,7 +167,7 @@ model ManifestStore:
             if held.stamp == stamp:
                 return Ok(Some(held.lock))
         lock = read_lock(path)?
-        self.file_locks[path.0] = FileLock(lock=lock.clone(), stamp=stamp)
+        self.file_locks[path.0] = ReadLock(lock=lock.clone(), stamp=stamp)
         return Ok(Some(lock))
 
     pub def selected_lock(mut self, path: Path) -> Result[Option[OvenLock], str]:

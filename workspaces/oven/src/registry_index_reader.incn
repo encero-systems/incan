@@ -21,7 +21,12 @@ pub def index_root_member(members: list[str]) -> Result[str, str]:
 
 
 pub class IndexRow:
-    """One immutable typed row view owned by its staged package and shared by its consumers."""
+    """
+    One immutable typed row view owned by its staged package and shared by its consumers.
+
+    Publisher and authored-version accessors remain until the relink bootstrap no longer imports seed Oven modules
+    that call them.
+    """
 
     version_value: str
     revision_value: int
@@ -29,6 +34,8 @@ pub class IndexRow:
     yanked_value: bool
     name_value: str
     manifest_value: str
+    publisher_value: str
+    authored_value: bool
     dependencies: list[IndexDependency]
 
     @staticmethod
@@ -37,6 +44,7 @@ pub class IndexRow:
         return IndexRow(
             version_value=row.version, revision_value=row.revision(), checksum_value=row.cksum,
             yanked_value=row.yanked, name_value=row.name, manifest_value=row.manifest, dependencies=row.deps,
+            publisher_value=row.publisher, authored_value=row.adopted is None and row.clove is None,
         )
 
     pub def version(self) -> Result[str, str]:
@@ -66,6 +74,14 @@ pub class IndexRow:
     pub def name(self) -> Result[Option[str], str]:
         """A typed package name, retaining the seed helper's existing optional return contract."""
         return Ok(Some(self.name_value))
+
+    pub def publisher(self) -> str:
+        """The identity the registry records as this version's publisher."""
+        return self.publisher_value
+
+    pub def authored(self) -> bool:
+        """Whether this version was authored for the registry, neither adopted from another nor derived from a Clove."""
+        return self.authored_value
 
 
 pub model IndexPackage:

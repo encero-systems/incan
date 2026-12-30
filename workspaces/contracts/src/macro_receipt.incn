@@ -1,0 +1,127 @@
+"""
+Read the facts the governed macro case checks from a program's typed macro compiler receipt.
+
+The record's one definition is `MacroCompilerReceipt` in `internal_models`. A release compiles this program with its
+seed and links the seed's standard library, which that Loaf does not build against. A stored record names its
+declaration by content, so reading four of its fields still takes the whole declaration, which this file repeats;
+`test_macro_receipt.incn` holds it to the record the compiler encodes. Use the record itself once the line's seed ships
+a standard library `internal_models` builds against.
+"""
+
+from std.primitives.crumb.budget import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.values import Metadata, MetadataEntry, Value
+from std.primitives.views import MappedFile
+
+# A receipt of the case's one small program stays far below this.
+const MAX_RECEIPT_BYTES: int = 1048576
+const READ_WORK_BYTES: int = 67108864
+const READ_WORK_ELEMENTS: int = 1048576
+const READ_DEPTH: int = 64
+
+# The places of the read fields in their records' declarations.
+const RECEIPT_UNIT: int = 0
+const RECEIPT_MODE: int = 4
+const RECEIPT_MACROS: int = 5
+const RECEIPT_CONTAINMENT: int = 8
+const CONTAINMENT_MECHANISM: int = 1
+
+
+pub model MacroReceipt:
+    """The consumer unit, the containment mode, the containing mechanism if any, and the macro digests in order."""
+
+    pub unit: str
+    pub mode: str
+    pub mechanism: str
+    pub macros: list[str]
+
+
+pub def read_macro_receipt(data: bytes) -> Result[MacroReceipt, str]:
+    """The facts of one complete receipt."""
+    if len(data) > MAX_RECEIPT_BYTES:
+        return Err("the macro compiler receipt exceeds its byte boundary")
+    owner = MappedFile.owned(data)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("the macro compiler receipt has no complete view")
+    mut budget = Budget.create(READ_WORK_BYTES, READ_WORK_ELEMENTS, READ_DEPTH).map_err((error) => error.message())?
+    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    rows = read_rows(view, receipt_descriptions(), registry, false, budget).map_err((error) => error.message())?
+    if rows.len() != 1 or rows.key(0) != receipt_key():
+        return Err("the record is not one macro compiler receipt")
+    receipt = field_values(rows.read_record(0, budget).map_err((error) => error.message())?.value)?
+    mut mechanism = ""
+    if let Value.Some(containment) = receipt[RECEIPT_CONTAINMENT]:
+        mechanism = text(field_values(containment[0])?[CONTAINMENT_MECHANISM])?
+    return Ok(MacroReceipt(
+        unit=text(receipt[RECEIPT_UNIT])?,
+        mode=text(receipt[RECEIPT_MODE])?,
+        mechanism=mechanism,
+        macros=[text(item)? for item in list_items(receipt[RECEIPT_MACROS])?],
+    ))
+
+
+def receipt_key() -> bytes:
+    """The receipt's selector in its stored envelope."""
+    return b"me0002\x00"
+
+
+def receipt_descriptions() -> list[Description]:
+    """The receipt's declaration and those of the two records it holds."""
+    return [
+        record_description(receipt_key(), "MacroCompilerReceipt", [
+            ("unit", "string"), ("compiler", "string"), ("invocation", "string"), ("diagnostics", "string"),
+            ("mode", "string"), ("macros", "list<string>"), ("policy", "list<string>"), ("terminal", "string"),
+            ("containment", "option<record@6d6730303032>"), ("sdk", "option<record@6d7330303032>"),
+        ]),
+        record_description(b"mg0002\x00", "MacroContainment", [
+            ("pid", "i64"), ("mechanism", "string"), ("channels", "list<string>"), ("read", "list<string>"),
+            ("directories", "list<string>"), ("write", "list<string>"), ("execute", "list<string>"),
+        ]),
+        record_description(b"ms0002\x00", "MacroSdk", [("name", "string"), ("digest", "string")]),
+    ]
+
+
+def record_description(key: bytes, name: str, fields: list[tuple[str, str]]) -> Description:
+    """Declare one of the compiler's native handoff records, whose field identities are six-digit places below ten."""
+    mut declared: list[Metadata] = []
+    for index in range(len(fields)):
+        field, storage = fields[index]
+        declared.append(Metadata.Map([
+            MetadataEntry(key="id", value=Metadata.Binary(f"00000{index}".encode("utf-8"))),
+            MetadataEntry(key="name", value=Metadata.Text(field)),
+            MetadataEntry(key="type", value=Metadata.Text(storage)),
+            MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+            MetadataEntry(key="absent", value=Metadata.Text("required")),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+        ]))
+    return Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Record")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+        MetadataEntry(key="path", value=Metadata.Text(f"incan.native-handoff/2/{name}")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="fields", value=Metadata.List(declared)),
+    ]))
+
+
+def field_values(value: Value) -> Result[list[Value], str]:
+    """A record's values in declaration order, which the reader already matched with the declaration."""
+    if let Value.Record(fields) = value:
+        return Ok([field.value for field in fields])
+    return Err("the macro compiler receipt holds no record where it declares one")
+
+
+def list_items(value: Value) -> Result[list[Value], str]:
+    """The items of a declared list."""
+    if let Value.List(items) = value:
+        return Ok(items)
+    return Err("the macro compiler receipt holds no list where it declares one")
+
+
+def text(value: Value) -> Result[str, str]:
+    """A declared text."""
+    if let Value.Text(found) = value:
+        return Ok(found)
+    return Err("the macro compiler receipt holds no text where it declares one")

@@ -1,0 +1,85 @@
+"""
+Check with the selected seed every program the seed compiles before this checkout has a compiler of its own.
+
+`incan run scripts/relink_start/check_seed.incn` runs from the checkout root on the seed `INCAN_HOME` selects and
+prints one line per check. It exits 1 when the seed refuses one, with that check's own diagnostics below its line. The
+driver, Oven and their Loaves are not checked here: the seed compiles those against providers a relink first builds.
+"""
+
+from host_programs import program_name
+from rust::std::process import Command, exit
+from rust::std::string import String as RustString
+from std.fs import Path
+from bootstrap_io import io_result, read, write_stderr
+from options import relink_location
+from relink_tree_standard import require_tree_standard
+from seed_scripts import installed, seed_script_entries
+
+const LAUNCHER: str = "scripts/relink_start"
+const DRIVER: str = "scripts/relink_start/relink_driver.incn"
+
+
+pub model SeedCheck:
+    """One program the seed must accept, with the arguments its Incan command takes to check it."""
+
+    pub name: str
+    pub arguments: list[str]
+
+
+pub def seed_checks(repo: Path) -> Result[list[SeedCheck], str]:
+    """
+    The launcher's own programs, which the seed checks where they lie, and every entry of the seed projection. Both
+    come from the sources themselves, so a program added to either is checked without a list to extend.
+    """
+    mut launchers: list[str] = []
+    for source in io_result(repo.joinpath(LAUNCHER).iterdir())?:
+        if source.name().endswith(".incn") and "\ndef main(" in read(source)?:
+            launchers.append(f"{LAUNCHER}/{source.name()}")
+    mut checks = [SeedCheck(name=entry, arguments=["check", entry]) for entry in sorted(launchers)]
+    for entry in seed_script_entries():
+        checks.append(SeedCheck(
+            name=f"--seed-scripts check {entry}",
+            arguments=["run", str(DRIVER), "--profile", "release", "--", "--seed-scripts", "check", entry],
+        ))
+    return Ok(checks)
+
+
+pub def refused_checks(repo: Path, home: Path, checks: list[SeedCheck]) -> Result[int, str]:
+    """Run each check with the seed in `home`, print its outcome, and count the ones the seed refused."""
+    mut refused = 0
+    for check in checks:
+        mut command = Command.new(home.joinpath(program_name("bin/incan")).0)
+        command.current_dir(repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB").args(check.arguments)
+        output = command.output().map_err((error) => f"cannot start the seed in {home.0}: {error}")?
+        if output.status.success():
+            println(f"accepted  {check.name}")
+            continue
+        refused += 1
+        println(f"refused   {check.name}")
+        println(RustString.from_utf8_lossy(output.stdout).into_owned())
+        println(RustString.from_utf8_lossy(output.stderr).into_owned())
+    return Ok(refused)
+
+
+def main() -> None:
+    """Run every check and report how many the seed refused."""
+    match check_checkout():
+        Ok(0) => exit(0)
+        Ok(refused) =>
+            write_stderr(f"the seed refuses {refused} program(s) it compiles from this checkout\n")
+            exit(1)
+        Err(reason) =>
+            write_stderr(f"{reason}\n")
+            exit(1)
+
+
+def check_checkout() -> Result[int, str]:
+    """Check the checkout the command runs in with the home it selects."""
+    location = relink_location()?
+    mut refused = refused_checks(location.repo, location.helper_home, seed_checks(location.repo)?)?
+    match require_tree_standard(location.repo, location.helper_home, installed(location.helper_home)?):
+        Ok(_) => println("accepted  the standard Loaves a bootstrap takes from this tree")
+        Err(reason) =>
+            refused += 1
+            println(f"refused   the standard Loaves a bootstrap takes from this tree\n{reason}")
+    return Ok(refused)

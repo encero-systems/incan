@@ -4,6 +4,7 @@ from std import toml
 from std.fs import Path
 from std.toml import TomlValue
 from rust::std::str import from_utf8
+from engine_wire import joined
 from files import read
 from manifest_errors import IntakeError, IntakeErrorKind
 from manifest_fields import refusal, required, table
@@ -254,7 +255,7 @@ pub def replace_version(source: str, document: TomlValue, field: str, version: s
             mut replacement = f'"{version}"'.encode()
             if token.startswith("'"):
                 replacement = f"'{version}'".encode()
-            changed = raw[:span.byte_start] + replacement + raw[span.byte_end:]
+            changed = joined([raw[:span.byte_start], replacement, raw[span.byte_end:]])
             return from_utf8(changed).map((text) => str(text)).map_err((error) => str(error))
 
 
@@ -291,5 +292,5 @@ pub def introduce_shared_version(source: str, document: TomlValue, version: str)
 
 def inserted(source: bytes, offset: int, text: str) -> Result[str, str]:
     """Insert new TOML text at a source byte boundary without reserializing any existing content."""
-    changed = source[:offset] + text.encode() + source[offset:]
+    changed = joined([source[:offset], text.encode(), source[offset:]])
     return from_utf8(changed).map((text) => str(text)).map_err((error) => str(error))

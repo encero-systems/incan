@@ -81,8 +81,8 @@ esac
 
 case "$2" in
   identify)
-    case "$candidate_description" in
-      1)
+    case "$candidate_description:$(test -f "$DEV8_LANE/current-seed" && echo current)" in
+      1:*|:current)
         # An earlier prepared form is absent; identify produces exactly one current argument set.
         printf '%s\\n' '--native-library-reuse' '{"scope":"old"}' > "$3.arguments"
         test ! -f "$3.native-arguments-v1"
@@ -300,10 +300,16 @@ def verify_candidate_wave_control(
         memory=memory,
         timeout_seconds=60,
         trace=Some(trace),
+        earlier_native_arguments=true,
     )
     check_seed_evidence = opening == 2 and refusal == "" and not deferred
     if check_seed_evidence:
         build_standard_packages(context, driver, "", [StandardProfile.Release], bootstrap=true)?
+        write(lane.joinpath("current-seed"), "current")?
+        mut modern = context.with_repo(sources)
+        assert modern.earlier_native_arguments
+        modern.earlier_native_arguments = false
+        build_standard_packages(modern, driver, "current-seed-", [StandardProfile.Release], bootstrap=true)?
     match build_standard_packages(context, driver, "candidate-", [StandardProfile.Release]):
         Ok(_) =>
             assert refusal == "", "a refused standard unit must fail the build"
@@ -366,10 +372,14 @@ def verify_candidate_wave_control(
 
 
 def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
-    """Check that two Release passes in one evidence directory retain their own logs and timing rows."""
+    """Check that both seed generations and the candidate retain their own Release logs and timing rows."""
     timings = read(evidence.joinpath("timings.tsv"))?
     timed = [line.split("\t")[0] for line in timings.split("\n")]
-    for prefix, generation in [("", "standards"), ("candidate-", "candidate-standards")]:
+    for prefix, generation in [
+        ("", "standards"),
+        ("current-seed-", "current-seed-standards"),
+        ("candidate-", "candidate-standards"),
+    ]:
         primitives = f"{prefix}std-primitives-release"
         description = evidence.joinpath(f"{primitives}-describe.log")
         text = read(description)?

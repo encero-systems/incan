@@ -86,6 +86,7 @@ from retained_receipt_selection import retained_declaration_families
 from selected_provider_call_shapes import (
     ProviderCallShapeSelection, namespace_provider_bindings,
 )
+from core_process import joined_streams
 from compiler_source_projection import (
     SourceFamily,
     SourceProjection,
@@ -442,7 +443,8 @@ def prepare_publication_sources(
         inputs.checking,
     )?
     if unit.graph_rust_selection != "":
-        observed = read_rust_witnesses(inputs.ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
+        witnesses = joined_streams(inputs.ranked_rust_witnesses, authenticated.rust_witnesses)?
+        observed = read_rust_witnesses(witnesses, origin)?
         staged.source.bind_rust_witnesses(
             selected, origin, unit.graph_rust_replay, observed,
         )

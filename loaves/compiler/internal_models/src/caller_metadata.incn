@@ -1072,7 +1072,7 @@ def option_caller_newtype_shape_read(value: Value) -> Result[Option[CallerNewtyp
 
 def dict_str_caller_export_value(value: Dict[str, CallerExport]) -> Value:
     """Encode a declared Dict[str, CallerExport] field without text conversion."""
-    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+    return Value.Map([MapEntry(key=Value.Text(key), value=value[key].value()) for key in value.keys()])
 
 
 def dict_str_caller_export_read(value: Value) -> Result[Dict[str, CallerExport], str]:
@@ -1090,7 +1090,7 @@ def dict_str_caller_export_read(value: Value) -> Result[Dict[str, CallerExport],
 
 def dict_str_caller_nominal_shape_value(value: Dict[str, CallerNominalShape]) -> Value:
     """Encode a declared Dict[str, CallerNominalShape] field without text conversion."""
-    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+    return Value.Map([MapEntry(key=Value.Text(key), value=value[key].value()) for key in value.keys()])
 
 
 def dict_str_caller_nominal_shape_read(value: Value) -> Result[Dict[str, CallerNominalShape], str]:

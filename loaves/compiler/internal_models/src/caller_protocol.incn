@@ -309,5 +309,5 @@ def read_references(value: Value) -> Result[Dict[str, Dict[str, str]], str]:
 def references_value(references: Dict[str, Dict[str, str]]) -> Value:
     """Nest the declared alias/item maps without serializing an intermediate document."""
     return Value.Map([MapEntry(key=Value.Text(alias), value=Value.Map([
-        MapEntry(key=Value.Text(name), value=Value.Text(site)) for name, site in sites.items()
-    ])) for alias, sites in references.items()])
+        MapEntry(key=Value.Text(name), value=Value.Text(references[alias][name])) for name in references[alias].keys()
+    ])) for alias in references.keys()])

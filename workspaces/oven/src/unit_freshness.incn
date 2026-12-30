@@ -776,7 +776,7 @@ pub def unit_key_with(
         key.parts.append(f"library-publication {profile} {ARCHIVE_RECEIPT_MODEL}")
         descriptor = fingerprint([descriptor, profile, ARCHIVE_RECEIPT_MODEL])?
     # Every native unit can instantiate a supplier's bodies. Publication facts remain in the certified base.
-    envelope = fingerprint([NATIVE_BODY_READS_PROFILE] + bodies)?
+    envelope = fingerprint([str(NATIVE_BODY_READS_PROFILE)] + bodies)?
     key.body_base = key.digest
     if unit.kind == "library":
         replay = key.digest

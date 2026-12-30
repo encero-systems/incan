@@ -6,7 +6,8 @@ from check_support import io_result, make_directory, read, repository_from_worki
 from release_git import command_text
 from driver_evidence import retained_receipt_name
 from release_tool_protocols import (
-    PROTOCOL_SOURCES, changed_protocols, protocol_names, seed_writes_earlier_receipts, tool_protocol_changes,
+    PROTOCOL_SOURCES, changed_protocols, protocol_names, seed_writes_earlier_native_arguments,
+    seed_writes_earlier_receipts, tool_protocol_changes,
 )
 
 const CHECKER: str = "pub const CHECKER_PROFILE: &str = \"incan.checker-free-functions/25\";\n"
@@ -140,7 +141,7 @@ def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not()
 
 
 def test_only_a_seed_without_the_typed_receipt_leaves_earlier_receipts() -> Result[None, str]:
-    """The seed's own tree decides whether its receipts are retained as sealed bytes; a moved seed ends that."""
+    """The seed's tree selects its receipt and native-argument generation; moving the seed retires earlier forms."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     models = root.joinpath("loaves/compiler/internal_models/src")
@@ -152,6 +153,12 @@ def test_only_a_seed_without_the_typed_receipt_leaves_earlier_receipts() -> Resu
     after = committed(root, "typed receipt")?
     assert seed_writes_earlier_receipts(root, before)?
     assert not seed_writes_earlier_receipts(root, after)?
+    assert seed_writes_earlier_native_arguments(root, after)?
+    write(models.joinpath("native_compile_requests.incn"), CHECKER)?
+    current = committed(root, "typed native requests")?
+    assert not seed_writes_earlier_native_arguments(root, current)?
+    assert not seed_writes_earlier_native_arguments(root, "")?
+    assert seed_writes_earlier_native_arguments(root, before)?
     typed = "driver.macro-compiler.crumb"
     earlier = "driver.macro-compiler.json"
     assert retained_receipt_name("driver", [earlier], true) == earlier

@@ -30,9 +30,10 @@ pub model NativeCallerPlan:
         """Keep every report fact in a typed field, without persisting report field names."""
         retained = Value.Map([MapEntry(key=Value.Text(key), value=Value.Map([
             MapEntry(key=Value.Text(alias), value=Value.Tuple([
-                Value.Text(binding[0]), Value.Text(binding[1]), Value.Text(binding[2]),
-            ])) for alias, binding in bindings.items()
-        ])) for key, bindings in self.retained.items()])
+                Value.Text(self.retained[key][alias][0]), Value.Text(self.retained[key][alias][1]),
+                Value.Text(self.retained[key][alias][2]),
+            ])) for alias in self.retained[key].keys()
+        ])) for key in self.retained.keys()])
         return Value.Record([
             required_value(b"librar", caller_values(self.libraries)),
             required_value(b"retain", retained),
@@ -62,14 +63,15 @@ pub model NativeCallerPlan:
         """Recreate exactly the existing caller-plan report, verifying each selected carrier once."""
         mut libraries: Dict[str, JsonValue] = {}
         mut standard: Dict[str, JsonValue] = {}
-        for name, reference in self.libraries.items():
-            libraries[name] = verification.verify(reference)?.document()?
-        for name, reference in self.standard.items():
-            standard[name] = verification.verify(reference)?.document()?
+        for name in self.libraries.keys():
+            libraries[name] = verification.verify(self.libraries[name])?.document()?
+        for name in self.standard.keys():
+            standard[name] = verification.verify(self.standard[name])?.document()?
         retained = {key: JsonValue.object({alias: JsonValue.object({
-            "package": JsonValue.string(binding[0]), "artifact": JsonValue.string(binding[1]),
-            "status": JsonValue.string(binding[2]),
-        }) for alias, binding in bindings.items()}) for key, bindings in self.retained.items()}
+            "package": JsonValue.string(self.retained[key][alias][0]),
+            "artifact": JsonValue.string(self.retained[key][alias][1]),
+            "status": JsonValue.string(self.retained[key][alias][2]),
+        }) for alias in self.retained[key].keys()}) for key in self.retained.keys()}
         return Ok(JsonValue.object({
             "uses": uses_document(self.uses), "libraries": JsonValue.object(libraries),
             "standard": JsonValue.object(standard), "migration_native_bindings": JsonValue.object(retained),
@@ -94,14 +96,14 @@ pub model WorkerCallerSelection:
     pub def selected(self) -> CallerPlan:
         """Restore the existing runtime caller API without reading or writing JSON text."""
         return CallerPlan(users=uses_document(self.users), providers=JsonValue.object({
-            key: text_document(sites) for key, sites in self.providers.items()
+            key: text_document(self.providers[key]) for key in self.providers.keys()
         }))
 
     pub def value(self) -> Value:
         """Encode both selection maps under independent field identities."""
         return Value.Record([
-            required_value(b"provid", Value.Map([MapEntry(key=Value.Text(key), value=text_values(sites))
-                for key, sites in self.providers.items()])),
+            required_value(b"provid", Value.Map([MapEntry(key=Value.Text(key), value=text_values(self.providers[key]))
+                for key in self.providers.keys()])),
             required_value(b"users_", uses_value(self.users)),
         ])
 
@@ -150,7 +152,7 @@ pub def text_fields(document: JsonValue) -> Result[Dict[str, str], str]:
 
 def caller_values(callers: Dict[str, CallerReference]) -> Value:
     """Encode each exact caller reference under its graph-selected name."""
-    return Value.Map([MapEntry(key=Value.Text(key), value=reference.value()) for key, reference in callers.items()])
+    return Value.Map([MapEntry(key=Value.Text(key), value=callers[key].value()) for key in callers.keys()])
 
 
 def read_callers(value: Value) -> Result[Dict[str, CallerReference], str]:
@@ -164,8 +166,8 @@ def read_callers(value: Value) -> Result[Dict[str, CallerReference], str]:
 def uses_value(uses: Dict[str, Dict[str, Dict[str, str]]]) -> Value:
     """Encode consumer, alias and item maps as typed maps, never a named-field value tree."""
     return Value.Map([MapEntry(key=Value.Text(key), value=Value.Map([
-        MapEntry(key=Value.Text(alias), value=text_values(sites)) for alias, sites in aliases.items()
-    ])) for key, aliases in uses.items()])
+        MapEntry(key=Value.Text(alias), value=text_values(uses[key][alias])) for alias in uses[key].keys()
+    ])) for key in uses.keys()])
 
 
 def read_uses(value: Value) -> Result[Dict[str, Dict[str, Dict[str, str]]], str]:
@@ -188,7 +190,7 @@ def map_entries(value: Value) -> Result[list[MapEntry], str]:
 
 def text_values(sites: Dict[str, str]) -> Value:
     """Encode one item-to-location map."""
-    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(site)) for key, site in sites.items()])
+    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(sites[key])) for key in sites.keys()])
 
 
 def read_text_fields(value: Value) -> Result[Dict[str, str], str]:
@@ -201,10 +203,10 @@ def read_text_fields(value: Value) -> Result[Dict[str, str], str]:
 
 def text_document(sites: Dict[str, str]) -> JsonValue:
     """Project typed item locations for the existing runtime caller API."""
-    return JsonValue.object({key: JsonValue.string(site) for key, site in sites.items()})
+    return JsonValue.object({key: JsonValue.string(sites[key]) for key in sites.keys()})
 
 
 def uses_document(uses: Dict[str, Dict[str, Dict[str, str]]]) -> JsonValue:
     """Project selected uses for the existing caller API and byte-compatible inspection report."""
-    return JsonValue.object({key: JsonValue.object({alias: text_document(sites)
-        for alias, sites in aliases.items()}) for key, aliases in uses.items()})
+    return JsonValue.object({key: JsonValue.object({alias: text_document(uses[key][alias])
+        for alias in uses[key].keys()}) for key in uses.keys()})

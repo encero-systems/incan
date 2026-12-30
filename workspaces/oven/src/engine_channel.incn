@@ -13,7 +13,7 @@ pub enum SendOutcome:
     Blocked
 
 
-pub model Envelope:
+pub model EngineFrame:
     """One validated, correlated frame; the receiver acknowledges it after consuming its body."""
 
     pub header: Header
@@ -54,7 +54,7 @@ pub class Channel:
             self.pending.spend(sequence).map_err(credit_refusal)?
         return Ok(SendOutcome.Sent(sequence))
 
-    pub def receive(mut self) -> Result[Envelope, Refusal]:
+    pub def receive(mut self) -> Result[EngineFrame, Refusal]:
         """Retire on malformed, duplicate or stale frames; payload allocation follows validated headers."""
         if self.retired:
             return Err(Refusal(kind=RefusalKind.Transport, detail="engine connection is retired"))
@@ -83,7 +83,7 @@ pub class Channel:
             Ok(_) => return Ok(true)
             Err(failure) => return Err(failure)
 
-    def read_frame(mut self) -> Result[Envelope, Refusal]:
+    def read_frame(mut self) -> Result[EngineFrame, Refusal]:
         """Check header, session and sequence before decoding the bounded binary body."""
         raw = self.transport.read_part(HEADER_SIZE, HEADER_SIZE).map_err(short_read)?
         header = decode_header(raw)?
@@ -108,7 +108,7 @@ pub class Channel:
                     if self.incoming.exhausted():
                         return Err(Refusal(kind=RefusalKind.Credit, detail="peer exceeded data credits"))
                     self.incoming.spend(header.sequence).map_err(credit_refusal)?
-        return Ok(Envelope(header=header, message=message))
+        return Ok(EngineFrame(header=header, message=message))
 
     def credit(mut self, sequence: u64) -> Result[None, Refusal]:
         """Return one exact outstanding credit; forged or repeated acknowledgments retire the connection."""
@@ -116,7 +116,7 @@ pub class Channel:
             (_) => Refusal(kind=RefusalKind.Credit, detail="acknowledgment names no outstanding frame"),
         )
 
-    pub def acknowledge(mut self, frame: Envelope) -> Result[None, Refusal]:
+    pub def acknowledge(mut self, frame: EngineFrame) -> Result[None, Refusal]:
         """Return credit only after the caller consumes one data frame; control needs no acknowledgment."""
         if frame.header.flags == CONTROL:
             return Ok(None)

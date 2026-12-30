@@ -18,7 +18,7 @@ pub def binding_refusal(
     if not package.startswith("std/"):
         return internal
     standard = package.replace("/", ".")
-    versions = sorted(set([unit.version for unit in units if unit.loaf == request.loaf]))
+    versions = sorted(list(set([unit.version for unit in units if unit.loaf == request.loaf])))
     required = f"the selected {standard} sources require {request.loaf} {request.requirement}"
     mut lines: list[str] = []
     if len(versions) == 0:

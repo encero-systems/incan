@@ -12,7 +12,7 @@ static required_after_miss: Dict[str, list[str]] = {}
 
 pub def producer_identity(parts: list[str]) -> Result[str, str]:
     """Key stored output layout independently of native codegen and installed input-only producer proofs."""
-    return fingerprint([MEMBER_FORMAT] + parts)
+    return fingerprint([str(MEMBER_FORMAT)] + parts)
 
 
 pub def missing_member(fact: Borrowed[Fact], names: list[str]) -> str:

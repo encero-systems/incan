@@ -171,8 +171,8 @@ def union_document(value: CallerNativeUnion) -> Result[JsonValue, str]:
     elif len(value.semantic_type) > 1:
         return Err("caller native union has more than one semantic type")
     if len(value.local_nominals) > 0:
-        document["local_nominals"] = JsonValue.object({name: anchor_document(anchor)
-            for name, anchor in value.local_nominals.items()})
+        document["local_nominals"] = JsonValue.object({name: anchor_document(value.local_nominals[name])
+            for name in value.local_nominals.keys()})
     return Ok(JsonValue.object(document))
 
 

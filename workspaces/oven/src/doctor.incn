@@ -26,7 +26,7 @@ const EDITOR_NOTES: FrozenList[str] = [
 ]
 
 
-pub model Entry:
+pub model ProgramEntry:
     """One program's location: where it is, whether it exists and runs, and what a link points at."""
 
     pub path: str
@@ -64,7 +64,7 @@ pub def doctor(format: str) -> Result[i32, str]:
     working = Path.cwd().map_err((error) => f"cannot read the working directory: {error.message()}")?
     mut home_text = ""
     mut installed: list[str] = []
-    mut bin: Dict[str, Entry] = {}
+    mut bin: Dict[str, ProgramEntry] = {}
     match home():
         Err(reason) => home_text = f"(unavailable: {reason})"
         Ok(directory) =>
@@ -74,7 +74,7 @@ pub def doctor(format: str) -> Result[i32, str]:
                 Err(reason) => home_text = f"{directory.0} (toolchains unavailable: {reason})"
             for program in PROGRAMS:
                 bin[program] = entry(directory.joinpath("bin").joinpath(program_file(program)).0)
-    mut resolved: Dict[str, Option[Entry]] = {}
+    mut resolved: Dict[str, Option[ProgramEntry]] = {}
     for program in PROGRAMS:
         resolved[program] = on_path(program)
     if format == "json":
@@ -106,9 +106,9 @@ def state(installed: list[str]) -> str:
     return "not installed; run `incan toolchain install ARCHIVE`"
 
 
-def entry(path: str) -> Entry:
+def entry(path: str) -> ProgramEntry:
     """A program location's facts, without following a failure into an error."""
-    mut found = Entry(path=path, exists=Path(path).exists(), executable=false)
+    mut found = ProgramEntry(path=path, exists=Path(path).exists(), executable=false)
     match read_link(path):
         Ok(target) => found.symlink_target = Some(str(target.display()))
         Err(_) => pass
@@ -122,7 +122,7 @@ def entry(path: str) -> Entry:
     return found
 
 
-def on_path(program: str) -> Option[Entry]:
+def on_path(program: str) -> Option[ProgramEntry]:
     """The first `PATH` directory that holds an executable `program`, split as this host separates `PATH`."""
     if let Some(search) = var_os("PATH"):
         name = program_file(program)
@@ -140,7 +140,7 @@ def program_file(program: str) -> str:
     return TargetNames(triple=build_host()).executable(program)
 
 
-def described(found: Entry, label: str) -> list[str]:
+def described(found: ProgramEntry, label: str) -> list[str]:
     """One location's lines in the text report."""
     mut target = "(not a link)"
     if let Some(linked) = found.symlink_target:
@@ -153,7 +153,7 @@ def described(found: Entry, label: str) -> list[str]:
     ]
 
 
-def located(found: Entry) -> JsonValue:
+def located(found: ProgramEntry) -> JsonValue:
     """One location as JSON."""
     mut target = JsonValue.null()
     if let Some(linked) = found.symlink_target:
@@ -170,8 +170,8 @@ def document(
     working: str,
     home_text: str,
     installed: list[str],
-    resolved: Dict[str, Option[Entry]],
-    bin: Dict[str, Entry],
+    resolved: Dict[str, Option[ProgramEntry]],
+    bin: Dict[str, ProgramEntry],
 ) -> JsonValue:
     """The versioned JSON report for editor integrations and issue templates."""
     mut path_entries: Dict[str, JsonValue] = {}

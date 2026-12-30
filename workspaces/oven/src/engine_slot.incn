@@ -6,7 +6,7 @@ from pub::incan_platform.entropy import fresh_identity
 from core_process import Process
 from engine_channel import Channel
 from engine_endpoint import transport
-from engine_messages import Event, Message, Release, Submit
+from engine_messages import EngineEvent, Message, Release, Submit
 from engine_replies import send
 from engine_resources import WaitReason
 from engine_settlement import SettlementProgram
@@ -130,7 +130,7 @@ pub class Slot:
         """Allocate an activation identity that cannot collide with an old request's console or pin."""
         request = fresh_identity().map_err(transport)?
         self.active = Some(Activation(work=work, request=request))
-        send(self.channel, request, Message.Event(Event(status="GraphOrigin", trace_handle=work.origin)))?
+        send(self.channel, request, Message.Event(EngineEvent(status="GraphOrigin", trace_handle=work.origin)))?
         return send(self.channel, request, Message.Submit(work.submit))
 
     pub def release(mut self, release: LeaseRelease, token: str) -> Result[None, Refusal]:

@@ -32,27 +32,32 @@ pub model SupportClosure:
 
 pub def support_paths(repo: Path, seed: str, generation: Path) -> Result[SupportClosure, str]:
     """
-    Read each reachable manifest once and return the paths to archive from that source tree. The Platform is the
-    installation's, so its edges are not followed here: its copy links them (`projection.platform_copy`).
+    The paths of the seed Oven project and every Loaf it reaches, to archive from the selected source tree.
+    """
+    closure = source_closure(repo, seed, [OVEN], generation)?
+    paths = sorted(["loaf.toml", OVEN + "/loaf.toml", OVEN + "/src"] + closure.paths)
+    return Ok(SupportClosure(paths=paths, live_manifests=closure.live_manifests, installed=closure.installed))
+
+
+pub def source_closure(repo: Path, seed: str, roots: list[str], generation: Path) -> Result[SupportClosure, str]:
+    """
+    Read each manifest the project folders `roots` reach by path once and return the places of the Loaves to export,
+    without the roots themselves. The Platform is the installation's, so its edges are not followed here: its copy
+    links them (`projection.platform_copy`).
 
     A Loaf the installed `generation` holds is the installation's too: the installed standard library reaches the
-    installed copies of its own path dependencies, and the bootstrap builds from the sources the installed generation
-    was built from, so an archived second copy would name the same Loaf twice. It is not archived and its edges are not
-    followed. A standard Loaf the installation does not hold is refused: Oven reserves the `std` scope to the installed
-    standard library.
+    installed copies of its own path dependencies, so an exported second copy would name the same Loaf twice. It is not
+    exported and its edges are not followed. A standard Loaf the installation does not hold is refused: Oven reserves
+    the `std` scope to the installed standard library.
     """
-    oven = str(OVEN)
-    mut seen: set[str] = {oven}
-    mut pending: list[str] = [oven]
-    mut paths: list[str] = ["loaf.toml", OVEN + "/loaf.toml", OVEN + "/src"]
+    mut seen: set[str] = set(roots)
+    mut pending: list[str] = roots.clone()
+    mut paths: list[str] = []
     mut manifests: dict[str, str] = {}
     mut installed: list[(str, Path)] = []
     while len(pending) > 0:
         project = pending.pop()
-        if project == PLATFORM:
-            # The installed Platform's own path dependencies are the installation's, linked beside its copy.
-            continue
-        if project != OVEN:
+        if project not in roots:
             paths.append(project)
         manifest = project + "/loaf.toml"
         source = support_manifest(repo, seed, manifest)?

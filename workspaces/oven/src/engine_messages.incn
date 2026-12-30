@@ -312,22 +312,22 @@ pub model Page:
         return Ok(Page(snapshot=snapshot, rows_root=rows_root, cursor=cursor))
 
 
-pub model Event:
+pub model EngineEvent:
     """Bounded status and trace handle; never program console bytes."""
 
     pub status: str
     pub trace_handle: str
 
     pub def encode(self) -> Result[bytes, Refusal]:
-        """Encode Event's ordered v1 fields."""
+        """Encode EngineEvent's ordered v1 fields."""
         return Ok(joined([scalar(1, 2), text(self.status)?, text(self.trace_handle)?]))
 
     @staticmethod
     pub def decode(mut reader: Decoder) -> Result[Self, Refusal]:
-        """Decode Event's fields only after checking their declared lengths."""
+        """Decode EngineEvent's fields only after checking their declared lengths."""
         status = reader.text()?
         trace_handle = reader.text()?
-        return Ok(Event(status=status, trace_handle=trace_handle))
+        return Ok(EngineEvent(status=status, trace_handle=trace_handle))
 
 
 pub model Complete:
@@ -678,7 +678,7 @@ pub enum Message:
     Captured(Captured)
     Query(Query)
     Page(Page)
-    Event(Event)
+    Event(EngineEvent)
     Complete(Complete)
     Cancel(Cancel)
     Cancelled(Cancelled)
@@ -757,7 +757,7 @@ pub enum Message:
         if tag == 11:
             return Ok(Message.Page(Page.decode(reader)?))
         if tag == 12:
-            return Ok(Message.Event(Event.decode(reader)?))
+            return Ok(Message.Event(EngineEvent.decode(reader)?))
         if tag == 13:
             return Ok(Message.Complete(Complete.decode(reader)?))
         if tag == 14:

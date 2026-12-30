@@ -163,14 +163,18 @@ pub def manifest_generation(raw: bytes, manifest: str) -> ManifestGeneration:
     source = from_utf8(raw).map((text) => str(text))
         .map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, str(error)))
     mut clock = begin()
-    parsed = source.and_then((text) => toml.parse(text)
-        .map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, error.message())))
+    parsed = source.and_then((text) => parsed_text(text, manifest))
     record(Operation.ManifestParse, manifest, clock, len(raw))
     clock = begin()
     digest = sha256.digest(raw)
     record(Operation.FileHash, manifest, clock, len(raw))
     evidence = ManifestEvidence(path=manifest, raw_bytes=raw, source=source.unwrap_or(""), sha256_digest=digest)
     return ManifestGeneration(evidence=evidence, parsed=parsed)
+
+
+def parsed_text(text: str, manifest: str) -> Result[TomlValue, IntakeError]:
+    """Parse the manifest's text, naming the manifest in a refusal."""
+    return toml.parse(text).map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, error.message()))
 
 
 pub def intent_from_snapshot(

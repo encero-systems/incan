@@ -58,7 +58,19 @@ incan run scripts/relink_start/relink_driver.incn --profile release -- --seed-sc
 incan run scripts/relink_start/relink_driver.incn --profile release -- --seed-scripts check scripts/archive_unpack/src/main.incn
 ```
 
-The last two check what the release has the seed build from the checkout with the seed's installed Platform and standard Loaves: the reference census's contract runner and the pinned C toolchain's archive unpacker. Both checks and the real seed builds select their sources through the same seed projection. The runner's build output survives a projected source edit.
+The last two check what the release has the seed build from the checkout with the seed's installed Platform and standard Loaves: the reference census's contract runner and the pinned C toolchain's archive unpacker. Both checks and the real seed builds select their sources through the same seed projection, which carries every Loaf a program's manifest reaches by path. A Loaf the installation holds is taken from the installation, so a dependency that needs this checkout's Rust under it is refused by the check. The runner's build output survives a projected source edit.
+
+One command checks every program the seed compiles before the checkout has a compiler of its own: the launcher's programs, these four and the repository's checks, with one line for each. It exits 1 when the seed refuses one. Run it after a change to a script, to the contract runner or to a Loaf they depend on:
+
+```sh
+incan run scripts/relink_start/check_seed.incn
+```
+
+That command does not cover the driver, Oven and the Loaves they compile. The seed builds those against providers a relink compiles first, and `incan check` does not show the forms its lowering refuses. In those sources write `for key in values.keys()` with an index for `values.items()`, a byte list for `bytes + bytes`, `CONSTANT[:]` to compare bytes with a constant, `str(CONSTANT)` in a list or before a text method, and `sorted(list(names))` for a set; give a type a name no dependency uses, and pass no callback to a Rust function. A change to them is proven for the seed only by the first stage of a relink that starts from a home the seed is installed in, which builds the driver and, with `INCAN_DRIVER_INSTALL=oven`, Oven:
+
+```sh
+INCAN_DRIVER_INSTALL=oven incan run scripts/relink_start/relink_driver.incn --profile release -- --release
+```
 
 The repository's check programs take the same route, so they run on a checkout whose Platform differs from the installed one. Start each from the repository root with the check's path and its own arguments; CI's hygiene job starts them this way:
 

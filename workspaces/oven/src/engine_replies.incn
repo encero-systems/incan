@@ -4,7 +4,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from engine_channel import Channel, SendOutcome
 from engine_endpoint import transport
-from engine_messages import Event, Message, Refused
+from engine_messages import EngineEvent, Message, Refused
 from engine_wire import MAX_PAYLOAD, Refusal, RefusalKind
 pub from engine_wire import refusal_code
 
@@ -42,7 +42,7 @@ pub def send_request_refusal(
     Path(f"{prefix}.err")
         .write_text(reason.detail, "utf-8", "strict", None)
         .map_err((error) => transport(f"cannot spool engine refusal: {error.message()}"))?
-    send(channel, request, Message.Event(Event(status="RefusalConsole", trace_handle=prefix)))?
+    send(channel, request, Message.Event(EngineEvent(status="RefusalConsole", trace_handle=prefix)))?
     return send_refusal(
         channel,
         request,

@@ -1,10 +1,7 @@
 """Move a complete directory when programs have released the files that prevent its rename."""
 
-from rust::std::fs import rename
-from rust::std::io import Error
 from rust::std::path import Path as RustPath
-from rust::incan_std_primitives::held_files import when_free
-from rust::incan_std_primitives::path_spelling import check_new_name
+from rust::incan_std_primitives::held_files import replace_file_when_free
 
 
 pub def rename_directory(staged: str, destination: str) -> Result[None, str]:
@@ -12,20 +9,7 @@ pub def rename_directory(staged: str, destination: str) -> Result[None, str]:
     Rename a complete folder in one step. On Windows, wait up to the held-file operation's bound when a program
     holds a file in it; a final refusal names both folders. Other hosts try the rename once without waiting.
     """
-    return rename_when_free(staged, destination).map_err(
+    # A Rust call that takes a callback, such as `when_free`, does not compile with the release seed.
+    return replace_file_when_free(RustPath.new(staged), RustPath.new(destination)).map_err(
         (error) => f"cannot rename folder {staged} to {destination}: {error}",
-    )
-
-
-def rename_when_free(staged: str, destination: str) -> Result[None, Error]:
-    """
-    1. Refuse a destination spelling that the host would silently change.
-    2. Wait for holders of either entry while attempting the directory rename.
-    """
-    # 1. Validate once before the held-file operation begins its retry policy.
-    check_new_name(RustPath.new(destination))?
-    # 2. The callback performs the rename; the primitive owns the held-file policy.
-    return when_free(
-        [RustPath.new(staged), RustPath.new(destination)],
-        () => rename(RustPath.new(staged), RustPath.new(destination)),
     )

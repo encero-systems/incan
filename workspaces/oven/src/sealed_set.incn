@@ -618,14 +618,14 @@ class IndexInput:
             tail = self.file.read_exact(needed).map_err(
                 (error) => failure(StoreFailure.Integrity, self.path.0, error.message()),
             )?
-            return Ok(prefix + tail)
+            return appended(prefix, tail)
         self.buffer = self.file.read_bytes(2048).map_err(
             (error) => failure(StoreFailure.Integrity, self.path.0, error.message()),
         )?
         if len(self.buffer) < needed:
             return Err(index_mismatch())
         self.offset = needed
-        return Ok(prefix + self.buffer[:needed])
+        return appended(prefix, self.buffer[:needed])
 
     pub def seek(mut self, offset: int) -> Result[None, StoreError]:
         """Discard read-ahead and position this cursor without allocating any skipped transport bytes."""
@@ -732,15 +732,14 @@ class SealedIndex:
         # The one-element list owns only this member's encoding input, never a copy of the complete selection.
         encoded = index_bytes(verified.spec, [verified.entries[position]])?
         base = DIRECTORY_HEADER_BYTES + DIRECTORY_ROW_BYTES
+        split = DIRECTORY_HEADER_BYTES + FRAME_OFFSET
         location = BytesIO()
         word = match offset.try_resize[u64]():
             Some(value) => value
             None => return Err(index_mismatch())
         _ = location.write(word, Endian.Little).map_err((_) => index_mismatch())?
-        split = DIRECTORY_HEADER_BYTES + FRAME_OFFSET
-        expected_row = encoded[DIRECTORY_HEADER_BYTES:split] + location.getvalue() + encoded[
-            split + COORDINATE_BYTES:base
-        ]
+        before = appended(encoded[DIRECTORY_HEADER_BYTES:split], location.getvalue())?
+        expected_row = appended(before, encoded[split + COORDINATE_BYTES:base])?
         if frame != encoded[base:] or row != expected_row:
             return Err(index_mismatch())
         return Ok(fingerprint(key.encode("utf-8")) + "\t" + key)
@@ -788,6 +787,16 @@ def index_member(entries: Borrowed[list[Entry]], key: str) -> Result[int, StoreE
     if lower == len(entries) or entries[lower].record.key != key:
         return Err(index_mismatch())
     return Ok(lower)
+
+
+def appended(first: bytes, second: bytes) -> Result[bytes, StoreError]:
+    """Join two parts of one bounded frame with whole-range copies, since a frame can be large."""
+    if len(first) == 0:
+        return Ok(second)
+    stream = BytesIO(first)
+    stream.seek(0, 2).map_err((_) => index_mismatch())?
+    stream.write_bytes(second).map_err((_) => index_mismatch())?
+    return Ok(stream.getvalue())
 
 
 def index_mismatch() -> StoreError:

@@ -41,8 +41,7 @@ pub model PreparedLibraryResults:
         if let Some(fact) = completed.library_fact:
             lease = lease_build_unit(store, fact.identity)?
             mut held = self.state.as_ref().borrow_mut()
-            mut values: BorrowedMut[Dict[str, PreparedResult]] = held.deref_mut()
-            values[identity] = PreparedResult(completed=completed, lease=lease)
+            retain_result(held.deref_mut(), identity, PreparedResult(completed=completed, lease=lease))
         return Ok(None)
 
     pub def release(self) -> Result[None, str]:
@@ -55,3 +54,8 @@ pub model PreparedLibraryResults:
             if let Err(reason) = io_result(Path(result.lease.path).unlink()):
                 released = Err(reason)
         return released
+
+
+def retain_result(mut values: Dict[str, PreparedResult], identity: str, result: PreparedResult) -> None:
+    """Store one result; the release seed assigns an entry through a mutable parameter, not through a borrowed local."""
+    values[identity] = result
