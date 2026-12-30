@@ -166,7 +166,7 @@ pub fn scalar_operator_operand(
     // A pattern binding of a lent scalar carrier holds a loan of the stored value; the operator reads the scalar.
     if let PlanType::ScalarRef(referent) = &ty
         && let [scalar] = referent.as_slice()
-        && (numeric_carrier(scalar) || *scalar == PlanType::Bool)
+        && (numeric_carrier(scalar) || matches!(scalar, PlanType::Bool | PlanType::Unit))
     {
         let reference = temporary(builder, ty.clone(), span);
         builder.emit(plan_assign(reference.clone(), RvalueKind::Use(operand), span));
@@ -529,7 +529,7 @@ fn frozen_byte_comparison(
     Ok(read_place(output, false, span))
 }
 
-/// A native scalar binary operation over two operands of one numeric, boolean or decimal type.
+/// Lower a homogeneous scalar operation. Unit comparisons evaluate both inputs before yielding their singleton result.
 fn native_binary(
     builder: &mut Builder,
     operator: BinOp,
@@ -551,6 +551,15 @@ fn native_binary(
     }
     if left_type != right_type {
         return Err("unsupported Body IR mixed numeric arithmetic without retained coercion".into());
+    }
+    if left_type == PlanType::Unit
+        && matches!(
+            operator,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Is | BinOp::IsNot
+        )
+    {
+        let equal = matches!(operator, BinOp::Eq | BinOp::Le | BinOp::Ge | BinOp::Is);
+        return Ok(RvalueKind::Use(literal(Constant::Bool(equal), span)));
     }
     if operator == BinOp::Is || operator == BinOp::IsNot {
         if left_type != PlanType::Bool {

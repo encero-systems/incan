@@ -1,8 +1,12 @@
-# behavior: Builtin comparisons agree directly and through type parameters; empty operands retain context (#3980, #4151).
+# behavior: Builtin comparisons include unit call results and generic calls; empty operands retain context (#3980, #4151).
 # expect-stdout:
 #   true
 #   true
 #   comparisons passed
+
+"""Compare builtin values directly, through generic calls and through retained unit reads."""
+
+from std.testing import assert_eq
 
 const RAW: FrozenBytes = b"a"
 const OTHER: FrozenBytes = b"b"
@@ -424,9 +428,53 @@ def observe_empty_collections() -> None:
     assert values == [2]
 
 
+def nothing() -> None:
+    """Produce the unit value as a call result."""
+    pass
+
+
+def observed(mut events: BorrowedMut[list[int]], marker: int) -> None:
+    """Record comparison operand evaluation in written order."""
+    events.append(marker)
+
+
+def same(left: Borrowed[None], right: Borrowed[None]) -> bool:
+    """Compare values reached through shared unit parameters."""
+    return left == right
+
+
+def view(value: Borrowed[None]) -> Borrowed[None] from value:
+    """Keep the caller as the explicit source of a returned unit view."""
+    return value
+
+
+def compare_unit() -> None:
+    """Check every admitted unit comparison, retained reads and operand effects."""
+    value = nothing()
+    assert value == value
+    assert not (value != nothing())
+    assert not (value < value)
+    assert value <= value
+    assert not (value > value)
+    assert value >= value
+    assert value is value
+    assert not (value is not value)
+    items: list[None] = [nothing()]
+    assert items[0] == value
+    alias = view(value)
+    assert alias == alias
+    assert same(value, value)
+    assert_eq(nothing(), nothing())
+    mut events: list[int] = []
+    assert observed(events, 1) == observed(events, 2)
+    assert events == [1, 2]
+
+
 def main() -> None:
+    """Print comparison controls, check each builtin family and report success."""
     println(RAW == RAW)
     println(false < true)
+    compare_unit()
     compare_bool()
     compare_str()
     compare_bytes()
