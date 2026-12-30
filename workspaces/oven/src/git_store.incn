@@ -1,7 +1,8 @@
-"""Store only a Git Loaf's shared source archive selection, bound to its repository and full commit.
+"""Store a Loaf's selected source archive under its complete Git, registry or local origin identity.
 
 A local admission owns a tree and its record under its directory and canonical source archive identity. Git
 selections additionally retain repository-relative placement for workspace inheritance and internal path edges.
+Registry selections share their immutable placement and reader, retaining the exact locked coordinates and publisher.
 Whole-repository generations are never read as selected-source evidence.
 """
 
@@ -25,21 +26,25 @@ from source_tree_digest import tree_digest
 from source_admission_records import (
     SOURCE_RECORD_SUFFIX,
     GitSourceRecord,
+    RegistrySourceRecord,
     LocalSourceRecord,
     LocalSelectionRecord,
     read_git_source,
+    read_registry_source,
     read_local_source_identity,
     read_local_selection,
 )
 pub from source_admission_records import LOCAL_RECORD
 from source_store_scope import retain_sources
+from jec import begin, record as record_work
+from pub::incan_platform.trace import Operation
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.path_places import joined_place, place_parts
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.path_components import place_below
 
-# The store's directories: a bare mirror per repository, an extracted tree per commit, and private stages.
+# One bare mirror per repository, one extracted tree per complete source selection, and private stages.
 pub const GIT_STORE: str = "git"
 const MIRRORS: str = "mirrors"
 pub const TREES: str = "selected-trees"
@@ -85,7 +90,7 @@ pub model GitOrigin:
 
 
 pub class GitStore:
-    """One repository mirror and one immutable source selection per commit and selected Loaf."""
+    """Repository mirrors and immutable source selections, shared by Git, registry and local admissions."""
 
     root: Path
 
@@ -255,9 +260,32 @@ pub class GitStore:
         """
         target = self.tree_path(repository, commit, loaf)
         if let Some(found) = self.recorded(repository, commit, loaf)?:
+            if found.repository != repository or found.commit != commit:
+                return Err(source_damage(target, digest, "source record names different origin coordinates"))
             if (digest == "" or found.digest == digest) and target.is_dir():
                 return Ok(Some(target))
         return Ok(None)
+
+    pub def held_registry(
+        self, repository: str, commit: str, digest: str,
+    ) -> Result[Option[tuple[Path, str]], str]:
+        """Read the exact registry proof once, retaining its publisher together with the selected source path."""
+        target = self.tree_path(repository, commit)
+        # Every layout node is checked before a record or selected tree can be followed.
+        for directory in [self.root.joinpath(TREES), target.parent()]:
+            if not source_directory_present(directory)?:
+                return Ok(None)
+        receipt = self.record_path(repository, commit)
+        if receipt.is_symlink():
+            return Err(source_damage(target, digest, "registry source record is a link"))
+        if not source_directory_present(target)?:
+            return Ok(None)
+        found = match read_registry_source(receipt)?:
+            None => return Ok(None)
+            Some(record) => record
+        if found.repository != repository or found.commit != commit or found.digest != digest:
+            return Err(source_damage(target, digest, "source record names different registry coordinates"))
+        return Ok(Some((target, found.publisher)))
 
     pub def origin(self, path: str) -> Result[Option[GitOrigin], str]:
         """The repository, commit and place of a directory inside an extracted tree; `None` for any other directory."""
@@ -324,6 +352,41 @@ pub class GitStore:
         settle_source_publication(clock, receipt)?
         trace(f"git extracted {pin.repository} at {pin.commit} ({digest})")
         return Ok(digest)
+
+    pub def admit_archive(
+        self, repository: str, commit: str, digest: str, entries: list[TarEntry],
+        validate: Callable[(Path) -> Result[None, str]], mut clock: BorrowedMut[ObservationClock], publisher: str = "",
+    ) -> Result[Path, str]:
+        """
+        Admit an authenticated selection through the same stage, receipt and retained reader as Git selections.
+
+        1. Reuse an existing immutable selection without writing it again.
+        2. Materialize checked archive entries once and validate the private tree before publishing it.
+        3. Record its full source identity and settle the receipt before any later reader observes it.
+
+        The caller verifies the wire digest before decoding `entries`; `validate` owns the selection's manifest
+        contract. The logical repository and commit are collision-separated source coordinates, not remote requests.
+        """
+        # 1. A recorded selection remains readable under the process's source retention lease.
+        if let Some((tree, retained_publisher)) = self.held_registry(repository, commit, digest)?:
+            if publisher == "" or publisher == retained_publisher:
+                return Ok(tree)
+            if retained_publisher != "":
+                return Err(source_damage(tree, digest, "source record names a different registry publisher"))
+        target = self.tree_path(repository, commit)
+        # 2. Existing unrecorded trees also need the exact identity and selection contract before adoption.
+        if target.is_dir():
+            if tree_digest(target)? != digest:
+                return Err(source_damage(target, digest, "unrecorded source differs from the selected archive"))
+            validate(target)?
+        else:
+            self.place_checked(target, entries, validate)?
+        # 3. The normal selected-tree proof is what every intake and source-store audit already reads.
+        record = RegistrySourceRecord(repository=repository, commit=commit, digest=digest, publisher=publisher)
+        receipt = self.record_path(repository, commit)
+        publish_binary(receipt, record.encode()?)?
+        settle_source_publication(clock, receipt)?
+        return Ok(target)
 
     @staticmethod
     pub def admitted_copy(path: str) -> Result[bool, str]:
@@ -475,9 +538,22 @@ pub class GitStore:
 
     def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
         """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""
+        return self.place_checked(target, entries, (_) => Ok(None))
+
+    def place_checked(
+        self, target: Path, entries: list[TarEntry], validate: Callable[(Path) -> Result[None, str]],
+    ) -> Result[None, str]:
+        """Share Git's one materialization boundary, allowing source owners to validate before the atomic rename."""
         stage = self.tree_stage()?
         tree = stage.path().joinpath("tree")
+        started = begin()
         write_tree(tree, entries)?
+        if started is not None:
+            mut size = 0
+            for entry in entries:
+                size += len(entry.data)
+            record_work(Operation.ArchiveUnpack, target.0, started, size, len(entries))
+        validate(tree)?
         return place_directory(tree, target)
 
     def place_local(self, directory: str, digest: str, entries: list[TarEntry]) -> Result[None, str]:

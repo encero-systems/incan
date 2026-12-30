@@ -1,4 +1,4 @@
-"""Typed proofs of selected Git sources, immutable local copies and their current selections."""
+"""Typed proofs of selected Git and registry sources, immutable local copies and their current selections."""
 
 from std.fs import Path
 from std.primitives.crumb.descriptions import Description
@@ -13,6 +13,7 @@ from error_text import binary_result
 pub const SOURCE_RECORD_SUFFIX: str = ".crumb"
 pub const LOCAL_RECORD: str = "record.crumb"
 const GIT_SOURCE: bytes = b"gitsrc\x00"
+const REGISTRY_SOURCE: bytes = b"regsrc\x00"
 const LOCAL_SOURCE: bytes = b"locsrc\x00"
 const LOCAL_SELECTION: bytes = b"locsel\x00"
 # Share the compiler graph envelope's bound; a source roster cannot allocate beyond its admitted record.
@@ -29,6 +30,24 @@ pub model GitSourceRecord:
     pub def encode(self) -> Result[bytes, str]:
         """Write the three source facts under their declared field identities."""
         return encode_graph_row(GIT_SOURCE, git_description(), [
+            required_value(b"commit", Value.Text(self.commit)),
+            required_value(b"digest", Value.Text(self.digest)),
+            required_value(b"origin", Value.Text(self.repository)),
+        ])
+
+
+pub model RegistrySourceRecord:
+    """One exact registry selection's logical coordinates, archive digest and authenticated publisher."""
+
+    pub repository: str
+    pub commit: str
+    pub digest: str
+    pub publisher: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Keep registry trust provenance in the same source proof every selected-tree reader consumes."""
+        return encode_graph_row(REGISTRY_SOURCE, registry_description(), [
+            required_value(b"author", Value.Text(self.publisher)),
             required_value(b"commit", Value.Text(self.commit)),
             required_value(b"digest", Value.Text(self.digest)),
             required_value(b"origin", Value.Text(self.repository)),
@@ -68,8 +87,13 @@ pub model LocalSelectionRecord:
 
 
 pub def read_git_source(path: Path) -> Result[Option[GitSourceRecord], str]:
-    """Read one current Git proof once; an absent or obsolete representation requires selection again."""
-    return read_build_state(path, decode_git_source)
+    """Read one current selected-tree proof once, projecting registry provenance onto the shared tree reader."""
+    return read_build_state(path, decode_selected_source)
+
+
+pub def read_registry_source(path: Path) -> Result[Option[RegistrySourceRecord], str]:
+    """Require the registry proof with its publisher; an earlier synthetic Git proof is no registry admission."""
+    return read_build_state(path, decode_registry_source)
 
 
 pub def read_local_source_identity(path: Path) -> Result[Option[tuple[str, str]], str]:
@@ -85,6 +109,16 @@ pub def read_local_selection(path: Path) -> Result[Option[LocalSelectionRecord],
 def git_description() -> Description:
     """Describe a selected Git archive independently of its placement and revision spelling."""
     return model_description(GIT_SOURCE, "incan.oven.git-source/1", [
+        ModelField(identity=b"commit", name="commit", storage="string"),
+        ModelField(identity=b"digest", name="digest", storage="string"),
+        ModelField(identity=b"origin", name="repository", storage="string"),
+    ])
+
+
+def registry_description() -> Description:
+    """Separate registry provenance from Git records without changing the existing Git schema."""
+    return model_description(REGISTRY_SOURCE, "incan.oven.registry-source/1", [
+        ModelField(identity=b"author", name="publisher", storage="string"),
         ModelField(identity=b"commit", name="commit", storage="string"),
         ModelField(identity=b"digest", name="digest", storage="string"),
         ModelField(identity=b"origin", name="repository", storage="string"),
@@ -107,6 +141,23 @@ def selection_description() -> Description:
         ModelField(identity=b"name__", name="name", storage="string"),
         ModelField(identity=b"origin", name="directory", storage="string"),
     ])
+
+
+def decode_selected_source(data: bytes) -> Result[GitSourceRecord, str]:
+    """Share the physical source reader across the two current nominal proof kinds; obsolete kinds stay absent."""
+    if let Ok(found) = decode_git_source(data):
+        return Ok(found)
+    registry = decode_registry_source(data)?
+    return Ok(GitSourceRecord(repository=registry.repository, commit=registry.commit, digest=registry.digest))
+
+
+def decode_registry_source(data: bytes) -> Result[RegistrySourceRecord, str]:
+    """Read the exact registry source coordinates and the publisher admitted by its authenticated index row."""
+    fields = decode_graph_row(data, REGISTRY_SOURCE, registry_description(), 4)?
+    return Ok(RegistrySourceRecord(
+        publisher=text(fields[0].value)?, commit=text(fields[1].value)?, digest=text(fields[2].value)?,
+        repository=text(fields[3].value)?,
+    ))
 
 
 def decode_git_source(data: bytes) -> Result[GitSourceRecord, str]:

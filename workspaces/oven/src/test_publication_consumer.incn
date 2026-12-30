@@ -1,7 +1,5 @@
 """A publisher and a consumer that share only what the registry serves (RFC 125)."""
 
-from rust::std::process import Command
-from rust::std::str import from_utf8
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from authored_publication_fixtures import (
@@ -9,11 +7,12 @@ from authored_publication_fixtures import (
 )
 from closure_fixture import installed_oven
 from closure_sources import LockedSource, StagedSource, stage_sources
-from files import make_directory, read, read_bytes, write
+from files import make_directory, read_bytes
 from lock_format import lock_path, read_lock
 from project_lock import LockCommand, lock_project
 from publish_command import PublishRequest, publish_project, release_path
 from registry_mirror import content_digest
+from registry_source_build_fixtures import SourceRegistry, succeeded
 from scratch import scratch_directory
 from source_loaf import read_source_loaf
 from target_source_lock import TargetSources, lock_target_sources
@@ -26,8 +25,8 @@ pub def test_a_separate_consumer_runs_a_published_loaf() -> Result[None, str]:
     1. A publisher prepares a release. The registry, for which the test stands with its own keys, reads the release's
        hand-off alone and serves the archive, the manifest and the index line from a folder.
     2. The publisher compiles that version's closure and releases its unit with the same source Loaf.
-    3. The publisher's files are gone. A consumer with an empty Bakery locks the version by name, takes the archive
-       its lock names from the folder, and a program that reads that archive's Loaf prints the published width.
+    3. The publisher's files are gone. A consumer with an empty Bakery locks the version by name, then builds and runs
+       from that root lock and prints the published width, including its published Rust facet.
     4. A changed archive, a missing archive and a yanked version are each refused in their own words, and the lock the
        consumer already has keeps the yanked version.
     """
@@ -66,20 +65,14 @@ pub def test_a_separate_consumer_runs_a_published_loaf() -> Result[None, str]:
     io_result(closure.remove_tree())?
     consumer = root.joinpath("consumer")
     consumer_project(consumer)?
-    _ = lock_target_sources(LockCommand(path=consumer.0), plan)?
+    served = SourceRegistry.create(root.joinpath("runtime"), Some(registry))?
+    served.serve_source(source)?
+    _ = succeeded(served.invoke(consumer, ["lock", consumer.0])?)?
     pinned = [entry.checksum for entry in read_lock(lock_path(consumer))?.loaves if entry.name == NAME]
     assert pinned == [digest], f"lock: {pinned}"
-    staged = fetched(registry, source, root.joinpath("fetched"))?
-    program = root.joinpath("program")
-    consumer_project(program)?
-    manifest = program.joinpath("loaf.toml")
-    by_name = f'{{ loaf = "{NAME}", version = "{VERSION}" }}'
-    write(manifest, read(manifest)?.replace(by_name, f'{{ path = "{staged.root.0}" }}'))?
-    output = Command.new(oven).args(["run", program.0]).current_dir(program.0)
-        .env("INCAN_BAKERY", root.joinpath("bakery").0).output().map_err((error) => str(error))?
-    errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
-    assert output.status.success(), errors
-    assert str(from_utf8(output.stdout).map_err((error) => str(error))?) == "42\n", errors
+    _ = succeeded(served.invoke(consumer, ["build", consumer.0])?)?
+    output = succeeded(served.invoke(consumer, ["run", consumer.0])?)?
+    assert output == "42\n", output
     # 4. Each refusal has its own reason.
     archive = registry.root.joinpath(f"blobs/sha256/{digest[7:]}.tar")
     original = read_bytes(archive)?

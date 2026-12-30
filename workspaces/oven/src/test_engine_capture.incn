@@ -60,6 +60,14 @@ from pub::internal_models.graph_crumb_fields import encode_graph_row, integer as
 from std.primitives.crumb.values import Value, ValueField
 from json_fields import required_int, required_items, required_text
 from pub::incan_platform.error_text import io_result, store_result
+from rust::incan_std_testing import TestEnv
+from authority_config import organization_config
+from closure_sources import LockedSource
+from git_store import GitStore
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
+from observation import ObservationClock
+from registry_source_store import admit_registry_source
+from source_archive_codec import TarEntry, encoded_archive_digest, write_archive
 
 const PIN: str = """{"schema": "incan.toolchain/1", "driver": "bin/driver", "sysroot": "sysroot",
 "rust_abi": ["rust-abi/std.rustabi"], "externs": [{"name": "runtime", "path": "native/runtime-1/libruntime.rlib"}],
@@ -713,8 +721,8 @@ def previous_tick(directory: Path, names: list[str]) -> Result[list[CapturedList
             return Ok([CapturedListing(path=directory.0, metadata=stamp, settled=true, files=names, directories=[])])
 
 
-pub def test_build_captures_the_package_membership_without_its_fixtures() -> Result[None, str]:
-    """`build` checks root and editable-package manifests, locks and source members without either package's tests."""
+pub def test_build_captures_the_package_membership_without_its_fixtures(mut env: TestEnv) -> Result[None, str]:
+    """Capture editable members and pinned registry native/policy reach without opening frozen source files."""
     scratch = scratch_directory()?
     admitted = installed_home(scratch.path())?
     app = project(scratch.path().joinpath("app"))?
@@ -789,7 +797,80 @@ pub def test_build_captures_the_package_membership_without_its_fixtures() -> Res
     assert changed_unit.counters.in_reach.reads == 1
     # A command whose roots capture does not know is refused, not guessed at.
     assert refused(capture(CaptureRequest(roots=[app.0], selection=InputSelection(command="check")), None, admitted))
+    verify_registry_capture(scratch.path(), admitted, env)?
     return Ok(None)
+
+
+def verify_registry_capture(root: Path, admitted: AdmittedHome, mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """
+    1. Admit a registry-only Rust tree and remove the archive to leave only its shared source receipt.
+    2. Capture native reach and authority inputs without reading Rust source, then reuse the unchanged epoch.
+    3. Edit the trust policy and require the next capture to change.
+    """
+    # 1. Only the exact root lock and admitted tree remain available to capture.
+    env.set("INCAN_BAKERY", root.joinpath("registry-bakery").0)
+    project = root.joinpath("registry-app")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
+    write(project.joinpath("loaf.toml"), (
+        '[project]\nname = "registry-app"\nversion = "1.0.0"\n\n'
+        + '[dependencies]\ncaptured = { loaf = "acme/captured", version = "1.0.0" }\n'
+    ))?
+    manifest = ('[project]\nname = "acme/captured"\nversion = "1.0.0"\n\n'
+        + '[rust]\nname = "captured"\ntype = "lib"\nedition = "2024"\n')
+    wire = write_archive([
+        TarEntry(path="loaf.toml", executable=false, data=manifest.encode("utf-8")),
+        TarEntry(path="src/lib.rs", executable=false, data=b"pub fn value() -> i64 { 21 }\n"),
+    ])?
+    archive = root.joinpath("captured.tar")
+    io_result(archive.write_bytes(wire))?
+    source = LockedSource(loaf="acme/captured", version="1.0.0", issuer="sha256:" + "".join(list.repeat("a", 64)),
+        revision=1, checksum=encoded_archive_digest(wire))
+    mut clock = ObservationClock()
+    tree = admit_registry_source(source, archive, clock)?
+    io_result(archive.unlink())?
+    mut lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+        LockLoaf(name="registry-app", version="1.0.0", origin="root", dependencies=[
+            LockDependency(key="captured", loaf=source.loaf, version=source.version),
+        ]),
+        LockLoaf(name=source.loaf, version=source.version, origin="registry", registry=source.issuer,
+            revision=source.revision, adopted=true, checksum=source.checksum),
+    ])
+    lock.graph = graph_identity(lock)?
+    write_lock(project.joinpath("oven.lock"), lock)?
+    pin = match GitStore.selected()?.pinned_root(tree.0):
+        Some((_, record)) => record
+        None => return Err("the registry tree had no shared source receipt")
+    wait_past_ticks([project.joinpath("loaf.toml"), project.joinpath("oven.lock"),
+        project.joinpath("src"), project.joinpath("src/main.incn"), Path(pin)])?
+    # 2. The receipt contributes native reach without reading the archive or Rust source.
+    request = CaptureRequest(roots=[project.0], selection=InputSelection(command="build"))
+    first = capture_with(request, None, admitted, (path) => read_without_rust(path))?
+    assert first.rust_reach, "a registry-only Rust facet was absent from native reach"
+    epoch = epoch_of(first)?
+    assert touched(epoch, Path(pin)), "capture omitted the registry source receipt"
+    assert not touched(epoch, tree.joinpath("src/lib.rs"))
+    policy = Path(admitted.home).joinpath("config.toml")
+    authorities = [item.path for item in epoch.inputs if item.role == InputRole.Authority] + [
+        item.path for item in epoch.absent if item.role == InputRole.Authority
+    ]
+    assert policy.0 in authorities and organization_config()?.0 in authorities
+    repeated = capture_with(request, Some(epoch), admitted, (path) => read_without_rust(path))?
+    assert repeated.outcome == CaptureOutcome.Unchanged and repeated.rust_reach
+    assert repeated.counters.in_reach.reads == 0 and repeated.counters.in_reach.listings == 0
+    # 3. Policy edits invalidate editor preparation while sources stay equal.
+    write(policy, '[trust]\nloaves = ["acme/captured@1.0.0"]\n')?
+    changed = capture_with(request, Some(epoch), admitted, (path) => read_without_rust(path))?
+    assert changed.outcome == CaptureOutcome.Changed and changed.rust_reach
+    assert touched(epoch_of(changed)?, policy), "a policy edit failed to invalidate the registry capture"
+    return Ok(None)
+
+
+def read_without_rust(path: Path) -> Result[bytes, str]:
+    """Refuse native source reads so a registry receipt cannot silently turn into editable membership capture."""
+    if path.0.endswith(".rs"):
+        return Err(f"capture opened frozen Rust source {path.0}")
+    return read_file(path)
 
 
 pub def test_older_capture_is_absent_and_target_modules_are_recaptured() -> Result[None, str]:

@@ -33,9 +33,8 @@ from std.hash import sha256
 from std.json import JsonValue
 from authority_config import USER_CONFIG, organization_config
 from engine_capture_identity import capture_identity
+pub from engine_capture_home import AdmittedHome, SelectedHome, admitted_home, selected_home
 from captured_source_readings import CapturedSources
-from engine_capture_roots import installed_frozen_roots
-from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
 from manifest_intent import ManifestDocument, ManifestGeneration, document_from_snapshot_with, manifest_generation
 from manifest_errors import IntakeError
 from intake import (
@@ -49,6 +48,8 @@ from git_pins import GitPins
 from git_store import GitStore
 from git_sources import GitRequest, GitRevisionKind
 from lock_format import read_lock_text
+from closure_sources import locked_source
+from registry_source_store import held_registry_source
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
 from observation import (
@@ -56,17 +57,13 @@ from observation import (
     children, file_metadata, matches_source_membership, source_reading,
 )
 from project_library import selects_shared_executable
-from registry_revocation_record import revocation_pins
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.path_components import names_current_directory, path_below
 from jec import begin as begin_work, record as record_work
-from toolchain import Toolchain, installation, toolchain_file
-from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from error_text import intake_result
 from rust_freshness import refresh_environment
-from compiler_facts import rust_fact_files
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -361,34 +358,6 @@ pub model CaptureRequest:
     pub after_projection: bool = false
 
 
-pub model AdmittedHome:
-    """What a home has admitted, from which capture derives the frozen roots once per capture."""
-
-    pub home: str
-    # The toolchain pin: the description that selects the installed toolchain and names what it admitted.
-    pub pin: str
-    # The resolved selected standard sources; a checkout outside the installation remains editable.
-    pub standard_library: str
-    # The immutable installation page and frozen roots already decoded from it.
-    pub admission: str
-    pub pinned: list[str]
-
-    pub def frozen_roots(self) -> list[str]:
-        """
-        Freeze only content owned by the admitted home and installation. Source selection already resolved paths;
-        an external standard checkout gains no frozen root. The toolchain pin names the remaining admitted inputs.
-        """
-        return installed_frozen_roots(self.home, self.pin)
-
-
-pub model SelectedHome:
-    """One request's admitted home, toolchain and standard packages selected from one installation page."""
-
-    pub admitted: AdmittedHome
-    pub toolchain: Toolchain
-    pub standard: list[StandardPackage]
-
-
 pub model CaptureResult:
     """A capture's outcome, its epoch (none when an input was unstable), and the work it did."""
 
@@ -401,37 +370,6 @@ pub model CaptureResult:
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     pub frozen: list[str] = []
     pub rust_reach: bool = false
-
-
-pub def admitted_home() -> Result[AdmittedHome, str]:
-    """The admitted home this Oven runs with."""
-    return Ok(selected_home()?.admitted)
-
-
-pub def selected_home() -> Result[SelectedHome, str]:
-    """Select one admitted toolchain and the standard packages of the request's selected source root."""
-    pin = toolchain_file()?
-    page = installation(pin.parent())?
-    toolchain = page.toolchain.select()
-    admission = match admitted_identity(pin.parent())?:
-        Some(identity) => identity
-        None => return Err("toolchain installation has no admitted page")
-    standard = match configured_stdlib():
-        None => [StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests]
-        Some(_) => standard_packages()?
-
-    return Ok(
-        SelectedHome(
-            admitted=AdmittedHome(
-                home=home()?.0,
-                pin=pin.0, standard_library=standard_library_dir()?.0,
-                admission=admission,
-                pinned=toolchain_roots(toolchain) + revocation_pins()?,
-            ),
-            toolchain=toolchain,
-            standard=standard,
-        ),
-    )
 
 
 pub def capture(
@@ -533,7 +471,7 @@ model Capture:
     recorded_witnesses: list[str] = []
     compiler_environment: Option[list[tuple[str, str]]] = None
     rust_reach: bool = false
-    # The Git pins of the capture's root lock, read once when a declared Git dependency is first walked.
+    # The root lock's Git and registry pins are adopted once, before walking any dependency kind.
     git: GitPins = GitPins()
     git_adopted: bool = false
     # The root project: the first manifest this capture finds, whose lock pins every Git revision it reaches.
@@ -681,6 +619,8 @@ model Capture:
 
     def walk_dependencies(mut self, manifest: str) -> Result[None, str]:
         """Capture each dependency a manifest declares where the build reads it; a pinned tree is one input."""
+        if not self.git_adopted:
+            self.adopt_root_lock()?
         for dependency in self.declared[manifest].dependencies:
             if let Some(directory) = self.dependency_directory(manifest, dependency)?:
                 if self.is_frozen(directory):
@@ -695,7 +635,7 @@ model Capture:
 
     def capture_pinned_dependency(mut self, directory: str) -> Result[bool, str]:
         """
-        Take a dependency read from a pinned Git tree or an admitted copy as the home's installed sources are taken: as
+        Take a dependency read from a pinned Git/registry tree or an admitted copy as installed sources are taken: as
         one input, the store record that names the tree's digest. Its manifest is read once per pin. Source placement
         distinguishes a Rust facet without opening its files. The store verifies the admitted contents, and body
         selection confirms the tree's projection by the same record (`SourceStaging.pinned`).
@@ -755,8 +695,8 @@ model Capture:
 
     def adopt_root_lock(mut self) -> Result[None, str]:
         """
-        Pin the Git revisions and local admissions the capture's root lock records, and read the root's workspace
-        members in place, as a preparation does from the same root.
+        Pin the root lock's Git revisions, local admissions and held registry trees without fetching or opening
+        archives. Workspace members remain editable, as preparation decides from the same root.
         """
         self.git_adopted = true
         if self.git_root == "":
@@ -767,7 +707,12 @@ model Capture:
             return Ok(None)
         text = io_result(lock.read_text("utf-8", "strict"))?
         match read_lock_text(text, lock.0):
-            Ok(found) => self.git.adopt(found, Path(self.git_root))
+            Ok(found) =>
+                self.git.adopt(found, Path(self.git_root))
+                for entry in found.loaves:
+                    if entry.origin == "registry":
+                        if let Some(tree) = held_registry_source(locked_source(entry)?)?:
+                            _ = self.capture_pinned_dependency(tree.0)?
             # A lock that does not decode pins nothing here; the root's lock reconciliation says why.
             Err(_) => pass
         return Ok(None)
@@ -1148,17 +1093,6 @@ def stable_across_read(before: FileMetadata, after: FileMetadata) -> bool:
         and before.mode == after.mode
     )
     return same_file and before.size == after.size and before.modified_ns == after.modified_ns
-
-
-def toolchain_roots(toolchain: Toolchain) -> list[str]:
-    """Each named file, the content-named directory of each native crate, and the registry the closure lives in."""
-    mut roots = [toolchain.driver, toolchain.sysroot] + rust_fact_files(toolchain.rust_abi) + toolchain.search
-    for native in toolchain.externs:
-        roots.append(Path(native.path).parent().0)
-    for named in [toolchain.registry_units, toolchain.registry_lock, toolchain.c_compiler]:
-        if named != "":
-            roots.append(Path(named).parent().0)
-    return unique([root for root in roots if root != ""])
 
 
 def declarations_of(

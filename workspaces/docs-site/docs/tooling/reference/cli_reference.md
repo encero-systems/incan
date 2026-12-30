@@ -14,10 +14,12 @@ oven lock [--check] [--versions lowest|lowest-direct|newest] [--target TRIPLE] [
 oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
+oven compile-closure LOCK... --profile debug|release --sources DIR --index DIR --out DIR [--target TRIPLE]
 oven trust list | add|remove publisher|loaf|project|repository VALUE | add|remove commit URL COMMIT
 oven publish [PATH] [--closure DIR] [--output DIR] [--mirror DIR] [--dry-run]
 oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]
 oven audit [--offline] [--deny yanked|unknown]... [--project PATH]
+oven fetch [PATH] [--offline]
 oven run [PATH] [UNIT OPTIONS] [--report json [--report-output PATH]] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
@@ -46,6 +48,7 @@ incan test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS] [--report json [--report-outpu
 incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--no-link] [--report json [--report-output PATH]] [UNIT OPTIONS]
 incan fmt [--check] [--diff] [PATH...]
 incan inspect codegraph PATH [GRAPH OPTIONS]
+incan inspect context --task TASK [GRAPH OPTIONS]
 incan inspect caller PATH
 incan inspect bindings [--format text|json|receipt] [--target TRIPLE] [--features A,B] [--no-default-features] [--all-features] [PATH]
 incan inspect registry IDENTITY [--project PATH] [--format json]
@@ -64,7 +67,7 @@ Without `PATH`, `run`, `check`, `lint` and `build` select the Loaf at or above t
 
 ## Help and version
 
-`oven --help`, `oven -h` and `oven help` print the `oven` synopses above and the CLI reference location, then exit `0`; `incan --help`, `incan -h` and `incan help` do the same for `incan`. `COMMAND --help` or `COMMAND -h` prints that command's usage, options and one example, then exits `0`. Nested commands include the subcommand: `oven owner stop --help`, `oven bakery status --help`, `oven inspect dependencies --help`, `incan inspect codegraph --help`, `incan toolchain pack --help` and `incan toolchain install --help`. Help does not require a project or installed toolchain. Arguments after `--` and option values are not interpreted as help flags.
+`oven --help`, `oven -h` and `oven help` print command synopses for the `oven` surface and the CLI reference location, then exit `0`; `incan --help`, `incan -h` and `incan help` do the same for `incan`. Command help, `COMMAND --help` or `COMMAND -h`, prints usage, options and one example, then exits `0`. `compile-closure` and `inspect context` refuse these help flags. Nested commands include the subcommand: `oven owner stop --help`, `oven bakery status --help`, `oven inspect dependencies --help`, `incan inspect codegraph --help`, `incan toolchain pack --help` and `incan toolchain install --help`. Help does not require a project or installed toolchain. Arguments after `--` and option values are not interpreted as help flags.
 
 `oven --version` prints `oven VERSION` and `incan --version` prints `incan VERSION`, where `VERSION` is the toolchain's version, such as `0.0.0-dev.0`, then exit `0`. `oven version` and `incan version` without arguments print the same. `--version --help` prints its usage and example.
 
@@ -79,13 +82,15 @@ Without `PATH`, `run`, `check`, `lint` and `build` select the Loaf at or above t
 | `--mode observe\|permissive\|governed` | Default `observe` for `run`, `governed` for `test` | Overrides [launch policy](project_configuration.md#toolincanauthority) on `run` and `test`. An unknown mode is refused. Each mode is specified in [Run-time authority](run_time_authority.md#modes). |
 | `--allow GRANT` | Grant string, repeatable | Adds a requested launch grant on `run` and `test`. Relative paths resolve from the working directory. The grant form is specified in [Run-time authority](run_time_authority.md#grant-strings). |
 | `--locked` | Boolean, false | On `oven run`, `oven build` and `oven test`, refuses a missing lock or any resolution that would change it. |
+| `--offline` | Boolean, false | On `run`, `build` and `test`, permits only registry sources already admitted to the selected Bakery. A missing registry source is refused with `INCAN-C0005`, its name and version, and an `oven fetch` remedy. Other unit commands and `incan run --direct` refuse the option with exit `2`. Git dependency fetching is unchanged. |
+| `--engine-report` | Boolean, false | On `run`, `build` and `check`, retains and prints the request's [work report](#oven-inspect-run-id-proofs). Direct-source execution and other unit commands refuse it with exit `2`. |
 | `--direct` | Boolean, false | On `incan run`, runs `PATH` as one source file without Oven planning, even when a Loaf is discovered. |
 | `--release` | Not accepted | Refused with exit `2`, naming its spelling `--profile release`. |
 | `--interop-target TRIPLE` | Target triple, the host | On `check`, `build`, `test` and `run`, verifies checked C bindings against the package's declared [`[[interop.c.targets]]`](project_configuration.md#interopc) entry for `TRIPLE`: its ABI, definitions and toolchain and SDK requirements. The unit is still built for the host; nothing is cross-compiled. A target the package does not declare, and a requirement the selected C toolchain or SDK does not meet, are refused by name. |
 
 Unknown features, invalid feature edges and unknown options fail the command. Feature-selection options require an owning project. Unsupported command-option combinations exit `2` before dependency preparation. Unit commands accept one path; `build` also accepts an `OUTPUT_DIR` after it. Package features are specified in [Project configuration](project_configuration.md#projectfeatures).
 
-`incan run --direct` accepts `--profile`, `--argv0` and program arguments after `--`. It refuses feature selection, substitutions, additional program entries, `--interop-target`, `--locked` and `--engine-report`.
+`incan run --direct` accepts `--profile`, `--argv0` and program arguments after `--`. It refuses feature selection, substitutions, additional program entries, `--interop-target`, `--locked`, `--offline` and `--engine-report`.
 
 ## Member selection
 
@@ -199,7 +204,7 @@ On success, lines for admitted local Loaves precede the summary. Each untested l
 
 `--versions` accepts `lowest`, `lowest-direct` or `newest`. `lowest` selects the lowest published version that satisfies a requirement and `newest` the highest. `lowest-direct` selects the lowest for a requirement the root project declares and the highest for one only a path dependency declares. Without the option, an existing lock keeps its recorded mode, under any toolchain; without a lock, the mode is `lowest`. An exact producer recorded in the lock is kept when it satisfies the request, preferring the consumer's profile among compatible recorded entries and enforcing the release target-domain profile requirement. Otherwise, a qualifying entry already pinned in the unit's selection takes precedence over version-mode selection: it is an installed producer the unit links or part of the closure of a root already selected in that request. Only an unbound request applies the version mode before the remaining producer and profile tie-breaks.
 
-A project that names a registry Loaf the toolchain has not compiled is locked from the signed index of a [registered registry](#storage-policy), over HTTPS, as `oven add` selects it. The lock then records each registry Loaf's source with the origin `registry`, its registry's identity, revision and archive digest. `oven build`, `run`, `test`, `check` and `publish` refuse such a project: they use only Loaves the toolchain has compiled. Locking such a project, `--check` included, needs the network.
+A project with a registry requirement that no version the toolchain supplies satisfies is locked from the signed index of a [registered registry](#storage-policy), over HTTPS, as `oven add` selects it. The lock then records each registry Loaf's source with the origin `registry`, its registry's identity, revision and archive digest. When the toolchain's compiled Loaves satisfy every requirement, `oven lock` records those and drops registry sources an earlier lock recorded.
 
 This command is available only as `oven lock`. `incan lock` is an unknown command.
 
@@ -207,7 +212,7 @@ This command is available only as `oven lock`. `incan lock` is an unknown comman
 
 Adds one registry dependency to the `[dependencies]` table of the root project at or above `--project PATH`, which defaults to the current directory, then locks the project as `oven lock` does. `NAME` is a full Loaf name, `SCOPE/NAME`. A name with a capital letter is refused, not folded. Several Loaves can share a short name, so a name without a scope is never guessed. When standard input and standard error are both terminals and the toolchain's registry publishes full names that end in it, `oven add` prints each of them, numbered, on standard error, asks `Which one? Its number or full name: `, and reads one line: a listed number or full name is the `NAME` it adds, and any other answer, an empty one included, adds nothing and exits `1` with the full names. Otherwise a name without a scope is refused with every published full name that ends in it.
 
-The requirement is `--version REQUIREMENT`, or else the newest version the registry publishes, spelled in full. The registry is the toolchain's own set of compiled Loaves when it has `NAME` and every other registry Loaf the project names; otherwise it is the first [registered registry](#storage-policy), in alias order, whose signed index publishes all of them; a project with a lock from a registry stays with that one. A project's registry dependencies come from one registry: when none has them all, the command is refused with what each lacks, and a registration that cannot be read ends the command. The first lock made from a registry names it. A project already locked from the toolchain's Loaves keeps each version when it moves to a registry: the version, the registry and the archive must match a signed index entry, and otherwise the command is refused with the Loaf's name. Without a registration, no registry is contacted. A name without a scope is completed from the toolchain's own Loaves only. The key is `--key KEY`, or else the name's last part with `-` as `_`. A key the table already has is refused. When that key names the same Loaf, the refusal names `oven update`; when it names another Loaf, it names `--key`.
+The requirement is `--version REQUIREMENT`, or else the newest version the registry publishes, spelled in full. The registry is the toolchain's own set of compiled Loaves when it supplies a version that every registry requirement of the project admits, the new one included; otherwise it is the first [registered registry](#storage-policy), in alias order, whose signed index publishes all of them; a project with a lock from a registry stays with that one, and is refused while that registry is not registered. A project's registry dependencies come from one registry: when none has them all, the command is refused with what each lacks, and a registration that cannot be read ends the command. The first lock made from a registry names it. A project already locked from the toolchain's Loaves keeps each version when it moves to a registry: the version, the registry and the archive must match a signed index entry, and otherwise the command is refused with the Loaf's name. Without a registration, no registry is contacted. A name without a scope is completed from the toolchain's own Loaves only. The key is `--key KEY`, or else the name's last part with `-` as `_`. A key the table already has is refused. When that key names the same Loaf, the refusal names `oven update`; when it names another Loaf, it names `--key`.
 
 One line, `KEY = { loaf = "NAME", version = "REQUIREMENT" }`, is written after the table's last entry. A manifest without the table gains it at its end. Nothing else in `loaf.toml` changes. Success prints `added NAME, version = "REQUIREMENT"`, then the lock's report, and exits `0`. When the lock is refused, `loaf.toml` is restored to its exact text, and the command exits `1` with the lock's reason.
 
@@ -251,7 +256,7 @@ A Loaf whose build fact for the selected binding has `[[rust.facts.link]]` recor
 
 ## `oven trust`
 
-`oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf`, `project`, `repository` or `commit`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust.
+`oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf`, `project`, `repository` or `commit`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust. Registry sources, like installed registry units, have no project root for trust matching: even a project entry above the Bakery does not cover them. Direct coverage requires a Loaf or applicable publisher entry.
 
 A [Git dependency](project_configuration.md#dependencies) has no registry publisher, so publisher, Loaf and project entries do not cover it. `oven trust add repository URL` covers every commit a lock pins from that repository, and `oven trust add commit URL COMMIT` covers that full commit id alone: a lock that moves to another commit leaves the entry behind, and the code is untrusted until an entry covers the new commit. The URL is stored as a Git dependency's lock entry spells it, without a trailing slash. `config.toml` records them under `[trust]` as `repositories = ["URL"]` and `commits = [{ git = "URL", rev = "COMMIT" }]`, and `oven trust list` prints them as `repository URL` and `commit URL COMMIT`. A stop for untrusted compile-time code from a Git dependency offers both entries.
 
@@ -309,13 +314,21 @@ The registries are those the locked packages come from: the one a package record
 
 Each finding prints as `NAME VERSION: STATE: REASON`, a vulnerable one as `NAME VERSION: vulnerable (ADVISORY): REASON`. Each locked package then has a line with the registry and the checkpoint it was checked at, or why it was not checked: a path or Git dependency comes from no registry. The command exits `0` when no finding fails the audit and `1` otherwise. This command is available only as `oven audit`.
 
+## `oven fetch`
+
+`oven fetch [PATH] [--offline]` prepares every registry source named by the lock of the root project at or above `PATH`, which defaults to the current directory. It requires an existing `oven.lock` with a valid graph identity, selects no versions, and writes neither the lock nor the manifest. Each prepared source prints `source ready: NAME VERSION CHECKSUM`. Success exits `0`, including when the lock names no registry sources. An unknown option or a second path exits `2`. The command is available only as `oven fetch`.
+
+Without `--offline`, a missing source is fetched from an operator-registered endpoint whose pinned registry identity matches the lock. The selected signed row must match the locked name, version, revision and archive digest. An admitted source is reused without an index or archive transfer. `--offline`, false by default, refuses a source absent from the selected Bakery. A missing project or lock, an absent offline source, or a refused source admission exits `1` with `INCAN-C0005`, the relevant path or Loaf identity and a recovery command.
+
+The archive digest is checked before its contents are read. A noncanonical archive, a link, an escaping or unselected member, and a manifest name or version that differs from the lock are refused with `INCAN-C0005` and the locked Loaf's name. Retained artifact and publisher revocations refuse an admitted source too. An operator's explicit checkpoint age bound applies to retained trust; advisory findings are reported without refusing the source.
+
 ## `oven run`
 
 `PATH` names an Incan entry source or a directory. A directory, or no `PATH`, selects the Loaf at or above it, whose program is selected as for [`oven build`](#oven-build); outside a Loaf the command exits `1`. On `incan run`, `-c CODE` or `--command CODE` runs `CODE`, a whole module, as direct source, as `--direct` runs a file; when `CODE` does not contain `def main`, the module also gets a `main` that does nothing. `oven run` refuses it. Arguments after `--` are passed to the program. `--report json` prints the run's [authority report](run_time_authority.md#run-report) on stdout once the program has ended, with the program's stdout on stderr; `--report-output PATH` writes it to `PATH` instead. `test` takes the same two options. `--argv0 TEXT` sets the program's argument zero. Repeatable `--program-entry PATH` adds program entries. The compiled program inherits stdin, stdout and stderr; its exit status is the command's exit status. When a signal ends the program, the command reports the signal on stderr and exits `128` plus its number. A direct-source run whose process becomes the program ends by that signal itself.
 
 An uncaught bounds failure on a list read prints the `IndexError` message and the authored `path:line:column` when that location is available.
 
-The profile must be `debug` or `release`. A unit the engine keeps no declaration records for, such as a library, a unit with Cloves, vocabulary or foreign headers, or one with feature selections, additional program entries or `--interop-target`, is compiled whole under the identity of all its inputs; an `--engine-report` counts it in `whole_unit_compiles` and its `checks` names the reason. Editable Incan path dependencies are captured with the program. Build and run select the same compiled unit. The program runs only after successful capture and native selection. `--engine-report` retains a proof report and prints one JSON line before any program output. Without that flag, proof reporting adds no console output.
+The profile must be `debug` or `release`. Build and run select the same compiled unit. `--engine-report` retains a [work report](#oven-inspect-run-id-proofs) and prints one JSON line before any program output. Without that flag, proof reporting adds no console output. [Unit reuse](../explanation/generated_build_storage.md#unit-reuse) explains the compilation behavior.
 
 ## `oven check`
 
@@ -404,6 +417,8 @@ A library source named `lib.incn` produces an rlib and checked library sidecars.
 `--report json` runs the same build and prints one JSON build report on stdout, or writes it to `--report-output PATH`. The build's own output goes to stderr, and the command exits with the build's status. The report has `schema_version` `1`, `command` `build`, `incan_version`, `path` (the given `PATH`, empty without one), `profile` (the `--profile` value, `debug` without one), `status` (`succeeded` or `failed`), `exit_code`, `artifacts`, each with `kind` (`executable` or `library`), `path` and, when the file exists, `size` and `sha256`, and `timings` with `total_milliseconds`. Without `PATH` the artifacts are those of the project at the working directory. A `--report` other than `json`, and `--report-output` without `--report json`, exit `2`.
 
 Both `debug` and `release` require release-built target-domain registry units. Missing producers are baked from admitted source when available, once per complete producer identity; a reused producer does no native work. A requested `--engine-report` includes these bakes in `native_bakes` and `rust_unit_builds`. A missing producer without admitted source is refused with its unit, version, features, required producer profile and available profiles. So is one whose build fact links C objects, with its version, target, features and profile: only `compile-closure` compiles those, and a build needs the finished unit of a toolchain release. Host-domain units may reuse either producer profile. See [build profiles](project_configuration.md#build).
+
+An active registry dependency pinned by the root lock can be built from its exact source archive, including its transitive dependencies and selected Incan, Rust and C facets. A compatible compiled toolchain unit remains eligible. The build selects no newer version. An admitted source requires no index or archive transfer; a missing source uses the [`oven fetch`](#oven-fetch) admission rules. `--offline` refuses a missing registry source with `INCAN-C0005`, its name and version, and the fetch remedy. `run` and `test` use the same source selection and offline policy.
 
 `PATH` selects a unit as [`run`](#oven-run) does, with the same `--engine-report` behavior, and `OUTPUT_DIR` receives a fresh copy of the built program. A `PATH` without an Incan entry builds its Rust project against the installed registry. Build does not execute the selected program; program arguments and `--argv0` exit `2`.
 
@@ -744,21 +759,40 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 | `run` | String | The run id. |
 | `granularity` | String | `unit-record`. |
 | `unit_evaluations` | Integer | Whole-unit producer evaluations performed for this request; a compiled-unit hit is zero. |
+| `whole_unit_compiles` | Integer | `1` when this request compiled a unit whole, otherwise `0`. |
 | `body_evaluations` | Integer | Body owners checked by this request rather than restored. |
 | `body_reuses` | Integer | Checked bodies restored from the request view's records instead of being checked. |
 | `body_page_writes`, `body_page_decodes` | Integers | Checked-body pages this request encoded and wrote, and restored pages the compiler decoded. |
 | `body_ir_evaluations` | Integer | Fresh executable owner frames and fallback owners reported by compiler-output admission; checking-only pairs contribute zero. |
 | `native_bakes` | Integer | Successful native units published by this request. |
+| `rust_unit_builds` | Integer | Rust library units compiled for this request. |
 | `reusable_declarations`, `all_declarations` | Integers | The declarations the checker could reuse, and all declarations it checked. |
 | `checker_reuse` | String | The checker's summary, `N/M reusable declarations`, or `whole-unit: REASON` for a unit compiled whole. When a program's shared project library was refused, the reason names that library and its first error. |
 | `artifact_refusals` | Object | Each checked-artifact family the checker could not record for reuse, with its count. |
 | `source_stats`, `source_reads`, `source_hashes`, `source_listings` | Integers | Editable-input operations counted by request capture, including configuration and the toolchain pin. |
 | `epoch_reads` | Integer | `1` when the request's source epoch was read from the bakery rather than taken from its own capture, otherwise `0`. |
+| `stale_retries` | Integer | Requests repeated after a retained record failed validation. |
+| `stale_readers_retired` | Integer | Retired evaluations that read a record this request changed or removed. |
+| `unit_validations` | Integer | Full unit validations performed before the unit was trusted. |
+| `graph_view_moves`, `graph_view_validations`, `graph_conflict_reruns` | Integers | Publications that found a changed shared graph view, evaluations validated against that view, and request reruns caused by conflicting inputs. |
 | `frozen_stats`, `frozen_reads`, `frozen_hashes` | Integers | Frozen-input operations counted by request capture. These counters do not count compiler reads of admitted facts. |
 | `plan_function_evaluations`, `plan_function_reuses` | Integers | Plan products the lowering evaluated, and those it reused, for this request. |
 | `lowering_demand_evaluations`, `lowering_demand_reuses` | Integers | The same counts without the products of entry roles. |
 | `native_interface_evaluations` | Integer | `1` when the lowering produced the unit's native interface for this request, otherwise `0`. |
+| `native_interface_bytes`, `native_interface_write_ns`, `native_interface_parts_written` | Integers | Native interface bytes written, write time in nanoseconds, and parts written. |
 | `index_pages`, `keys_listed` | Integers | Bakery index pages read and keys listed while producing the unit, before the request commits. |
+| `plan_module_reuses` | Integer | Modules whose function plans were restored without lowering their bodies. |
+| `store_frames_read`, `store_frame_bytes` | Integers | Store record frames found and frame bytes checked for this request. |
+| `store_decoded_bytes` | Integer | Found value bytes copied into owned values. |
+| `store_metadata_bytes_copied` | Integer | Metadata bytes copied from mapped index pages during lookups. |
+| `store_index_bytes_checked` | Integer | Immutable index-page bytes checked on first access. |
+| `store_digest_only_payload_bytes`, `store_digest_only_reads` | Integers | Complete value bytes hashed in place and the number of such reads for payload-free binding queries. |
+| `store_reads` | Array of objects | Store observations in captured order, including repeated keys. Each has string `key` and `revision`, and integer `reads`, `frame_bytes` and `value_bytes`. |
+| `graph_demands` | Array of objects | Graph observations in captured order, including repeated keys. Each has string `role`, `store`, `manifest`, `view` and `key`, and integer `generation`. |
+| `worker_retirements`, `worker_waits` | Optional arrays of strings | Recorded worker retirement and wait reasons. A field is absent when no corresponding evidence was retained. |
+| `lowering_work` | Optional object | Complete lowering evidence for a live request's selected snapshot and view. Absent when that evidence or live selection is unavailable, including inspection by retained run id alone. |
+
+When present, `lowering_work` has string `snapshot`, `view` and `request`, an array `body_roots`, and an array `functions`. Each body root has string `owner`, `function` and `root`, and `authority`: `compiler-published`, `compiler-restored`, `graph-retained` or `whole-module`. Each function has string `key` and `owner`, `kind`: `ordinary`, `entry`, `synthesized`, `recovery` or `finalization`, and `disposition`: `evaluated`, `admitted` or `reused`. An ordinary function's owner names one of the selected body roots; other function kinds may have an empty owner. Body owners and function keys are distinct within their arrays.
 
 ## `incan toolchain pack`, `install` and `verify`
 

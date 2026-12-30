@@ -1,6 +1,7 @@
 """Resolve, compare and atomically publish the one oven.lock owned by a root project."""
 
 from std.fs import Path
+from intake import registry_source_graph, registry_source_of
 from pub::incan_platform.path_places import relative_place
 from project_files import admitted_lock_file
 from std.json import JsonValue
@@ -20,6 +21,7 @@ from intake import (
     read_manifest_snapshot,
     read_project,
     project_lock_file,
+    release_registry_sources,
     remember_resolved_lock,
     restrict_git_pins,
 )
@@ -42,7 +44,7 @@ from observation import file_digest, observe, trace
 from registry_units import RegistryDemand, RegistryUnit, RegistryUnits, recorded_refusal
 from retained_reading_records import ReadingKind
 from retained_readings import recall, retain_content
-from rust_activation import DependencyDomain
+from rust_activation import DependencyDomain, TargetConfiguration
 from semver_req import (
     Version,
     compare_versions,
@@ -141,6 +143,8 @@ pub model LockCommand:
     # that resolve or are admitted again instead of keeping their lock pins; and the registry Loaves, keyed by
     # `registry_key`, whose withdrawn versions are selected again.
     pub moving: list[str] = []
+    # Whether no registry is read, so the lock gives up the sources it took from one.
+    pub compiled: bool = false
 
 
 pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
@@ -178,6 +182,8 @@ pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
         Some(root) =>
             reader = ManifestReader()
             restrict_git_pins(reader, false, command.moving)
+            if command.compiled:
+                release_registry_sources(reader)
             mut result = reconcile(
                 root, "debug", FeatureRequest(), {}, reader, command.mode, false, not command.check, admission,
                 check=command.check, moving=command.moving,
@@ -456,7 +462,7 @@ def reconcile(
         reader,
     )?
     selected = resolve_registry(registry, facets, profile, root.0)?
-    mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
+    mut generated = resolved_lock(root, mode, identity, configuration, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
     generated.interop = local_interop(root.0, projects, reader)?
     change, build_only = compare_resolution(existing, generated, identity, write or sources or check, check=check)?
@@ -643,7 +649,7 @@ def resolved_lock(
     root: Path,
     mode: str,
     identity: str,
-    target: str,
+    configuration: TargetConfiguration,
     facets: list[LocalFacet],
     registry: RegistryUnits,
     reader: ManifestReader,
@@ -651,13 +657,13 @@ def resolved_lock(
     """Project the selected local and compiled registry graph into format 1, before adding interop facts and sealing its semantic identity."""
     mut loaves: list[LockLoaf] = []
     for facet in facets:
-        mut entry = local_entry(root, facet, facets, registry, target)?
+        mut entry = local_entry(root, facet, facets, registry, configuration, registry_source_graph(reader))?
         if entry.origin == "path":
             entry = placed_local(entry, facet.project, root, reader)?
         loaves.append(entry)
     refuse_two_commits(loaves)?
     for unit in registry.units:
-        loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, target)?)
+        loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, configuration.triple)?)
     return Ok(
         OvenLock(
             format=1,
@@ -671,9 +677,18 @@ def resolved_lock(
 
 pub def placed_local(entry: LockLoaf, project: str, root: Path, reader: ManifestReader) -> Result[LockLoaf, str]:
     """
-    Record where a Loaf that comes from no registry was read. A Loaf from a Git tree is pinned by its commit; a local
+    Record a source facet's provenance. A published Loaf keeps its registry pin; a Git Loaf keeps its commit; a local
     Loaf admitted by copy, by its copy's digest at the directory it was admitted from, never the store's.
     """
+    if let Some(source) = registry_source_of(reader, project):
+        mut placed = entry.clone()
+        placed.origin = "registry"
+        placed.path = ""
+        placed.registry = source.issuer
+        placed.checksum = source.checksum
+        placed.revision = source.revision
+        placed.adopted = source.revision > 0
+        return Ok(placed)
     match git_source_of(reader, project):
         Some(source) => return Ok(git_entry(entry, source))
         None => pass
@@ -695,14 +710,21 @@ def local_entry(
     facet: LocalFacet,
     facets: list[LocalFacet],
     registry: RegistryUnits,
-    target: str,
+    configuration: TargetConfiguration,
+    source_graph: bool,
 ) -> Result[LockLoaf, str]:
     """Record one root or path facet and its active edges before the caller places its source."""
     mut dependencies: list[LockDependency] = []
     for edge in facet.local:
         child = facet_for(edge.project, edge.domain, facets)?
+        mut selected_target = ""
+        if source_graph:
+            selected_target = configuration.domain_triple(edge.domain)
         dependencies.append(
-            LockDependency(key=edge.alias, loaf=child.package, version=child.version, domain=edge.domain.value()),
+            LockDependency(
+                key=edge.alias, loaf=child.package, version=child.version, domain=edge.domain.value(),
+                target=selected_target,
+            ),
         )
     for index in range(len(facet.registry)):
         selection = registry_selection(facet.registry[index])?
@@ -730,7 +752,7 @@ def local_entry(
             dependencies=dependencies,
             features=[
                 LockFeatures(
-                    target=lock_target(facet, target),
+                    target=lock_target(facet, configuration.domain_triple(facet.domain)),
                     domain=facet.domain.value(),
                     requested=facet.requested,
                     enabled=facet.features,

@@ -117,7 +117,10 @@ pub def describe_native(
     unattended: bool = false,
 ) -> Result[UnitDescription, str]:
     """Describe the source and prepare the exact native inputs checking and compilation share."""
-    mut unit = describe(source, profile, request)?
+    reader = match unattended:
+        true => ManifestReader.for_inspection()
+        false => ManifestReader()
+    mut unit = describe(source, profile, request, reader)?
     unit.unattended = unattended
     toolchain = toolchain_for(unit)?
     ready = prepare_native(unit, toolchain, unattended)?

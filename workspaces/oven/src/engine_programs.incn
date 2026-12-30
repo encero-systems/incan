@@ -4,6 +4,7 @@ from pub::incan_platform.store import stage_delete, stage_put
 from pub::incan_platform.entropy import fresh_identity
 from std.encoding.hex import hexlify
 from std.fs import Path
+from intake import ManifestReader
 from std.tempfile import TemporaryDirectory
 from request_environment import get_or
 from rust::std::rc import Rc
@@ -172,7 +173,8 @@ pub def check_program(
     toolchain.console = console
     root = Path(epoch.roots[0])
     mut asked = requested_unit(
-        root, epoch.selection.profile, unit_options, toolchain, home.standard, checked_purpose(root),
+        root, epoch.selection.profile, unit_options, toolchain, home.standard,
+        checked_purpose(root), is_editor_view(view),
     )?
     asked.source_readings = source_readings
     verify_scheduled_origin(asked, scheduled_origin)?
@@ -821,7 +823,8 @@ pub def prepare_program(
         RootUnit.TestLibrary => ActivationPurpose.Test
         _ => ActivationPurpose.Normal
     mut asked = requested_unit(
-        Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard, purpose,
+        Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard,
+        purpose, is_editor_view(view),
     )?
     asked.source_readings = source_readings
     sources = CompilerSourceCapture.stage(toolchain, source_readings)?
@@ -910,6 +913,7 @@ def requested_unit(
     toolchain: Toolchain,
     standard: Option[list[StandardPackage]],
     purpose: ActivationPurpose = ActivationPurpose.Normal,
+    unattended: bool = false,
 ) -> Result[UnitDescription, str]:
     """
     Describe the unit a request asks for: the root's unit with the features, program
@@ -919,10 +923,14 @@ def requested_unit(
     options = decode_unit_options(unit_options)?
     # A Clove is compiled the way the caller's environment says, never the engine's own.
     serve_c_compiler(options.c_compiler)
+    reader = match unattended:
+        true => ManifestReader.for_inspection()
+        false => ManifestReader()
     mut described = describe(
         root,
         profile,
         options.request,
+        reader,
         selected_toolchain=Some(toolchain),
         selected_standard=standard,
         purpose=purpose,

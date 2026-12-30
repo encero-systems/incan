@@ -1,6 +1,7 @@
 """Canonical source Loaves share admission's selection, tar codec and checked closure lock."""
 
 from rust::std::string import String as RustString
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from files import make_directory
 from lock_format import OvenLock, read_lock_text
@@ -14,6 +15,9 @@ from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
 
+# The publication product beside a source library, shared by its producer and source archive admission.
+pub const REPRESENTATION_SUFFIX: str = ".incnbody"
+
 @derive(Clone, Eq)
 pub model SourceLoaf:
     """Checked contents of one source archive and the digest that covered them."""
@@ -22,6 +26,13 @@ pub model SourceLoaf:
     pub members: list[str]
     pub manifest: bytes
     pub lock: Option[OvenLock]
+
+
+pub model CheckedSourceArchive:
+    """One verified canonical archive's entries and parsed source facts, shared until its admission finishes."""
+
+    pub entries: list[TarEntry]
+    pub source: SourceLoaf
 
 
 pub model SelectedArchive:
@@ -34,6 +45,11 @@ pub model SelectedArchive:
     pub lock: Option[OvenLock]
     # The canonical source selection found a Rust library or binary entry.
     pub has_rust_crates: bool = false
+
+
+pub def source_representation_name(name: str) -> str:
+    """The sole root member a publication may add for its Incan library's executable representation."""
+    return artifact_stem(name) + REPRESENTATION_SUFFIX
 
 
 pub def select_source_loaf(
@@ -104,6 +120,11 @@ def write_source_loaf(
 
 pub def read_source_loaf(path: Path, expected_digest: str) -> Result[SourceLoaf, str]:
     """Verify the complete archive digest before exposing its manifest or optional published lock."""
+    return Ok(read_source_archive(path, expected_digest)?.source)
+
+
+pub def read_source_archive(path: Path, expected_digest: str) -> Result[CheckedSourceArchive, str]:
+    """Verify wire identity before decoding, retaining admitted entries for one subsequent tree placement."""
     archive = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
     actual = encoded_archive_digest(archive)
     if actual != expected_digest:
@@ -111,11 +132,12 @@ pub def read_source_loaf(path: Path, expected_digest: str) -> Result[SourceLoaf,
     entries = read_archive(archive).map_err((reason) => f"{path.0}: {reason}")?
     if write_archive(entries)? != archive:
         return Err(f"{path.0}: source Loaf does not use the canonical RFC 125 archive encoding")
-    return checked_contents(entries, actual, path.0)
+    source = checked_contents(entries, actual, path.0)?
+    return Ok(CheckedSourceArchive(entries=entries, source=source))
 
 
 def checked_contents(entries: list[TarEntry], digest: str, provenance: str) -> Result[SourceLoaf, str]:
-    """Read the selected manifest and carried lock once; unrelated member payloads are released with the archive."""
+    """Read the selected manifest and carried lock once while the admission owner retains the entry payloads."""
     mut manifest: Option[bytes] = None
     mut carried: Option[OvenLock] = None
     mut members: list[str] = []

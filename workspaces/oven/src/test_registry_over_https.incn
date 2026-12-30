@@ -8,11 +8,13 @@ from pub::incan_registry_contract.common import Subject
 from pub::incan_registry_contract.registry_models import FactStatus
 from closure_sources import LockedSource
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
+from features import FeatureRequest
 from files import make_directory, read, read_bytes, write
 from home_paths import installation_catalog
+from intake import ManifestReader
 from lock_format import graph_identity, lock_path, read_lock, write_lock
 from observation import now_seconds
-from project_lock import LockCommand
+from project_lock import LockCommand, ensure_project_lock
 from registry_audit_command import audited_lock, audited_project, parse_audit, refused_by
 from registry_audit_selection import LockedRegistryAudit, audit_text
 from registry_configuration import configured_registries
@@ -36,6 +38,10 @@ from version_offers import publisher_repository
 const HEAD: str = "audit/v2/head.comic"
 const SEGMENT: str = "audit/v2/segments/000001.comic"
 const TOOL: str = "incan/tool"
+# A Loaf the toolchain declares and ships compiled for a release, with everything it links.
+const COMPILED: str = "crates-io/brotli"
+# Another one.
+const SHIPPED: str = "crates-io/caseless"
 const COMPILED_ENTRY: str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 const ELSEWHERE: str = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 const OTHER_PUBLISHER: str = "https://github.com/someone/else/.github/workflows/publish.yml@refs/heads/main"
@@ -293,6 +299,97 @@ pub def test_a_registry_takes_over_a_toolchain_lock_without_moving_it(mut env: T
     return Ok(None)
 
 
+pub def test_a_lock_leaves_its_registry_when_compiled_loaves_serve_the_rest(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project locked from a registry drops the one Loaf that needed it, while a member requires a compiled Loaf.
+
+    1. The member is new to the lock, or the lock has it at an earlier version and without that requirement.
+    2. A build refuses the lock and names `oven lock`; a check reports it as stale.
+    3. `oven lock` renews it from the toolchain's Loaves, and `oven dependency remove` does the same.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    _ = served.publish(["1.0.0"])?
+    compiled = f"\n[dependencies]\nbrotli = {{ loaf = \"{COMPILED}\", version = \"9\" }}\n"
+    for known, removes in [(false, false), (true, false), (false, true), (true, true)]:
+        # 1. The first lock holds the registry's source.
+        project = served.root.joinpath(f"renewed-{known}-{removes}")
+        served.project = project
+        fresh_project(project, "^1")?
+        manifest = project.joinpath("loaf.toml")
+        registered = read(manifest)?
+        path_edge = "member = { path = \"member\" }\n\n[workspace]\nmembers = [\"member\"]\n"
+        write_member(project, "0.1.0", "")?
+        if known:
+            write(manifest, registered + path_edge)?
+        _ = lock_project(LockCommand(path=project.0))?
+        assert locked_origins(project, PACKAGE)? == ["registry"]
+        write_member(project, "0.2.0", compiled)?
+        write(manifest, registered + path_edge)?
+        if removes:
+            _ = served.change(DependencyVerb.Remove)?
+        else:
+            write(manifest, registered.split("[dependencies]")[0] + "[dependencies]\n" + path_edge)?
+            # 2. Neither command writes the lock.
+            before = read_bytes(lock_path(project))?
+            match ensure_project_lock(project, "debug", FeatureRequest(), {}, ManifestReader(), false):
+                Ok(_) => return Err(f"{project.0}: a build used a member its lock does not have")
+                Err(reason) => assert "run `oven lock`" in reason, reason
+            match lock_project(LockCommand(path=project.0, check=true)):
+                Ok(_) => return Err("a check accepted a lock of removed sources")
+                Err(reason) => assert "is stale" in reason, reason
+            assert read_bytes(lock_path(project))? == before
+            assert lock_project(LockCommand(path=project.0))?.changed
+        # 3. Nothing of the registry is left, and the renewed lock is current.
+        assert locked_origins(project, PACKAGE)? == [] and locked_origins(project, COMPILED)? == ["toolchain"]
+        assert not lock_project(LockCommand(path=project.0, check=true))?.changed
+    return Ok(None)
+
+
+pub def test_a_version_the_toolchain_does_not_have_stays_with_its_registry(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project takes two Loaves from a registry, one at a version the toolchain, which ships that Loaf, does not have.
+
+    1. Removing the other leaves this one at its locked version, from the registry.
+    2. A new member requires a Loaf the toolchain ships. The refusal names the registry that lacks it, and never
+       `oven lock`; once the registry publishes it, `oven lock` renews the lock.
+    3. Without the registration, `oven lock` names the lock's registry and what to do.
+    """
+    scratch = scratch_directory()?
+    mut served = ServedRegistry.create(scratch.path(), env)?
+    project = served.project.clone()
+    _ = served.publish(["1.0.0"])?
+    _ = served.publish(["99.0.0"], name=COMPILED)?
+    fresh_project(project, "^1")?
+    manifest = project.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + f"brotli = {{ loaf = \"{COMPILED}\", version = \"99\" }}\n")?
+    _ = lock_project(LockCommand(path=project.0))?
+    # 1. The name alone would send this requirement to the toolchain.
+    removed = "\n".join(served.change(DependencyVerb.Remove)?)
+    assert locked_origins(project, PACKAGE)? == [], removed
+    assert locked_origins(project, COMPILED)? == ["registry"], removed
+    assert locked_version(project, COMPILED)? == "99.0.0", removed
+    # 2. One registry serves all of a project's registry requirements.
+    write_member(project, "0.1.0", f"\n[dependencies]\ncaseless = {{ loaf = \"{SHIPPED}\", version = \"=0.2.2\" }}\n")?
+    write(manifest, read(manifest)? + "member = { path = \"member\" }\n\n[workspace]\nmembers = [\"member\"]\n")?
+    for file in [f"index/{SHIPPED}", f"index/{SHIPPED}.statement"]:
+        served.server.answer(file, "404 Not Found", b"")?
+    match lock_project(LockCommand(path=project.0)):
+        Ok(_) => return Err("a registry served a Loaf it does not publish")
+        Err(reason) =>
+            assert f"registry fixture does not publish {SHIPPED}" in reason, reason
+            assert "run `oven lock`" not in reason, reason
+    _ = served.publish(["0.2.2"], name=SHIPPED)?
+    assert lock_project(LockCommand(path=project.0))?.changed
+    assert locked_origins(project, SHIPPED)? == ["registry"] and locked_origins(project, COMPILED)? == ["registry"]
+    # 3. No other registry can take over the lock's sources.
+    write(scratch.path().joinpath("home").joinpath("config.toml"), "")?
+    match lock_project(LockCommand(path=project.0)):
+        Ok(_) => return Err("a lock was renewed without its registry")
+        Err(reason) => assert "is not registered here; register it, or remove oven.lock" in reason, reason
+    return Ok(None)
+
+
 pub def test_what_a_server_sends_is_refused_unless_it_verifies(mut env: TestEnv) -> Result[None, str]:
     """
     1. A server whose certificate no trusted authority vouches for is refused.
@@ -428,6 +525,20 @@ def bare_project(root: Path) -> Result[None, str]:
     make_directory(root.joinpath("src"))?
     write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
     return write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")
+
+
+def write_member(root: Path, version: str, dependencies: str) -> Result[None, str]:
+    """A workspace member of the project at `root`, at `version`, with this `[dependencies]` text."""
+    member = root.joinpath("member")
+    make_directory(member.joinpath("src"))?
+    write(member.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    return write(member.joinpath("loaf.toml"),
+        f"[project]\nname = \"member\"\nversion = \"{version}\"\n" + dependencies)
+
+
+def locked_origins(root: Path, name: str) -> Result[list[str], str]:
+    """Where the project's lock takes each of its entries for the Loaf `name` from."""
+    return Ok([entry.origin for entry in read_lock(lock_path(root))?.loaves if entry.name == name])
 
 
 def locked_from_toolchain(root: Path, registry: str, checksum: str) -> Result[None, str]:

@@ -50,6 +50,7 @@ from rust_testing import build_rust_test_units
 from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
 from dependency_commands import dependency_command, parse_dependency_command
 from publication_commands import publication_command
+from registry_fetch_command import fetch_project, parse_fetch, prepare_offline_sources
 from registry_audit_command import audit_command, parse_audit
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
@@ -453,6 +454,11 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
                 match prepared.handoff():
                     Err(reason) => fail(f"oven {command}: {reason}", 1)
                     Ok(line) => println(line)
+        return true
+    if command == "fetch":
+        match parse_fetch(rest):
+            Err(reason) => argument_error(command, reason)
+            Ok(request) => finish(command, fetch_project(request).map((_) => 0))
         return true
     if command == "audit":
         match parse_audit(rest):
@@ -917,6 +923,10 @@ def prepared_lock_with_admission(command: str, options: Options, mut admission: 
     ):
         Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
         Ok(notice) =>
+            if options.offline:
+                match prepare_offline_sources(Path(options.path), options.manifests):
+                    Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+                    Ok(_) => pass
             mut err = stderr()
             # A local Loaf admitted by copy says so once, where the command resolved it.
             for line in admission_lines(options.manifests):

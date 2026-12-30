@@ -18,6 +18,7 @@ from publication_handoff import HANDOFF_FILE
 from publish_command import PublishRequest, publish_project, release_path, require_authored_name
 from publish_verification import REPRESENTATION_SUFFIX
 from registry_mirror import Mirror, content_digest
+from registry_source_build_fixtures import SourceRegistry, succeeded
 from scratch import scratch_directory
 from source_loaf import read_source_loaf
 from pub::incan_platform.program_name import named_program
@@ -37,7 +38,8 @@ pub def test_a_published_loaf_reaches_the_mirror_a_consumer_lock_and_a_yank(mut 
        and README are nested at the paths the manifest names, without root document names.
     2. The test stands for the registry: it signs the manifest and the typed index line; a second
        publish is refused.
-    3. A consumer locks the version from the mirror and stages its archive, checked against the published digest.
+    3. A consumer locks the version from the mirror and stages its archive, checked against the published digest;
+       its program then builds and runs from that root lock in an empty Bakery, including the Rust facet.
     4. Yank: the request reads back as the contract's record; once the registry projects it, a new lock is refused
        and the existing lock keeps the version.
     """
@@ -109,6 +111,14 @@ pub def test_a_published_loaf_reaches_the_mirror_a_consumer_lock_and_a_yank(mut 
     make_directory(stage)?
     staged = stage_sources({source.key(): source}, mirror, plan.index, stage, set_unix_source_mode)?
     assert read_bytes(staged[source.key()].root.joinpath("rust/src/width.txt"))? == b"21\n"
+    served = SourceRegistry.create(root.joinpath("runtime"), Some(registry))?
+    served.serve_source(source)?
+    runtime_consumer = root.joinpath("runtime-consumer")
+    consumer_project(runtime_consumer)?
+    _ = succeeded(served.invoke(runtime_consumer, ["lock", runtime_consumer.0])?)?
+    _ = succeeded(served.invoke(runtime_consumer, ["build", runtime_consumer.0])?)?
+    output = succeeded(served.invoke(runtime_consumer, ["run", runtime_consumer.0])?)?
+    assert output == "42\n", output
     # 4. The yank request is the record the publisher's workflow attests.
     yanked = yank_version(YankCommand(
         name=NAME, version=VERSION, reason="widths overflow", output=root.0, mirror=mirror.0,

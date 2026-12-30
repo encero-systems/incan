@@ -23,7 +23,7 @@ from registry_audit_selection import issuing_registries
 from registry_client import RegistryClient
 from registry_configuration import RegistryConfiguration, configured_registries
 from registry_default import default_registries
-from registry_units import RegistryUnit
+from registry_units import RegistryUnit, RegistryUnits
 from rust_activation import version_matches
 from rust_registry import installed_catalog, read_registry_units
 from rust_target import compiler_version, target_configuration
@@ -335,32 +335,36 @@ def unconditional_edges(row: IndexVersion) -> list[RegistryDependency]:
 
 
 pub def registry_route(
-    root: Path, manifest: str, added: list[str], moving: list[str],
+    root: Path, manifest: str, added: list[RegistryDependency], moving: list[str],
 ) -> Result[Option[RegistryRoute], str]:
     """
     The registry a dependency command reads for the project at `root`, whose manifest text is `manifest`; none when
-    the toolchain's own compiled Loaves serve every requirement and every Loaf in `added`, or no registry is registered.
+    the toolchain's own compiled Loaves serve every requirement, those in `added` included, or no registry is
+    registered and no lock names one.
 
-    1. Compare what the project names with the toolchain's compiled Loaves; nothing else is read when they serve it.
+    1. Compare each requirement's name and version with the toolchain's supply; nothing else is read when it serves all.
     2. Ask the registered registries, in alias order, for the one that publishes all of it. One lock has one registry,
        and a lock made from one stays with it, so another registry cannot take over a name the project already uses.
        A withdrawn version of a lock made from the toolchain's Loaves is refused before a registry replaces it.
     """
-    # 1. The names decide the route; the lock's pins decide the registry.
+    # 1. The requirements decide the route; the lock's pins decide the registry.
     mut previous: Option[OvenLock] = None
     if discover_project_file(lock_path(root))?:
         previous = Some(read_lock(lock_path(root))?)
     declared = [request for request, _ in declared_requirements(root, manifest)?]
-    requests = declared + [RegistryDependency(key=loaf, loaf=loaf, requirement="*") for loaf in added]
+    # The planner offers every version of an added Loaf, whatever version is asked for.
+    requests = declared + [RegistryDependency(key=one.loaf, loaf=one.loaf, requirement="*") for one in added]
     named = set([request.loaf for request in requests])
     toolchain = load_toolchain()?
     mut defaults: list[str] = []
     if toolchain.registry_units != "":
-        # The names alone decide here, so a home whose verified feed is too old to select from can still ask.
+        # What is shipped decides here, so a home whose verified feed is too old to select from can still ask.
         catalog = installed_catalog(Path(toolchain.registry_units))?
         defaults = default_registries(catalog)
-        compiled = set([unit.loaf for unit in catalog.units])
-        if len([loaf for loaf in named if loaf not in compiled]) == 0:
+        mut served = true
+        for request in declared + added:
+            served = served and supplied(catalog, request)?
+        if served:
             return Ok(None)
     elif len(named) == 0:
         return Ok(None)
@@ -407,7 +411,7 @@ def locked_registrations(
 ) -> Result[list[RegistryConfiguration], str]:
     """The registrations a command may read: all of them for a new lock, else the one the lock's sources come from."""
     issuers = lock_issuers(previous)
-    if len(issuers) == 0 or len(registrations) == 0:
+    if len(issuers) == 0:
         return Ok(registrations)
     kept = [entry for entry in registrations if f"sha256:{entry.root.registry}" in issuers]
     if len(kept) == 0:
@@ -421,7 +425,20 @@ pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
     if let Some(root) = root_project(Path(command.path))?:
         if let Some(mut route) = registry_route(root, read(root.joinpath("loaf.toml"))?, [], command.moving)?:
             return route.lock(command.moving, command.mode, command.check)
-    return installed_lock(command)
+    mut installed = command.clone()
+    installed.compiled = true
+    return installed_lock(installed)
+
+
+def supplied(catalog: RegistryUnits, request: RegistryDependency) -> Result[bool, str]:
+    """Whether the toolchain declares a version that `request` admits, or ships one when it declares no supply."""
+    mut versions = [unit.version for unit in catalog.units if unit.loaf == request.loaf]
+    if let Some(offers) = catalog.offers:
+        versions = [offer.declaration.version for offer in offers.by_loaf.get(request.loaf).unwrap_or([])]
+    for version in versions:
+        if intake_result(version_matches(request.requirement, version, request.key))?:
+            return Ok(true)
+    return Ok(false)
 
 
 def admitted_versions(

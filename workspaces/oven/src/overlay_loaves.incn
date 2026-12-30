@@ -37,7 +37,7 @@ pub def loaf_signature(document: Path, profile: str, module: str, name: str) -> 
 
 def editor_loaf_read(document: Path, profile: str, selection: list[str]) -> Result[bytes, str]:
     """Prepare the unit's dependency selection and ask the driver for the requested editor facts."""
-    unit = describe(document, profile, FeatureRequest(), ManifestReader(), purpose=checked_purpose(document))?
+    unit = describe(document, profile, FeatureRequest(), ManifestReader.for_inspection(), purpose=checked_purpose(document))?
     toolchain = toolchain_for(unit)?
     if not toolchain.editor_document:
         return Err("the selected toolchain answers no editor Loaf index")

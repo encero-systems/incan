@@ -18,7 +18,7 @@ pub def admit_vocabulary(unit: UnitDescription) -> Result[UnitDescription, str]:
     Admit exact native providers reached through this build's resolved dependency graph.
 
     1. Freeze provider and manifest identities into the build's provider lock.
-    2. Apply the host policy to those locked identities.
+    2. Apply host policy to those identities; registry store paths grant no project trust.
     3. Carry only admitted identities into the compiler's unit description.
     """
     mut ready = unit.clone()

@@ -13,6 +13,7 @@ from cli_help import refused_option
 from error_text import intake_result
 from dependency_plans import (
     ManifestChange,
+    RegistryDependency,
     chosen_name,
     full_name,
     listed_dependencies,
@@ -34,6 +35,7 @@ from project_lock import LockCommand, lock_project, locked_report, root_project
 from registry_route import RegistryRoute, registry_route
 from registry_units import RegistryUnit
 from rust_registry import installed_catalog, read_registry_units
+from semver_req import parse_requirement
 from toolchain import load_toolchain
 from withdrawn_pins import EVERY_REGISTRY_LOAF, registry_key
 
@@ -162,7 +164,11 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
 def dependency_route(request: DependencyRequest, root: Path, manifest: str) -> Result[Option[RegistryRoute], str]:
     """The registered registry an add or an update reads; none when the toolchain's compiled Loaves serve it."""
     if request.verb == DependencyVerb.Add:
-        return registry_route(root, manifest, [request.name], [])
+        # An unreadable `--version` is refused by the planner, which names the option.
+        mut added = RegistryDependency(key=request.name, loaf=request.name, requirement="*")
+        if request.version != "" and parse_requirement(request.version).is_ok():
+            added.requirement = request.version
+        return registry_route(root, manifest, [added], [])
     moved = match request.name:
         "" => EVERY_REGISTRY_LOAF
         name => name
@@ -181,7 +187,7 @@ def locked_change(root: Path, moving: list[str], mut route: Option[RegistryRoute
     if let Some(mut registry) = route:
         locked = registry.lock(moving)?
         return Ok(registry.moved()? + locked_report(locked))
-    return Ok(locked_report(lock_project(LockCommand(path=root.0, moving=moving))?))
+    return Ok(locked_report(lock_project(LockCommand(path=root.0, moving=moving, compiled=true))?))
 
 
 def update_plan(

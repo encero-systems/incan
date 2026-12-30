@@ -1,0 +1,80 @@
+"""Select the admitted installation and immutable input roots shared by request capture and preparation."""
+
+from std.fs import Path
+from compiler_facts import rust_fact_files
+from engine_capture_roots import installed_frozen_roots
+from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
+from installation_page import admitted_identity
+from loaf_local_graph import unique
+from registry_revocation_record import revocation_pins
+from toolchain import Toolchain, installation, toolchain_file
+
+
+pub model AdmittedHome:
+    """What a home has admitted, from which capture derives the frozen roots once per capture."""
+
+    pub home: str
+    # The toolchain pin: the description that selects the installed toolchain and names what it admitted.
+    pub pin: str
+    # The resolved selected standard sources; a checkout outside the installation remains editable.
+    pub standard_library: str
+    # The immutable installation page and frozen roots already decoded from it.
+    pub admission: str
+    pub pinned: list[str]
+
+    pub def frozen_roots(self) -> list[str]:
+        """
+        Freeze only content owned by the admitted home and installation. Source selection already resolved paths;
+        an external standard checkout gains no frozen root. The toolchain pin names the remaining admitted inputs.
+        """
+        return installed_frozen_roots(self.home, self.pin)
+
+
+pub model SelectedHome:
+    """One request's admitted home, toolchain and standard packages selected from one installation page."""
+
+    pub admitted: AdmittedHome
+    pub toolchain: Toolchain
+    pub standard: list[StandardPackage]
+
+
+pub def admitted_home() -> Result[AdmittedHome, str]:
+    """The admitted home this Oven runs with."""
+    return Ok(selected_home()?.admitted)
+
+
+pub def selected_home() -> Result[SelectedHome, str]:
+    """Select one admitted toolchain and the standard packages of the request's selected source root."""
+    pin = toolchain_file()?
+    page = installation(pin.parent())?
+    toolchain = page.toolchain.select()
+    admission = match admitted_identity(pin.parent())?:
+        Some(identity) => identity
+        None => return Err("toolchain installation has no admitted page")
+    standard = match configured_stdlib():
+        None => [StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests]
+        Some(_) => standard_packages()?
+
+    return Ok(
+        SelectedHome(
+            admitted=AdmittedHome(
+                home=home()?.0,
+                pin=pin.0, standard_library=standard_library_dir()?.0,
+                admission=admission,
+                pinned=toolchain_roots(toolchain) + revocation_pins()?,
+            ),
+            toolchain=toolchain,
+            standard=standard,
+        ),
+    )
+
+
+def toolchain_roots(toolchain: Toolchain) -> list[str]:
+    """Each named file, the content-named directory of each native crate, and the registry the closure lives in."""
+    mut roots = [toolchain.driver, toolchain.sysroot] + rust_fact_files(toolchain.rust_abi) + toolchain.search
+    for native in toolchain.externs:
+        roots.append(Path(native.path).parent().0)
+    for named in [toolchain.registry_units, toolchain.registry_lock, toolchain.c_compiler]:
+        if named != "":
+            roots.append(Path(named).parent().0)
+    return unique([root for root in roots if root != ""])

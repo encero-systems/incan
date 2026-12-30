@@ -18,7 +18,7 @@ from pub::incan_registry_contract import (
 )
 from pub::incan_registry_contract.audit_feed import FeedHead, SEGMENT_SIZE
 from pub::incan_registry_contract.statement import StatementKind as FileKind
-from closure_sources import INDEX_PAGE_BYTES, IndexTrust, MANIFEST_BYTES, SourceIndex, safe_component
+from closure_sources import INDEX_PAGE_BYTES, IndexTrust, MANIFEST_BYTES, SourceIndex, archive_digest, safe_component
 from files import make_directory
 from loaf_identity import validate_loaf_identity
 from lock_format import LockLoaf
@@ -35,6 +35,8 @@ from scratch import scratch_directory
 # the served key must have the digest the installation pins.
 const DEFAULT_ENDPOINT: str = "https://loaves.pub"
 const ROOT_BYTES: int = 65536
+# Bound an untrusted source transfer before the shared source store reads and verifies its bytes.
+const ARCHIVE_BYTES: int = 1073741824
 # A registry that publishes while it is read serves a new head beside the segment the old one named.
 const FEED_ATTEMPTS: int = 3
 
@@ -127,6 +129,19 @@ pub class RegistryClient:
                         + "plain path below the registry's address")
                 downloads.extend(self.signed(parts, MANIFEST_BYTES)?)
         return fetch_required(downloads, self.endpoint.authorities)
+
+    pub def fetch_archive(self, checksum: str, destination: Path) -> Result[None, str]:
+        """
+        Fetch only the archive named by this locked canonical digest, from the endpoint whose feed verified. The
+        caller admits its bytes through the source store before reading them; no index or version is selected here.
+        """
+        if not archive_digest(checksum):
+            return Err(f"`{checksum}` is not a canonical source archive digest; run `oven lock`")
+        make_directory(destination.parent())?
+        relative = f"blobs/sha256/{checksum[7:]}.tar"
+        return fetch_required([
+            Download(url=f"{self.endpoint.base}/{relative}", file=destination, limit=ARCHIVE_BYTES),
+        ], self.endpoint.authorities)
 
     def signed(self, parts: list[str], limit: int) -> Result[list[Download], str]:
         """The transfers of one served file and the signed statement beside it."""
