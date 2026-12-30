@@ -134,3 +134,7 @@ A `mut` marker is part of a function type, so diagnostics and hovers spell it, a
 A Rust invocation marker takes its return type from the supplied callable. A function or method has a call site that supplies that value. A model or class type parameter needs a bound with the return type written, such as `Callable[(int) -> str]`. See [Callable objects](../reference/stdlib_traits/callable.md).
 
 `Result` methods can call the corresponding `std.result` helper for a named callback. Callable objects and closures can stay on the direct method path and retain the matching callable contract. Both paths have the same branch behavior, return type, and borrowing rules for observers. Use method syntax for a chain of calls or import a helper when you need a function value. See [`std.result`](../reference/stdlib/result.md).
+
+## Defaults across a library boundary
+
+A published callable’s retained declaration frame supplies its parameter defaults. Consumers therefore apply omitted defaults with names resolved in the provider’s module, rather than looking those names up in the caller’s module. The [call-binding reference](../reference/functions.md#ordinary-call-binding) states which arguments may be omitted.

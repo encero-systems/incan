@@ -48,7 +48,7 @@ A comparison dunder with an operand type other than `Self` or a return type othe
 - **Behavior**: hashes every field. Two values equal under a derived `Eq` have equal hashes.
 - **Dunder**: none. A method named `__hash__` is an ordinary method, and a set or dict does not call it.
 - **Requires**: every field type implements `Hash`.
-- **Refused**: `value.__hash__()` on a value of a type parameter through its `Hash` bound (`INCAN-T0001`). Beside a `Hash` derive, a `__hash__` the type declares, inherits or gets from a trait's default body, which would never run, and likewise an `__eq__` or `__ne__` with the signature `(self, other: Self) -> bool`, which compares two values of the type, since equal values must hash equally and the derived hash covers every field (`INCAN-T0001`): derive `Eq` together with `Hash` instead, or drop the `Hash` derive and do not use the type as a key. An operator-only `__eq__`, with another operand or result type, such as one that builds a query expression, supplies no `Eq` and stays accepted. A trait's default `__eq__` or `__ne__` is not authored equality where the type writes that derive itself: `@derive(Eq, Hash) model Key with Eq` is accepted, and the trait's default `!=` follows the derived equality.
+- **Refused**: `value.__hash__()` on a value of a type parameter through its `Hash` bound (`INCAN-T0001`). Beside a `Hash` derive, a `__hash__` the type declares, inherits or gets from a trait's default body, and likewise an `__eq__` or `__ne__` with the signature `(self, other: Self) -> bool`, which compares two values of the type (`INCAN-T0001`). An operator-only `__eq__`, with another operand or result type, such as one that builds a query expression, supplies no `Eq` and stays accepted. A trait's default `__eq__` or `__ne__` is not authored equality where the type writes that derive itself: `@derive(Eq, Hash) model Key with Eq` is accepted, and the trait's default `!=` follows the derived equality.
 
 ## Set elements and dict keys
 
@@ -62,7 +62,10 @@ A comparison dunder with an operand type other than `Self` or a return type othe
 | `float`, `f32`, `f64` | No | No |
 | A tuple, `list[T]`, `Option[T]` or `Result[T, E]` | When its type arguments do | When its type arguments do |
 | `set[T]`, `dict[K, V]`, `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]` | When its type arguments do | No |
+| A union | When every member does, subject to the member restrictions below | When every member does, subject to the member restrictions below |
 | A `model`, `class`, `enum` or `newtype` | When it provides `Eq` (see [Eq](#eq)) | With `@derive(Hash)`, or `Hash` in `@rust.derive(...)` |
+
+A union with a type parameter, an imported Rust type or a transparent `rusttype` as a member is refused as a set element or dict key (`INCAN-T0114`), even when that member implements `Eq` and `Hash`.
 
 A generic `model`, `class`, `enum` or `newtype` implements `Eq` or `Hash` for an instantiation whose type arguments implement it too.
 

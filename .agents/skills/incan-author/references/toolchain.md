@@ -1,16 +1,16 @@
 # Toolchain, project setup and verification
 
-Use the consumer's selected toolchain. Record `incan --version` and `oven --version`, and read `oven --help` and each command's `--help` before relying on version-sensitive options. Inspect the project's `loaf.toml` and `oven.lock`; `oven inspect dependencies src/main.incn` shows its selected dependencies. Development release notes do not prove installed support.
+Use the consumer's selected toolchain. Record `incan --version` and `oven --version`, and read `oven --help` and each command's `--help` before relying on version-sensitive options. Inspect the project's `loaf.toml` and `oven.lock`; `oven inspect dependencies ./src/main.incn` shows its selected dependencies. Development release notes do not prove installed support.
 
-For a new project, run `oven new NAME --dir PATH --yes`, then work from PATH. It creates `loaf.toml`, `src/main.incn`, a shared module and `tests/test_main.incn`. Adapt those sources to the task. The first-project tutorial shows public module imports shared by the program and tests; a library root uses `src/lib.incn`.
+For a new project, run `oven new NAME --dir PATH --yes`, then work from PATH. It creates `loaf.toml`, `./src/main.incn`, a shared module and `./tests/test_main.incn`. Adapt those sources to the task. The first-project tutorial shows public module imports shared by the program and tests; a library root uses `./src/lib.incn`.
 
 Use explicit source paths when the project has both a library and an entry module. From its root, the basic loop is:
 
 ```sh
-oven check src/main.incn
-oven build src/main.incn
-oven run src/main.incn -- INPUT
-oven test tests/test_main.incn
+oven check ./src/main.incn
+oven build ./src/main.incn
+oven run ./src/main.incn -- INPUT
+oven test ./tests/test_main.incn
 ```
 
 Replace INPUT with the program's arguments; omit `-- INPUT` when it takes none. The default profile is debug. Builds require the matching installed compiler and dependency artifacts for the selected profile. Oven is the project command; `incan` also accepts these four operations.

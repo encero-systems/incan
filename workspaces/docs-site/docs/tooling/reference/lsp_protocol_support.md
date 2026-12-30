@@ -26,13 +26,17 @@ Range semantic tokens, semantic-token deltas, rename, and formatting are unsuppo
 
 For `.rs` documents, open and change notifications register the text for completion. At a `LIBRARY::caller::incan::` path, completion offers exported caller names from the selected library's checked metadata that match the prefix under the cursor.
 
+## Check route
+
+Checks include unsaved open buffers. A conventional test module (`test_*.incn`, `*_test.incn` or `conftest.incn`) uses its project’s test dependencies; other modules use production dependencies.
+
 ## Trust diagnostics
 
 Oven prepares the editor's checks unattended. Dependencies that cannot be prepared without untrusted compile-time execution contribute `INCAN-T0134` informational diagnostics rather than ordinary compiler errors. Each unexpanded vocabulary block receives one diagnostic and remains an opaque placeholder, so it produces no follow-on type error. Imports from an unavailable dependency receive the same informational diagnostic. A trust action changes only user configuration and does not select or widen an execution mode.
 
 ## Graph navigation
 
-Definition, references and incoming/outgoing call hierarchy ask Oven, which answers from the editor view's export of the document: the portable graph records of [codegraph inspection](agent_context_cli.md), with the open buffers in place of their files. Source ranges use the document text's UTF-16 positions. The consumer's declared Loaves must have compiled interfaces. Call hierarchy items carry a document version; an item from an earlier version returns null. An answer that describes older text than the documents now hold, or an item from an earlier version, returns null, and the server shows one warning (`window/showMessage`) per document version that the code graph describes an older buffer. Without a checked document, navigation returns no result.
+Definition, references and incoming/outgoing call hierarchy describe the document with open buffers in place of their files. Their records follow [codegraph inspection](agent_context_cli.md). Source ranges use the document text's UTF-16 positions. The consumer's declared Loaves must have compiled interfaces. Call hierarchy items carry a document version; an item from an earlier version returns null. An answer that describes older text than the documents now hold, or an item from an earlier version, returns null, and the server shows one warning (`window/showMessage`) per document version that the code graph describes an older buffer. Without a checked document, navigation returns no result.
 
 ## Hover
 

@@ -58,3 +58,7 @@ The checked `.incnlib` API graph is the authority for declarations and visibilit
 - Practical shared module state: [Module state (how-to)](../how-to/module_state.md)
 - Full import syntax and path rules: [Imports and modules (reference)](../reference/imports_and_modules.md)
 - Exact `static` / `pub static` rules: [Static storage (reference)](../reference/static_storage.md)
+
+## Visible source controls
+
+Editors can display a carriage return alone as a line break even though Incan does not treat it as one. Saving source with LF or CRLF keeps its displayed lines aligned with the [source-security contract](../reference/source_security.md). Visible scalar escapes let a string hold a control without reproducing the invisible character in authored source or terminal diagnostics.
