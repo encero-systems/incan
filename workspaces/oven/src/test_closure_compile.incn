@@ -5,12 +5,18 @@ from std.environ import get_or
 from std.fs import Path
 from std.toml import TomlValue
 from closure_fixture import archived
+from closure_compile import ProductFile
+from closure_output import copy_published_product
 from closure_operator_index import selected_operator_index
 from rust_registry import read_registry_units
 from pub::incan_registry_contract import ClosureResult, ClosureUnit, RecordCodec, ROOT_FILE
 from codegen import SOURCE_PREFIX, rust_arguments
 from error_text import toml_result
-from files import make_directory, read, read_bytes, write
+from files import make_directory, read, read_bytes, read_json, write
+from json_fields import required_text
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from rust_graph_paths import artifact_graph, declaration_set_files
+from unit_publication import record_path, source_provenance, verified_payload
 from lock_format import (
     LockDependency,
     LockLoaf,
@@ -41,8 +47,8 @@ def fixture_archive(name: str, sources: Path) -> Result[str, str]:
 def names_no_build_folder(library: Path, target: str) -> Result[None, str]:
     """
     A compiled registry library names its sources, and the standard library's it inlines, by logical prefixes: never by
-    the folder its archive was staged in, the toolchain's sysroot or the home that holds it. Its entry ships no
-    dependency scan.
+    the folder its archive was staged in, the toolchain's sysroot or the home that holds it. Every transported
+    publication also omits those builder folders, and the entry ships no dependency scan.
     """
     toolchain = load_toolchain()?
     sysroot = io_result(Path(toolchain.sysroot).resolve())?
@@ -54,6 +60,16 @@ def names_no_build_folder(library: Path, target: str) -> Result[None, str]:
         folders.append(get_or("INCAN_HOME", ""))
     for folder in folders:
         assert folder not in compiled, f"{library.name()} for {target} names {folder}"
+    graph = artifact_graph(library, "")
+    for product in [library, graph] + declaration_set_files(graph):
+        proof = record_path(product)
+        transported = read(proof)?
+        document = read_json(proof)?
+        assert required_text(document, "provenance")? == proof.name(), proof.name()
+        assert source_provenance(document)? == ["."], proof.name()
+        assert required_text(document, "observation")? == "", proof.name()
+        for folder in folders:
+            assert folder not in transported, f"{proof.name()} for {target} names {folder}"
     assert not library.parent().joinpath("library.d").exists(), f"{library.name()} shipped its dependency scan"
     return Ok(None)
 
@@ -75,6 +91,47 @@ def verify_include_bindings(root: Path) -> Result[None, str]:
     for profile in ["debug", "release"]:
         selected = source_paths(project, root.joinpath("unused.d"), [source] + rust_arguments(profile), aliases)?
         assert recorded_sources(selected, project, ledger)? == expected, profile
+    return Ok(None)
+
+
+def compiler_companion_bytes(library: Path, entry: str) -> Result[Dict[str, bytes], str]:
+    """Verify the real producer's transported publications and retain every library fact-set byte for comparison."""
+    graph = artifact_graph(library, "")
+    companions = declaration_set_files(graph)
+    mut contents: Dict[str, bytes] = {}
+    for path in [library, graph] + companions:
+        assert path.is_file(), f"{entry}: missing producer companion {path.name()}"
+        assert record_path(path).is_file(), f"{entry}: missing producer publication for {path.name()}"
+        published = verified_payload(path)?
+        assert published.identity == entry, f"{entry}: {path.name()} names another producer"
+        assert published.payload == file_digest(path)?, f"{entry}: {path.name()} differs from its publication"
+        contents[path.name()] = read_bytes(path)?
+        contents[record_path(path).name()] = read_bytes(record_path(path))?
+    records, facts, manifest = companions[0], companions[1], companions[2]
+    receipt = FactSetReceipt.decode(contents[facts.name()])?
+    assert receipt.manifest_digest == file_digest(manifest)?, f"{entry}: receipt names another manifest"
+    assert receipt.record_set_payload == file_digest(records)?, f"{entry}: receipt names another record set"
+    assert receipt.record_content != "" and receipt.semantic_facts != "", f"{entry}: empty library facts"
+    assert receipt.signature_atlas == "", f"{entry}: the original producer unexpectedly used packed signatures"
+    assert len(contents[records.name()]) > 0, f"{entry}: empty producer record set"
+    return Ok(contents)
+
+
+def compiler_publication_refusals(root: Path, library: Path, entry: str) -> Result[None, str]:
+    """The real copy boundary refuses a missing producer proof or another entry without staging any product."""
+    records = declaration_set_files(artifact_graph(library, ""))[0]
+    digest = "sha256:" + verified_payload(records)?.payload
+    absent = root.joinpath("missing-compiler-records")
+    wrong = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    for position, choice in enumerate([(absent, entry), (records, wrong)]):
+        path, expected = choice
+        target = root.joinpath(f"refused-companion-{position}")
+        match copy_published_product(ProductFile(path=path, digest=digest), target, expected):
+            Ok(_) => return Err("a missing or mismatched compiler publication was transported")
+            Err(reason) =>
+                assert "OVEN-CLOSURE-COMPANION" in reason and expected in reason and path.0 in reason, reason
+                assert "rerun compile-closure" in reason, reason
+        assert not target.exists() and not record_path(target).exists(), "a refused product was staged"
     return Ok(None)
 
 
@@ -217,8 +274,9 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     compiled at the profile asked for, with its locked features. Parent-component include spellings retain their
     distinct in-Loaf bindings, including two documentation files named `merge.md`. The closure document names each unit
     by the identity this Oven computed, with its payload digest, its lock's registry, revision and archive digest, and
-    the entries it links; its entry holds `artifact.comic` and the library. Missing or mislabeled archives, a wrong
-    resolved graph, and conflicting locks refuse without replacing the first admitted closure.
+    the entries it links; its entry holds `artifact.comic`, the library and its unchanged published compiler records
+    with portable producer publications. Missing or mislabeled archives, a wrong resolved graph, and conflicting locks
+    refuse without replacing the first admitted closure.
 
     The fixture's home configuration preserves the Bakery path's backslashes and quotes on every host.
     """
@@ -262,6 +320,7 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     assert len(units) == 2, f"{len(units)} units"
     mut entries: Dict[str, str] = {}
     mut artifact_metadata: Dict[str, bytes] = {}
+    mut compiler_products: Dict[str, bytes] = {}
     externs = {value.unit: value for value in document.externs}
     assert len(externs) == len(units)
     for unit in units:
@@ -285,6 +344,8 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
         external = externs[entry]
         assert external.path == unit.artifact and external.payload_digest == unit.payload_digest, loaf
         names_no_build_folder(stored, target)?
+        for name, contents in compiler_companion_bytes(stored, entry)?.items():
+            compiler_products[entry + "/" + name] = contents
         mut linked: list[str] = []
         for dependency in unit.dependencies:
             linked.append(dependency.entry)
@@ -294,6 +355,7 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
         else:
             assert unit.checksum == first
             assert linked == [], f"{linked}"
+            compiler_publication_refusals(root, stored, entry)?
     refused = document.refused
     assert len(refused) == 0, f"{len(refused)} refused"
     # A second ordinary invocation must publish identical metadata, including every entry manifest.
@@ -304,6 +366,8 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     for unit in units:
         name = f"entries/sha256-{unit.entry[7:]}/artifact.comic"
         assert read_bytes(repeated.joinpath(name))? == artifact_metadata[unit.entry]
+        for companion, contents in compiler_companion_bytes(repeated.joinpath(unit.artifact), unit.entry)?.items():
+            assert contents == compiler_products[unit.entry + "/" + companion], companion
     # A lock entry whose archive the sources do not hold refuses the command, naming the Loaf.
     absent = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
     missing = root.joinpath("missing.oven.lock")

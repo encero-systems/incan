@@ -14,14 +14,19 @@ from closure_compile import (
     HOST_UNIT_PROFILE, NativeClosureContext, complete_closure,
 )
 from closure_sources import StagedSource
-from files import make_directory
-from observation import file_digest
+from files import make_directory, read_json
+from json_fields import required_text
+from observation import file_digest, observe
 from publication import place
-from unit_publication import publication
+from portable_publication import stage_publication
+from rust_graph_paths import declaration_set_files
+from unit_publication import PUBLICATION_SCHEMA, import_publication, publication, record_path
 from pub::incan_platform.error_text import io_result
 
 
 pub from pub::incan_registry_contract import ClosureCompiler as ClosureToolchain
+
+const COMPANION_CODE: str = "OVEN-CLOSURE-COMPANION"
 
 
 model PackedUnit:
@@ -112,8 +117,14 @@ def write_result(
 
 
 def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -> Result[PackedUnit, str]:
-    """Copy the exact completed library, checked graph and portable inputs under the existing layout."""
-    verify_library_publication(unit)?
+    """
+    1. Select the original library, graph and their canonical compiler record set.
+    2. Copy their exact bytes and portable producer publications with the portable inputs.
+    3. Recheck the producer before publishing the entry record.
+
+    Rust declarations use the same library fact-set files as Incan declarations. Their graph owns that set's
+    filenames; no authored Incan body or unrelated directory member is inferred for a native Rust unit.
+    """
     library = unit.library.path.name()
     graph = unit.graph.path.name()
     portable = unit.portable.path.name()
@@ -123,24 +134,95 @@ def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -
         return Err(f"{unit.unit}: compiled library has incomplete filename or compiler metadata")
     if graph != unit.crate_name + ".incngraph" or portable != "library.portable-inputs" or library in [graph, portable]:
         return Err(f"{unit.unit}: compiled library has unexpected companion names")
+    # 1. The native producer already published these records; this writer never regenerates them.
+    products = published_products(unit)?
     root = f"entries/sha256-{unit.unit[7:]}/artifacts/"
     artifacts = directory.joinpath(root)
     make_directory(artifacts)?
-    for file in [unit.library, unit.graph, unit.portable]:
-        copy_product(file, artifacts.joinpath(file.path.name()))?
-    verify_library_publication(unit)?
+    # 2. Preserve each producer claim while removing the builder's local coordinates.
+    for file in products:
+        copy_published_product(file, artifacts.joinpath(file.path.name()), unit.unit)?
+    copy_product(unit.portable, artifacts.joinpath(portable))?
+    # 3. A changed publication cannot certify the closure entry written below.
+    for file in products:
+        verify_product_publication(file, unit.unit)?
     relative = root + library
     record = unit_record(unit, profile, target, relative)
     write_verified_record(artifacts.parent().joinpath("artifact.comic"), RecordCodec.comic([record])?)
     return Ok(PackedUnit(artifact=relative, record=record))
 
 
-def verify_library_publication(unit: RealizedUnit) -> Result[None, str]:
-    """Join the selected logical library locator to its existing publication identity and file generation."""
-    identity, digest = publication(unit.library.path)?
-    if identity != unit.unit or "sha256:" + digest != unit.library.digest:
-        return Err(f"{unit.library.path.0}: native publication disagrees with the selected Unit or payload")
+def published_products(unit: RealizedUnit) -> Result[list[ProductFile], str]:
+    """Select only the graph's canonical library fact set and bind each original digest to the native producer."""
+    mut products = [unit.library, unit.graph]
+    for path in declaration_set_files(unit.graph.path):
+        if not path.is_file():
+            return Err(companion_refusal(unit.unit, path, "the producer's compiler record set is incomplete"))
+        identity, digest = publication(path).map_err((reason) => companion_refusal(unit.unit, path, reason))?
+        if identity != unit.unit:
+            return Err(companion_refusal(unit.unit, path, "compiler records name another producer"))
+        products.append(ProductFile(path=path, digest="sha256:" + digest))
+    return Ok(products)
+
+
+pub def copy_published_product(file: ProductFile, target: Path, entry: str) -> Result[None, str]:
+    """
+    Copy one original product and its proof, requiring the expected producer and digest before staging either.
+
+    The target must be absent. Admission verifies the transported proof itself and binds only the requesting home's
+    evidence; the source proof stays unchanged and its portable claims travel beside the digest-verified target bytes.
+    """
+    # 1. The source cache cannot stand in for the publication being transported.
+    proof = record_path(file.path)
+    if not proof.is_file():
+        return Err(companion_refusal(entry, file.path, "the original producer publication is absent"))
+    # Bind the sidecar generation across admission and transport; cached payload evidence cannot certify a swap.
+    generation = observe(proof).map_err((reason) => companion_refusal(entry, proof, reason))?.stamp
+    import_publication(file.path).map_err((reason) => companion_refusal(entry, file.path, reason))?
+    verify_product_publication(file, entry)?
+    digest = file_digest(proof).map_err((reason) => companion_refusal(entry, proof, reason))?
+    recorded = ProductFile(path=proof, digest="sha256:" + digest)
+    # 2. Each copied value is checked against the selected digest at the transport boundary.
+    copy_product(file, target).map_err((reason) => companion_refusal(entry, file.path, reason))?
+    copy_product(recorded, record_path(target)).map_err((reason) => companion_refusal(entry, proof, reason))?
+    stage_publication(record_path(target), record_path(target)).map_err((reason) => (
+        companion_refusal(entry, record_path(target), reason)
+    ))?
+    # 3. Bind the exact copied claim as well as the generation observed during the copy.
+    if observe(proof).map_err((reason) => companion_refusal(entry, proof, reason))?.stamp != generation:
+        return Err(companion_refusal(entry, proof, "the producer publication changed while exporting"))
+    # The tiny copied proof must name the exact entry and already verified payload, independently of source caches.
+    return verify_transported_proof(record_path(target), entry, file.digest).map_err((reason) => (
+        companion_refusal(entry, record_path(target), reason)
+    ))
+
+
+def verify_transported_proof(proof: Path, entry: str, payload: str) -> Result[None, str]:
+    """Bind the copied sidecar's claim without reading a large payload that copy_product already authenticated."""
+    document = read_json(proof)?
+    if required_text(document, "schema")? != PUBLICATION_SCHEMA:
+        return Err("the copied producer publication has an unsupported schema")
+    if required_text(document, "unit")? != entry or "sha256:" + required_text(document, "payload")? != payload:
+        return Err("the copied publication names another producer or payload")
     return Ok(None)
+
+
+def verify_product_publication(file: ProductFile, entry: str) -> Result[None, str]:
+    """Join a selected logical locator to its original publication identity and unchanged payload digest."""
+    identity, digest = publication(file.path).map_err((reason) => companion_refusal(entry, file.path, reason))?
+    if identity != entry or "sha256:" + digest != file.digest:
+        return Err(companion_refusal(
+            entry, file.path, "native publication disagrees with the selected Unit or payload",
+        ))
+    return Ok(None)
+
+
+def companion_refusal(entry: str, path: Path, reason: str) -> str:
+    """Name the refused entry, its exact companion and the complete producer publication required to export it."""
+    return (
+        f"{COMPANION_CODE}: entry `{entry}` cannot export `{path.0}`: {reason}; "
+        + "rerun compile-closure from the complete native producer publication"
+    )
 
 
 def copy_product(file: ProductFile, target: Path) -> Result[None, str]:

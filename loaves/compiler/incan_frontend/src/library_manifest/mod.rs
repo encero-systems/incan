@@ -21,6 +21,7 @@ pub(crate) mod ownership;
 pub mod package_internal;
 pub mod public_identities;
 mod publication_marker;
+pub mod record_scope;
 mod root_signature;
 mod signature_positions;
 mod type_projection;

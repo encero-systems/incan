@@ -142,8 +142,16 @@ pub def own_receipt(closure: Path, registry: Path) -> Result[None, str]:
 pub def installed_registry(
     document: JsonValue, owners: Dict[str, list[NativeOwner]],
 ) -> Result[InstalledRegistry, str]:
-    """The typed record of a closure document. A fact an earlier producer never recorded stays empty."""
+    """
+    1. Read and index the closure document's recorded extern digests.
+    2. Carry units and facts forward, completing only absent unit digests from their exact recorded extern.
+    3. Admit the typed registry with its declared offers, refusing absent or conflicting payload evidence.
+
+    Other absent facts stay empty. Completion never reads a library's bytes or replaces a supplied unit digest.
+    """
+    # 1. Keep the producer's artifact evidence under its exact entry.
     require_schema(document)?
+    mut attested: Dict[str, int] = {}
     mut externs: list[ClosureExtern] = []
     table = json_result(document.require("externs"))?
     for entry in sorted([entry for entry in table.keys()]):
@@ -151,15 +159,24 @@ pub def installed_registry(
         mut digest = optional_string(extern, "payload_digest")?
         if digest != "" and not digest.startswith(SHA256):
             digest = SHA256 + digest
+        attested[entry] = len(externs)
         externs.append(ClosureExtern(unit=entry, path=required_text(extern, "path")?, payload_digest=digest))
+    # 2. Reuse an existing attestation only when both the entry and artifact path match.
     mut units: list[ClosureUnit] = []
     mut facts: list[InstalledUnit] = []
     for row in required_items(document, "units")?:
-        units.append(installed_unit(row, owners)?)
+        mut unit = installed_unit(row, owners)?
+        # Earlier conductors attested the extern without repeating its digest on the unit row.
+        if unit.artifact != "" and unit.payload_digest == "" and unit.entry in attested:
+            extern = externs[attested[unit.entry]]
+            if extern.path == unit.artifact:
+                unit.payload_digest = extern.payload_digest
+        units.append(unit)
         facts.append(InstalledUnit(
             entry=required_text(row, "entry")?, modes=resolved_modes(row)?, source=optional_string(row, "source")?,
             recorded=row.get("dependencies").is_some(),
         ))
+    # 3. The canonical admission contract still checks every populated field.
     mut registry = InstalledRegistry(
         closure=ClosureResult(
             profile="", toolchain=ClosureCompiler(rustc="", target="", compiler=""), locks=[], units=units,

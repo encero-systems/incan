@@ -37,10 +37,9 @@ pub(in crate::loaf_index) fn read_scoped(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let kind = declaration.kind.name();
     let leaf = scoped_record_address(declaration);
     let key = format!("loaf/{profile}/{name}/{leaf}");
@@ -113,10 +112,9 @@ fn read_named_in<T: DeserializeOwned>(
             format!("`{family}` is not a record family read by name"),
         ));
     }
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/{family}/");
     let hash = format!("{:x}", Sha256::digest(declaration.as_bytes()));
     let mut entries = set
@@ -184,10 +182,9 @@ pub(in crate::loaf_index) fn names_record(
     let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
         return Ok(None);
     };
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let group = format!("loaf/{profile}/{name}/");
     if record.is_none() {
         let present = set

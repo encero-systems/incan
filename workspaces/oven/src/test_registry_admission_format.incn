@@ -16,6 +16,7 @@ pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestE
     2. Refuse a missing record by its name, also when an earlier Oven's JSON document lies beside it, and a producer's
        bare closure result. A record in another toolchain's form names the remedy.
     3. Refuse a payload digest in any spelling no artifact's digest equals, naming the record, the unit and the field.
+    4. Synthetic library fixtures supply matching evidence and retain explicit payloads and mismatches.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -53,4 +54,19 @@ pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestE
                 assert damaged.0 in reason and "extern sha256:one" in reason, reason
                 assert f"payload_digest `{spelling}`" in reason, reason
         assert read_registry_units(damaged, use_project_lock=false).is_err()
+    # 4. Fixture completion supplies only absent evidence and never repairs a supplied contradiction.
+    unit = fixture_unit("sha256:one", "entries/one/libone.rlib")
+    synthetic = fixture_closure([unit], [])
+    admitted = InstalledRegistry.read(synthetic.comic()?)?
+    assert admitted.closure.units[0].payload_digest != ""
+    assert admitted.closure.units[0].payload_digest == admitted.closure.externs[0].payload_digest
+    assert admitted.closure.externs[0].path == unit.artifact
+    supplied = ClosureExtern(unit=unit.entry, path=unit.artifact, payload_digest="sha256:" + digest)
+    provided = fixture_closure([unit], [supplied])
+    assert provided.closure.units[0].payload_digest == supplied.payload_digest
+    mut explicit = unit.clone()
+    explicit.payload_digest = "sha256:" + "".join(list.repeat("b", 64))
+    conflicting = fixture_closure([explicit], [supplied])
+    assert conflicting.closure.units[0].payload_digest == explicit.payload_digest
+    assert InstalledRegistry.read(RecordCodec.comic([conflicting])?).is_err()
     return Ok(None)

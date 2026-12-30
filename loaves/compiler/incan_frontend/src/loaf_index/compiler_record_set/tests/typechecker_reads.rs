@@ -118,33 +118,50 @@ pub(super) fn check_member_reads(
 /// declarations the program does not use.
 #[test]
 fn a_program_checks_an_imported_function_from_its_declaration_records() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
-    let manifest = catalog()?;
-    let selection = thread_selection::select(installed_library(root.path(), &manifest)?);
-    let index = LoafIndex::deferred([(
-        "prices".to_owned(),
-        "prices".to_owned(),
-        root.path().join("debug"),
-        false,
-    )])?;
-    let source = "from pub::prices import money\n\ndef main() -> int:\n    return money.price(1999)\n";
-    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let mut checker = crate::typechecker::TypeChecker::new();
-    checker.set_loaves(Arc::new(index));
-    checker
-        .check_test_program(&program)
-        .map_err(|errors| format!("{errors:?}"))?;
-    let read = thread_selection::read_keys();
-    let reads = selection.0.reads();
-    check_member_reads(&manifest, &[("money::price", 1)], &read)?;
-    let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
-    assert!(
-        read.iter().all(|key| !key.contains(&contract)),
-        "checking opened contract metadata, {} records and {} bytes: {read:?}",
-        reads.records,
-        reads.bytes
-    );
+    for (directory, namespace) in [
+        ("debug", "debug"),
+        ("registry/entries/sha256-producer/artifacts", "registry-sha256-producer"),
+    ] {
+        let root = tempfile::tempdir()?;
+        let manifest = catalog()?;
+        let mut set = installed_library(root.path(), &manifest)?;
+        for entry in &mut set.entries {
+            entry.key = entry.key.replacen("loaf/debug/", &format!("loaf/{namespace}/"), 1);
+        }
+        let selection = thread_selection::select(set);
+        let index = LoafIndex::deferred([(
+            "prices".to_owned(),
+            "prices".to_owned(),
+            root.path().join(directory),
+            false,
+        )])?;
+        let source = "from pub::prices import money\n\ndef main() -> int:\n    return money.price(1999)\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_loaves(Arc::new(index));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let read = thread_selection::read_keys();
+        let reads = selection.0.reads();
+        assert!(
+            read.iter().all(|key| key.starts_with(&format!("loaf/{namespace}/"))),
+            "{read:?}"
+        );
+        let ordinary: Vec<_> = read
+            .iter()
+            .map(|key| key.replacen(&format!("loaf/{namespace}/"), "loaf/debug/", 1))
+            .collect();
+        check_member_reads(&manifest, &[("money::price", 1)], &ordinary)?;
+        let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
+        assert!(
+            read.iter().all(|key| !key.contains(&contract)),
+            "checking opened contract metadata, {} records and {} bytes: {read:?}",
+            reads.records,
+            reads.bytes
+        );
+    }
     Ok(())
 }
 

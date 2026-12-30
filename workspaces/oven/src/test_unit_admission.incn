@@ -10,18 +10,20 @@ from pub::internal_models_bindings.unit_admission import PayloadAdmission, decod
 from error_text import json_result
 from files import json_text, make_directory, read_bytes, read_json, write
 from home_paths import home
+from json_fields import required_text
 from observation import file_digest
 from publication import publish_binary
+from portable_publication import stage_publication
 from scratch import scratch_directory
 from unit_publication import (
     admit_payload, import_publication, published_facts, published_identity, record_path, record_payload,
-    relocate_payload, verified_payload,
+    relocate_payload, source_provenance, verified_payload,
 )
 
 
 pub def test_older_unit_admission_is_absent_and_recomputed() -> Result[None, str]:
     """
-    1. Retain the transported producer's facts and refusal in the typed home admission.
+    1. Transport only portable coordinates and retain the producer's facts and refusal in the typed home admission.
     2. Ignore an older cache and readmit from the portable producer.
     3. Preserve the verified proof through a directory rename.
     """
@@ -44,6 +46,24 @@ pub def test_older_unit_admission_is_absent_and_recomputed() -> Result[None, str
     record_payload(manifest, "unit proof", ["source owner"], "producer refused")?
     proof = verified_payload(manifest)?
     assert proof.refusal == "producer refused" and proof.facts == "semantic proof"
+    # Transport removes local coordinates while retaining every other producer claim, including refusals.
+    original = read_bytes(record_path(manifest))?
+    transported = scratch.joinpath("transported").joinpath(record_path(manifest).name())
+    stage_publication(record_path(manifest), transported)?
+    original_fields = json_result(read_json(record_path(manifest))?.expect_object())?
+    transported_fields = json_result(read_json(transported)?.expect_object())?
+    assert len(transported_fields) == len(original_fields)
+    for key, value in original_fields.items():
+        if key not in ["provenance", "source_provenance", "observation"]:
+            assert json_text(transported_fields[key])? == json_text(value)?, key
+    document = JsonValue.object(transported_fields)
+    assert required_text(document, "provenance")? == transported.name()
+    assert source_provenance(document)? == ["."]
+    assert required_text(document, "observation")? == ""
+    assert read_bytes(record_path(manifest))? == original, "transport rewrote the original producer proof"
+    normalized = read_bytes(transported)?
+    stage_publication(transported, transported)?
+    assert read_bytes(transported)? == normalized, "in-place transport changed a portable publication"
     # The portable record is intentionally JSON. Changing its observation forces byte verification on import.
     portable = record_path(manifest)
     mut fields = json_result(read_json(portable)?.expect_object())?

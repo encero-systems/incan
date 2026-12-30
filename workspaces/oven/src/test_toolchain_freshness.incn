@@ -345,7 +345,8 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     artifact = f"entries/{entry}/artifacts/{sole_artifact(source)?}"
     mut document = original.clone()
     document.closure.units = [item]
-    document.closure.externs = [ClosureExtern(unit=item.entry, path=artifact, payload_digest="")]
+    payload = "sha256:" + file_digest(directory.joinpath(artifact))?
+    document.closure.externs = [ClosureExtern(unit=item.entry, path=artifact, payload_digest=payload)]
     document.facts = [fact]
     closure = write_registry(directory, document)?
     settled(closure)?
@@ -356,6 +357,7 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     published.name = "baked_native_name"
     published.crate_hash = first.crate_hash
     published.artifact = artifact
+    published.payload_digest = payload
     published.kind = first.kind
     published.registry = "loaves.pub"
     source_archive = directory.joinpath("source.loaf")
@@ -368,6 +370,8 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     mut unavailable = published.clone()
     unavailable.entry = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     unavailable.refusal = Some("producer recorded an unavailable alternative")
+    unavailable.artifact = ""
+    unavailable.payload_digest = ""
     unavailable.dependencies = []
     mut unavailable_fact = published_fact.clone()
     unavailable_fact.entry = unavailable.entry
@@ -375,6 +379,8 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     baked_closure = directory.joinpath("baked.comic")
     mut baking = document.clone()
     baking.closure.units = [published, unavailable]
+    baking.closure.externs = [ClosureExtern(unit=published.entry, path=published.artifact,
+        payload_digest=published.payload_digest)]
     baking.facts = [published_fact, unavailable_fact]
     io_result(baked_closure.write_bytes(baking.comic()?))?
     baked = read_registry_units(baked_closure)?.units[0]
@@ -390,7 +396,8 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     outside_fact.source = "../../registry/source.loaf"
     mut outlying = document.clone()
     outlying.closure.units = [outside]
-    outlying.closure.externs = [ClosureExtern(unit=item.entry, path=outside.artifact, payload_digest="")]
+    outlying.closure.externs = [ClosureExtern(unit=item.entry, path=outside.artifact,
+        payload_digest=outside.payload_digest)]
     outlying.facts = [outside_fact]
     outside_closure = write_registry(scratch.joinpath("published/deep"), outlying)?
     selected = read_registry_units(outside_closure)?.units[0]

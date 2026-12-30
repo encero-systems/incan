@@ -19,6 +19,7 @@ from installed_registry_record import read_installed_registry, registry_record_p
 from home_paths import release_directory, toolchain_directory
 from toolchain_types import NativeCrate
 from unit_publication import import_payload
+from rust_fact_values import fact_digest
 from target_selection import (
     COMPILE_ONLY_OPTION, build_host, compile_only, cross_target, toolchain_host, toolchain_linker, selected_target,
 )
@@ -281,6 +282,8 @@ pub model ShippedHostUnit:
     pub artifact: str
     # The closure entry that produced the artifact: the identity a unit linking it records.
     pub entry: str
+    # The producer's canonical sha256: digest, required even without an accompanying publication.
+    pub payload_digest: str
 
 
 pub def shipped_host_units() -> Result[list[ShippedHostUnit], str]:
@@ -299,6 +302,7 @@ pub def shipped_host_units() -> Result[list[ShippedHostUnit], str]:
             units.append(ShippedHostUnit(
                 crate_name=listed_crate(unit.name), loaf=unit.loaf, version=unit.version,
                 features=sorted(unit.features), artifact=located(listing.parent(), unit.artifact).0, entry=unit.entry,
+                payload_digest=unit.payload_digest,
             ))
     if let Some(value) = document.get("local_host_units"):
         text = value.expect_str().map_err((error) => f"local_host_units: {error.message()}")?
@@ -327,7 +331,17 @@ def listed_crate(qualified: str) -> str:
 
 
 def shipped_unit(row: JsonValue, listing: Path) -> Result[ShippedHostUnit, str]:
-    """One of the toolchain's own host units, as `local_host_units` lists it."""
+    """Read a local host unit's producer and canonical payload digest; its publication may be absent."""
+    entry = listed_text(row, "entry", listing)?
+    digest = listed_text(row, "payload_digest", listing).map_err(
+        (reason) => f"INCAN-REGISTRY-PAYLOAD: {reason}; host unit {entry}: "
+            + "rebuild the target support with recorded payload digests",
+    )?
+    if not fact_digest(digest):
+        return Err(
+            f"INCAN-REGISTRY-PAYLOAD: {listing.0}: host unit {entry} has invalid payload_digest `{digest}`; "
+            + "rebuild the target support with recorded payload digests",
+        )
     mut features: list[str] = []
     for feature in row.require("features").and_then((found) => found.expect_array()).map_err(
         (error) => f"{listing.0}: {error.message()}",
@@ -337,7 +351,7 @@ def shipped_unit(row: JsonValue, listing: Path) -> Result[ShippedHostUnit, str]:
         crate_name=listed_crate(listed_text(row, "name", listing)?), loaf=listed_text(row, "loaf", listing)?,
         version=listed_text(row, "version", listing)?, features=sorted(features),
         artifact=located(listing.parent(), listed_text(row, "artifact", listing)?).0,
-        entry=listed_text(row, "entry", listing)?,
+        entry=entry, payload_digest=digest,
     ))
 
 
@@ -377,7 +391,7 @@ pub def with_shipped_externs(externs: list[NativeCrate]) -> Result[list[NativeCr
             continue
         for unit in shipped:
             if unit.crate_name == native.name and unit.artifact not in bound:
-                import_payload(Path(unit.artifact), unit.entry)?
+                import_payload(Path(unit.artifact), unit.entry, unit.payload_digest[7:])?
                 result.append(NativeCrate(name=native.name, path=unit.artifact))
                 break
     return Ok(result)

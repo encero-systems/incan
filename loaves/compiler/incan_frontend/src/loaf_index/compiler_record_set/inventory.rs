@@ -26,10 +26,9 @@ pub(in crate::loaf_index) fn summary(dir: &Path, name: &str) -> Result<Option<Su
 
 /// Read the inventory record of one Loaf group of `set`, once per process.
 pub(super) fn read_summary(set: &RecordSet, dir: &Path, name: &str) -> Result<Option<Summary>, LoafIndexError> {
-    let profile = dir
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, name, reason))?;
+    let profile = scope.namespace;
     let prefix = format!("loaf/{profile}/{name}/metadata/");
     if let Some(summary) = set
         .summaries
@@ -102,7 +101,12 @@ pub(in crate::loaf_index) fn admit_capabilities(
     dir: &Path,
     names: &BTreeSet<String>,
 ) -> Result<CapabilityProfile, LoafIndexError> {
-    let profile = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let scope =
+        crate::library_manifest::record_scope::record_scope(dir).map_err(|reason| unreadable(dir, "", reason))?;
+    if scope.namespace.starts_with("registry-") {
+        return Ok(CapabilityProfile::default());
+    }
+    let profile = scope.namespace.as_ref();
     let Some(set) = installed().map_err(|e| unreadable(dir, profile, e))? else {
         return Ok(CapabilityProfile::default());
     };
