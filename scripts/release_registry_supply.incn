@@ -19,6 +19,7 @@ from native_build import (
 from registry_checksums import PreparedRegistrySupply, checked_offer_document
 from registry_pin_transition import RefreshDemand, RegistryPinTransition
 from registry_supply import qualify_registry_modes
+from registry_supply_groups import joined_requests, shared_carriers
 from registry_profiles import registry_profile, require_profile_supply, require_registry_profiles
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
@@ -213,26 +214,7 @@ pub def refresh_carriers(
         if demand.profile == profile:
             dependency = carrier_dependency(demand.loaf, demand.version, sorted(demand.features), demand.defaults)?
             requests.append((f"{demand.loaf}@{demand.version}", dependency))
-    mut carriers: list[Dict[str, str]] = []
-    for pair in requests:
-        key = pair.0
-        request = pair.1
-        mut added = false
-        for position in range(len(carriers)):
-            mut carrier = carriers[position].clone()
-            if key not in carrier or carrier[key] == request:
-                carrier[key] = request
-                carriers[position] = carrier
-                added = true
-                break
-        if not added:
-            carriers.append({key: request})
-    mut manifests: list[str] = []
-    for carrier in carriers:
-        dependencies = [carrier[key] for key in sorted(list(carrier.keys()))]
-        named = [f"published_{index} = {dependencies[index]}" for index in range(len(dependencies))]
-        manifests.append(carrier_manifest(named))
-    return Ok(manifests)
+    return Ok([carrier_manifest(carrier) for carrier in shared_carriers(requests)])
 
 
 def refresh_locks(
@@ -260,6 +242,8 @@ model RegistryLock:
     resolution: Path
     reused: Dict[str, list[str]]
     seed: bool = false
+    # How many Loaves the locked carrier requests, so how many roots its publication must return.
+    requests: int = 1
 
 
 model RegistryPublication:
@@ -280,7 +264,10 @@ def resolve_and_publish(
         return Ok(RegistryPublication(producers=[], modes=screen.entries))
     oven = oven_surface(root, Path(context.builder))?
     environment = publisher_environment(context, root)
-    locks = lock_declarations(context, root, oven, environment, screen.demands)?
+    installed = set([
+        f"{required_text(row, "loaf")?}@{required_text(row, "version")?}" for row in required_items(closure, "units")?
+    ])
+    locks = lock_declarations(context, root, oven, environment, screen.demands, installed)?
     profiles = ["release"]
     stage_missing_archives(context, index, locks, profiles)?
     rustc = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--version"])?.strip()
@@ -352,23 +339,68 @@ def profile_roots(lock: RegistryLock, profile: str, compiled: Dict[str, list[str
 
 def lock_declarations(
     context: NativeContext, root: Path, oven: Path, environment: Dict[str, str], offers: list[RegistryOffer],
+    installed: set[str],
 ) -> Result[list[RegistryLock], str]:
-    """Keep distinct feature requests in their own ordinary source lock."""
-    mut locks: list[RegistryLock] = []
-    mut locked: set[str] = set()
+    """
+    Lock each distinct request in both modes, and requests whose products no program could use together in one lock.
+
+    1. Lock every request in a carrier of its own.
+    2. Lock again, together, the requests that would each compile their own unit of a Loaf version `installed` lacks.
+    """
+    # 1. Equal requests share one lock.
+    mut requests: list[tuple[str, str]] = []
     for offer in offers:
         demand = offer.request
         dependency = carrier_dependency(demand.loaf, offer.version, demand.features, demand.default_features)?
-        request = carrier_manifest([f"published = {dependency}"])
-        if request in locked:
+        request = (f"{demand.loaf}@{offer.version}", dependency)
+        if request not in requests:
+            requests.append(request)
+    mut alone: list[list[RegistryLock]] = []
+    mut sources: list[list[Dict[str, str]]] = []
+    for position in range(len(requests)):
+        locks = lock_modes(context, root, oven, environment, [requests[position].1], f"project-{position}")?
+        sources.append([selected_features(lock)? for lock in locks])
+        alone.append(locks)
+    # 2. A group of one keeps the lock it has.
+    mut locks: list[RegistryLock] = []
+    mut joined = 0
+    for group in joined_requests(sources, installed):
+        if len(group) == 1:
+            locks.extend(alone[group[0]])
             continue
-        locked.add(request)
-        for mode in ["lowest", "newest"]:
-            project = root.joinpath(f"project-{len(locks)}")
-            io_result(project.mkdir(false, false))?
-            write(project.joinpath("loaf.toml"), request)?
-            locks.append(lock_carrier(context, oven, project, environment, mode)?)
+        for carrier in shared_carriers([requests[position] for position in group]):
+            locks.extend(lock_modes(context, root, oven, environment, carrier, f"joined-{joined}")?)
+            joined += 1
     return Ok(locks)
+
+
+def lock_modes(
+    context: NativeContext, root: Path, oven: Path, environment: Dict[str, str], carrier: list[str], name: str,
+) -> Result[list[RegistryLock], str]:
+    """Lock one carrier's dependencies in the lowest and the newest mode."""
+    mut locks: list[RegistryLock] = []
+    for mode in ["lowest", "newest"]:
+        project = root.joinpath(f"{name}-{mode}")
+        io_result(project.mkdir(false, false))?
+        write(project.joinpath("loaf.toml"), carrier_manifest(carrier))?
+        mut lock = lock_carrier(context, oven, project, environment, mode)?
+        lock.requests = len(carrier)
+        locks.append(lock)
+    return Ok(locks)
+
+
+def selected_features(lock: RegistryLock) -> Result[Dict[str, str], str]:
+    """The features a lock enables of each `LOAF@VERSION` it selects, by that name and the domain."""
+    mut selected: Dict[str, str] = {}
+    if lock.seed:
+        for row in required_items(read_json(lock.resolution)?, "units")?:
+            features = [json_result(item.expect_str())? for item in required_items(row, "features")?]
+            name = f"{required_text(row, "loaf")?}@{required_text(row, "version")?}"
+            selected[f"{name} {required_text(row, "domain")?}"] = ",".join(sorted(features))
+        return Ok(selected)
+    for unit in read_resolution(lock.resolution)?.units:
+        selected[f"{unit.loaf}@{unit.version} {unit.domain}"] = ",".join(sorted(unit.features))
+    return Ok(selected)
 
 
 def stage_missing_archives(
@@ -398,7 +430,8 @@ def stage_locked_archives(
 def carrier_manifest(dependencies: list[str]) -> str:
     """Give each set of exact registry demands an ordinary carrier project."""
     header = "[project]\nname = \"release_registry_carrier\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
-    return header + "\n".join(dependencies) + "\n"
+    named = [f"published_{index} = {dependencies[index]}" for index in range(len(dependencies))]
+    return header + "\n".join(named) + "\n"
 
 
 def carrier_dependency(loaf: str, version: str, features: list[str], defaults: bool) -> Result[str, str]:
@@ -448,8 +481,10 @@ def published_roots(closure: Path, locks: list[RegistryLock]) -> Result[Dict[str
         entries = match document.get("sha256:" + lock.digest):
             Some(value) => value
             None => return Err(f"{lock.path.0}: the registry publisher omitted the selected lock")
-        if len(entries) != 1:
-            return Err(f"{lock.path.0}: the registry publisher did not produce one selected root")
+        if len(entries) != lock.requests:
+            return Err(
+                f"{lock.path.0}: the registry publisher produced {len(entries)} roots for {lock.requests} requests",
+            )
         roots[lock.graph] = entries
     return Ok(roots)
 

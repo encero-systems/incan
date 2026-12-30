@@ -29,6 +29,7 @@ test_oven_tests.incn	tool:/bin/sh,tool:/bin/kill,tool:/bin/echo,tool:/bin/ps,too
 test_proc_identities.incn	-	-	installed-incan,directory:scripts/fixtures/host_programs	-
 test_reference_cache.incn	tool:git,tool:touch	-	-	-
 test_registry_screen.incn	-	-	-	-
+test_registry_supply_groups.incn	-	-	-	-
 test_release_fixed_point.incn	tool:git	-	-	-
 test_release_link_owner.incn	-	-	-	-
 test_release_memory.incn	-	-	-	-

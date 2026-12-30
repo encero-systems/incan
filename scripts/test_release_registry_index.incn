@@ -212,7 +212,7 @@ def test_a_pin_transition_keeps_its_source_plan_through_the_supply_lock_inputs()
     match publish_registry_supply(publication, "fixture-target", supply, Some(index)):
         Ok(_) => return Err("the lock-input fixture unexpectedly published a closure")
         Err(reason) => assert "registry lock inputs checked" in reason, reason
-    named = Path(read(root.joinpath("registry-supply-lock-project-0.log"))?.strip().split("\n")[0])
+    named = Path(read(root.joinpath("registry-supply-lock-project-0-lowest.log"))?.strip().split("\n")[0])
     assert named.0 == plan.0 and named.is_file(), named.0
     assert read(named)? == original, "supply publication rewrote the transition's source plan"
     document = read_json(named)?

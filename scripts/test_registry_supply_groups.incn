@@ -1,0 +1,41 @@
+"""Requests are locked together only when their own locks would compile two units of one new Loaf version."""
+
+from registry_supply_groups import joined_requests, shared_carriers
+
+const DIGEST: str = "crates-io/digest@0.11.3 target"
+const TYPENUM: str = "crates-io/typenum@1.20.1 target"
+
+
+def test_only_requests_that_would_compile_a_shared_loaf_apart_are_locked_together() -> Result[None, str]:
+    """
+    1. Two requests that enable different features of a new Loaf version are joined, through a third one too.
+    2. Equal features, and a version that has an installed unit, join nothing.
+    3. A difference in one version mode is enough.
+    """
+    no_units: set[str] = set()
+    sha2 = {DIGEST: "alloc,oid", TYPENUM: "const-generics"}
+    hmac = {DIGEST: "mac", TYPENUM: "const-generics"}
+    brotli = {"crates-io/alloc-stdlib@0.3.0 target": ""}
+    # 1. The unrelated request between them keeps its own lock.
+    assert joined_requests([[sha2, sha2], [brotli, brotli], [hmac, hmac]], no_units) == [[0, 2], [1]]
+    plain = {DIGEST: "", "crates-io/other@1.0.0 target": "std"}
+    other = {"crates-io/other@1.0.0 target": ""}
+    assert joined_requests([[sha2, sha2], [other, other], [plain, plain]], no_units) == [[0, 1, 2]]
+    # 2. The unit of `typenum` is one for both already.
+    typenum = {TYPENUM: "const-generics"}
+    assert joined_requests([[sha2, sha2], [typenum, typenum]], no_units) == [[0], [1]]
+    installed = set(["crates-io/digest@0.11.3"])
+    assert joined_requests([[sha2, sha2], [hmac, hmac]], installed) == [[0], [1]]
+    # 3. The newest selection may enable what the lowest does not.
+    assert joined_requests([[typenum, sha2], [typenum, hmac]], no_units) == [[0, 1]]
+    return Ok(None)
+
+
+def test_a_carrier_holds_one_request_for_each_version() -> Result[None, str]:
+    """Different versions of a Loaf share a carrier; another feature set of the same version starts a new one."""
+    carriers = shared_carriers([
+        ("sha2@0.10.9", "sha2 0.10"), ("sha2@0.11.0", "sha2 0.11"), ("json@1.0.0", "json"),
+        ("json@1.0.0", "json raw"), ("json@1.0.0", "json"),
+    ])
+    assert carriers == [["json", "sha2 0.10", "sha2 0.11"], ["json raw"]]
+    return Ok(None)
