@@ -1,0 +1,43 @@
+"""Keep private callback frames as independent owners through native containers."""
+
+from rust::std::cell import RefCell
+from cycle_source import pending
+from cycle_source import PendingSource
+
+
+model Frame:
+    """Own the callable source, with no loan of a parameter."""
+
+    source: PendingSource
+
+
+pub model Value:
+    """Own private optional and listed frames whose callbacks name this type."""
+
+    pub score: int
+    prepared: RefCell[Option[Frame]]
+    history: RefCell[list[Frame]]
+
+    @staticmethod
+    pub def create() -> Value:
+        """Return independent storage without a result-source clause."""
+        return Value(
+            score=42,
+            prepared=RefCell.new(Some(Frame(source=pending()))),
+            history=RefCell.new([Frame(source=pending())]),
+        )
+
+
+pub def independent() -> Value:
+    """Publish the owner's settled storage classification."""
+    return Value.create()
+
+
+pub def optional() -> Option[Value]:
+    """Carry the same independent value through an Option result."""
+    return Some(independent())
+
+
+pub def listed() -> list[Value]:
+    """Carry the same independent value through a list result."""
+    return [independent()]

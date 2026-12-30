@@ -1,4 +1,4 @@
-# behavior: package callables retain mut inputs, partial defaults, decorated native tuple-reference parameters, and inferred shared access for plain non-Clone parameters
+# behavior: package callables retain mut inputs, partial defaults, decorated native tuple-reference parameters, and inferred shared access for plain non-Clone parameters, and recursive stored callable signatures do not make private native-container frames into views
 # expect-stdout:
 #   2
 #   3
@@ -16,6 +16,7 @@ from pub::callability import Counter, default_build, grow, hyperquant, keep_refs
 from rust::std::vec import Vec
 from rust::std::sync import Mutex
 from pub::callability import Adder, ForwardedUnary, NativeDebug, Unary, apply_custom, apply_unary
+from pub::callability import Value, independent, optional, listed
 from std.io import BinaryReader
 from std.traits.callable import Callable as DirectUnary
 import std.traits.callable as callable_traits
@@ -77,7 +78,7 @@ def show_mut_parameters() -> None:
 
 
 def main() -> None:
-    """1. Bind native owners across the package boundary. 2. Exercise callable values, defaults, and mutation."""
+    """1. Bind native owners. 2. Exercise published callables. 3. Return independent callback-frame owners."""
     # 1. Keep the owned vector ABI and its nested exclusive references across the package boundary.
     keep_refs(Vec.new())
     lock = Mutex.new(7)
@@ -94,3 +95,14 @@ def main() -> None:
     assert apply_custom(Adder(amount=7), 40) == 47
     assert apply_transitive((value) => value + 6, 40) == 46
     assert render_forwarded((value) => f"n={value}", 42) == "n=42"
+    # 3. Stored callable signatures do not create a result-source dependency.
+    assert retain_owner(independent()).score == 42
+    assert listed()[0].score == 42
+    match optional():
+        Some(value) => assert value.score == 42
+        None => assert false
+
+
+def retain_owner(value: Value) -> Value:
+    """Return the published independent owner without a source dependency."""
+    return value

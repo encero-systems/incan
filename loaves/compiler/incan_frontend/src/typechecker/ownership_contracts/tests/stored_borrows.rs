@@ -516,6 +516,66 @@ fn an_import_cycle_keeps_the_loans_of_its_private_types() -> Result<(), Box<dyn 
             );
         }
     }
+    callback_cycles_classify_their_stored_fields()?;
+    Ok(())
+}
+
+/// A native container keeps private names by identity, while a Callable signature only names its inputs and result.
+/// Both module collection orders and a sealed component must retain the private layout and any real stored loan.
+fn callback_cycles_classify_their_stored_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let layouts = [
+        ("RefCell[Option[Frame]]", ""),
+        ("RefCell[list[Frame]]", ""),
+        ("list[Frame]", ""),
+        ("Option[Frame]", ""),
+        (
+            "RefCell[Option[Frame]]",
+            "    pub second: Callable[(Value) -> Option[Value]]\n",
+        ),
+    ];
+    for (layout, second) in layouts {
+        for (field, expected) in [("str", &[][..]), ("Borrowed[Reader]", &[Some("INCAN-T0124")][..])] {
+            let views = parsed(&format!(
+                "from rust::std::cell import RefCell\nfrom peer import PendingSource\n\nmodel Frame:\n    source: PendingSource\n\npub model Value:\n    prepared: {layout}\n"
+            ))?;
+            let peer = parsed(&format!(
+                "from views import Value\n\npub class Reader:\n    pub text: str\n\npub model PendingSource:\n    pub reader: {field}\n    pub callback: Callable[(Value) -> None]\n{second}"
+            ))?;
+            let caller =
+                parsed("from views import Value\n\ndef independent(value: Value) -> Value:\n    return value\n")?;
+            for modules in [
+                [("views", &views), ("peer", &peer)],
+                [("peer", &peer), ("views", &views)],
+            ] {
+                let configured = || {
+                    let mut checker = TypeChecker::default();
+                    for (module, _) in modules {
+                        checker.register_dependency_module_path_segments(module, vec![module.to_string()]);
+                    }
+                    checker
+                };
+                let component = modules
+                    .map(|(module, program)| (module, program, Arc::from(crate::module::exported_symbols(program))));
+                let interfaces = configured().build_dependency_interface_component(&component, &modules, true);
+                for sealed in [false, true] {
+                    let mut checker = configured();
+                    if sealed {
+                        checker.select_dependency_interfaces(interfaces.iter().map(Arc::clone).collect());
+                    }
+                    if let Err(errors) = checker.check_test_program_with_imports(&caller, &modules) {
+                        checker.errors = errors;
+                    }
+                    assert_eq!(
+                        error_codes(&checker),
+                        expected,
+                        "{layout}, {field}, second={second:?}, {} first, sealed={sealed}: {:?}",
+                        modules[0].0,
+                        checker.errors
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
