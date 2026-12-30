@@ -10,7 +10,9 @@ from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import lease
 from pub::incan_platform.path_places import relative_place
 from bakery_views import read_view
-from compiler_record_admission import CompilerRecordPin, compiler_record_profile, convert, installed_records
+from compiler_record_admission import (
+    CompilerRecordPin, compiler_record_limits, compiler_record_profile, convert, installed_records,
+)
 from files import make_directory, read_json, write
 from json_fields import required_text
 from home import dependency_artifact_dir
@@ -68,6 +70,7 @@ pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission() ->
     local_pin = convert(driver, manifests, local_installation)?
     expected = store_result(verify(
         local_installation.joinpath(local_pin.root), local_pin.digest, compiler_record_profile(),
+        compiler_record_limits(),
     ))?
     assert len(expected.records) > 0, "the real producer exported no compiler records"
     compare_records(root.joinpath("local-bakery"), local_installation, local_pin, expected)?
@@ -207,7 +210,7 @@ def copy_files(source: Path, destination: Path) -> Result[None, str]:
 def compare_records(store: Path, installation: Path, pin: CompilerRecordPin, expected: SetSpec) -> Result[None, str]:
     """Require exact profile, producer, receipt, dependencies and complete membership in each isolated store."""
     view, received = store_result(admit_with_spec(
-        store, installation.joinpath(pin.root), pin.digest, compiler_record_profile(),
+        store, installation.joinpath(pin.root), pin.digest, compiler_record_profile(), compiler_record_limits(),
     ))?
     held = store_result(lease(view))?
     assert received.profile.identity == expected.profile.identity
