@@ -1,0 +1,100 @@
+"""Concrete caller facts shared by the existing native-record and retained-reading fixtures."""
+
+from pub::internal_models.caller_eligibility import CallerAnchor, CallerEligibility
+from pub::internal_models.caller_metadata import (
+    CallerExport, CallerFunction, CallerParameter, CallerNativeBinding, CallerNominalShape, CallerRecordShape,
+    CallerTypeParameter, CallerTypeBound, CallerDeclarationType, CallerPackage, CallerNominalOrigin,
+    CallerImplementationParameter, CallerImplementationBound, CallerAssociatedType,
+    LibraryCallerSurface, StandardCallerSurface,
+)
+from pub::internal_models.caller_receipt_models import CallerReceipt, LibraryCallerReceipt, StandardCallerReceipt
+from rust_caller_receipt import CALLER_RECEIPT_SCHEMA, CALLER_ABI
+
+
+pub def caller_anchor() -> CallerAnchor:
+    """Keep a public package declaration's coordinates and namespace independently typed."""
+    return CallerAnchor(
+        namespace="ordinary_lexical", origin="package", library="library", module_path=["module"], path=[],
+        declaration_name="evaluate", kind="function", expansion=None, start=4, end=12,
+    )
+
+
+pub def caller_eligibility() -> CallerEligibility:
+    """Preserve a selected export and a separate ineligible reason."""
+    return CallerEligibility(
+        package="library", version="1", eligible={"evaluate": caller_anchor()},
+        ineligible={"capture": "callable value"},
+    )
+
+
+pub def library_surface() -> LibraryCallerSurface:
+    """Carry a function, nominal header, transitive binding and generated source through one typed reply."""
+    parameter = CallerParameter(name="value", type_name="i64")
+    function = CallerFunction(
+        mode="synchronous", runtime="none", ownership="owned", host_capability=None,
+        parameters=[parameter], return_type="i64", domain_error=None, error="caller::CallerError",
+    )
+    bound = generic_bound()
+    record = CallerRecordShape(
+        fields=[parameter], derives=["Eq"], type_parameters=[CallerTypeParameter(name="T", bounds=[bound])],
+        constructible=false,
+    )
+    return LibraryCallerSurface(
+        package="library", version="1", compiler="compiler", manifest_format=1,
+        source_map={"evaluate": caller_anchor()}, exports={"evaluate": CallerExport(function=Some(function))},
+        types={"Box": CallerNominalShape(record=Some(record), enumeration=None, newtype_shape=None)},
+        source="generated source", native_externs=[CallerNativeBinding(name="native", path="native.rlib")],
+        callee_extern="callee",
+    )
+
+
+pub def standard_surface() -> StandardCallerSurface:
+    """Keep the complete standard source map, modes, capabilities and native ABI selection."""
+    return StandardCallerSurface(
+        source="standard source", source_map={"std::evaluate": caller_anchor()}, modes={"std::evaluate": "sync"},
+        compiler="compiler", host_capabilities={"std::evaluate": "capability"},
+        abi_shape="native-shape", native_externs=[],
+    )
+
+
+pub def library_receipt() -> CallerReceipt:
+    """Produce the library alternative without including its generated source in retained metadata."""
+    surface = library_surface()
+    return CallerReceipt(
+        schema=CALLER_RECEIPT_SCHEMA, abi=CALLER_ABI, package_name=surface.package, package_version=surface.version,
+        compiler_version_range="=compiler", caller_facet_id="facet", caller_abi_version="shape", caller_unit="caller",
+        target="target", profile="debug", standard=None,
+        library=Some(LibraryCallerReceipt(
+            manifest_format=surface.manifest_format, support_unit="support",
+            callee_unit="callee", callee_payload="payload",
+            features=["feature"], exports=surface.exports, types=surface.types, panic_policy="unwind",
+            items=["evaluate"], source_map=surface.source_map,
+        )),
+    )
+
+
+pub def standard_receipt() -> CallerReceipt:
+    """Select the disjoint standard alternative under the same receipt contract."""
+    mut receipt = library_receipt()
+    receipt.library = None
+    receipt.standard = Some(StandardCallerReceipt(callees={}, source_map={}, modes={}, host_capabilities={}))
+    return receipt
+
+
+def generic_bound() -> CallerTypeBound:
+    """Keep nested declaration provenance and inferred associated equalities in the existing metadata fixture."""
+    argument = CallerDeclarationType(
+        kind="Named", name="Value", origin=Some(CallerNominalOrigin(
+            provider=CallerPackage(name="dependency", version="1", digest="digest", features=["feature"]),
+            canonical=caller_anchor(),
+        )), children=[], parameters=[], identity=None, union=[], ownership="", parameter_name=None,
+        parameter_kind="", has_default=false, is_mut=false,
+    )
+    associated = CallerAssociatedType(name="Item", types=[argument])
+    implementation = CallerImplementationBound(
+        trait_path="native::Iterator", type_args=[argument], origin="rust_capability", associated_types=[associated],
+    )
+    return CallerTypeBound(
+        name="Clone", source_name=Some("cloning"), module_path=Some(["native"]), type_args=[argument],
+        implementation_type_params=[CallerImplementationParameter(name="T", bounds=[implementation])], inferred=true,
+    )

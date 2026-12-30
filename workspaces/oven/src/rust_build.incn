@@ -50,6 +50,7 @@ from unit_publication import import_payload
 from rust_freshness import extern_paths
 from rust_manifest import RustFacet, rust_facet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
+from rust_scheduler import RustWorkerProgram
 from rust_registry import registry_selection, selected_source_registry
 from pub::incan_platform.error_text import io_result
 
@@ -178,6 +179,8 @@ pub model RustBuild:
     pub rust_facet_dependencies: bool = false
     # Public Oven/Incan command surfaces may delegate ready dependency units to isolated worker processes.
     pub schedule_rust_units: bool = false
+    # Tests calling this library in process supply the engine built against their private worker codec.
+    pub worker_program: Option[RustWorkerProgram] = None
     # Unasked inspection and editor preparation may execute compile-time code only when trust evidence covers it.
     pub unattended: bool = false
     # Stable trust evidence keyed by selected Loaf package identity.
@@ -185,6 +188,12 @@ pub model RustBuild:
     # A lint checks and links nothing it compiles from edited prebuilt sources: their consumers keep the installed
     # crate, so an edit to it never mixes native generations or refuses the lint (#3126).
     pub check_only: bool = false
+
+    pub def selected_worker_program(self) -> Result[RustWorkerProgram, str]:
+        """Retain an explicit engine selection or select this process, without consulting an environment override."""
+        match self.worker_program:
+            Some(selected) => return Ok(selected)
+            None => return RustWorkerProgram.current()
 
 
 pub def rust_output(project: Path, profile: str) -> Path:
@@ -203,6 +212,7 @@ pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
 
     1. Preserve a caller's loaded toolchain, or load it once.
     2. Derive the Incan-generation and actual Rust compiler fingerprints once.
+    3. Fix the worker program once for every scheduled facet in this request.
     """
     # 1. The selected generation is shared by native facets and Incan providers.
     selected = selected_toolchain(request)?
@@ -218,6 +228,9 @@ pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
     prepared.installed = native_artifacts(selected.externs)
     if prepared.native_compiler == "":
         prepared.native_compiler = native_compiler_fingerprint(prepared.rustc)?
+    # 3. Every worker must speak the codec selected by this build's engine owner.
+    if prepared.schedule_rust_units:
+        prepared.worker_program = Some(prepared.selected_worker_program()?)
     return Ok(prepared)
 
 

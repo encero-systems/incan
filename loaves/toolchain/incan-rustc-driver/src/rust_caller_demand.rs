@@ -1,7 +1,8 @@
 //! Select open publication from checked types reachable through source-selected Rust caller paths.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 
 use incan_frontend::library_manifest::{FieldExport, LibraryManifest, MemberVisibilityExport, TypeRef};
 use incan_semantics_core::SymbolOrigin;
@@ -12,34 +13,43 @@ pub(crate) fn inventory(arguments: &[String]) -> Result<(), Box<dyn std::error::
         return Err("caller publication demand needs one checked library interface".into());
     };
     let manifest = LibraryManifest::read_from_path(Path::new(path))?;
-    println!("{}", serde_json::to_string(&checked_inventory(&manifest))?);
+    let reply = internal_models::CallerInventory {
+        names: checked_inventory(&manifest).into_iter().map(str::to_owned).collect(),
+    };
+    std::io::stdout().write_all(&internal_models::encode_caller_inventory(&reply)?)?;
     Ok(())
 }
 
 /// One cold provider request carrying the Rust references and a private receipt destination.
-#[derive(serde::Deserialize)]
-pub(crate) struct Activation {
-    names: BTreeSet<String>,
-    receipt: PathBuf,
-}
+pub(crate) struct Activation(internal_models::CallerActivationRequest);
 
 impl Activation {
-    /// Apply checked caller demand before lowering or rustc, and return the selected complete declaration inventory.
+    /// Read the matched Oven's typed request without interpreting an earlier representation.
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let data = crate::frontend::native_request_bytes(path)?;
+        Ok(Self(internal_models::decode_caller_activation_request(&data)?))
+    }
+
+    /// Apply checked caller demand before lowering or rustc and publish the complete declaration inventory.
     pub(crate) fn select(self, manifest: &LibraryManifest, mixed: bool) -> Result<bool, Box<dyn std::error::Error>> {
         let inventory = checked_inventory(manifest);
-        let demand = inventory.iter().find(|name| self.names.contains(**name));
+        let names = self.0.names.into_iter().collect::<BTreeSet<_>>();
+        let demand = inventory.iter().find(|name| names.contains(**name));
         if let Some(name) = demand.filter(|_| mixed) {
             return Err(format!("mixed Rust and Incan library `{}` cannot publish open callable demand from `{name}` in its existing Rust session", manifest.name).into());
         }
         let open = demand.is_some();
-        let result = serde_json::json!({"open": open, "inventory": inventory});
-        let directory = self
-            .receipt
+        let result = internal_models::CallerActivationResult {
+            opened: open,
+            inventory: inventory.into_iter().map(str::to_owned).collect(),
+        };
+        let receipt = Path::new(&self.0.receipt);
+        let directory = receipt
             .parent()
             .ok_or("caller activation receipt has no request directory")?;
         let mut output = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut output, &result)?;
-        crate::adapter::publish_staged(output, &self.receipt)?;
+        output.write_all(&internal_models::encode_caller_activation_result(&result)?)?;
+        crate::adapter::publish_staged(output, receipt)?;
         Ok(open)
     }
 }

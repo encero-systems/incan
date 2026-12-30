@@ -19,6 +19,11 @@ pub def encode_request(key: bytes, descriptions: list[Description], fields: Valu
 
 
 pub def decode_request(data: bytes, key: bytes, descriptions: list[Description]) -> Result[Dict[bytes, Value], str]:
+    """Admit one complete current request, then index its fields for direct model restoration."""
+    return request_fields(decode_request_value(data, key, descriptions)?)
+
+
+pub def decode_request_value(data: bytes, key: bytes, descriptions: list[Description]) -> Result[Value, str]:
     """
     Read one current request and expose facts only after its whole description closure is admitted.
 
@@ -45,7 +50,7 @@ pub def decode_request(data: bytes, key: bytes, descriptions: list[Description])
     if rows.key(0) != key:
         return Err("unexpected native compile request kind")
     row = binary_result(rows.read_record(0, budget))?
-    return request_fields(row.value)
+    return Ok(row.value)
 
 
 pub def request_fields(value: Value) -> Result[Dict[bytes, Value], str]:

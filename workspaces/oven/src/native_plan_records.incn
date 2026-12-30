@@ -63,9 +63,9 @@ pub model NativeCallerPlan:
         mut libraries: Dict[str, JsonValue] = {}
         mut standard: Dict[str, JsonValue] = {}
         for name, reference in self.libraries.items():
-            libraries[name] = verification.verify(reference)?.document()
+            libraries[name] = verification.verify(reference)?.document()?
         for name, reference in self.standard.items():
-            standard[name] = verification.verify(reference)?.document()
+            standard[name] = verification.verify(reference)?.document()?
         retained = {key: JsonValue.object({alias: JsonValue.object({
             "package": JsonValue.string(binding[0]), "artifact": JsonValue.string(binding[1]),
             "status": JsonValue.string(binding[2]),
@@ -117,7 +117,7 @@ pub model WorkerCallerSelection:
 
 pub def plan_descriptions() -> list[Description]:
     """Declare the types of the report plan and worker selection's distinct stored fields."""
-    return [model_description(PLAN_ROW, "incan.oven.native-caller-plan/1", [
+    return [model_description(PLAN_ROW, "incan.oven.native-caller-plan/2", [
         ModelField(identity=b"librar", name="libraries", storage=f"map<string,{CALLER_TYPE}>"),
         ModelField(identity=b"retain", name="retained", storage="map<string,map<string,tuple<string,string,string>>>"),
         ModelField(identity=b"std___", name="standard", storage=f"map<string,{CALLER_TYPE}>"),

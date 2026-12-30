@@ -1,6 +1,8 @@
 """A Rust library whose sources return to an earlier state is the stored unit again, and its consumers keep working."""
 
 from std.fs import Path
+from std.environ import get_or
+from rust_scheduler import RustWorkerProgram
 from rust::incan_std_testing import TestEnv
 from pub::incan_platform.error_text import io_result
 from bakery import library_directory, lookup
@@ -93,6 +95,7 @@ pub def test_sources_that_return_to_an_earlier_state_compile_nothing(mut env: Te
     3. Remove the module. The last evidence of `leaf` names the removed file, but its sources name the stored unit, so
        no library is compiled.
     4. Edit `app`: it is compiled against the stored libraries.
+    5. Prepare the stored graph through the explicitly selected engine's scheduled workers.
     """
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
@@ -124,6 +127,8 @@ pub def test_sources_that_return_to_an_earlier_state_compile_nothing(mut env: Te
     # 4. rustc finds one layout of each library.
     write(program, APP + "// edited\n")?
     assert build_app(root)? == 0, "an edit to the program compiled a library"
+    # The same stored graph also completes through the explicitly selected engine's worker dispatcher.
+    assert build_app(root, true)? == 0, "scheduled reuse compiled a stored library"
     return Ok(None)
 
 
@@ -143,8 +148,8 @@ def rust_loaf(root: Path, name: str, kind: str, source: str, dependencies: list[
     return Ok(None)
 
 
-def build_app(root: Path) -> Result[int, str]:
-    """Build the program as one command would, and count the libraries that were compiled."""
+def build_app(root: Path, scheduled: bool = false) -> Result[int, str]:
+    """Build with the selected engine, counting in-process library compilations on the serial measurement route."""
     toolchain = load_toolchain()?
     work = ProviderBodyWork()
     programs = build_rust(RustBuild(
@@ -153,7 +158,12 @@ def build_app(root: Path) -> Result[int, str]:
         registry=read_registry_units(Path(toolchain.registry_units))?,
         toolchain=Some(toolchain),
         toolchain_search=toolchain.search,
+        worker_program=Some(RustWorkerProgram(executable=get_or(
+            "OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan",
+        ))),
+        schedule_rust_units=scheduled,
         provider_body_work=Some(work),
+        rust_facet_dependencies=true,
     ))?
     assert len(programs) == 1, "the build produced no program"
     return Ok(work.total().rust_unit_builds)

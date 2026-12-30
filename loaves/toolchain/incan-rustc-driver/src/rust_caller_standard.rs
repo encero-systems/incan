@@ -1,6 +1,6 @@
 //! Project the complete installed standard-library caller namespace from checked declarations and pinned native items.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use incan_frontend::api_metadata::{ApiDeclaration, ApiFunction};
 use incan_frontend::library_manifest::{
@@ -12,8 +12,8 @@ use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::{
     CanonicalSymbolId, SymbolOrigin, body_ir::loaf_symbol_path, stable_identity::StableDeclarationId,
 };
-use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::io::Write;
 
 use crate::rust_caller::{
     LoadedCrates, NativeInputs, ProviderAuthority, boundary_call, caller_site, primitive, scalar_scope,
@@ -43,7 +43,7 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     let [path, receipt] = arguments else {
         return Err("standard caller projection needs the installed native selection and receipt".into());
     };
-    let inputs: NativeInputs = serde_json::from_slice(&std::fs::read(path)?)?;
+    let inputs = NativeInputs::read(std::path::Path::new(path))?;
     let StandardManifests {
         candidates,
         functions,
@@ -62,7 +62,7 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     let mut errors = Module::default();
     let mut anchors = BTreeMap::new();
     let mut modes = BTreeMap::new();
-    let mut requirements = BTreeMap::new();
+    let mut requirements = HashMap::new();
     let mut abi = Sha256::new();
     for (spelling, mut export) in candidates {
         let Some(item) = native.items.get(&export.native) else {
@@ -118,7 +118,7 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
             }
             _ => continue,
         };
-        let declaration = serde_json::to_vec(&(&public_path, mode, &item.kind))?;
+        let declaration = postcard::to_stdvec(&(&public_path, mode, &item.kind))?;
         abi.update(u64::try_from(declaration.len())?.to_le_bytes());
         abi.update(declaration);
         tree.add(&spelling, source)?;
@@ -136,18 +136,21 @@ pub(crate) fn projection(arguments: &[String]) -> Result<(), Box<dyn std::error:
     source.push_str("mod __incan_caller_errors {\n");
     errors.render(&mut source);
     source.push_str("}\n");
-    let native_externs = inputs
-        .named_transitives(&source, &loaded)?
-        .into_iter()
-        .collect::<Vec<_>>();
+    let native_externs = inputs.named_transitives(&source, &loaded)?;
     let abi_shape = format!("{:x}", abi.finalize());
-    println!(
-        "{}",
-        json!({
-            "source": source, "source_map": anchors, "modes": modes, "compiler": compiler,
-            "host_capabilities": requirements, "abi_shape": abi_shape, "native_externs": native_externs,
-        })
-    );
+    let reply = internal_models::StandardCallerSurface {
+        source,
+        compiler,
+        modes: modes.into_iter().map(|(name, mode)| (name, mode.to_owned())).collect(),
+        source_map: anchors
+            .into_iter()
+            .map(|(name, anchor)| Ok((name, crate::rust_caller::caller_anchor(&anchor)?)))
+            .collect::<Result<_, String>>()?,
+        host_capabilities: requirements,
+        abi_shape,
+        native_externs: crate::rust_caller::caller_native_externs(native_externs)?,
+    };
+    std::io::stdout().write_all(&internal_models::encode_standard_caller_surface(&reply)?)?;
     Ok(())
 }
 

@@ -1,0 +1,313 @@
+"""Private caller requests and replies shared by a matched Oven and native driver."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import MapEntry, Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import items, text, tuple_items
+from native_request_codec import decode_request, encode_request
+
+
+pub model CallerNativeSelection:
+    """The selected facts of the private caller native selection exchange."""
+
+    pub sysroot: str
+    pub target: str
+    pub externs: list[tuple[str, str]]
+    pub search: list[str]
+    pub manifests: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current declared fields without a text intermediate."""
+        return encode_request(b"clnatv\x00", caller_native_selection_descriptions(), Value.Record([
+            required_value(b"sysroo", Value.Text(self.sysroot)),
+            required_value(b"target", Value.Text(self.target)),
+            required_value(b"extern", Value.List([
+                Value.Tuple([Value.Text(name), Value.Text(path)]) for name, path in self.externs
+            ])),
+            required_value(b"search", Value.List([Value.Text(path) for path in self.search])),
+            required_value(b"manife", Value.List([Value.Text(path) for path in self.manifests])),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerNativeSelection, str]:
+        """Require the current pair's complete field contract before returning facts."""
+        fields = decode_request(data, b"clnatv\x00", caller_native_selection_descriptions())?
+        return Ok(CallerNativeSelection(
+            sysroot=text(fields[b"sysroo"])?,
+            target=text(fields[b"target"])?,
+            externs=read_pairs(fields[b"extern"])?,
+            search=read_texts(fields[b"search"])?,
+            manifests=read_texts(fields[b"manife"])?,
+        ))
+
+
+pub def encode_caller_native_selection(value: Borrowed[CallerNativeSelection]) -> Result[bytes, str]:
+    """Expose the one Incan encoder to the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_native_selection(data: Borrowed[bytes]) -> Result[CallerNativeSelection, str]:
+    """Expose the one Incan decoder to the native boundary."""
+    return CallerNativeSelection.decode(data)
+
+
+def caller_native_selection_descriptions() -> list[Description]:
+    """Declare each selected fact independently under its stable identity."""
+    return [model_description(b"clnatv\x00", "incan.caller-native-selection/1", [
+        ModelField(identity=b"sysroo", name="sysroot", storage="string"),
+        ModelField(identity=b"target", name="target", storage="string"),
+        ModelField(identity=b"extern", name="externs", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"search", name="search", storage="list<string>"),
+        ModelField(identity=b"manife", name="manifests", storage="list<string>"),
+    ])]
+
+
+pub model CallerReferences:
+    """The selected facts of the private caller references exchange."""
+
+    pub references: Dict[str, Dict[str, str]]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current declared fields without a text intermediate."""
+        return encode_request(b"clrefs\x00", caller_references_descriptions(), Value.Record([
+            required_value(b"refs__", references_value(self.references)),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerReferences, str]:
+        """Require the current pair's complete field contract before returning facts."""
+        fields = decode_request(data, b"clrefs\x00", caller_references_descriptions())?
+        return Ok(CallerReferences(
+            references=read_references(fields[b"refs__"])?,
+        ))
+
+
+pub def encode_caller_references(value: Borrowed[CallerReferences]) -> Result[bytes, str]:
+    """Expose the one Incan encoder to the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_references(data: Borrowed[bytes]) -> Result[CallerReferences, str]:
+    """Expose the one Incan decoder to the native boundary."""
+    return CallerReferences.decode(data)
+
+
+def caller_references_descriptions() -> list[Description]:
+    """Declare each selected fact independently under its stable identity."""
+    return [model_description(b"clrefs\x00", "incan.caller-references/1", [
+        ModelField(identity=b"refs__", name="references", storage="map<string,map<string,string>>"),
+    ])]
+
+
+pub model StoredCallerReferences:
+    """Reference facts bound to the exact source, driver selection and proven file generation."""
+
+    pub source: str
+    pub selection: str
+    pub stamp: str
+    pub references: Dict[str, Dict[str, str]]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current declared fields without a text intermediate."""
+        return encode_request(b"clrefm\x00", stored_caller_references_descriptions(), Value.Record([
+            required_value(b"source", Value.Text(self.source)),
+            required_value(b"select", Value.Text(self.selection)),
+            required_value(b"stamp_", Value.Text(self.stamp)),
+            required_value(b"refs__", references_value(self.references)),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[StoredCallerReferences, str]:
+        """Require the current pair's complete field contract before returning facts."""
+        fields = decode_request(data, b"clrefm\x00", stored_caller_references_descriptions())?
+        return Ok(StoredCallerReferences(
+            source=text(fields[b"source"])?, selection=text(fields[b"select"])?, stamp=text(fields[b"stamp_"])?,
+            references=read_references(fields[b"refs__"])?,
+        ))
+
+
+pub def encode_stored_caller_references(value: Borrowed[StoredCallerReferences]) -> Result[bytes, str]:
+    """Expose the one Incan encoder to the native boundary."""
+    return value.encode()
+
+
+pub def decode_stored_caller_references(data: Borrowed[bytes]) -> Result[StoredCallerReferences, str]:
+    """Expose the one Incan decoder to the native boundary."""
+    return StoredCallerReferences.decode(data)
+
+
+def stored_caller_references_descriptions() -> list[Description]:
+    """Declare each selected fact independently under its stable identity."""
+    return [model_description(b"clrefm\x00", "incan.stored-caller-references/1", [
+        ModelField(identity=b"source", name="source", storage="string"),
+        ModelField(identity=b"select", name="selection", storage="string"),
+        ModelField(identity=b"stamp_", name="stamp", storage="string"),
+        ModelField(identity=b"refs__", name="references", storage="map<string,map<string,string>>"),
+    ])]
+
+
+pub model CallerInventory:
+    """The selected facts of the private caller inventory exchange."""
+
+    pub names: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current declared fields without a text intermediate."""
+        return encode_request(b"clinvt\x00", caller_inventory_descriptions(), Value.Record([
+            required_value(b"names_", Value.List([Value.Text(name) for name in self.names])),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerInventory, str]:
+        """Require the current pair's complete field contract before returning facts."""
+        fields = decode_request(data, b"clinvt\x00", caller_inventory_descriptions())?
+        return Ok(CallerInventory(
+            names=read_texts(fields[b"names_"])?,
+        ))
+
+
+pub def encode_caller_inventory(value: Borrowed[CallerInventory]) -> Result[bytes, str]:
+    """Expose the one Incan encoder to the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_inventory(data: Borrowed[bytes]) -> Result[CallerInventory, str]:
+    """Expose the one Incan decoder to the native boundary."""
+    return CallerInventory.decode(data)
+
+
+def caller_inventory_descriptions() -> list[Description]:
+    """Declare each selected fact independently under its stable identity."""
+    return [model_description(b"clinvt\x00", "incan.caller-inventory/1", [
+        ModelField(identity=b"names_", name="names", storage="list<string>"),
+    ])]
+
+
+pub model CallerActivationRequest:
+    """The selected facts of the private caller activation request exchange."""
+
+    pub names: list[str]
+    pub receipt: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current declared fields without a text intermediate."""
+        return encode_request(b"clactq\x00", caller_activation_request_descriptions(), Value.Record([
+            required_value(b"names_", Value.List([Value.Text(name) for name in self.names])),
+            required_value(b"receip", Value.Text(self.receipt)),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerActivationRequest, str]:
+        """Require the current pair's complete field contract before returning facts."""
+        fields = decode_request(data, b"clactq\x00", caller_activation_request_descriptions())?
+        return Ok(CallerActivationRequest(
+            names=read_texts(fields[b"names_"])?,
+            receipt=text(fields[b"receip"])?,
+        ))
+
+
+pub def encode_caller_activation_request(value: Borrowed[CallerActivationRequest]) -> Result[bytes, str]:
+    """Expose the one Incan encoder to the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_activation_request(data: Borrowed[bytes]) -> Result[CallerActivationRequest, str]:
+    """Expose the one Incan decoder to the native boundary."""
+    return CallerActivationRequest.decode(data)
+
+
+def caller_activation_request_descriptions() -> list[Description]:
+    """Declare each selected fact independently under its stable identity."""
+    return [model_description(b"clactq\x00", "incan.caller-activation-request/1", [
+        ModelField(identity=b"names_", name="names", storage="list<string>"),
+        ModelField(identity=b"receip", name="receipt", storage="string"),
+    ])]
+
+
+pub model CallerActivationResult:
+    """The selected facts of the private caller activation result exchange."""
+
+    pub opened: bool
+    pub inventory: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current declared fields without a text intermediate."""
+        return encode_request(b"clactr\x00", caller_activation_result_descriptions(), Value.Record([
+            required_value(b"opened", Value.Boolean(self.opened)),
+            required_value(b"invent", Value.List([Value.Text(name) for name in self.inventory])),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerActivationResult, str]:
+        """Require the current pair's complete field contract before returning facts."""
+        fields = decode_request(data, b"clactr\x00", caller_activation_result_descriptions())?
+        return Ok(CallerActivationResult(
+            opened=flag(fields[b"opened"])?,
+            inventory=read_texts(fields[b"invent"])?,
+        ))
+
+
+pub def encode_caller_activation_result(value: Borrowed[CallerActivationResult]) -> Result[bytes, str]:
+    """Expose the one Incan encoder to the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_activation_result(data: Borrowed[bytes]) -> Result[CallerActivationResult, str]:
+    """Expose the one Incan decoder to the native boundary."""
+    return CallerActivationResult.decode(data)
+
+
+def caller_activation_result_descriptions() -> list[Description]:
+    """Declare each selected fact independently under its stable identity."""
+    return [model_description(b"clactr\x00", "incan.caller-activation-result/1", [
+        ModelField(identity=b"opened", name="opened", storage="boolean"),
+        ModelField(identity=b"invent", name="inventory", storage="list<string>"),
+    ])]
+
+
+
+def flag(value: Value) -> Result[bool, str]:
+    """Read an admitted Boolean without coercion."""
+    if let Value.Boolean(selected) = value:
+        return Ok(selected)
+    return Err("expected caller Boolean")
+
+
+def read_texts(value: Value) -> Result[list[str], str]:
+    """Restore the ordered names from a typed list."""
+    mut result: list[str] = []
+    for item in items(value)?:
+        result.append(text(item)?)
+    return Ok(result)
+
+
+def read_pairs(value: Value) -> Result[list[tuple[str, str]], str]:
+    """Restore native crate and path pairs in their selected order."""
+    mut result: list[tuple[str, str]] = []
+    for item in items(value)?:
+        pair = tuple_items(item, 2)?
+        result.append((text(pair[0])?, text(pair[1])?))
+    return Ok(result)
+
+
+def read_references(value: Value) -> Result[Dict[str, Dict[str, str]], str]:
+    """Restore alias and item maps without treating domain names as record fields."""
+    mut result: Dict[str, Dict[str, str]] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            mut sites: Dict[str, str] = {}
+            if let Value.Map(items) = entry.value:
+                for item in items:
+                    sites[text(item.key)?] = text(item.value)?
+            else:
+                return Err("expected caller reference items")
+            result[text(entry.key)?] = sites
+        return Ok(result)
+    return Err("expected caller reference aliases")
+
+
+def references_value(references: Dict[str, Dict[str, str]]) -> Value:
+    """Nest the declared alias/item maps without serializing an intermediate document."""
+    return Value.Map([MapEntry(key=Value.Text(alias), value=Value.Map([
+        MapEntry(key=Value.Text(name), value=Value.Text(site)) for name, site in sites.items()
+    ])) for alias, sites in references.items()])

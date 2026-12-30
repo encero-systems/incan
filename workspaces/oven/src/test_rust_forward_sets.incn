@@ -1,6 +1,8 @@
 """A unit admits the Rust fact sets its selected sets point into, read from their crate tables alone."""
 
 from std.fs import Path
+from std.environ import get_or
+from rust_scheduler import RustWorkerProgram
 from pub::internal_models.rust_fact_sets import RustCrateTable, RustSetCrate, write_crate_table_fixture
 from files import make_directory, write
 from rust_library_items import append_linked_record_sets, forget_set_tables
@@ -164,6 +166,10 @@ pub def test_a_librarys_forward_to_a_crate_only_its_dependency_links_is_admitted
         registry=read_registry_units(Path(toolchain.registry_units))?,
         toolchain=Some(toolchain),
         toolchain_search=toolchain.search,
+        worker_program=Some(RustWorkerProgram(executable=get_or(
+            "OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan",
+        ))),
+        schedule_rust_units=true,
         rust_facet_dependencies=true,
         incan_compiler=Some(compile_incan_library),
     )

@@ -98,6 +98,7 @@ mod rust_caller_references;
 mod rust_caller_result;
 mod rust_caller_standard;
 mod rust_caller_traits;
+mod rust_caller_type_records;
 mod rust_codegraph;
 mod rust_facts;
 mod rust_graph_bodies;

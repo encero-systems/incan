@@ -1,6 +1,7 @@
 """Project source/import records and native preparation memos recover unreadable forms and retain content checks."""
 
 from std.fs import Path
+from rust::std::rc import Rc
 from std.json import JsonValue
 from engine_capture import BuildEpoch, Declarations, InputSelection
 from engine_epoch_records import encode_epoch, read_epoch
@@ -144,10 +145,10 @@ def prove_caller_digest_refusal(path: Path, artifact: Path) -> Result[None, str]
     wrong_payload = CallerArtifact(
         artifact=admitted.artifact, payload=admitted.payload + "changed", receipt=admitted.receipt,
     )
-    mut fields = json_result(admitted.receipt.expect_object())?
-    fields["profile"] = JsonValue.string("changed")
+    mut fields = admitted.receipt.as_ref().clone()
+    fields.profile = "changed"
     wrong_receipt = CallerArtifact(
-        artifact=admitted.artifact, payload=admitted.payload, receipt=JsonValue.object(fields),
+        artifact=admitted.artifact, payload=admitted.payload, receipt=Rc.new(fields),
     )
     # Reusing an authenticated actual carrier must still check each independently promised payload and receipt.
     mut verification = NativeCallerVerification()
@@ -163,10 +164,10 @@ def prove_caller_digest_refusal(path: Path, artifact: Path) -> Result[None, str]
             Ok(_) => return Err("a decoded caller digest mismatch was treated as absent")
             Err(reason) => assert "caller receipt differs" in reason, reason
     # Retired caller forms remain unreadable memo evidence rather than an authenticated-content refusal.
-    mut retired_fields = json_result(admitted.receipt.expect_object())?
-    retired_fields["schema"] = JsonValue.string("retired")
+    mut retired_fields = admitted.receipt.as_ref().clone()
+    retired_fields.schema = "retired"
     retired = CallerArtifact(
-        artifact=admitted.artifact, payload=admitted.payload, receipt=JsonValue.object(retired_fields),
+        artifact=admitted.artifact, payload=admitted.payload, receipt=Rc.new(retired_fields),
     )
     unit = BuiltUnit(crate_name="library", artifact=artifact.0, directory=artifact.parent().0, caller=Some(retired))
     publish_receipt(path, {"library": unit})?

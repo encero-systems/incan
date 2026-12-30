@@ -118,6 +118,22 @@ def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not()
     assert tool_protocol_changes(root, seed_commit)? == vocabulary_forms
     _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "current schema"])?
     assert tool_protocol_changes(root, "HEAD")? == []
+    # Each Oven-owned caller/worker form independently selects the complete current pair.
+    caller_sources = [path for path in PROTOCOL_SOURCES if (
+        path.startswith("workspaces/oven/src/native_") or path.endswith("/rust_caller_receipt.incn")
+        or path.endswith("/engine_unit_options.incn") or path.endswith("/engine_state.incn")
+    )]
+    assert len(caller_sources) > 0
+    for caller_source in caller_sources:
+        declarations = read(repository.joinpath(caller_source))?
+        forms = protocol_names(declarations)
+        assert len(forms) > 0
+        destination = root.joinpath(caller_source)
+        make_directory(destination.parent())?
+        write(destination, declarations)?
+        _ = command_text("git", ["-C", root.0, "add", "."])?
+        assert tool_protocol_changes(root, "HEAD")? == forms
+        _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "current caller schema"])?
     return Ok(None)
 
 

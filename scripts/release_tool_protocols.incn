@@ -19,6 +19,14 @@ pub const PROTOCOL_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models_native/src",
     "loaves/stdlib/vocab/src/vocab/_registration.incn",
     "workspaces/oven/src/installation_capability.incn",
+    # Caller receipts, worker replies and captured option forms are owned by these declaring Oven modules.
+    "workspaces/oven/src/native_receipt_records.incn",
+    "workspaces/oven/src/native_worker_records.incn",
+    "workspaces/oven/src/native_unit_records.incn",
+    "workspaces/oven/src/native_plan_records.incn",
+    "workspaces/oven/src/rust_caller_receipt.incn",
+    "workspaces/oven/src/engine_unit_options.incn",
+    "workspaces/oven/src/engine_state.incn",
     # Retiring an old writer is a form change even when its replacement codec already existed in the seed.
     "loaves/toolchain/incan-rustc-driver/src/compiler_records.rs",
     "workspaces/oven/src/search_index.incn",

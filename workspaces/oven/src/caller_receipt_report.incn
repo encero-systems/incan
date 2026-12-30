@@ -1,0 +1,54 @@
+"""Published caller metadata reports are rendered from the selected typed receipt."""
+
+from std.json import JsonValue
+from pub::internal_models.caller_receipt_models import CallerReceipt, LibraryCallerReceipt, StandardCallerReceipt
+from caller_eligibility_report import anchor_document
+from caller_metadata_report import exports_document, types_document
+from caller_type_reports import strings
+
+
+pub def caller_receipt_document(receipt: Borrowed[CallerReceipt]) -> Result[JsonValue, str]:
+    """Preserve all documented common and library/standard metadata fields at the report boundary."""
+    mut document: Dict[str, JsonValue] = {
+        "schema": JsonValue.string(receipt.schema), "abi": JsonValue.string(receipt.abi),
+        "package_name": JsonValue.string(receipt.package_name),
+        "package_version": JsonValue.string(receipt.package_version),
+        "compiler_version_range": JsonValue.string(receipt.compiler_version_range),
+        "manifest_schema_version": JsonValue.string(receipt.schema),
+        "caller_facet_id": JsonValue.string(receipt.caller_facet_id),
+        "caller_abi_version": JsonValue.string(receipt.caller_abi_version),
+        "caller_unit": JsonValue.string(receipt.caller_unit), "oven_receipt": JsonValue.string(receipt.caller_unit),
+        "target": JsonValue.string(receipt.target), "profile": JsonValue.string(receipt.profile),
+    }
+    if receipt.library.is_some() == receipt.standard.is_some():
+        return Err("caller receipt requires exactly one library or standard alternative")
+    let library_facts: Borrowed[Option[LibraryCallerReceipt]] = receipt.library
+    if let Some(library) = library_facts:
+        document["manifest_format"] = JsonValue.int(int(library.manifest_format))
+        document["support_unit"] = JsonValue.string(library.support_unit)
+        document["support_version"] = JsonValue.string("1")
+        document["asset"] = JsonValue.string(f"{receipt.caller_unit}.loaf")
+        document["callee_unit"] = JsonValue.string(library.callee_unit)
+        document["callee_payload"] = JsonValue.string(library.callee_payload)
+        document["features"] = strings(library.features)
+        document["exports"] = exports_document(library.exports)
+        document["types"] = types_document(library.types)?
+        document["panic_policy"] = JsonValue.string(library.panic_policy)
+        document["no_std"] = JsonValue.string("unsupported")
+        document["c_abi"] = JsonValue.string("unsupported")
+        document["dynamic_plugins"] = JsonValue.string("unsupported")
+        document["allocator"] = JsonValue.string("host")
+        document["items"] = strings(library.items)
+        document["source_map"] = JsonValue.object({name: anchor_document(anchor)
+            for name, anchor in library.source_map.items()})
+    let standard_facts: Borrowed[Option[StandardCallerReceipt]] = receipt.standard
+    if let Some(standard) = standard_facts:
+        document["callees"] = JsonValue.object({name: JsonValue.object({
+            "callee_unit": JsonValue.string(callee.unit), "callee_payload": JsonValue.string(callee.payload),
+        }) for name, callee in standard.callees.items()})
+        document["source_map"] = JsonValue.object({name: anchor_document(anchor)
+            for name, anchor in standard.source_map.items()})
+        document["modes"] = JsonValue.object({name: JsonValue.string(mode) for name, mode in standard.modes.items()})
+        document["host_capabilities"] = JsonValue.object({name: JsonValue.string(capability)
+            for name, capability in standard.host_capabilities.items()})
+    return Ok(JsonValue.object(document))

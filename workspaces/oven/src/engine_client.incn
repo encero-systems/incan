@@ -22,7 +22,7 @@ from engine_programs import read_program, program_handle, selected_program, rest
 from engine_proofs import report
 from engine_replies import send as report_send
 from engine_state import IDLE_SECONDS, Identity
-pub from engine_state import service_generation
+pub from engine_state import service_generation, ENGINE_UNIT_PROFILE
 from engine_wire import Refusal, RefusalKind
 from error_text import json_result
 from incan_units import ProgramLaunch
@@ -517,7 +517,7 @@ def identity_for(store: Path, compiler: CompilerSelection) -> Result[Identity, s
     return Ok(
         Identity(
             store_id=physical_store_identity(store)?,
-            profile=f"incan.engine.unit-records/1/{compiler.placement}/{launch}",
+            profile=f"{ENGINE_UNIT_PROFILE}/{compiler.placement}/{launch}",
             service_generation=generation,
             compiler_generation=compiler.compiler,
             owner=store_owner(store).map_err(detail)?,

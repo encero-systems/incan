@@ -103,7 +103,7 @@ from rust_build import (
     selected_toolchain,
 )
 from rust_binaries import compile_binary
-from rust_scheduler import RustUnitSchedule, blocking_unit, scheduler_executable
+from rust_scheduler import RustUnitSchedule, blocking_unit
 from rust_compile_memory import CompileMemory, SerialSampler, UnitCompilePlan, UnitMemoryStore, directly_compiled
 from rust_scheduler_workers import ActiveRustUnits, RunningUnit
 from rust_unit_receipts import (
@@ -365,9 +365,9 @@ def start_scheduled_unit(
     inputs = directory.joinpath(f"{position}.inputs.crumb")
     result = directory.joinpath(f"{position}.result.crumb")
     publish_worker_inputs(inputs, built, callers)?
-    executable = scheduler_executable()?
+    program = request.selected_worker_program()?
 
-    mut command = Command.new(executable)
+    mut command = Command.new(program.executable)
     command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(jobs.operand()).arg(request.project)
     command.arg("--profile").arg(request.profile)
     if not request.default_features:
