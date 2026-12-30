@@ -208,7 +208,8 @@ def linked_library(module: Path) -> Result[UnitDescription, str]:
 pub def test_only_an_edit_to_the_library_asks_the_engine_for_it() -> Result[None, str]:
     """
     The runner asks the engine for a project's shared library only while no sealed Fact holds it: before its first
-    compile and after an edit to one of its modules, but not after an edit to a test module.
+    compile and after an edit to one of its modules, but not after an edit to a test module. Own-callable
+    documentation reflection does not prevent an ordinary library bake or a keyed sealed-Fact lookup.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -217,7 +218,10 @@ pub def test_only_an_edit_to_the_library_asks_the_engine_for_it() -> Result[None
     module = root.joinpath("src/test_total.incn")
     toolchain = load_toolchain()?
     # The Bakery outlives this test, so the library's own text names this run's directory.
-    named = f"const RUN: str = \"{root.name()}\"\n\n\n" + read(reader)?
+    named = (
+        f"const RUN: str = \"{root.name()}\"\n\n\n" + read(reader)?
+        + '\npub def has_documentation() -> bool:\n    return total.__signature__().doc.is_some()\n'
+    )
     write(reader, named)?
     assert not library_is_sealed(linked_library(module)?, toolchain)?, "an unbuilt library counts as sealed"
     ready = prepare_native(linked_library(module)?, toolchain)?

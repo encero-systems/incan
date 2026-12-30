@@ -2,7 +2,7 @@
 
 /// What observes each module as the session checks it: callable products, graph output and library publication.
 struct AttemptObservers {
-    signature_documentation: SignatureDocumentation,
+    signature_documentation: internal_models_native::signature_documentation_records::SignatureDocumentationPage,
     callable_products: callable_products::CallableProducts,
     graph_body_output: graph_body_output::GraphBodyOutput,
     publication: Option<PublicationFacts>,
@@ -236,6 +236,7 @@ impl AttemptObservers {
     fn publish_with_documentation(
         mut self,
         modules: &[incan_frontend::ParsedModule],
+        root: &std::path::Path,
         own_bodies: &mut [BodyIrModule],
         analysis: CompilationAnalysis,
         inputs: SettledCallInputs,
@@ -247,6 +248,8 @@ impl AttemptObservers {
     ) -> Result<(Option<Vec<u8>>, Publication), String> {
         let documentation = super::super::signature_documentation::encode(
             std::mem::take(&mut self.signature_documentation),
+            modules,
+            root,
             restored,
             graph_body_records,
         )?;

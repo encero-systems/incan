@@ -712,9 +712,9 @@ def bake_executable(
         _ = staged.remove_tree()
         return Err("unit inputs changed while the native producer ran; no unit record was published")
     proof = read_signature_documentation(staged.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
-    if not documentation.matches(unit, proof)?:
+    if not documentation.settle_page(unit, staged.joinpath(SIGNATURE_DOCUMENTATION_FILE), proof)?:
         _ = staged.remove_tree()
-        return Err("published signature documentation changed while the native producer ran")
+        return Err("signature documentation changed while the native producer ran")
     certify_body_reads(staged, body_base(key, shared)?)?
     record_program_origin(unit, staged, key.digest)?
     prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?

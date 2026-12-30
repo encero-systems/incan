@@ -73,6 +73,7 @@ impl TypeChecker {
         self.infer_hash_key_type_params(&module_ast.declarations, false);
         self.collect_private_layouts(module_name, module_ast);
         self.collect_imported_ownership_headers(module_ast);
+        self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, true);
         self.cache_dependency_registry_definitions(module_name, module_ast, true);
@@ -151,6 +152,7 @@ impl TypeChecker {
         self.settle_method_scopes(&module_ast.declarations);
         self.infer_hash_key_type_params(&module_ast.declarations, false);
         self.collect_imported_ownership_headers(module_ast);
+        self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, false);
         self.cache_dependency_registry_definitions(module_name, module_ast, false);
@@ -475,6 +477,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.clear_source_callable_metadata();
         self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
@@ -590,6 +593,7 @@ impl TypeChecker {
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
         self.dependency_member_keys.clear();
+        self.clear_source_callable_metadata();
         self.dependency_members_by_record_key.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();

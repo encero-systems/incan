@@ -308,7 +308,7 @@ pub def split_lines(lines: list[LogicalLine]) -> tuple[str, str]:
     mut kept: list[str] = []
     mut docs: list[str] = []
     for index in range(len(lines)):
-        if lines[index].only_strings and documents(lines, index):
+        if lines[index].only_strings and is_documentation_statement(lines, index):
             docs.append(lines[index].text)
         else:
             kept.append(lines[index].text)
@@ -344,7 +344,7 @@ def scanned(source: str) -> list[LogicalLine]:
     return scanner.lines
 
 
-def documents(lines: list[LogicalLine], index: int) -> bool:
+pub def is_documentation_statement(lines: list[LogicalLine], index: int) -> bool:
     """Whether a later statement of the string statement's block, before the block ends, is real code other than `pass`."""
     indent = len(lines[index].indentation)
     for later in range(index + 1, len(lines)):

@@ -5,7 +5,7 @@ The seed builds the release's first conductor and support reader from its own co
 built, those tools admit it and conduct its checks, so they must speak its protocols: the checker profile a conductor
 sends with each ranked compile and decodes its records by, the body-count companion, and the capability schemas the
 support reader probes the driver with. Each protocol is named by a versioned identifier such as
-`incan.checker-free-functions/32` in the sources below. When the seed's and the qualified tree's identifiers differ,
+the current `CHECKER_PROFILE` in the sources below. When the seed's and the qualified tree's identifiers differ,
 the release builds its tools of the candidate's generation before installing the driver.
 """
 

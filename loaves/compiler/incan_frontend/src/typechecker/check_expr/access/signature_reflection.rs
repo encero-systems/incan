@@ -147,6 +147,12 @@ impl TypeChecker {
         if let Some(method) = method {
             type_parameters = method.type_params;
         }
+        let identity_source_read = identity.as_ref().and_then(|identity| {
+            self.dependency_source_callables
+                .get(identity)
+                .map(|metadata| (metadata.module.clone(), metadata.owner.clone()))
+                .or_else(|| self.local_signature_documentation_read(identity))
+        });
         Some(CheckedSignatureReflection {
             parameters,
             returns: self.reflected_type(result, erased, None),
@@ -156,6 +162,7 @@ impl TypeChecker {
             type_parameters,
             doc,
             published_read,
+            source_read: identity_source_read,
         })
     }
 
@@ -170,6 +177,20 @@ impl TypeChecker {
         Vec<String>,
         Option<SignatureDocumentationRead>,
     ) {
+        if self.refuse_source_callable_metadata(identity, expression.span) {
+            return (None, ReflectedDocumentation::None, Vec::new(), None);
+        }
+        if let Some(metadata) = self.dependency_source_callables.get(identity) {
+            return (
+                Some(metadata.identity.clone()),
+                metadata
+                    .doc
+                    .clone()
+                    .map_or(ReflectedDocumentation::None, ReflectedDocumentation::Published),
+                metadata.type_parameters.clone(),
+                None,
+            );
+        }
         let stable = self.type_info.declarations.source_identities.get(identity);
         if let SymbolOrigin::Package { library, module_path } = &identity.origin
             && let Some((entry, callable)) = self

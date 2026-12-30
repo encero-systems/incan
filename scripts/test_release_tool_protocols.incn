@@ -42,14 +42,16 @@ def test_protocol_names_are_the_quoted_versioned_identifiers() -> Result[None, s
     return Ok(None)
 
 
-def test_a_moved_checker_profile_is_a_changed_protocol() -> None:
+def test_a_moved_checker_profile_is_a_changed_protocol() -> Result[None, str]:
     """A release that moves the checker profile needs tools of the candidate's generation."""
     seed = protocol_names(CHECKER + CAPABILITIES)
-    qualified = protocol_names(CHECKER.replace("/25", "/32") + CAPABILITIES)
-    assert changed_protocols(seed, qualified) == [
-        "incan.checker-free-functions/25",
-        "incan.checker-free-functions/32",
-    ]
+    root = repository_from_working_directory()?
+    source = read(root.joinpath("loaves/compiler/internal_models_native/src/checker_records.rs"))?
+    current = [name for name in protocol_names(source) if name.startswith("incan.checker-free-functions/")]
+    assert len(current) == 1
+    qualified = current + protocol_names(CAPABILITIES)
+    assert changed_protocols(seed, qualified) == ["incan.checker-free-functions/25"] + current
+    return Ok(None)
 
 
 def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not() -> Result[None, str]:

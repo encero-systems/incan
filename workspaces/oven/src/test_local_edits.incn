@@ -142,6 +142,8 @@ pub def test_a_consumer_without_a_lock_built_from_its_root_sees_an_edit_only_aft
 
 pub def test_published_function_documentation_refreshes_only_the_signature_reader() -> Result[None, str]:
     """A changed function docstring reaches its signature query while ordinary calls and neighbor edits replay."""
+    check_library_source_documentation_replay()?
+    check_source_documentation_replay()?
     check_documentation_replay(DocumentationForm.Function)?
     return check_documentation_native_reuse()
 
@@ -205,6 +207,98 @@ enum DocumentationForm:
                     f"pub def describe() -> int:\n    \"\"\"{summary}\"\"\"\n    return 3\n\n"
                     + f"pub def neighbor() -> int:\n    \"\"\"{neighbor}\"\"\"\n    return 4\n"
                 )
+
+
+def check_library_source_documentation_replay() -> Result[None, str]:
+    """A library's settled own-callable witness authorizes the next unchanged native Fact lookup."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("own_library_docs")
+    store = scratch.path().joinpath("bakery")
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), '[project]\nname = "own_library_docs"\nversion = "0.1.0"\n')?
+    write(root.joinpath("src/lib.incn"),
+        'pub def a() -> int:\n    """The selected callable."""\n    return 3\n\n'
+        + 'pub def reflected() -> bool:\n    return a.__signature__().doc.is_some()\n',
+    )?
+    total = run(binary(), ["build", ".", "--engine-report"], root, store)
+    warm = match total:
+        Ok(first) =>
+            assert proof_count(command_proof(first.printed.encode("utf-8"))?, "native_bakes")? == 1
+            stop_example_engine(binary(), store)?
+            run(binary(), ["build", ".", "--engine-report"], root, store)
+        Err(reason) => Err(reason)
+    stopped = stop_example_engine(binary(), store)
+    report = warm?
+    stopped?
+    assert proof_count(command_proof(report.printed.encode("utf-8"))?, "native_bakes")? == 0
+    return Ok(None)
+
+
+def check_source_documentation_replay() -> Result[None, str]:
+    """Run the source documentation replay contract for free functions and bound methods."""
+    for form in [DocumentationForm.Reexport, DocumentationForm.Method]:
+        check_source_form_documentation_replay(form)?
+    return Ok(None)
+
+
+def check_source_form_documentation_replay(form: DocumentationForm) -> Result[None, str]:
+    """
+    1. Compare source and facade queries against the same declaration.
+    2. Refresh selected documentation while ordinary calls and unchanged queries reuse native code.
+    3. Preserve replay after a neighboring declaration's documentation changes.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    app = root.joinpath("source_docs")
+    store = root.joinpath("bakery")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("loaf.toml"), '[project]\nname = "source_docs"\nversion = "0.1.0"\n')?
+    provider = app.joinpath("src/authored.incn")
+    name, direct_target, public_name, public_target = match form:
+        DocumentationForm.Method => (
+            "Description", "Description(value=3).describe", "PublicDescription", "PublicDescription(value=3).describe",
+        )
+        _ => ("describe", "describe", "reexported", "reexported")
+    write(provider, form.provider("The first text.", "Old neighbor."))?
+    write(app.joinpath("src/facade.incn"), f"pub from authored import {name} as {public_name}\n")?
+    write(app.joinpath("src/plain.incn"),
+        f"from authored import {name}\n\ndef main() -> None:\n    println({direct_target}())\n",
+    )?
+    write(app.joinpath("src/main.incn"),
+        f"from authored import {name}\nfrom facade import {public_name}\n\ndef main() -> None:\n"
+        + f"    direct = {direct_target}.__signature__()\n    projected = {public_target}.__signature__()\n"
+        + "    assert direct.identity.is_some()\n    assert direct.identity == projected.identity\n"
+        + "    println(direct.identity)\n    for signature in [direct, projected]:\n"
+        + "        if let Some(doc) = signature.doc:\n"
+        + "            assert doc.summary.is_some()\n            println(doc.summary.unwrap_or(\"missing\"))\n"
+        + "        else:\n            assert false, \"missing source documentation\"\n",
+    )?
+    # 1. Both spellings carry the source identity and the compiler's parsed text.
+    original = documentation_run(app, store, "src/main.incn")?
+    assert original.value.endswith("|The first text.|The first text."), original.value
+    plain = documentation_run(app, store, "src/plain.incn")?
+    assert plain.value == "3", plain.value
+    # 2. A selected doc-only edit refreshes reflection while preserving identity and the ordinary consumer.
+    write(provider, form.provider("The newer text.", "Old neighbor."))?
+    changed = documentation_run(app, store, "src/main.incn")?
+    expected = original.value.replace("The first text.", "The newer text.")
+    assert changed.value == expected, changed.value
+    assert proof_count(changed.report, "native_bakes")? == 1, "the source signature reader did not rebuild"
+    assert_source_documentation_replay(app, store, "src/plain.incn", "3")?
+    assert_source_documentation_replay(app, store, "src/main.incn", expected)?
+    # 3. A neighboring declaration's prose does not invalidate this reader.
+    write(provider, form.provider("The newer text.", "New neighbor."))?
+    assert_source_documentation_replay(app, store, "src/main.incn", expected)?
+    return stop_example_engine(binary(), store)
+
+
+def assert_source_documentation_replay(app: Path, store: Path, source: str, expected: str) -> Result[None, str]:
+    """Require equal output and no checker, lowering or native execution from a doc-only replay."""
+    replay = documentation_run(app, store, source)?
+    assert replay.value == expected, replay.value
+    for counter in ["native_bakes", "body_evaluations", "body_ir_evaluations", "plan_function_evaluations"]:
+        assert proof_count(replay.report, counter)? == 0, f"{source} performed {counter} on documentation-only replay"
+    return Ok(None)
 
 
 def check_documentation_replay(form: DocumentationForm) -> Result[None, str]:

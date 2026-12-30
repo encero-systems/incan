@@ -29,7 +29,7 @@ pub const CHECKER_SCHEMA: &str = "incan.checker-fields/21";
 /// A checked row containing independently selected typed reflection facts.
 pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/22";
 /// Current ownership-record profile; earlier graphs cannot represent typed holder stores or caller-visible roots.
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/32";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/33";
 pub(crate) const MAX_FIELDS: usize = 4096;
 #[path = "checker_record_atoms.rs"]
 mod atoms;

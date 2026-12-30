@@ -49,6 +49,7 @@ impl CheckedSignatureReflection {
             field(b"ident_", self.identity.project()),
             field(b"doc___", self.doc.project()),
             field(b"pread_", published_read),
+            field(b"sread_", self.source_read.project()),
         ]);
         record::encode(&to_atom(cell))
     }
@@ -95,6 +96,7 @@ impl CheckedSignatureReflection {
             identity: CheckedCellProjection::restore(take(&mut fields, b"ident_")?)?,
             doc: ReflectedDocumentation::restore(take(&mut fields, b"doc___")?)?,
             published_read,
+            source_read: CheckedCellProjection::restore(take(&mut fields, b"sread_")?)?,
         })
     }
 }
@@ -265,6 +267,7 @@ mod tests {
                 signature: None,
             }),
             published_read: None,
+            source_read: None,
         };
         let bytes = callable.encode_record()?;
         assert_eq!(CheckedSignatureReflection::decode_record(&bytes)?, callable);

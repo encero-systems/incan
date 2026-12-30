@@ -17,7 +17,7 @@ from compiler_body_rows import (
 )
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_signature_documentation import (
-    SIGNATURE_DOCUMENTATION_FILE, SignatureDocRead, read_signature_documentation,
+    SIGNATURE_DOCUMENTATION_FILE, SignatureReads, read_signature_documentation,
 )
 from compiler_executable_scopes import ExecutableScopeInputs, compiled_executable_scopes
 from compiler_namespace_layouts import read_compiled_layouts
@@ -37,7 +37,7 @@ pub model AuthenticatedCompiledBodies:
     pub scopes: ExecutableScopeInputs
     pub methods: MethodReads
     pub rust_witnesses: bytes
-    pub documentation: Dict[str, list[SignatureDocRead]]
+    pub documentation: SignatureReads
     pub origin: str
     pub owner_evaluations: int
     pub owner_reuses: int

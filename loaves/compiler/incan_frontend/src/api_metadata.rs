@@ -258,6 +258,9 @@ impl ApiDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiFunction {
+    /// Stable source declaration identity produced by the checker, independent of source positions or aliases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
     /// Checked input dependency of a returned callable.
     #[serde(
         default,

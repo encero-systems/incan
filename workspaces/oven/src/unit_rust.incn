@@ -345,6 +345,8 @@ def select_cold_caller_library(
     provider_counts: Option[bool], activation: CallerActivation,
 ) -> Result[PreparedUnitCompletion, str]:
     """Serialize cold selection with both existing native publishers, then stage exactly one library."""
+    documents = SignatureDocSelection()
+    documents.bind_library(library, key)
     prior = previous_native_library(store, output.parent(), library, toolchain)?
     held_ordinary = claim(store, unit_identity(key))?
     held_open = claim(store, unit_identity(activation.opened))?
@@ -359,19 +361,25 @@ def select_cold_caller_library(
             true => warning_identity(selected)?
             false => ""
         if let Some(reused) = reused_library(
-            store, identity, library, toolchain, warnings, SignatureDocSelection(), BUILT_MEANWHILE,
+            store, identity, library, toolchain, warnings, documents, BUILT_MEANWHILE,
         )?:
             return Ok(reused)
         if opened:
             mut projected = library.clone()
             projected.open_native_callables = true
-            return bake_library(store, identity, projected, toolchain, output, selected, provider_counts, warnings, prior)
-        return bake_library(store, identity, library, toolchain, output, selected, provider_counts, warnings, prior)
+            return bake_library(
+                store, identity, projected, toolchain, output, selected, provider_counts, warnings, prior,
+                documents=documents,
+            )
+        return bake_library(
+            store, identity, library, toolchain, output, selected, provider_counts, warnings, prior, documents=documents,
+        )
     warnings = match ordinary_compilation():
         true => warning_identity(key)?
         false => ""
     return bake_library(
-        store, unit_identity(key), library, toolchain, output, key, provider_counts, warnings, prior, Some(activation),
+        store, unit_identity(key), library, toolchain, output, key, provider_counts, warnings, prior, documents,
+        activation=Some(activation),
     )
 
 
@@ -439,6 +447,7 @@ def select_library(
 ) -> Result[PreparedUnitCompletion, str]:
     """Find or seal a complete fact. The producer claim ends before the caller publishes a view."""
     documents = SignatureDocSelection()
+    documents.bind_library(library, key)
     if let Some(reused) = registered_library(
         store, identity, library, toolchain, warnings, documents, key, registration,
     )?:
@@ -448,7 +457,9 @@ def select_library(
     held = claim(store, identity)?
     if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, BUILT_MEANWHILE)?:
         return Ok(reused)
-    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings, prior)
+    return bake_library(
+        store, identity, library, toolchain, output, key, provider_counts, warnings, prior, documents=documents,
+    )
 
 
 pub model LibraryRecords:
@@ -549,7 +560,7 @@ pub def obtain_recorded_library(
     # 3. The bake prepares its Fact for the caller's commit.
     completed = bake_library(
         store, identity, library, toolchain, output, key, None, warnings, prior, records=Some(selected),
-        defer_publication=true,
+        defer_publication=true, documents=documents,
     )?
     return Ok(RecordedLibrary(
         completion=completed, baked=completed.code == 0, identity=identity, warnings=warnings,
@@ -561,13 +572,14 @@ pub def obtain_recorded_library(
 def bake_library(
     store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, output: Path,
     base: Key, provider_counts: Option[bool], warning: str, prior: tuple[Option[Fact], int],
-    activation: Option[CallerActivation] = None, records: Option[LibraryRecords] = None,
+    documents: SignatureDocSelection, activation: Option[CallerActivation] = None, records: Option[LibraryRecords] = None,
     defer_publication: bool = false,
 ) -> Result[PreparedUnitCompletion, str]:
     """
     Compile under the caller's claim and seal only the full artifact set for the selected mode. With `records` the
     compiler restores the selected checked bodies and plans and writes the records of what it checked and lowered.
-    With `defer_publication` the Fact is prepared for the caller's commit instead of sealed.
+    With `defer_publication` the Fact is prepared for the caller's commit instead of sealed. The caller binds
+    `documents` to its captured graph or authored library key before selecting or settling a Fact.
     """
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
@@ -616,9 +628,12 @@ def bake_library(
         _ = staged.remove_tree()
         return Ok(compiled)
     reads = read_signature_documentation(staged.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
-    if not SignatureDocSelection().matches(library, reads)?:
+    if not documents.settle_page(library, staged.joinpath(SIGNATURE_DOCUMENTATION_FILE), reads)?:
         _ = staged.remove_tree()
-        return Err("published signature documentation changed while the library producer ran")
+        return Err(
+            f"error[INCAN-C0001]: library {library.project_root}: signature documentation changed during compilation; "
+            + "retry the build after the source or dependency edit has finished",
+        )
     if let Some(selection) = activation:
         selected, inventory = selection.selected(base)?
         warnings = match warning:

@@ -118,6 +118,7 @@ model! { ApiEnumVariantAlias {
 } }
 
 model_with_empty! { ApiFunction {
+    source_identity: 0x73726369645f,
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,

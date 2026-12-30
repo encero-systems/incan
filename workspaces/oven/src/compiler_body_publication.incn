@@ -492,6 +492,7 @@ def stage_compiled_scope_and_namespaces(
         staged.transaction, staged.source, unit, selected, origin,
         [item.module for item in authenticated.outputs.namespaces],
         authenticated.documentation, authenticated.outputs.values, dependencies.modules, documentation,
+        authenticated.project_sources,
     )?
     record_staged(Operation.EngineGraphStaging, "compiled-scope-order", staging_scope, staged.transaction, scope_from)
     staging_namespaces = begin_work()
@@ -590,6 +591,7 @@ def stage_compiled_namespaces(
         source.prepare_namespace_products(prepared, scope, namespace, origin, reads, rank, position.evidence)?
         # Restoring the complete record also restores positioned spans and editor documentation.
         reads.append(prepared_product_request(projection.positioned.key))
+        reads.append(prepared_product_request(projection.documentation_key()))
         if namespace.module in dependency_reads:
             reads.extend([prepared_product_request(key) for key in dependency_reads[namespace.module]])
         if namespace.module in executable.modules:
@@ -862,9 +864,11 @@ def stage_source_projection(
     """Stage one module header, declaration index and owner records through the prepared request authority."""
     documentation = encode_record_key(projection.documentation_key())?
     encoded_documentation = projection.encoded_documentation()?
-    if not source.staged_over_holds(documentation, encoded_documentation)?:
-        stage_put(prepared, documentation, encoded_documentation)
-    for record in [projection.header, projection.declarations, projection.census, projection.positioned] + projection.feature_inputs:
+    stage_source_value(prepared, source, documentation, encoded_documentation)?
+    for record in (
+        [projection.header, projection.declarations, projection.census, projection.positioned]
+        + projection.feature_inputs + projection.reflected_documentation()
+    ):
         stage_source_record(prepared, source, record)?
     for facet in projection.placements.keys():
         stage_source_record(prepared, source, projection.placements[facet])?

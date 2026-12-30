@@ -342,6 +342,7 @@ fn shape_api_function(result_dependencies: bool) -> Description {
         b"\xe1\xb4\x06\x3d\xa2\xe5\x00",
         "checked_namespace.ApiFunction",
         vec![
+            ModelField::new(b"srcid_", "source_identity", "option<string>"),
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),

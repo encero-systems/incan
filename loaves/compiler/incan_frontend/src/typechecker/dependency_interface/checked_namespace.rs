@@ -18,9 +18,13 @@ use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 mod constants;
 pub(super) use constants::snapshot as structural_const_table;
 mod declarations;
+mod header_reflection;
+pub(crate) use header_reflection::CapturedSourceCallables;
 mod member_identities;
 mod publication;
 mod registry_subjects;
+mod source_reflection;
+pub(crate) use source_reflection::SourceCallableMetadata;
 mod row_facts;
 mod wire;
 use declarations::{
@@ -129,7 +133,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 31;
+    pub const SCHEMA: u32 = 32;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -504,6 +508,11 @@ impl CheckedNamespaceInterface {
                     .flat_map(|members| members.method_keys.iter().cloned())
                     .collect(),
             ),
+            source_callables: Ok(Arc::new(source_reflection::from_api(
+                &self.api,
+                &self.identities,
+                &self.members,
+            ))),
             member_partial_projections: Arc::default(),
             direct_member_symbols: symbols,
             direct_member_type_aliases: type_aliases,

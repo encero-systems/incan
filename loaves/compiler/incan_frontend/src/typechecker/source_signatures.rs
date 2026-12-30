@@ -96,11 +96,12 @@ impl TypeChecker {
         let rust_items = self.imported_rust_items();
         let mut identities = BTreeMap::new();
         for declaration in &program.declarations {
-            if let Some(binding) = self
-                .type_info
-                .declarations
-                .function_bindings_by_span
-                .get(&declaration.span)
+            if matches!(declaration.node, Declaration::Function(_) | Declaration::Partial(_))
+                && let Some(binding) = self
+                    .type_info
+                    .declarations
+                    .function_bindings_by_span
+                    .get(&declaration.span)
             {
                 let Some(canonical) = &binding.identity else { continue };
                 let Some(binders) = self.callable_binders(&declaration.node) else {

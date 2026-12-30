@@ -192,7 +192,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
 /// Immutable eager fixtures or a keyed page source shared by module checkers in one compilation session.
 #[derive(Debug, Clone, Default)]
 pub struct GraphBodyRecords {
-    signature_documentation: Arc<internal_models_native::library_fact_archive::SignatureDocumentation>,
+    signature_documentation: Arc<internal_models_native::signature_documentation_records::SignatureDocumentationPage>,
     eager: Arc<BTreeMap<String, GraphBodyRecord>>,
     current: Arc<BTreeMap<String, CompletedGraphBody>>,
     source: Option<Arc<dyn GraphBodyRecordSource>>,
@@ -315,23 +315,6 @@ pub fn record_row_artifact_field(row: &[String]) -> Option<String> {
 }
 
 impl GraphBodyRecords {
-    /// Bind the documentation read sets of namespaces the graph offered to this compilation.
-    pub fn with_signature_documentation(
-        mut self,
-        reads: internal_models_native::library_fact_archive::SignatureDocumentation,
-    ) -> Self {
-        self.signature_documentation = Arc::new(reads);
-        self
-    }
-
-    /// Retain the read set only for a namespace this activation restored without checking its source.
-    pub fn restored_signature_documentation(
-        &self,
-        source: &str,
-    ) -> Option<&BTreeSet<internal_models_native::library_fact_archive::SignatureDocumentationRead>> {
-        self.signature_documentation.get(source)
-    }
-
     /// Whether the active graph transport accepts independently addressed namespace preparation.
     pub fn publishes_namespace_planning(&self) -> bool {
         self.source
@@ -1293,3 +1276,6 @@ fn missing_record_reason(checker: &crate::typechecker::TypeChecker, owner: crate
 
 #[cfg(test)]
 mod tests;
+
+#[path = "checker_records_signature_documentation.rs"]
+mod signature_documentation;
