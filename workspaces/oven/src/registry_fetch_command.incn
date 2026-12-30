@@ -1,0 +1,71 @@
+"""Fetch only the published source archives already named by a project's root lock."""
+
+from std.fs import Path
+from cli_help import refused_option
+from closure_sources import issued_source_pins
+from lock_format import OvenLock, lock_path, read_lock
+from intake import ManifestReader, selected_lock
+from observation import ObservationClock
+from project_lock import root_project
+from registry_source_fetch import source_tree
+
+pub const FETCH_USAGE: str = "oven fetch [PATH] [--offline]"
+
+
+pub model FetchRequest:
+    """The consuming project and whether its already admitted sources alone may be used."""
+
+    pub project: str = "."
+    pub offline: bool = false
+
+
+pub def parse_fetch(arguments: list[str]) -> Result[FetchRequest, str]:
+    """Accept one project path and the offline transport policy; no operand selects a version."""
+    mut request = FetchRequest()
+    mut named = false
+    for argument in arguments:
+        if argument == "--offline":
+            request.offline = true
+        elif argument.startswith("-"):
+            return Err(refused_option(argument))
+        elif named:
+            return Err(f"one project is fetched at a time; {argument} is a second path")
+        else:
+            request.project = argument
+            named = true
+    return Ok(request)
+
+
+pub def fetch_project(request: FetchRequest) -> Result[None, str]:
+    """
+    1. Require the consuming project's checked lock without reconciling or writing it.
+    2. Admit each exact registry source once, sharing the build's fetch and source-store route.
+    """
+    # 1. Fetch cannot choose versions on behalf of an absent lock.
+    root = match root_project(Path(request.project))?:
+        Some(found) => found
+        None => return Err(f"INCAN-C0005: {request.project}: no consuming project; run `oven lock` in a project")
+    path = lock_path(root)
+    if not path.is_file():
+        return Err(f"INCAN-C0005: {path.0}: no locked source selection; run `oven lock`")
+    return fetch_sources(root, read_lock(path)?, request.offline, report=true)
+
+
+pub def prepare_offline_sources(project: Path, reader: ManifestReader) -> Result[None, str]:
+    """Gate the selected in-memory closure before engine work, even when lock reconciliation was already settled."""
+    if let Some(root) = root_project(project)?:
+        if let Some(lock) = selected_lock(reader, lock_path(root))?:
+            return fetch_sources(root, lock, true)
+    return Ok(None)
+
+
+def fetch_sources(root: Path, lock: OvenLock, offline: bool, report: bool = false) -> Result[None, str]:
+    """Hold each selected source under the command's source lease; quiet preflight emits no fetch report."""
+    sources = issued_source_pins(Some(lock))?
+    mut clock = ObservationClock()
+    for key in sorted(sources.keys()):
+        source = sources[key]
+        _ = source_tree(source, root, offline, clock)?
+        if report:
+            println(f"source ready: {source.loaf} {source.version} {source.checksum}")
+    return Ok(None)

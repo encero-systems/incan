@@ -10,6 +10,11 @@ from files import json_text, make_directory, remove, write
 from home import standard_artifact_dir, standard_library_dir
 from home_paths import TOOLCHAIN, qualify_generation, toolchain_directory
 from intake import ManifestReader, read_project
+from registry_build_sources import RegistryBuildSources
+from git_pins import GitSource
+from git_store import GitPin
+from git_sources import GIT_ARCHIVE_PROFILE, GitRevisionKind
+from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock
 from loaf_local_graph import LocalDemand, LocalEdge, LocalFacet, catalog, local_facets, local_facet_session
 from native_closure_input import NativeClosureInput
 from observation import file_digest
@@ -203,9 +208,89 @@ pub def test_local_graph_selects_features_and_host_transitives() -> Result[None,
             assert len(facet.registry) == 1
             defaults = json_result(facet.registry[0].require("default-features"))?
             assert not json_result(defaults.expect_bool())?
+    registry_source_domains()?
     registry_closure_controls()?
     json_feature_union()?
     declarations_control_registry_supply()?
+    return Ok(None)
+
+
+def registry_source_domains() -> Result[None, str]:
+    """Host edges and local/Git owner provenance remain exact even for a single package/version candidate."""
+    root = "/consumer"
+    version = "1.0.0"
+    target = LockFeatures(target="target-triple", domain="target")
+    host = LockFeatures(target="host-triple", domain="host")
+    macro = LockDependency(key="macro", loaf="incan/macro", version=version, domain="host")
+    first = LockDependency(key="child", loaf="incan/leaf", version="1.0.0", domain="target")
+    second = LockDependency(key="child", loaf="incan/leaf", version="2.0.0", domain="host")
+    lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+        LockLoaf(name="consumer", version=version, origin="root", features=[target], dependencies=[macro]),
+        LockLoaf(name="incan/shared", version=version, origin="path", path="shared",
+            features=[target], dependencies=[first]),
+        LockLoaf(name="incan/shared", version=version, origin="path", path="shared",
+            features=[host], dependencies=[second]),
+    ])
+    mut sources = RegistryBuildSources()
+    sources.adopt(lock, Path(root))
+    assert sources.locked_edge(root, "macro", "incan/macro", "target")? == Some(macro)
+    sources.bind("/shared", "incan/shared", version, Path(root).joinpath("shared").0)
+    assert sources.locked_edge("/shared", "child", "incan/leaf", "target")? == Some(first)
+    assert sources.locked_edge("/shared", "child", "incan/leaf", "host")? == Some(second)
+    assert sources.locked_edge("/shared", "inactive", "incan/unused", "target", required=false)? is None
+    assert sources.locked_edge("/shared", "child", "incan/another", "target").is_err()
+    # Raising a workspace member's version never silently drops its published dependencies.
+    mut changed = RegistryBuildSources()
+    mut published = lock.clone()
+    published.loaves.append(LockLoaf(
+        name="incan/leaf", version=version, origin="registry", features=[target],
+    ))
+    changed.adopt(published, Path(root))
+    changed.bind("/shared", "incan/shared", "1.1.0", Path(root).joinpath("shared").0)
+    match changed.locked_edge("/shared", "child", "incan/leaf", "target"):
+        Ok(_) => fail("a stale workspace lock lost its registry edge")
+        Err(reason) =>
+            assert "INCAN-C0005" in reason and "/shared" in reason and "child" in reason, reason
+            assert "oven lock" in reason and "owning source entry" in reason, reason
+    mut locals = RegistryBuildSources()
+    locals.adopt(OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+            LockLoaf(name="local", version=version, origin="path", path="first", features=[target],
+                dependencies=[first]),
+            LockLoaf(name="local", version=version, origin="path", path="second", features=[target],
+                dependencies=[macro]),
+        ],
+    ), Path(root))
+    locals.bind("/held-first", "local", version, Path(root).joinpath("first").0)
+    assert locals.locked_edge("/held-first", "child", "incan/leaf", "target")? == Some(first)
+    locals.bind("/ambiguous", "local", version)
+    assert locals.locked_edge("/ambiguous", "child", "incan/leaf", "target").is_err()
+    mut singleton = RegistryBuildSources()
+    singleton.adopt(OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+            LockLoaf(name="foreign", version=version, origin="path", path="foreign", features=[target],
+                dependencies=[first]),
+            LockLoaf(name="published", version=version, origin="registry", features=[target],
+                dependencies=[first]),
+            LockLoaf(name="git", version=version, origin="git", path="member", source="https://git.example/repo",
+                commit="commit", checksum="sha256:archive", git_archive=GIT_ARCHIVE_PROFILE,
+                git_loaf="git", rev="commit", features=[target], dependencies=[first]),
+        ],
+    ), Path(root))
+    singleton.bind("/different", "foreign", version)
+    assert singleton.locked_edge("/different", "child", "incan/leaf", "target").is_err()
+    singleton.bind("/published", "published", version)
+    assert singleton.locked_edge("/published", "child", "incan/leaf", "target").is_err()
+    git = GitSource(pin=GitPin(
+        repository="https://git.example/repo", kind=GitRevisionKind.Rev, revision="commit", commit="commit",
+        digest="sha256:archive", loaf=Some("git"),
+    ), location="member")
+    singleton.bind("/held-git", "git", version, git=Some(git))
+    assert singleton.locked_edge("/held-git", "child", "incan/leaf", "target")? == Some(first)
+    mut foreign_git = git.clone()
+    foreign_git.location = "different-member"
+    singleton.bind("/foreign-git", "git", version, git=Some(foreign_git))
+    assert singleton.locked_edge("/foreign-git", "child", "incan/leaf", "target").is_err()
     return Ok(None)
 
 

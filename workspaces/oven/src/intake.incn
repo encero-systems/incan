@@ -11,6 +11,8 @@ from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
 from git_pins import DependencySource, GitLoaf, GitPins, GitSource, LocalPin
+from registry_build_sources import RegistryBuildSources, RegistryPlacement
+from closure_sources import LockedSource
 from jec import begin, record
 from loaf_identity import crate_name
 from local_admission import admit_local
@@ -98,6 +100,9 @@ model ManifestStore:
     file_locks: Dict[str, ReadLock] = {}
     # The commit each Git dependency's revision is pinned to, and the trees this preparation handed out.
     pub git: GitPins = GitPins()
+    pub registry: RegistryBuildSources = RegistryBuildSources()
+    # Whether the root's lock is renewed from the toolchain's compiled Loaves, so its registry sources pin nothing.
+    pub releases_registry: bool = false
     # The preparation's root, which is read in place and never admitted, even when a path edge names it.
     pub root: str = ""
 
@@ -210,6 +215,10 @@ model ManifestStore:
             self.git.select_workspace(root, version.membership)?
             self.adopt_root_lock(root)
         mut intent = intent_from_snapshot(snapshot, issued, standard, Some(version.value))?
+        original = match self.git.admitted_source(root.0):
+            Some(pin) => pin.directory
+            None => root.0
+        self.registry.bind(root.0, intent.name, intent.version, original, self.git.source_of(root.0))
         if issued:
             require_issued_roots(root, snapshot)?
         require_disjoint_sources(root, snapshot, issued)?
@@ -231,13 +240,16 @@ model ManifestStore:
 
     def adopt_root_lock(mut self, root: Path) -> None:
         """
-        Pin the Git revisions the root's lock records: the lock this preparation resolved in memory, else the file. The
+        Pin the Git revisions and published registry sources the root's lock records: the lock this preparation resolved in memory, else the file. The
         first project a preparation reads is its root; a dependency's own lock is never consulted.
         """
         # Lock reconciliation names the root by its physical path.
         physical = root.resolve().unwrap_or(root.clone())
         match self.selected_lock(lock_path(physical)):
-            Ok(Some(lock)) => self.git.adopt(lock, root)
+            Ok(Some(lock)) =>
+                self.git.adopt(lock, root)
+                if not self.releases_registry:
+                    self.registry.adopt(lock, root)
             Ok(None) => pass
             # A lock that cannot be read or decoded pins nothing here; the root's lock reconciliation says why.
             Err(_) => pass
@@ -353,8 +365,11 @@ model ManifestStore:
         return Ok(Some(copy))
 
     def contained(self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence) -> Result[None, IntakeError]:
-        """A path dependency of a Loaf read from a Git tree stays inside that tree (RFC 117)."""
-        match self.git.tree_of(root.0):
+        """A path dependency of a fetched Loaf stays inside its admitted tree (RFC 117)."""
+        mut boundary = self.registry.tree_of(root.0)
+        if boundary is None:
+            boundary = self.git.tree_of(root.0)
+        match boundary:
             None => return Ok(None)
             Some(tree) =>
                 for dependency in intent.dependencies:
@@ -366,7 +381,7 @@ model ManifestStore:
                         Ok(found) =>
                             if not path_within(found.0, tree):
                                 field = ["dependencies", dependency.alias, "path"]
-                                detail = f"a path dependency of a Loaf fetched from Git stays inside its tree, {tree}"
+                                detail = f"a path dependency of a fetched Loaf stays inside its tree, {tree}"
                                 return Err(edge_refusal(evidence, field, detail))
                 return Ok(None)
 
@@ -407,6 +422,14 @@ pub model ManifestReader with VersionLookup:
     def permits_directory(self, directory: Path) -> bool:
         """An editor preparation resolves identity through the member's ordinary filesystem ancestors."""
         return true
+
+    @staticmethod
+    pub def for_inspection() -> ManifestReader:
+        """Read retained registry and Git sources only; a missing source names the explicit fetch remedy."""
+        mut store = ManifestStore()
+        store.registry.offline = true
+        store.git.available_only = true
+        return ManifestReader(state=Rc.new(RefCell.new(store)))
 
     @staticmethod
     pub def for_issued(admitted: Dict[str, str]) -> ManifestReader:
@@ -554,6 +577,39 @@ pub def restrict_git_pins(reader: ManifestReader, locked: bool, moving: list[str
     """
     mut held = reader.state.as_ref().borrow_mut()
     held.deref_mut().git.restrict(locked, moving)
+
+
+pub def release_registry_sources(reader: ManifestReader) -> None:
+    """Renew the root's lock from compiled Loaves alone: a registry source it recorded neither pins nor refuses one."""
+    mut held = reader.state.as_ref().borrow_mut()
+    held.deref_mut().releases_registry = true
+
+
+pub def registry_dependency_source(
+    reader: ManifestReader, project: str, alias: str, package: str, domain: str, required: bool = true,
+) -> Result[Option[RegistryPlacement], str]:
+    """Select an active registry slot from the root lock using the preparation's one source intake."""
+    mut held = reader.state.as_ref().borrow_mut()
+    mut state = held.deref_mut()
+    return state.registry.locate(project, alias, package, domain, state.clock, required)
+
+
+pub def registry_source_graph(reader: ManifestReader) -> bool:
+    """Whether this preparation adopted a root lock whose native edges carry explicit source targets."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().registry.source_graph
+
+
+pub def registry_source_of(reader: ManifestReader, project: str) -> Option[LockedSource]:
+    """Return the locked registry provenance of a source facet without re-reading a dependency lock."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().registry.source_of(project)
+
+
+pub def offline_sources(reader: ManifestReader, offline: bool) -> None:
+    """Set this preparation's transport policy before any source is read; it is not a compilation input."""
+    mut held = reader.state.as_ref().borrow_mut()
+    held.deref_mut().registry.offline = offline
 
 
 pub def git_source_of(reader: ManifestReader, project: str) -> Option[GitSource]:
@@ -809,10 +865,20 @@ model IntakeLink:
     field: list[str]
 
 
+pub model RegistryIntakeEdge:
+    """One registry source edge the shared native graph already activated for an Incan target library."""
+
+    pub requester: str
+    pub dependency_root: str
+    pub alias: str
+    pub purpose: ActivationPurpose = ActivationPurpose.Normal
+
+
 pub def intake(
     root: Path,
     reader: ManifestReader = ManifestReader(),
     purpose: ActivationPurpose = ActivationPurpose.Normal,
+    registry_edges: list[RegistryIntakeEdge] = [],
 ) -> Result[LocalIntake, IntakeError]:
     """
     Read reachable local package requests and return their dependency-first topology.
@@ -825,6 +891,7 @@ pub def intake(
         root: Existing project directory whose loaf.toml starts the local dependency closure.
         reader: Shared source readings for this preparation; every manifest the closure visits is read through it.
         purpose: The root unit's selection. Dependencies always contribute their production edges.
+        registry_edges: Already activated registry source edges; empty keeps manifest-only intake free of transfers.
 
     Returns:
         Local projects, alias-bearing edges and dependency order, or a refusal for unsupported or missing intent.
@@ -840,6 +907,7 @@ pub def intake(
     mut projects: list[LocalProject] = []
     mut positions: Dict[str, int] = {}
     mut links: list[IntakeLink] = []
+    registry = registry_edges_by_owner(registry_edges)
     mut index = 0
     while index < len(owners):
         owner = owners[index].clone()
@@ -847,6 +915,7 @@ pub def intake(
             positions[owner.root] = len(projects)
             projects.append(load_project(Path(owner.root), reader)?)
         append_project_links(projects[positions[owner.root]], owner, owners, links)?
+        append_registry_links(owner, registry.get(owner.identity()).unwrap_or([]), owners, links)
         index += 1
     verify_acyclic(owners, links, projects, positions)?
     # Feature projection describes the selected root. Its production counterpart only participates in cycle checks.
@@ -871,6 +940,33 @@ def append_project_links(
                 project, owner, project.intent.environment_local_dependencies[environment], environment, owners, links,
             )
     return append_local_links(project, owner, project.intent.dependencies, "", owners, links)
+
+
+def registry_edges_by_owner(selected: list[RegistryIntakeEdge]) -> Dict[str, list[RegistryIntakeEdge]]:
+    """Index active registry edges once by requester and purpose, avoiding a graph-wide scan for every owner."""
+    mut grouped: Dict[str, list[RegistryIntakeEdge]] = {}
+    for edge in selected:
+        owner = IntakeOwner(root=edge.requester, purpose=edge.purpose).identity()
+        if owner not in grouped:
+            grouped[owner] = []
+        grouped[owner].append(edge)
+    return grouped
+
+
+def append_registry_links(
+    owner: IntakeOwner, selected: list[RegistryIntakeEdge], mut owners: list[IntakeOwner], mut links: list[IntakeLink],
+) -> None:
+    """Join already activated registry edges; manifest intake never fetches a merely declared optional source."""
+    for edge in selected:
+        mut field = ["dependencies", edge.alias]
+        if owner.purpose == ActivationPurpose.Test:
+            field = ["envs", owner.purpose.value()] + field
+        links.append(IntakeLink(
+            requester=owner, dependency_root=edge.dependency_root, alias=edge.alias, field=field,
+        ))
+        child = IntakeOwner(root=edge.dependency_root)
+        if child not in owners:
+            owners.append(child)
 
 
 def append_local_links(

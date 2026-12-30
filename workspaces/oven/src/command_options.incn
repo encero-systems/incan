@@ -11,6 +11,8 @@ pub def require_command_options(command: str, options: Options) -> Result[None, 
     """Each command admits only options it applies, and feature selection requires an owning project."""
     if (options.authority_mode is not None or len(options.allow) > 0) and command not in ["run", "test"]:
         return Err("--mode and --allow require run or test")
+    if options.offline and command not in ["run", "build", "test"]:
+        return Err("--offline requires run, build or test")
     if options.codegraph:
         if command != "build":
             return Err("--codegraph requires an Incan library build")
@@ -24,6 +26,8 @@ pub def require_command_options(command: str, options: Options) -> Result[None, 
             return Err("--direct requires incan run")
         if options.engine_report:
             return Err("--direct does not produce an Oven engine report")
+        if options.offline:
+            return Err("--direct does not use registry sources")
         if options.locked:
             return Err("--direct does not use an Oven lock")
         if options.feature_options or len(options.program_entries) > 0 or len(options.substitutes) > 0:

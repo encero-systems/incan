@@ -5,7 +5,7 @@ from std.fs import Path
 from files import make_directory, read, write
 from git_sources import GIT_ARCHIVE_PROFILE
 from features import FeatureRequest
-from intake import ManifestReader
+from intake import ManifestReader, git_source_of
 from lock_format import graph_identity, lock_path, read_lock, write_lock
 from project_lock import LockCommand, ensure_project_lock, lock_project
 from source_archive_codec import TarEntry, archive_digest
@@ -48,6 +48,13 @@ pub def test_git_selection_keeps_only_the_reached_loaves(mut env: TestEnv) -> Re
         + f"first = {{ loaf = 'scope/first', git = '{repository.url()}', rev = '{commit}' }}\n"
         + f"second = {{ loaf = 'scope/second', git = '{repository.url()}', rev = '{commit}' }}\n"
     ))?
+    # An editor or inspection reports the missing tree before invoking Git, even with an origin available.
+    match intake(app, ManifestReader.for_inspection()):
+        Ok(_) => return Err("an inspection fetched a missing Git tree")
+        Err(error) =>
+            reason = error.message()
+            assert "INCAN-C0005" in reason and "source tree is unavailable" in reason, reason
+            assert "oven build" in reason and "scope/first" in reason, reason
     packet = intake(app).map_err((error) => error.message())?
     assert sorted([project.intent.name for project in packet.projects]) == ["consumer", "scope/first", "scope/second"]
     assert_revision_aliases(scratch.path(), repository.url(), commit)?
@@ -71,6 +78,16 @@ pub def test_git_selection_keeps_only_the_reached_loaves(mut env: TestEnv) -> Re
     io_result(mirrors.rename(scratch.path().joinpath("away-mirrors")))?
     assert store.resolved(request, clock)? == pin
     assert store.tree(pin, clock)?.0 == tree.0
+    inspection = ManifestReader.for_inspection()
+    available = intake(app, inspection).map_err((error) => error.message())?
+    assert sorted([project.intent.name for project in available.projects]) == ["consumer", "scope/first", "scope/second"]
+    for project in available.projects:
+        if project.intent.name != "consumer":
+            origin = match git_source_of(inspection, project.root):
+                Some(found) => found
+                None => return Err(f"inspection lost Git provenance for {project.intent.name}")
+            assert origin.pin.repository == repository.url() and origin.pin.commit == commit
+            assert origin.location == project.intent.name.split("/")[1]
     io_result(scratch.path().joinpath("away").rename(repository.root))?
     io_result(scratch.path().joinpath("away-mirrors").rename(mirrors))?
     # 3. A required workspace manifest does not prove that its root project's sources were selected.

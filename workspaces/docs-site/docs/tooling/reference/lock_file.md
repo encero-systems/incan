@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `format` | Integer | Required. Format 1 is accepted; every other value is refused. |
 | `mode` | String | Required. `lowest`, `lowest-direct` and `newest` are accepted. |
-| `graph` | String | Required. `sha256:` followed by the resolved root closure's digest. A mismatch is refused and names `oven lock`. |
+| `graph` | String | Required. `sha256:` followed by the resolved root closure's digest. A mismatch is refused, also by `oven lock`; removing the file and running `oven lock` makes a new one. |
 | `toolchain` | Table | Required. The selected Incan version and compiler identity. |
 | `loaf` | Array of tables | Required. Exactly one entry has `origin = "root"`; every other entry is reachable from it. |
 | `interop` | Array of tables | Present when the root project or a local path dependency declares [`[[interop.c.targets]]`](project_configuration.md#interopc). One entry per declared target; see [C interop entries](#c-interop-entries). |

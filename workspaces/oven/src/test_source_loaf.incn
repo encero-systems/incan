@@ -3,13 +3,19 @@
 from std.fs import Path
 from rust::incan_std_testing import TestEnv
 from std.tempfile import TemporaryDirectory
-from compile_time_trust import DirectCoverage, MISSING_TRUST_CODE, decide_registry_from_coverage
+from compile_time_trust import (
+    AdmittedTrustSource, DirectCoverage, MISSING_TRUST_CODE, compile_time_loaves, cover_loaf, covered,
+    decide_admitted_sources, decide_registry_from_coverage,
+)
+from loaf_local_graph import LocalFacet
+from rust_activation import DependencyDomain
+from trust_policy import PROJECT, read_policy
 from features import FeatureRequest
 from intake import ManifestReader
 from project_lock import resolve_source_lock
 from source_identity_inputs import SourceReads
 from files import make_directory, read, write
-from home_paths import TOOLCHAIN
+from home_paths import TOOLCHAIN, bakery, written_installation_catalog
 from interop_lock import LockInterop, LockInteropArtifact
 from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_text
 from local_admission import loaf_entries, unselected_reads
@@ -17,13 +23,22 @@ from registry_units import RegistryUnit, RegistryUnits
 from git_fixtures import GitFixture, route
 from git_sources import GitRequest, GitRevisionKind
 from git_store import GitStore
-from observation import ObservationClock
+from source_admission_records import GitSourceRecord, SOURCE_RECORD_SUFFIX
+from observation import ObservationClock, now_seconds
 from lock_format import (
     lock_path as lock_file, published_lock, read_lock, read_lock_text, source_lock_closure, write_lock,
 )
-from source_archive_codec import TarEntry, archive_digest, encoded_archive_digest, read_archive
+from source_archive_codec import (
+    RawEntry, TarEntry, archive_digest, encoded_archive_digest, raw_archive, read_archive, write_archive,
+)
 from source_tree_digest import tree_digest
-from source_loaf import create_source_loaf, read_source_loaf
+from source_loaf import SourceLoaf, create_source_loaf, read_source_loaf, source_representation_name
+from closure_sources import LockedSource
+from registry_source_store import admit_registry_source, held_registry_admission, held_registry_source
+from registry_build_sources import RegistryBuildSources
+from registry_observation import retain_audit
+from test_registry_feed_fixtures import FeedFixture
+from test_revoked_unit_reuse import own_home
 from pub::incan_platform.error_text import io_result
 
 
@@ -108,6 +123,7 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
     assert_escaping_source_is_not_packed(scratch.path())?
     assert_directory_links_are_not_packed(scratch.path())?
     assert_literal_inputs_are_packed(scratch.path(), env)?
+    assert_registry_source_admission(first_path, first, scratch.path(), env)?
     return Ok(None)
 
 
@@ -312,12 +328,17 @@ def archived_lock_bytes(entries: list[TarEntry]) -> Result[bytes, str]:
     return Err("the source archive omitted oven.lock")
 
 
-pub def test_only_directly_covered_source_loaves_extend_trust_through_exact_lock_pins() -> Result[None, str]:
+pub def test_only_directly_covered_source_loaves_extend_trust_through_exact_lock_pins(
+    mut env: TestEnv,
+) -> Result[None, str]:
     """
     A publisher entry extends through its Loaf's checked lock only for the exact selected version and source digest.
-    A project entry does not extend, and a Loaf covered through that lock cannot extend again through its own lock.
+    A project entry never covers registry code, and a Loaf covered through a lock cannot extend through its own lock.
     """
     scratch = io_result(TemporaryDirectory.try_new())?
+    home = own_home(scratch.path().joinpath("home"))?
+    env.set("INCAN_HOME", home.0)
+    env.set("INCAN_BAKERY", home.joinpath("bakery").0)
     publisher = source_fixture(
         scratch.path().joinpath("publisher"),
         "acme/widgets",
@@ -389,6 +410,7 @@ pub def test_only_directly_covered_source_loaves_extend_trust_through_exact_lock
     )
     no_chain = decide_registry_from_coverage(chained, direct, "/consumer")?
     assert [item.loaf for item in no_chain.missing] == ["crates-io/deep-macro"], str(no_chain.missing)
+    assert_admitted_source_trust(scratch.path().joinpath("admitted-trust"), home.joinpath("config.toml"))?
     return Ok(None)
 
 
@@ -637,6 +659,13 @@ def assert_literal_inputs_are_packed(scratch: Path, mut env: BorrowedMut[TestEnv
     packed = create_source_loaf(root, root.joinpath("oven.lock"), output, true)?
     assert packed.members == expected and packed.digest == archive_digest(entries)?
     assert read_source_loaf(output, packed.digest)?.members == expected
+    # The same literal closure is allowed when an exact registry pin admits this already packed source.
+    issued = LockedSource(
+        loaf="acme/widgets", version="1.0.0", issuer=packed.digest, revision=0, checksum=packed.digest,
+    )
+    mut registry_clock = ObservationClock()
+    issued_tree = admit_registry_source(issued, output, registry_clock)?
+    assert tree_digest(issued_tree)? == packed.digest, "registry admission lost a selected literal input"
     # A Git commit's blobs are read only at placement; its literal closure is the same as the filesystem's.
     repository = GitFixture.init(scratch.joinpath("literal-git"))?
     repository.write("loaf.toml", read(manifest)?)?
@@ -724,4 +753,256 @@ def assert_literal_traversal_is_preserved(root: Path, output: Path) -> Result[No
         Ok(_) => return Err("an absolute Rust literal bound its consumer to the author's directory")
         Err(reason) => assert "src/lib.rs:1" in reason and absolute in reason and "relative" in reason, reason
     assert not output.exists(), "a refused absolute literal wrote an archive"
+    return Ok(None)
+
+
+def assert_registry_source_admission(
+    archive: Path, source: SourceLoaf, scratch: Path, mut env: BorrowedMut[TestEnv],
+) -> Result[None, str]:
+    """Share Git's immutable reader, retain publisher provenance, and reuse without opening the original archive."""
+    home = own_home(scratch.joinpath("registry-home"))?
+    store_root = home.joinpath("bakery")
+    env.set("INCAN_HOME", home.0)
+    env.set("INCAN_BAKERY", store_root.0)
+    mut fixture = FeedFixture.create(scratch.joinpath("registry-feed"))?
+    fixture.now = now_seconds()
+    fixture.transition = None
+    fixture.events = [fixture.delegation(1, fixture.online)?, fixture.delegation(2, fixture.replacement)?]
+    _ = fixture.publish(fixture.events, fixture.now)?
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, fixture.now)?
+    selected = LockedSource(
+        loaf="acme/widgets", version="1.0.0", issuer="sha256:" + fixture.root.registry,
+        revision=0, checksum=source.digest,
+    )
+    mut clock = ObservationClock()
+    assert held_registry_source(selected)? is None
+    tree = admit_registry_source(selected, archive, clock)?
+    assert tree_digest(tree)? == source.digest, "registry placement changed its canonical archive"
+    store = GitStore.selected()?
+    match store.pinned_root(tree.0):
+        None => return Err("registry source bypassed the ordinary pinned source reader")
+        Some((root, _record)) => assert root == tree.0
+    assert store.origin(tree.0)?.is_some(), "the shared source proof did not name the registry placement"
+    assert GitStore.verify_bakery(store_root) == [], "registry admission was not verifiable by the source-store audit"
+    # Upgrade direct test admission with the publisher an authenticated registry row supplies.
+    publisher = "acme/widgets maintainers"
+    assert admit_registry_source(selected, archive, clock, publisher)? == tree
+    match held_registry_admission(selected)?:
+        None => return Err("the registry source's exact proof was not retained")
+        Some(held) => assert held.root == tree and held.publisher == publisher
+    match admit_registry_source(selected, archive, clock, "another/widgets maintainers"):
+        Ok(_) => return Err("the source proof accepted a different authenticated publisher")
+        Err(reason) => assert "INCAN-C0005" in reason and "publisher" in reason, reason
+    wire = io_result(archive.read_bytes())?
+    io_result(archive.unlink())?
+    assert admit_registry_source(selected, archive, clock, publisher)? == tree, "held tree needed an archive read"
+    assert held_registry_source(selected)? == Some(tree)
+    # The public root-lock route classifies nested paths without granting them a separately pinned source identity.
+    root = scratch.joinpath("registry-consumer")
+    edge = LockDependency(key="widgets", loaf=selected.loaf, version=selected.version)
+    mut boundary = RegistryBuildSources(offline=true)
+    boundary.adopt(OvenLock(
+        format=1, mode="lowest", graph="", toolchain=LockToolchain(version="fixture"), loaves=[
+            LockLoaf(name="consumer", version="1.0.0", origin="root", dependencies=[edge]),
+            LockLoaf(name=selected.loaf, version=selected.version, origin="registry", registry=selected.issuer,
+                revision=selected.revision, checksum=selected.checksum),
+        ],
+    ), root)
+    placed = match boundary.locate(root.0, "widgets", selected.loaf, "target", clock)?:
+        Some(found) => found
+        None => return Err("the exact root-lock edge did not locate its already admitted registry source")
+    assert placed.root == tree
+    assert boundary.tree_of(tree.0) == Some(tree.0)
+    nested = tree.joinpath("nested/project").0
+    assert boundary.tree_of(nested) == Some(tree.0)
+    assert boundary.tree_of(scratch.joinpath("another-source/nested").0) is None
+    assert boundary.source_of(nested) is None
+    assert_registry_placement_links_are_refused(selected, tree, scratch)?
+    mut another = selected.clone()
+    another.revision = 1
+    assert held_registry_source(another)? is None, "a different revision reused the source proof"
+    another = selected.clone()
+    another.issuer = "sha256:" + "".join(list.repeat("b", 64))
+    assert held_registry_source(another)? is None, "a different issuer reused the source proof"
+    assert_registry_archive_refusals(selected, wire, scratch, clock)?
+    assert_registry_publication_product(selected, wire, scratch.joinpath("represented.loaf"), clock)?
+    return Ok(None)
+
+
+def assert_registry_archive_refusals(
+    source: LockedSource, wire: bytes, scratch: Path, mut clock: BorrowedMut[ObservationClock],
+) -> Result[None, str]:
+    """Digest checks precede decoding, and wire, links, paths, manifest identity and membership fail closed."""
+    bad = scratch.joinpath("invalid-source.loaf")
+    _ = io_result(bad.write_bytes(b"not an archive or manifest"))?
+    mut selected = source.clone()
+    selected.revision = 2
+    match admit_registry_source(selected, bad, clock):
+        Ok(_) => return Err("invalid archive bytes were admitted under a different digest")
+        Err(reason) => assert "source-Loaf digest" in reason and "acme/widgets" in reason, reason
+    # The canonical reader rejects a different wire even when its digest is exactly the locked one.
+    assert_registry_wire_refused(source, wire + b"trailing", bad, "canonical RFC 125", clock)?
+    for path in ["../escape.incn", "/absolute.incn"]:
+        escaping = raw_archive([RawEntry(name=path, typeflag="0", data=b"outside")])?
+        assert_registry_wire_refused(source, escaping, bad, path, clock)?
+    linked = raw_archive([RawEntry(name="src/link.incn", typeflag="2", data=b"")])?
+    assert_registry_wire_refused(source, linked, bad, "entry type", clock)?
+    for identity in ["name", "version"]:
+        mut entries = read_archive(wire)?
+        for index in range(len(entries)):
+            if entries[index].path == "loaf.toml":
+                replacement = match identity:
+                    "name" => "[project]\nname='another/widgets'\nversion='1.0.0'\n"
+                    _ => "[project]\nname='acme/widgets'\nversion='2.0.0'\n"
+                entries[index].data = replacement.encode()
+        assert_registry_wire_refused(source, write_archive(entries)?, bad, "archive manifest names", clock)?
+    mut forbidden = read_archive(wire)?
+    forbidden.append(TarEntry(path="unselected.txt", executable=false, data=b"not a facet input"))
+    assert_registry_wire_refused(source, write_archive(forbidden)?, bad, "unselected.txt", clock)?
+    return Ok(None)
+
+
+def assert_registry_wire_refused(
+    source: LockedSource, wire: bytes, archive: Path, expected: str, mut clock: BorrowedMut[ObservationClock],
+) -> Result[None, str]:
+    """Bind malformed test material to its real digest so its semantic refusal cannot be a checksum mismatch."""
+    mut selected = source.clone()
+    selected.checksum = encoded_archive_digest(wire)
+    _ = io_result(archive.write_bytes(wire))?
+    match admit_registry_source(selected, archive, clock):
+        Ok(_) => return Err(f"a locked source archive accepted {expected}")
+        Err(reason) =>
+            assert "INCAN-C0005" in reason and "acme/widgets" in reason and expected in reason, reason
+            assert "oven fetch" in reason and "publish a corrected version" in reason, reason
+    assert held_registry_source(selected)? is None, "a refused archive published a source proof"
+    return Ok(None)
+
+
+def assert_registry_publication_product(
+    source: LockedSource, wire: bytes, archive: Path, mut clock: BorrowedMut[ObservationClock],
+) -> Result[None, str]:
+    """The source producer's exact executable representation name is allowed beside the selected source files."""
+    product = source_representation_name(source.loaf)
+    mut entries = read_archive(wire)?
+    entries.append(TarEntry(path=product, executable=false, data=b"opaque compiler representation"))
+    packed = write_archive(entries)?
+    _ = io_result(archive.write_bytes(packed))?
+    mut selected = source.clone()
+    selected.checksum = encoded_archive_digest(packed)
+    placed = admit_registry_source(selected, archive, clock)?
+    assert placed.joinpath(product).is_file(), "the producer's executable representation was not retained"
+    return Ok(None)
+
+
+def assert_registry_placement_links_are_refused(source: LockedSource, tree: Path, scratch: Path) -> Result[None, str]:
+    """Held lookup refuses linked placements and receipts, and an obsolete Git-shaped proof is no admission."""
+    saved_tree = scratch.joinpath("saved-registry-tree")
+    _ = io_result(tree.rename(saved_tree))?
+    io_result(tree.symlink_to(saved_tree))?
+    match held_registry_source(source):
+        Ok(_) => return Err("a registry tree link was followed")
+        Err(reason) => assert "INCAN-C0005" in reason and "link" in reason, reason
+    io_result(tree.unlink())?
+    _ = io_result(saved_tree.rename(tree))?
+    record = tree.parent().joinpath(tree.name() + SOURCE_RECORD_SUFFIX)
+    saved_record = scratch.joinpath("saved-registry-record.crumb")
+    _ = io_result(record.rename(saved_record))?
+    io_result(record.symlink_to(saved_record))?
+    match held_registry_source(source):
+        Ok(_) => return Err("a registry receipt link was followed")
+        Err(reason) => assert "INCAN-C0005" in reason and "link" in reason, reason
+    io_result(record.unlink())?
+    _ = io_result(saved_record.rename(record))?
+    original = io_result(record.read_bytes())?
+    store = GitStore.selected()?
+    origin = match store.origin(tree.0)?:
+        None => return Err("the registry tree lost its generic source origin")
+        Some(found) => found
+    obsolete = GitSourceRecord(repository=origin.repository, commit=origin.commit, digest=origin.digest)
+    encoded = obsolete.encode()?
+    _ = io_result(record.write_bytes(encoded))?
+    assert held_registry_source(source)? is None, "an obsolete synthetic Git proof supplied a registry admission"
+    _ = io_result(record.write_bytes(original))?
+    assert held_registry_source(source)? == Some(tree)
+    return Ok(None)
+
+
+def assert_admitted_source_trust(scratch: Path, config: Path) -> Result[None, str]:
+    """Source-built macros use registry policy and exact carried pins, never synthetic Git or project inheritance."""
+    macro_root = scratch.joinpath("macro")
+    write_project_named(macro_root, "crates-io/widget-macro", "1.2.0")?
+    write(macro_root.joinpath("loaf.toml"), read(macro_root.joinpath("loaf.toml"))? +
+        "[rust]\nname='widget_macro'\ntype='proc-macro'\n")?
+    write(macro_root.joinpath("src/lib.rs"), "extern crate proc_macro;\n")?
+    macro_archive = scratch.joinpath("macro.loaf")
+    packed = create_source_loaf(macro_root, macro_root.joinpath("oven.lock"), macro_archive, true)?
+    macro_pin = LockedSource(
+        loaf="crates-io/widget-macro", version="1.2.0", issuer="loaves.pub", revision=0, checksum=packed.digest,
+    )
+    mut clock = ObservationClock()
+    macro_tree = admit_registry_source(macro_pin, macro_archive, clock, "widget maintainers")?
+    parent_archive, parent_digest = source_fixture(
+        scratch.joinpath("publisher"), "acme/widgets", "1.0.0", macro_pin.loaf, macro_pin.version, macro_pin.checksum,
+    )?
+    parent_pin = LockedSource(
+        loaf="acme/widgets", version="1.0.0", issuer="loaves.pub", revision=0, checksum=parent_digest,
+    )
+    parent_tree = admit_registry_source(parent_pin, Path(parent_archive), clock, "acme maintainers")?
+    publisher = AdmittedTrustSource(
+        source=parent_pin, root=parent_tree, publisher="acme maintainers", compile_time=false,
+    )
+    selected = AdmittedTrustSource(
+        source=macro_pin, root=macro_tree, publisher="widget maintainers", compile_time=true,
+    )
+    write(config, "[trust]\npublishers=['acme']\nloaves=[]\n")?
+    policy = read_policy(config, None, [], None)?
+    reader = ManifestReader()
+    exact = decide_admitted_sources([publisher, selected], policy, reader)?
+    assert len(exact.missing) == 0, str(exact.missing)
+    assert exact.covered_by[macro_pin.loaf] == "entry trust.publishers.acme through acme/widgets's published lock"
+    for different in ["issuer", "checksum", "revision", "version"]:
+        mut changed = macro_pin.clone()
+        if different == "issuer":
+            changed.issuer = "other.pub"
+        elif different == "checksum":
+            changed.checksum = parent_digest
+        elif different == "revision":
+            changed.revision = 1
+        else:
+            changed.version = "1.3.0"
+        refused = decide_admitted_sources([
+            publisher,
+            AdmittedTrustSource(source=changed, root=macro_tree, publisher="widget maintainers", compile_time=true),
+        ], policy, reader)?
+        assert [item.loaf for item in refused.missing] == [macro_pin.loaf], f"{different}: {refused.missing}"
+    # A project entry above the Bakery cannot cover the published macro directly or through its parent.
+    bakery_parent = bakery()?.parent()
+    vocabulary_root = Some(macro_tree.joinpath("src").0)
+    consumer = scratch.joinpath("consumer").0
+    for project_root in [parent_tree, bakery_parent]:
+        write(config, f"[trust]\npublishers=[]\nprojects=['{project_root.0}']\n")?
+        project_policy = read_policy(config, None, [], None)?
+        project_only = decide_admitted_sources([publisher, selected], project_policy, reader)?
+        assert [item.loaf for item in project_only.missing] == [macro_pin.loaf], str(project_only.missing)
+        assert cover_loaf(macro_pin.loaf, vocabulary_root, None, consumer, true)? is None
+    # Vocabulary source roots point inside the tree; that physical placement grants no project authority either.
+    assert cover_loaf(macro_pin.loaf, vocabulary_root, None, consumer, false)? == Some("explicit-request")
+    write(config, f"[trust]\npublishers=[]\nprojects=['{macro_root.0}']\n")?
+    local_policy = read_policy(config, None, [], None)?
+    trusted_project = local_policy.values(PROJECT)[0]
+    local = cover_loaf(macro_pin.loaf, Some(macro_root.joinpath("src").0), None, consumer, true)?
+    assert local == Some(f"entry trust.projects.{trusted_project}"), str(local)
+    # The ordinary classifier must expose registry Loaf policy, not offer an impossible synthetic Git trust command.
+    facet = LocalFacet(
+        project=macro_tree.0, domain=DependencyDomain.Host, features=[], local=[], registry=[], registry_aliases=[],
+    )
+    compile_time = compile_time_loaves([facet], ManifestReader())?
+    assert len(compile_time) == 1 and compile_time[0].git is None, str(compile_time)
+    write(config, "[trust]\npublishers=[]\nloaves=['crates-io/widget-macro']\n")?
+    loaf_policy = read_policy(config, None, [], None)?
+    direct = covered(compile_time, loaf_policy)?
+    assert len(direct.missing) == 0 and direct.covered_by[macro_pin.loaf] == "entry trust.loaves.crates-io/widget-macro"
+    admitted = decide_admitted_sources([selected], loaf_policy, reader)?
+    assert len(admitted.missing) == 0 and admitted.covered_by[macro_pin.loaf] == direct.covered_by[macro_pin.loaf]
+    assert cover_loaf(macro_pin.loaf, vocabulary_root, None, consumer, true)? == Some(direct.covered_by[macro_pin.loaf])
     return Ok(None)

@@ -2,10 +2,12 @@
 
 from std.fs import Path
 from git_store import GitOrigin, GitStore
-from intake import ManifestReader, read_project
+from intake import ManifestReader, project_lock_file, read_project, registry_source_of
+from closure_sources import LockedSource, coordinates
+from registry_source_store import held_registry_admission, is_registry_origin
 from loaf_identity import is_adopted_scope
 from loaf_local_graph import LocalFacet
-from lock_format import OvenLock
+from lock_format import OvenLock, lock_path
 from rust_manifest import rust_facet
 from source_loaf import read_source_loaf
 from trust_policy import TrustPolicy, coverage, load
@@ -78,6 +80,15 @@ pub model DirectCoverage:
     pub extends_lock: bool = true
 
 
+pub model AdmittedTrustSource:
+    """One selected registry source, its retained authenticated publisher and whether it runs compile-time code."""
+
+    pub source: LockedSource
+    pub root: Path
+    pub publisher: str
+    pub compile_time: bool
+
+
 pub def decide(
     facets: list[LocalFacet],
     project_root: str,
@@ -98,15 +109,112 @@ pub def decide(
         return Ok(result)
     if len(selected) == 0:
         return Ok(TrustDecision())
-    return covered(selected, load(Some(Path(project_root)))?)
+    policy = load(Some(Path(project_root)))?
+    local = [item for item in selected if registry_source_of(reader, item.project) is None]
+    sources = admitted_trust_sources(facets, selected, reader)?
+    return Ok(combine(covered(local, policy)?, decide_admitted_sources(sources, policy, reader)?))
+
+
+def admitted_trust_sources(
+    facets: list[LocalFacet], selected: list[MissingTrust], reader: ManifestReader,
+) -> Result[list[AdmittedTrustSource], str]:
+    """Retain one authenticated source proof per physical selected tree, shared across native domains."""
+    compile_time = set([item.project for item in selected])
+    mut seen: set[str] = set()
+    mut sources: list[AdmittedTrustSource] = []
+    for facet in facets:
+        if facet.project in seen:
+            continue
+        seen.add(facet.project)
+        source = match registry_source_of(reader, facet.project):
+            None => continue
+            Some(found) => found
+        held = match held_registry_admission(source)?:
+            None => return Err(f"INCAN-C0005: {source.loaf}: the selected registry source proof is absent; "
+                + "run `oven fetch` in the consuming project")
+            Some(found) => found
+        if held.publisher == "" or held.root.0 != facet.project:
+            return Err(f"INCAN-C0005: {source.loaf}: the selected source has no authenticated publisher; "
+                + "run `oven fetch` in the consuming project")
+        sources.append(AdmittedTrustSource(
+            source=source, root=held.root, publisher=held.publisher, compile_time=facet.project in compile_time,
+        ))
+    return Ok(sources)
+
+
+pub def decide_admitted_sources(
+    sources: list[AdmittedTrustSource], policy: TrustPolicy, reader: ManifestReader,
+) -> Result[TrustDecision, str]:
+    """
+    Apply the same direct policy and one-level published-lock authority to admitted source-built Loaves.
+
+    1. Establish direct coverage for every selected source, including ordinary libraries with compile-time children.
+    2. Read carried locks only for directly covered sources; physical source placement grants no authority.
+    3. Decide compile-time sources using direct coverage or an exact five-field published source pin once.
+    """
+    # 1. Registry provenance has no authored project root, even when the Bakery lies below a trusted folder.
+    mut direct: Dict[str, DirectCoverage] = {}
+    for selected in sources:
+        if selected.publisher == "":
+            return Err(f"INCAN-C0005: {selected.source.loaf}: source trust has no authenticated publisher; "
+                + "run `oven fetch` in the consuming project")
+        label = coverage(policy, selected.source.loaf, None, None, None)?
+        if let Some(covered) = label:
+            direct[selected.root.0] = DirectCoverage(label=covered)
+    # 2. The admitted immutable tree already carries the digest-checked lock; no tar is reopened or decoded.
+    mut locks: list[CoveredPublishedLock] = []
+    for selected in sources:
+        key = selected.root.0
+        if key not in direct or not direct[key].extends_lock:
+            continue
+        if let Some(carried) = project_lock_file(reader, lock_path(selected.root))?:
+            locks.append(CoveredPublishedLock(loaf=selected.source.loaf, label=direct[key].label, lock=carried))
+    # 3. Indirect coverage never enters `direct`, so a covered child cannot grant its own grandchildren authority.
+    grants = published_source_grants(locks)
+    mut result = TrustDecision()
+    for selected in sources:
+        if not selected.compile_time:
+            continue
+        source = selected.source
+        mut label: Option[str] = None
+        if selected.root.0 in direct:
+            label = Some(direct[selected.root.0].label)
+        else:
+            label = grants.get(source_grant_key(source))
+        match label:
+            Some(covered) => result.covered_by[source.loaf] = covered
+            None => result.missing.append(MissingTrust(loaf=source.loaf, project=selected.root.0))
+    return Ok(result)
+
+
+def published_source_grants(locks: list[CoveredPublishedLock]) -> Dict[str, str]:
+    """Index each directly covered carried source pin once; indirect sources never add another grant."""
+    mut grants: Dict[str, str] = {}
+    for covered in locks:
+        for pinned in covered.lock.loaves:
+            if pinned.origin != "registry":
+                continue
+            source = LockedSource(
+                loaf=pinned.name, version=pinned.version, issuer=pinned.registry, revision=pinned.revision,
+                checksum=pinned.checksum,
+            )
+            key = source_grant_key(source)
+            if key not in grants:
+                grants[key] = f"{covered.label} through {covered.loaf}'s published lock"
+    return grants
+
+
+def source_grant_key(source: LockedSource) -> str:
+    """Frame the exact five source facts a directly covered archive may authorize without delimiter ambiguity."""
+    return coordinates([source.loaf, source.version, source.issuer, str(source.revision), source.checksum])
 
 
 pub def compile_time_loaves(facets: list[LocalFacet], reader: ManifestReader) -> Result[list[MissingTrust], str]:
     """
-    The selected local Loaves that carry compile-time code, once each by name, each with the Git commit it was read
-    from when it comes from a Git source.
+    The selected local Loaves that carry compile-time code, once per physical source tree across native domains,
+    each with actual Git provenance only when it comes from a Git source.
     """
-    mut seen: list[str] = []
+    mut seen: set[str] = set()
     mut selected: list[MissingTrust] = []
     for facet in facets:
         declared = rust_facet(facet.project, false, reader)?
@@ -114,9 +222,9 @@ pub def compile_time_loaves(facets: list[LocalFacet], reader: ManifestReader) ->
         if declared.kind != "proc-macro" and project.intent.vocab_entry == None:
             continue
         loaf = project.intent.name
-        if loaf in seen:
+        if facet.project in seen:
             continue
-        seen.append(loaf)
+        seen.add(facet.project)
         selected.append(MissingTrust(loaf=loaf, project=facet.project, git=git_origin(facet.project)?))
     return Ok(selected)
 
@@ -132,7 +240,16 @@ pub def covered(selected: list[MissingTrust], policy: TrustPolicy) -> Result[Tru
 
 
 def git_origin(path: str) -> Result[Option[GitOrigin], str]:
-    """The repository and commit a project or source root was read from, when it lies in the bakery's Git store."""
+    """Return actual Git provenance; registry coordinates in the shared physical store are not Git authority."""
+    origin = stored_origin(path)?
+    if let Some(found) = origin:
+        if is_registry_origin(found.repository):
+            return Ok(None)
+    return Ok(origin)
+
+
+def stored_origin(path: str) -> Result[Option[GitOrigin], str]:
+    """Read the shared receipt for this tree or a nested source directory, without transfer or store creation."""
     match GitStore.existing()?:
         None => return Ok(None)
         Some(store) => return store.origin(path)
@@ -145,16 +262,30 @@ pub def cover_loaf(
     project_root: str,
     unattended: bool,
 ) -> Result[Option[str], str]:
-    """Name the authority covering one selected worker artifact without consulting policy for explicit requests."""
+    """
+    Name authority for a selected worker, without policy or source-store reads for explicit requests.
+
+    Registry source placement is never project authority, including when a vocabulary provider names its nested
+    `src` directory. Its checked shared-store receipt distinguishes registry identity from actual Git provenance.
+    """
     if not unattended:
         return Ok(Some("explicit-request"))
     policy = load(Some(Path(project_root)))?
     directory = toolchain_directory()?.resolve().map_err((error) => f"cannot {error.message()}")?
     installed = installation(directory)?
-    mut git: Option[GitOrigin] = None
-    if let Some(root) = source_root:
-        git = git_origin(root)?
-    return coverage(policy, loaf, source_root, artifact, Some(installed), git)
+    origin = match source_root:
+        Some(root) => stored_origin(root)?
+        None => None
+    registry = match origin:
+        Some(found) => is_registry_origin(found.repository)
+        None => false
+    policy_root = match registry:
+        true => None
+        false => source_root
+    git = match registry:
+        true => None
+        false => origin
+    return coverage(policy, loaf, policy_root, artifact, Some(installed), git)
 
 
 pub def missing_stop(loaf: str, project: str) -> str:

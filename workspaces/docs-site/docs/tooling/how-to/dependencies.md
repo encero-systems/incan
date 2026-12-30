@@ -1,6 +1,6 @@
 # Manage dependencies
 
-Oven builds local Loaf dependencies and links registry Loaves from the installed toolchain's compiled closure.
+Oven builds local Loaf dependencies and the published registry sources pinned by the root project's lock. It also uses compatible compiled Loaves from the installed toolchain.
 
 ## Add a local Incan library
 
@@ -46,11 +46,11 @@ Use a versionless source import when the manifest declares the dependency:
 from rust::regex import Regex
 ```
 
-The dependency key `regex` is the `rust::regex` import name. The `loaf` field is the package identity; any syntactically valid scope is accepted at intake. To build, the declared requirement must match a unit your toolchain ships, including its features. An absent unit is an explicit error; adding a version does not download source or invoke another package manager. For a single source, inline requirements use `@ "VERSION"` and `with ["FEATURE"]`; they do not provision missing artifacts.
+The dependency key `regex` is the `rust::regex` import name. The `loaf` field is the package identity; any syntactically valid scope is accepted at intake. The requirement selects a compatible toolchain unit or a source version from a registered registry, including its features. Register a registry and lock the project as described below when the toolchain does not supply the Loaf. For a single source, inline requirements use `@ "VERSION"` and `with ["FEATURE"]`; they do not provision missing artifacts.
 
 ## Add a Loaf from a registered registry
 
-Your toolchain brings its own compiled Loaves. For any other Loaf, register the registry that publishes it in `config.toml` in your Incan home, with the root key its operator gives you:
+Your toolchain brings its own compiled Loaves. For any other Loaf, or another version of one of these, register the registry that publishes it in `config.toml` in your Incan home, with the root key its operator gives you:
 
 ```toml
 [registries.acme]
@@ -63,7 +63,29 @@ endpoints = ["https://loaves.acme.example"]
 
 Then `oven add acme/widgets` and `oven update` read that registry's signed index over HTTPS, and the lock records the source they select. These commands ask only registries you registered. One registry must publish every registry Loaf the project names, so `crates-io/regex` beside `acme/widgets` works only when `acme` publishes both. If your project is already locked from the toolchain's Loaves and `acme` isn't where they came from, the command stops and names the Loaf; remove `oven.lock` to select every version from `acme`.
 
-This toolchain locks and audits such a project but doesn't build it yet: `oven build`, `run`, `test`, `check` and `publish` refuse a Loaf the toolchain hasn't compiled. The [CLI reference](../reference/cli_reference.md#storage-policy) lists every key.
+After adding the Loaf, build and run the project normally:
+
+```bash
+oven build .
+oven run .
+```
+
+The build takes the source version and archive digest from the root `oven.lock`, including the dependencies of that Loaf. An admitted source is reused without consulting the index; a missing source is fetched from the registry whose identity the lock records. The build does not select a newer version. Use `oven update` when you intend to change the selection. The [CLI reference](../reference/cli_reference.md#storage-policy) lists the registry configuration keys.
+
+## Prepare registry sources for offline use
+
+Save the project's lock and fetch its exact registry sources before disconnecting:
+
+```bash
+oven lock .
+oven fetch .
+oven build . --offline
+oven run . --offline
+```
+
+`oven fetch [PATH]` defaults to the current directory and requires an existing root lock. It prepares the registry sources named by that lock without selecting versions or rewriting it. To check that those sources are already available in the selected Bakery, run `oven fetch . --offline`.
+
+On `build`, `run` and `test`, `--offline` refuses a registry source missing from that Bakery and names its Loaf, version and the `oven fetch` remedy. Fetch the sources in the same home and Bakery that will build the project. Retained registry revocations still refuse a source, and an operator's explicit checkpoint age bound still applies; an advisory is reported without refusing the source build. These options govern registry source transfers, not the fetching of Git dependencies.
 
 ## Select optional behavior
 
@@ -77,7 +99,7 @@ Generate the root project's selected dependency graph:
 oven lock .
 ```
 
-The generated `oven.lock` records exact path and compiled-unit edges. Commit it with the manifest. To choose another version-selection mode, run `oven lock --versions newest .` or `oven lock --versions lowest-direct .`; later lock commands keep that mode.
+The generated `oven.lock` records exact path, Git, registry-source and compiled-unit edges. Commit it with the manifest. To choose another version-selection mode, run `oven lock --versions newest .` or `oven lock --versions lowest-direct .`; later lock commands keep that mode.
 
 An `untested lower bound` line means a requirement's lower bound names a version the registry does not publish, so the lock selected a later version and the bound itself was never tested. Raise the requirement's lower bound to the locked version when the project needs a tested bound.
 
@@ -208,3 +230,5 @@ Use a path through the directories of selected files. Even a directory canceled 
 For C inputs named by `#include_next`, `#embed`, `#import` or assembler `.incbin`, put the required files in a declared `include` directory. A computed include or an angle-bracket include also needs its files selected independently; declaring their include directory carries the complete tree. The [manifest reference](../reference/project_configuration.md#dependencies) gives the selection rules.
 
 Rename a decomposed filename to its composed spelling before copying or publication. For example, replace `e` followed by a combining accent with the composed `é`. The [source-name rules](../reference/project_configuration.md#names-of-a-sources-files) give the full portable-name contract.
+
+Feature inspection and editor requests use source trees already retained in the selected Bakery. If one is missing, fetch the registry sources explicitly with `oven fetch .` (or build once to prepare Git sources), then repeat the request. With a configured checkpoint age bound, refresh a missing or expired registry feed with `oven audit` before fetching or building.

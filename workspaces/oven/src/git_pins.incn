@@ -64,6 +64,8 @@ pub class GitPins:
     moving: list[str] = []
     # Whether the preparation runs locked: a revision the root's lock does not pin is refused, never resolved.
     locked: bool = false
+    # Inspections and editor requests read retained trees only; they never resolve or fetch a missing source.
+    pub available_only: bool = false
     # The local Loaves admitted by copy that the root's lock pins or this preparation admitted, by their directory.
     locals: Dict[str, LocalPin] = {}
     # One line for each local Loaf this preparation admitted from its directory, for the command to print.
@@ -240,7 +242,7 @@ pub class GitPins:
         # 1. A tree is read where its commit was extracted, never from the repository.
         if let Some(request) = dependency.git:
             mut selected: Option[GitLoaf] = None
-            if resolve:
+            if resolve and not self.available_only:
                 selected = Some(self.selected(request, clock)?)
             else:
                 if let Some(tree) = self.held_tree(request)?:
@@ -252,7 +254,12 @@ pub class GitPins:
                         root=directory, name=found.name, version=found.version, rust_facet=found.rust_facet,
                     )
                     return Ok(Some(DependencySource(directory=directory, git=Some(chosen), relocated=true)))
-                None => return Ok(None)
+                None =>
+                    if self.available_only:
+                        return Err(f"INCAN-C0005: {root.0}: {request.loaf.unwrap_or(dependency.alias)} "
+                            + f"({request.spelled()}): source tree is unavailable; "
+                            + "run `oven build` at the consuming project to fetch it")
+                    return Ok(None)
         # 2. A path edge, by the admission rule.
         if dependency.path == "":
             return Ok(None)
@@ -338,18 +345,31 @@ pub class GitPins:
             Some(original) => return Path(original)
             None => return root
 
-    def held_tree(self, request: GitRequest) -> Result[Option[Path], str]:
-        """The tree of a pinned revision, or of the commit id an edge names, that the store holds; none is fetched."""
+    def held_tree(mut self, request: GitRequest) -> Result[Option[Path], str]:
+        """Hand out a retained pinned tree with its Git provenance; no revision is resolved or source fetched."""
         store = match GitStore.existing()?:
             Some(found) => found
             None => return Ok(None)
         key = request.key()
-        if key in self.pins:
-            pin = self.pins[key]
-            return store.held(pin.repository, pin.commit, pin.digest, pin.loaf)
-        if request.kind == GitRevisionKind.Rev:
-            return store.held(request.repository, request.revision, "", request.loaf)
-        return Ok(None)
+        if key not in self.pins and request.kind != GitRevisionKind.Rev:
+            return Ok(None)
+        selected = match self.pins.get(key):
+            Some(pin) => store.held(pin.repository, pin.commit, pin.digest, pin.loaf)?
+            None => store.held(request.repository, request.revision, "", request.loaf)?
+        tree = match selected:
+            Some(found) => found
+            None => return Ok(None)
+        # An unpinned full commit still needs the admitted receipt's digest for contained path children.
+        if key not in self.pins:
+            origin = match store.origin(tree.0)?:
+                Some(found) => found
+                None => return Err(f"INCAN-C0005: {tree.0}: source receipt is missing; run `oven build` to fetch it")
+            self.pins[key] = GitPin(
+                repository=request.repository, kind=request.kind, revision=request.revision,
+                commit=origin.commit, digest=origin.digest, loaf=request.loaf,
+            )
+        self.trees[tree.0] = key
+        return Ok(Some(tree))
 
     pub def tree_of(self, project: str) -> Option[str]:
         """

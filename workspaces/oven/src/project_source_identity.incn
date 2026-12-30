@@ -2,6 +2,7 @@
 
 from std.encoding.hex import hexlify
 from std.fs import Path
+from intake import offline_sources
 from std.hash import sha256
 from std.json import JsonValue
 from files import json_text
@@ -31,6 +32,7 @@ pub def project_source_identity(options: Options) -> Result[ProjectSourceIdentit
     2. Add the source archive identities of its selected Loaves and the toolchain's supplied libraries.
     3. Seal the logical selection without toolchain, profile, directory or artifact identity.
     """
+    offline_sources(options.manifests, options.offline)
     # 1. The lock resolver keeps the actual source directories, including admitted copies.
     selected = resolve_source_lock(
         Path(options.path), options.profile, options.request, options.substitutes, options.manifests, options.locked,

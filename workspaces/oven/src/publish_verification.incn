@@ -3,8 +3,9 @@ Verify a prepared source Loaf by building its packed bytes alone (RFC 125), and 
 (RFC 123) that build produced.
 """
 
-from rust::incan_loaf_names import artifact_stem
 from rust::std::process import Command
+pub from source_loaf import REPRESENTATION_SUFFIX
+from source_loaf import source_representation_name
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
@@ -19,8 +20,6 @@ from source_archive_stage import extract_source_archive
 from target_selection import host_program
 from unix_source_mode import set_unix_source_mode
 
-# The suffix of a library's executable representation, beside its library manifest.
-pub const REPRESENTATION_SUFFIX: str = ".incnbody"
 # The verification builds the default profile; the representation describes the same surface in either profile.
 const VERIFY_PROFILE: str = "debug"
 # How rustc names a file a compiled source reads and the compile cannot find.
@@ -69,7 +68,7 @@ pub def verified_representation(
             return Err("\n".join([undeclared_publication_input(relative, name, author.0) for relative in missing]))
         return Err(f"{name}: the packed source Loaf does not build on its own:\n{failure.strip()}")
     # 4. The compiler names the representation after the Loaf; the author never names it.
-    file = artifact_stem(name) + REPRESENTATION_SUFFIX
+    file = source_representation_name(name)
     built = dependency_artifact_dir(placement.0, name, VERIFY_PROFILE).joinpath(file)
     if not built.is_file():
         return Ok(None)

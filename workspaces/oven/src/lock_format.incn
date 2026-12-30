@@ -151,7 +151,7 @@ pub def read_lock_text(source: str, provenance: str) -> Result[OvenLock, str]:
     expected = graph_identity(lock)?
     if lock.graph != expected:
         name = first_entry_name(lock)
-        return Err(f"{provenance}: graph differs at Loaf {name}; run `oven lock`")
+        return Err(f"{provenance}: graph differs at Loaf {name}; remove this file and run `oven lock`")
     return Ok(lock)
 
 

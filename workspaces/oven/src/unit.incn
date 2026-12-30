@@ -15,7 +15,7 @@ from bakery_records import FactFile
 from clove_units import CloveUnit, clove_unit
 from c_interop import LinkedArchive, linked_archives
 from c_interop_target import CAbiTargetSelection, select_interop_target, selected_abi_clang
-from features import ActiveGraph, FeatureRequest, resolve_features
+from features import ActiveGraph, FeatureRequest, registry_intake_edges, resolve_features, select_facets
 from frozen_inputs import observation as frozen_observation
 from git_store import GitStore
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
@@ -569,9 +569,11 @@ def described(
     match discovered_project(entry)?:
         None => return Ok(single_file_unit(entry, profile, standard_loaves("", profile, reader, selected_standard)?))
         Some(found) =>
-            graph = intake_result(intake(found, reader, purpose))?
             root = found.resolve().map_err((error) => f"{found.0}: {error.message()}")?
-            active = resolve_features(graph, root.0, request, reader, selected_toolchain, selected_facets, purpose)?
+            toolchain, facets = select_facets(root.0, request, reader, selected_toolchain, selected_facets, purpose)?
+            registry_edges = registry_intake_edges(facets, reader)?
+            graph = intake_result(intake(root, reader, purpose, registry_edges))?
+            active = resolve_features(graph, root.0, request, reader, Some(toolchain), facets, purpose)?
             projects = projects_by_root(graph.projects)
             return project_unit(
                 entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard, preparation,

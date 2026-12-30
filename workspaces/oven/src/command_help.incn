@@ -19,6 +19,7 @@ from feature_inspection import FEATURES_USAGE, features_help
 from publish_command import PUBLISH_USAGE
 from yank_command import YANK_USAGE
 from registry_audit_command import AUDIT_USAGE
+from registry_fetch_command import FETCH_USAGE
 
 # The project commands both surfaces run follow the invoked surface's name.
 const RUN_OPERANDS: str = "run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]"
@@ -80,6 +81,7 @@ pub def usage(surface: str) -> str:
                 PUBLISH_USAGE,
                 YANK_USAGE,
                 AUDIT_USAGE,
+                FETCH_USAGE,
                 NEW_USAGE,
                 INIT_USAGE,
                 VERSION_USAGE,
@@ -164,6 +166,12 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
         return Some(render(TRUST_USAGE, [], "oven trust add publisher acme"))
     elif command in ["publish", "yank", "audit"]:
         return registry_help(command, arguments)
+    elif command == "fetch" and requested(arguments):
+        return Some(render(
+            FETCH_USAGE,
+            ["  --offline  Require sources already in this Bakery; fetch no registry sources."],
+            "oven fetch",
+        ))
     elif (
         command == "bakery"
         and len(arguments) > 0
@@ -283,7 +291,7 @@ def registry_help(command: str, arguments: list[str]) -> Option[str]:
             render(
                 AUDIT_USAGE,
                 [
-                    "  --offline       Use the registry feeds this home has already verified; fetch nothing.",
+                    "  --offline       Use the registry feeds this home has already verified; fetch no registry sources.",
                     "  --deny STATE    Fail on `yanked` or `unknown` packages too; repeat it for both.",
                     "  --project PATH  The project at or above PATH (default the current directory).",
                 ],
@@ -342,6 +350,7 @@ def unit_help(surface: str, command: str) -> str:
                 "  --program-entry PATH  Add a program entry; repeatable.",
                 "  --engine-report       Retain and print unit counters.",
                 "  --locked              Refuse a missing or stale oven.lock.",
+                "  --offline             Use admitted registry sources; fetch no registry sources.",
                 "  --                    Pass remaining arguments to the program.",
             ],
             f"{surface} run src/main.incn -- hello",
@@ -365,6 +374,7 @@ def unit_help(surface: str, command: str) -> str:
                 "  --allow GRANTS        Request checked capability grants. Repeatable.",
                 "  --rust-only           Collect only the selected Loaf's Rust facet tests.",
                 "  --locked              Refuse a missing or stale oven.lock.",
+                "  --offline             Use admitted registry sources; fetch no registry sources.",
             ] + runner_help_lines(),
             f"{surface} test tests/test_example.incn",
         )
@@ -387,6 +397,7 @@ def unit_help(surface: str, command: str) -> str:
             "  --program-entry PATH   Add a program entry to a program build; repeatable.",
             "  --engine-report        Retain and print unit counters.",
             "  --locked               Refuse a missing or stale oven.lock.",
+            "  --offline              Use admitted registry sources; fetch no registry sources.",
             "  --source-identity      Print the resolved source identity as JSON without compiling.",
             "  --report json          Print a JSON build report: version, artifacts, outcome and time.",
             "  --report-output PATH   Write the build report to PATH instead of stdout.",

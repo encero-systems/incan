@@ -81,6 +81,7 @@ pub def test_help_uses_each_commands_synopsis_and_respects_operands() -> Result[
             ("publish", "oven publish [PATH] [--closure DIR] [--output DIR] [--mirror DIR] [--dry-run]"),
             ("yank", "oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]"),
             ("audit", "oven audit [--offline] [--deny yanked|unknown]... [--project PATH]"),
+            ("fetch", "oven fetch [PATH] [--offline]"),
             ("test", "oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]"),
             ("describe-unit", "oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]"),
             ("build", "oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]"),
@@ -136,6 +137,7 @@ pub def test_each_surface_runs_only_its_own_commands() -> Result[None, str]:
     """
     oven_only = [
         ["describe-unit"], ["owner", "stop"], ["bakery", "status"], ["trust", "list"], ["publish"], ["yank"], ["audit"],
+        ["fetch"],
     ]
     for command in oven_only:
         assert command_help("incan", command[0], command[1:] + ["--help"]) == None
