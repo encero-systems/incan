@@ -5,6 +5,7 @@ from pub::incan_registry_contract import RegistryRequest
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import json_result, required_items, required_text
 from release_helpers import optional_string
+from registry_rows import row_placement
 
 
 pub model RegistryScreen:
@@ -49,8 +50,7 @@ pub def screen_registry(
         mut chosen: Dict[str, Covering] = {}
         for identity in by_package.get(coordinate, []):
             unit = by_entry[identity]
-            compiled_for = optional_string(unit, "target")?
-            if identity in uncertain or (compiled_for != "" and compiled_for != target):
+            if identity in uncertain or not row_placement(unit)?.serves(target):
                 continue
             features = [json_result(item.expect_str())? for item in required_items(unit, "features")?]
             if offer.request.features_covered_by(features, offer.defines_default):

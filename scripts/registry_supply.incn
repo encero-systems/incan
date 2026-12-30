@@ -4,6 +4,7 @@ from std.json import JsonValue
 from pub::incan_registry_contract import RegistryRequest
 from pub::incan_registry_contract.declared_supply import RESOLVED_MODES, RegistryOffer
 from check_support import json_result, required_items
+from registry_rows import row_placement
 
 pub const DEFAULT_EVIDENCE: str = "feature_defaults"
 
@@ -140,8 +141,7 @@ def compiled_versions(closure: JsonValue, target: str, mode: str) -> Result[Dict
     """Index the recorded features of compiled package versions available to this target."""
     mut versions: Dict[str, list[list[str]]] = {}
     for unit in required_items(closure, "units")?:
-        compiled_for = optional(unit, "target")?
-        if compiled_for != "" and compiled_for != target:
+        if not row_placement(unit)?.serves(target):
             continue
         if mode != "":
             if unit.get(RESOLVED_MODES) is None:
@@ -162,10 +162,3 @@ def compiled_versions(closure: JsonValue, target: str, mode: str) -> Result[Dict
 def text(value: JsonValue, field: str) -> Result[str, str]:
     """Read one required closure string."""
     return json_result(value.require(field).and_then((entry) => entry.expect_str()))
-
-
-def optional(value: JsonValue, field: str) -> Result[str, str]:
-    """Read an optional string. Legacy installed entries may omit their target."""
-    match value.get(field):
-        Some(entry) => return json_result(entry.expect_str())
-        None => return Ok("")

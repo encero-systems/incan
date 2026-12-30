@@ -29,7 +29,7 @@ from release_paths import placed_path
 from release_registry_index import (
     RegistryIndex, STAGED_PLAN, STAGED_SUPPLY, enroll_index, prepare_index, quoted,
 )
-from release_registry_records import oven_handoff, read_closure, read_resolution, release_roots, reused_roots
+from release_registry_records import oven_handoff, read_closure, read_resolution, release_roots, reused_roots, seed_release_roots, root_entries, require_root_groups
 from release_support import Step, digest, write_json
 
 const REFRESH: str = "registry-pin-refresh"
@@ -178,7 +178,7 @@ pub def refresh_registry_pins(
     prepared = prepare_registry_generation(
         toolchain, REFRESH, producers, supply.pins, transition=Some(transition.clone()),
     )?
-    for note in transition.feature_notes(prepared.issued_entries)?:
+    for note in transition.feature_notes(prepared.replacement_units, prepared.replacement_roots)?:
         println(f"registry pin refresh: {note}")
     require_registry_profiles(read_json(toolchain.joinpath(REFRESH).joinpath("closure.json"))?)?
     select_registry_generation(toolchain, REFRESH, prepared)?
@@ -198,6 +198,13 @@ pub def refresh_registry_pins(
 pub def refresh_carriers(
     rows: list[JsonValue], profile: str, demands: list[RefreshDemand] = [],
 ) -> Result[list[str], str]:
+    """Render exact profile requests in shared carriers, preserving each recorded feature demand."""
+    return Ok([carrier_manifest(carrier) for carrier in refresh_requests(rows, profile, demands)?])
+
+
+def refresh_requests(
+    rows: list[JsonValue], profile: str, demands: list[RefreshDemand],
+) -> Result[list[list[str]], str]:
     """
     Render the profile's exact source demands, keeping conflicting feature variants in separate carriers. A row is
     requested with its recorded features; an offered demand with what the offers ask for.
@@ -214,7 +221,7 @@ pub def refresh_carriers(
         if demand.profile == profile:
             dependency = carrier_dependency(demand.loaf, demand.version, sorted(demand.features), demand.defaults)?
             requests.append((f"{demand.loaf}@{demand.version}", dependency))
-    return Ok([carrier_manifest(carrier) for carrier in shared_carriers(requests)])
+    return Ok(shared_carriers(requests))
 
 
 def refresh_locks(
@@ -223,11 +230,13 @@ def refresh_locks(
 ) -> Result[list[RegistryLock], str]:
     """Lock each carrier with the ordinary command, against the candidate's authenticated source index."""
     mut locks: list[RegistryLock] = []
-    for manifest in refresh_carriers(rows, profile, demands)?:
+    for carrier in refresh_requests(rows, profile, demands)?:
         project = root.joinpath(f"{profile}-project-{len(locks)}")
         io_result(project.mkdir(false, false))?
-        write(project.joinpath("loaf.toml"), manifest)?
-        locks.append(lock_carrier(context, oven, project, environment, "newest", REFRESH)?)
+        write(project.joinpath("loaf.toml"), carrier_manifest(carrier))?
+        mut lock = lock_carrier(context, oven, project, environment, "newest", REFRESH)?
+        lock.requests = len(carrier)
+        locks.append(lock)
     return Ok(locks)
 
 
@@ -282,7 +291,7 @@ def resolve_and_publish(
         if len(missing) > 0:
             requested = [missing[key] for key in sorted(list(missing.keys()))]
             result = compile_profile(context, root, oven, index, requested, target, profile, rustc, environment)?
-            compiled = published_roots(result.closure, requested)?
+            compiled = published_roots(result.closure, requested, result.seed)?
             producers.append(result)
         for lock in locks:
             for entry in profile_roots(lock, profile, compiled):
@@ -473,20 +482,15 @@ def lock_carrier(
     ))
 
 
-def published_roots(closure: Path, locks: list[RegistryLock]) -> Result[Dict[str, list[str]], str]:
+def published_roots(closure: Path, locks: list[RegistryLock], seed: bool = false) -> Result[Dict[str, list[str]], str]:
     """Bind each missing source graph to the producer's actual root identities for its exact lock bytes."""
-    document = release_roots(read_closure(closure)?)?
-    mut roots: Dict[str, list[str]] = {}
-    for lock in locks:
-        entries = match document.get("sha256:" + lock.digest):
-            Some(value) => value
-            None => return Err(f"{lock.path.0}: the registry publisher omitted the selected lock")
-        if len(entries) != lock.requests:
-            return Err(
-                f"{lock.path.0}: the registry publisher produced {len(entries)} roots for {lock.requests} requests",
-            )
-        roots[lock.graph] = entries
-    return Ok(roots)
+    mut document: Dict[str, list[str]] = {}
+    if seed:
+        document = seed_release_roots(read_json(closure)?, closure.0)?
+    else:
+        document = release_roots(read_closure(closure)?)?
+    require_root_groups(document, {"sha256:" + lock.digest: lock.requests for lock in locks}, closure.0)?
+    return Ok({lock.graph: document["sha256:" + lock.digest] for lock in locks})
 
 
 pub def run_publisher(context: NativeContext, child: Step, seed: bool = false) -> Result[None, str]:
@@ -515,6 +519,7 @@ def compile_profile(
         if digest(lock.path)? != lock.digest or lock.compiler != compiler:
             return Err(f"{lock.path.0}: registry locks changed or selected different compilers")
     closure = oven_handoff(oven, output, "closure")?
+    roots = published_roots(closure.path, locks, closure.seed)?
     return Ok(RegistryProducerSelection(
         closure=closure.path, seed=closure.seed,
         lock_sha256=[lock.digest for lock in locks],
@@ -522,4 +527,5 @@ def compile_profile(
         rustc=rustc,
         target=target,
         profile=profile,
+        roots=root_entries(roots),
     ))

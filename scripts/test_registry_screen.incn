@@ -22,7 +22,7 @@ def libc_row(entry: str, profile: str, features: str) -> str:
     """One compiled libc entry; rows differ only by their entry name, profile and features."""
     return (
         f'{{"entry":"{entry}","loaf":"crates-io/libc","version":"0.2.190","profile":"{profile}",'
-        + f'"features":[{features}],"dependencies":[]}}'
+        + f'"domain":"target","target":"aarch64-apple-darwin","features":[{features}],"dependencies":[]}}'
     )
 
 
@@ -92,6 +92,7 @@ def entry_row(loaf: str, version: str, entry: str, profile: str, features: str, 
     """One compiled entry with its artifact below the registry's `entries` folder and its resolved modes."""
     return (
         f'{{"entry":"{entry}","loaf":"{loaf}","version":"{version}","profile":"{profile}",'
+        + '"domain":"target","target":"aarch64-apple-darwin",'
         + f'"artifact":"entries/{entry}/artifacts/lib.rlib","features":[{features}],"dependencies":[],'
         + f'"resolved_modes":[{modes}]}}'
     )
@@ -160,7 +161,7 @@ def domain_row(entry: str, domain: str, modes: str) -> str:
     """One debug unicode-ident 1.0.26 entry built for `domain`, with the version modes an earlier screen gave it."""
     return (
         f'{{"entry":"{entry}","loaf":"crates-io/unicode-ident","version":"1.0.26","profile":"debug",'
-        + f'"domain":"{domain}","features":[],"dependencies":[],"resolved_modes":[{modes}]}}'
+        + f'"domain":"{domain}","target":"aarch64-apple-darwin","features":[],"dependencies":[],"resolved_modes":[{modes}]}}'
     )
 
 
@@ -171,6 +172,7 @@ def mode_row(loaf: str, version: str, entry: str, dependency: str) -> str:
         edges = f'{{"entry":"{dependency}"}}'
     return (
         f'{{"entry":"{entry}","loaf":"{loaf}","version":"{version}","profile":"debug","domain":"target",'
+        + '"target":"aarch64-apple-darwin",'
         + f'"features":[],"dependencies":[{edges}],"resolved_modes":[]}}'
     )
 
@@ -212,6 +214,8 @@ def test_a_host_build_and_a_target_build_of_one_offer_are_each_qualified() -> Re
     assert qualified_modes(qualified)? == {
         "host-build": both_modes, "target-linked": both_modes, "cc-lowest": ["lowest"], "cc-newest": ["newest"],
     }
+    cross = screen_registry(offers, closure, choices, "another-target", set())?
+    assert sorted(list(cross.entries.keys())) == ["host-build"], str(cross.entries)
     return Ok(None)
 
 
@@ -266,4 +270,41 @@ def assert_handoff_forms(root: Path) -> Result[None, str]:
     # A document of the seed's form does not stand in for the typed one a later Oven owes.
     io_result(root.joinpath("source-resolution.comic").unlink())?
     assert read_resolution(oven_handoff(oven, root, "source-resolution")?.path).is_err()
+    return Ok(None)
+
+
+def test_registry_supply_requires_a_compiled_root_for_each_resolved_mode() -> Result[None, str]:
+    """A compiled root linked against a different admissible version covers only its own resolved mode."""
+    mut closure = json_result(JsonValue.parse("""{"units": [
+        {"entry":"old","loaf":"crates-io/tempfile","version":"3.27.0","features":["default"],
+         "dependencies":[{"entry":"getrandom-0.4.3"}]},
+        {"entry":"new","loaf":"crates-io/tempfile","version":"3.27.0","features":["default"],
+         "dependencies":[{"entry":"getrandom-0.3.4"}]},
+        {"entry":"getrandom-0.3.4","loaf":"crates-io/getrandom","version":"0.3.4","features":[],"dependencies":[]},
+        {"entry":"getrandom-0.4.3","loaf":"crates-io/getrandom","version":"0.4.3","features":[],"dependencies":[]}
+    ]}"""))?
+    raw_rows = required_items(closure, "units")?
+    mut placed: list[JsonValue] = []
+    for row in raw_rows:
+        mut fields = json_result(row.expect_object())?
+        for field, value in [("domain", "target"), ("profile", "release"), ("target", "aarch64-apple-darwin")]:
+            fields[field] = JsonValue.string(value)
+        placed.append(JsonValue.object(fields))
+    closure = JsonValue.object({"units": JsonValue.array(placed)})
+    offers = [RegistryOffer(
+        request=RegistryRequest(loaf="crates-io/tempfile", requirement="3", features=[]),
+        version="3.27.0", defines_default=true,
+    )]
+    target = "aarch64-apple-darwin"
+    requirement = RegistryRequest(loaf="crates-io/getrandom", requirement=">=0.3.0, <0.5", features=[])
+    screened = screen_registry(offers, closure, {"crates-io/tempfile@3.27.0": [requirement]}, target, set())?
+    assert len(screened.demands) == 1
+    assert len(screened.entries) == 0
+    assert qualify_registry_modes(closure, offers, {"old": {"newest"}}, target).is_err()
+    qualified = qualify_registry_modes(closure, offers, {"old": {"newest"}, "new": {"lowest"}}, target)?
+    rows = required_items(qualified, "units")?
+    assert [json_result(item.expect_str())? for item in required_items(rows[0], "resolved_modes")?] == ["newest"]
+    assert [json_result(item.expect_str())? for item in required_items(rows[1], "resolved_modes")?] == ["lowest"]
+    dependencies = required_items(rows[1], "dependencies")?
+    assert [required_text(edge, "entry")? for edge in dependencies] == ["getrandom-0.3.4"]
     return Ok(None)

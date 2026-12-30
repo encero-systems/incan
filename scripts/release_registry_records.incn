@@ -9,14 +9,11 @@ relink of its own installed home; `oven_handoff` decides the form from the condu
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import ClosureResult, ClosureUnit, OvenResolution, RecordCodec
-from check_support import io_result
+from check_support import io_result, json_result, required_items
 from installed_registry_files import other_contract_remedy
 from registry_checksums import is_sha256
+from registry_rows import JSON_HANDOFF_SEED
 from release_git import command_text
-
-# The version of the pinned seed, whose Oven writes JSON handoffs. Remove it, `Handoff.seed` and what reads a handoff
-# marked so once the pinned seed writes typed ones, which every Oven of a later version does.
-const JSON_HANDOFF_SEED: str = "0.6.0-dev.16"
 
 
 pub model Handoff:
@@ -82,6 +79,47 @@ pub def release_roots(closure: ClosureResult) -> Result[Dict[str, list[str]], st
             return Err("the registry publisher repeated a release-roots lock")
         roots[row.lock] = row.entries
     return Ok(roots)
+
+
+pub def seed_release_roots(document: JsonValue, source: str) -> Result[Dict[str, list[str]], str]:
+    """Read only the pinned seed's existing root handoff and require its exact recorded lock keys."""
+    return seed_root_groups(document).map_err((reason) =>
+        f"INCAN-REGISTRY-PLAN: {source}: release_roots: {reason}; rerun the publisher")
+
+
+def seed_root_groups(document: JsonValue) -> Result[Dict[str, list[str]], str]:
+    """Decode the pinned seed's lock groups without losing required-field or type failures."""
+    recorded = json_result(document.require("release_roots"))?
+    json_result(recorded.expect_object())?
+    roots = {key: [json_result(item.expect_str())? for item in required_items(recorded, key)?]
+        for key in recorded.keys()}
+    locks = set([json_result(item.expect_str())? for item in required_items(document, "locks")?])
+    if set(list(roots.keys())) != locks:
+        return Err("the roots name different locks")
+    return Ok(roots)
+
+
+pub def require_root_groups(
+    roots: Dict[str, list[str]], expected: Dict[str, int], source: str,
+) -> Result[None, str]:
+    """Authenticate the publisher's exact requested lock keys and one selected root per source request."""
+    if set(list(roots.keys())) != set(list(expected.keys())):
+        return Err(f"INCAN-REGISTRY-PLAN: {source}: release_roots names different locks; rerun the publisher")
+    for lock in expected.keys():
+        count = expected[lock]
+        if len(roots[lock]) != count:
+            return Err(
+                f"INCAN-REGISTRY-PLAN: {source}: release_roots lock {lock} has {len(roots[lock])} roots for {count} requests; rerun the publisher",
+            )
+    return Ok(None)
+
+
+pub def root_entries(roots: Dict[str, list[str]]) -> list[str]:
+    """Keep every selected entry from the lock-keyed root groups, including borrowed installed roots."""
+    mut selected: list[str] = []
+    for entries in roots.values():
+        selected.extend(entries)
+    return selected
 
 
 pub def closure_document(closure: ClosureResult) -> Result[JsonValue, str]:
