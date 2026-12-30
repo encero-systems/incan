@@ -132,6 +132,7 @@ pub def test_unsupported_intent_is_not_dropped() -> None:
 
     1. Accept implemented features, empty C intent and a workspace table.
     2. Refuse unsupported manifest sections.
+    3. Preserve a static archive's binding and origin, and refuse each invalid archive field.
     """
     # 1. Implemented intent remains accepted.
     for extra in ["[project.features]\ndefault=[]\n", "[interop.c]\n", "[workspace]\nmembers=[]\n"]:
@@ -149,6 +150,52 @@ pub def test_unsupported_intent_is_not_dropped() -> None:
             Ok(_) => fail("unsupported intent was accepted")
             Err(error) =>
                 assert error.kind == IntakeErrorKind.Unsupported
+    # 3. A declared archive's validation is part of intake, not deferred to linking (#3136).
+    static_archive_intake_controls()
+
+
+def static_archive_intake_controls() -> None:
+    """
+    Check the static-artifact intake contract (#3136).
+
+    1. Preserve an explicit binding, archive dependency and complete origin.
+    2. Refuse invalid paths and provenance at the exact authored fields.
+    """
+    # 1. The accepted control proves the complete declaration was interpreted, not ignored.
+    target = "[interop.c]\n[[interop.c.targets]]\ntarget='aarch64-apple-darwin'\n"
+    mut artifacts = "[[interop.c.targets.artifacts]]\nname='helper'\nkind='static'\npath='libhelper.a'\n"
+    artifacts += "[[interop.c.targets.artifacts]]\nname='bridge'\nkind='static'\npath='interop/lib/libbridge.a'\n"
+    artifacts += "dependencies=['helper']\n"
+    origin = "origin={source='https://example.invalid/bridge',revision='v1',license='MIT'}\n"
+    binding = "[[interop.c.targets.bindings]]\nmodule=['main']\nname='Bridge'\nartifacts=['bridge']\n"
+    source = project_manifest(target + artifacts + origin + binding)
+    match parse_intent(source, "loaf.toml"):
+        Err(error) => fail(error.message())
+        Ok(intent) =>
+            assert len(intent.c_targets) == 1
+            selected = intent.c_targets[0]
+            assert selected.artifacts[1].dependencies == ["helper"]
+            assert selected.bindings[0].artifacts == ["bridge"]
+            match selected.artifacts[1].origin:
+                None => fail("the static archive's origin was dropped")
+                Some(recorded) =>
+                    assert recorded.source == "https://example.invalid/bridge"
+                    assert recorded.revision == "v1" and recorded.license == "MIT"
+    # 2. Each invalid value retains its own location in the manifest.
+    field = ["interop", "c", "targets", "0", "artifacts", "1"]
+    for before, after, suffix in [
+        ("'interop/lib/libbridge.a'", "'/interop/lib/libbridge.a'", ["path"]),
+        ("'interop/lib/libbridge.a'", "'../libbridge.a'", ["path"]),
+        ("'interop/lib/libbridge.a'", "'interop/../libbridge.a'", ["path"]),
+        ("'https://example.invalid/bridge'", "'http://example.invalid/bridge'", ["origin", "source"]),
+        ("revision='v1'", "revision=''", ["origin", "revision"]),
+        ("license='MIT'", "license=''", ["origin", "license"]),
+    ]:
+        match parse_intent(source.replace(before, after), "loaf.toml"):
+            Ok(_) => fail(f"an invalid static archive field was accepted: {after}")
+            Err(error) =>
+                assert error.kind == IntakeErrorKind.Invalid, error.message()
+                assert error.field == field + suffix, error.message()
 
 
 pub def test_a_feature_cycle_is_accepted_in_every_package() -> None:

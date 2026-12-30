@@ -4,13 +4,16 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
+from std.json import JsonValue
 from files import make_directory, read, read_bytes, write
+from graph_queries import text
 from json_fields import required_text
-from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from lowering_record_fixtures import command_proof, engine_trace_records, proof_count, stop_example_engine
 from home import dependency_artifact_dir
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
+from target_selection import host_program
 
 const THREE_FUNCTIONS: str = """pub def answer() -> int:
     return 7
@@ -445,7 +448,7 @@ def test_preview() -> None:
 
 
 pub def test_project_scripts_consume_the_librarys_stored_callable_guarantee() -> Result[None, str]:
-    """Two linked entry scripts share the same library guarantee, including its diagnostic witness."""
+    """Entry switches retain stored callable guarantees and restore an unchanged model namespace (#4338)."""
     scratch = scratch_directory()?
     project = scratch.path()
     source = project.joinpath("src")
@@ -466,7 +469,7 @@ pub def test_project_scripts_consume_the_librarys_stored_callable_guarantee() ->
     assert not refused_test[0], "the read-only test must honor the library's mutable guarantee"
     assert "click" in refused_test[1] and "mut button" in refused_test[1], refused_test[1]
     assert again == mutating, again[1]
-    return Ok(None)
+    return check_scalar_entry_switch(binary, project.joinpath("scalar-entry"))
 
 
 def callable_project_command(binary: str, project: Path, action: str, entry: str) -> Result[tuple[bool, str], str]:
@@ -485,6 +488,168 @@ def callable_project_command(binary: str, project: Path, action: str, entry: str
         return Ok((True, stdout))
     stderr = completed.stderr.decode().unwrap_or("<non-UTF-8 stderr>")
     return Ok((False, stdout + stderr))
+
+
+const SCALAR_PROJECT: str = """[project]
+name = "scalar_entry_scope"
+version = "0.1.0"
+
+[project.scripts]
+one = "src/one.incn"
+"""
+
+const SCALAR_COMMON: str = '''"""A source model whose scalar method is shared by the launchers."""
+
+pub model Reading:
+    """An integer kept in the common source namespace."""
+
+    pub value: int
+
+    pub def read(self) -> int:
+        """Return the scalar through the retained source method."""
+        return self.value
+'''
+
+const SCALAR_ENTRY: str = '''"""Run the common model method from this launcher."""
+
+from common import Reading
+
+
+def main() -> None:
+    """Print the launcher's selected scalar."""
+    println(Reading(value=VALUE).read())
+'''
+
+
+pub def check_scalar_entry_switch(binary: str, root: Path) -> Result[None, str]:
+    """
+    1. Prepare two launcher sources and their common model in a private Loaf.
+    2. Compare namespace reuse and native bytes across warm and independent fresh builds.
+    3. Stop both stores before the caller removes its scratch, including a failed comparison.
+    """
+    # 1. One declared script leaves both launchers on their own source route, as the release scripts are.
+    fixture = ScalarEntries(root=root, binary=binary)
+    fixture.prepare()?
+    # 2. Keep the result until cleanup has run.
+    compared = fixture.compare()
+    # 3. A Result failure still retires every resident this fixture may have started.
+    stopped = fixture.stop()
+    compared?
+    return stopped
+
+
+model ScalarEntries:
+    """One source project, its private compiler trace, and the two Bakery lifetimes it compares."""
+
+    root: Path
+    binary: str
+
+    def project(self) -> Path:
+        """The unchanged source tree used by every build."""
+        return self.root.joinpath("project")
+
+    def trace(self) -> Path:
+        """The shared observation directory retained by warm resident requests."""
+        return self.root.joinpath("trace")
+
+    def store(self, name: str) -> Path:
+        """A private store with no other test's selections."""
+        return self.root.joinpath(name)
+
+    def executable(self) -> Path:
+        """The package-named executable used by a project with one declared script."""
+        return self.project().joinpath("target/incan/release/bin").joinpath(host_program("scalar_entry_scope"))
+
+    def prepare(self) -> Result[None, str]:
+        """Write both accepted entry modules and leave the common model fixed for all requests."""
+        source = self.project().joinpath("src")
+        make_directory(source)?
+        make_directory(self.trace())?
+        write(self.project().joinpath("loaf.toml"), SCALAR_PROJECT)?
+        write(source.joinpath("common.incn"), SCALAR_COMMON)?
+        write(source.joinpath("one.incn"), SCALAR_ENTRY.replace("VALUE", "41"))?
+        return write(source.joinpath("two.incn"), SCALAR_ENTRY.replace("VALUE", "42"))
+
+    def compare(self) -> Result[None, str]:
+        """
+        1. Switch entries with unchanged source and require the common namespace to be restored without checking.
+        2. Switch back and compare the selected second executable with an independent fresh-store build.
+        """
+        # 1. Only the launcher changes; trace the shared module's own namespace and checker work.
+        _ = self.run("one", "warm", "41\n")?
+        before = self.common_work()?
+        if before[1] == 0:
+            return Err("the initial launcher traced no check of the common source")
+        _ = self.run("two", "warm", "42\n")?
+        after = self.common_work()?
+        if after[0] <= before[0]:
+            return Err("switching launchers admitted no common namespace header")
+        if after[1] != before[1]:
+            return Err("switching launchers checked the unchanged common source again")
+        warm = read_bytes(self.executable())?
+        # 2. Return through both selected entries before removing this fixture's materialized output.
+        _ = self.run("one", "warm", "41\n")?
+        _ = self.run("two", "warm", "42\n")?
+        if read_bytes(self.executable())? != warm:
+            return Err("switching back changed the second executable")
+        stop_example_engine(self.binary, self.store("warm"))?
+        io_result(self.project().joinpath("target").remove_tree())?
+        fresh = self.run("two", "fresh", "42\n")?
+        if proof_count(fresh, "native_bakes")? == 0:
+            return Err("the fresh store generated no native executable")
+        if read_bytes(self.executable())? != warm:
+            return Err("the warm and fresh launcher executables differ")
+        return Ok(None)
+
+    def run(self, entry: str, store: str, expected: str) -> Result[JsonValue, str]:
+        """Run one source through the records engine and retain its producer proof separately from stdout."""
+        completed = Command
+            .new(self.binary)
+            .args(["run", f"src/{entry}.incn", "--profile", "release", "--engine-report"])
+            .current_dir(self.project().0)
+            .env("INCAN_BAKERY", self.store(store).0)
+            .env("OVEN_ENGINE_BINARY", self.binary)
+            .env("INCAN_ENGINE_TRACE", self.trace().0)
+            .env("INCAN_TRACE_PRODUCERS", "1")
+            .env("INCAN_NATIVE_TIMING", "handoff")
+            .output().map_err((error) => str(error))?
+        if not completed.status.success():
+            return Err(completed.stderr.decode().map_err((error) => str(error))?)
+        output = completed.stdout.decode().map_err((error) => str(error))?
+        lines = output.split("\n")
+        if len(lines) != 3 or lines[1] + "\n" != expected or lines[2] != "":
+            return Err(f"{entry} printed another value: {output}")
+        proof = command_proof(completed.stdout)?
+        if proof_count(proof, "whole_unit_compiles")? != 0:
+            return Err("the launcher bypassed its stored records")
+        return Ok(proof)
+
+    def common_work(self) -> Result[tuple[int, int], str]:
+        """Count the common module's admitted namespace headers and source checks in the existing trace."""
+        mut admitted = 0
+        mut checked = 0
+        for row in engine_trace_records(self.trace())?:
+            if text(row, "kind") != "begin":
+                continue
+            if let Some(fields) = row.get("fields"):
+                module = text(fields, "module")
+                if module != "common.incn" and not module.endswith("/common.incn"):
+                    continue
+                if text(row, "function") == "incan_rustc_driver::admit_namespace_header":
+                    admitted += 1
+                elif text(row, "function") == "incan_driver::typecheck_module":
+                    checked += 1
+        return Ok((admitted, checked))
+
+    def stop(self) -> Result[None, str]:
+        """Stop both stores even when the first reports a cleanup failure."""
+        mut result: Result[None, str] = Ok(None)
+        for name in ["warm", "fresh"]:
+            store = self.store(name)
+            if store.joinpath("CURRENT").is_file():
+                if let Err(reason) = stop_example_engine(self.binary, store):
+                    result = Err(reason)
+        return result
 
 
 @test_fixture(autouse=true)
