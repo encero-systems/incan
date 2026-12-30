@@ -35,7 +35,7 @@
 4. **Versions are immutable; state is events.** No publisher operation can overwrite, replace, or delete a published version. Adoption, bound build facts, equivalence attestations, yank, unyank, ownership, advisory, and supersession are signed registry events. The index, the rendered manifest of an adopted Loaf, and the web site are projections over the event stream and the immutable artifacts, never a database that can drift from them.
 5. **The first part of a name is its owner.** Community packages live under the scope of the account or organization that owns them, such as `acme/widgets`. Reserved scopes are operated by the project: `incan` for native packages the project provides, `crates-io` and `c` for adopted ones.
 6. **Resolution executes nothing.** Resolving, fetching, verifying, and staging never run package-provided code, as RFC 117 already requires. Build-time code runs only through an explicitly selected host provider under RFC 119, and filling a miss locally is a separate step, never part of resolving.
-7. **The registry is a key, not a hostname.** A registry is identified by a root public key and an id derived from it. Every registry statement, from events to index files to a periodic checkpoint, is signed by a key delegated from that root, and clients pin the id and root key through RFC 117 configuration. Hostnames are transport: any endpoint whose content verifies under the pinned root is the registry, and mirrors need no separate trust.
+7. **The registry is a key, not a hostname.** A registry is identified by a root, which is one public key or a pair of them, and an id derived from it. Every registry statement, from events to index files to a periodic checkpoint, is signed by a key delegated from that root, and clients pin the id and root key through RFC 117 configuration. Hostnames are transport: any endpoint whose content verifies under the pinned root is the registry, and mirrors need no separate trust.
 8. **Assets are optional; the rest is not.** A build must be resolvable and bakeable from the index, manifests, event log, and source publications alone. An asset that cannot be fetched, for whatever reason, is inapplicable, and inapplicable means baking from source. No asset outage is a build failure.
 9. **One provider surface, any endpoint.** Oven speaks one surface to every Loaf registry: index documents, version records, Loaf archives by digest, build facts by binding, and compiled units by unit identity. A remote HTTPS endpoint, a mirror, a git checkout, and Oven's local store (RFC 117) are interchangeable once their content verifies, and Oven's behavior, output, and user experience are the same against each. A miss is the provider's business: a local provider may fill it as its own visible step, and a remote one answers "not published".
 10. **Loaves, not crates.** There is no crate dependency kind and no second index format. A crates.io package reaches consumers only as an adopted Loaf. Adoption belongs to the registry's tool, so Oven itself never reads crates.io, a crate's `Cargo.toml`, or a `Cargo.lock`, and nothing on any path runs Cargo.
@@ -280,7 +280,7 @@ The selection mode must be one of:
 
 ### Registry identity and signing
 
-A registry must publish a root public key and must derive its id from the digest of that key, so that the id is self-certifying. The public root at `keys/root` must be one COMIC record holding `registry`, the bare hexadecimal registry id, and `root`, the public key as algorithm-prefixed base64 SubjectPublicKeyInfo. The id derives from the key material, not from how the record spells it. The root key must sign only key-management events: delegation to online signing keys, and rotation or revocation of any key including itself. Every registry event, every index file, every asset manifest, and a periodic **checkpoint** naming the event-log head, its length, and a timestamp must be signed by a key delegated from the root. The registry must publish a checkpoint at least daily.
+A registry must publish a root public key and must derive its id from the digest of that key, so that the id is self-certifying. The public root at `keys/root` must be one COMIC record holding `registry`, the bare hexadecimal registry id, and `root`, the public key as algorithm-prefixed base64 SubjectPublicKeyInfo. The id derives from the key material, not from how the record spells it. A root may be a pair of keys, as [Paired roots](#paired-roots) describes. The root key must sign only key-management events: delegation to online signing keys, and rotation or revocation of any key including itself. Every registry event, every index file, every asset manifest, and a periodic **checkpoint** naming the event-log head, its length, and a timestamp must be signed by a key delegated from the root. The registry must publish a checkpoint at least daily.
 
 **The audit feed.** The registry must publish its signatures as an audit feed: a head, holding the latest checkpoint and a summary of every segment, and segments of a fixed number of envelopes. An envelope is a key delegation or key revocation signed by the root, or a statement, advisory or revocation signed by a delegated key. A statement names one event's kind, file, id and subject, so a client learns which package each event changed from the feed alone. An advisory or a revocation carries every field its signature covers, so a client verifies and acts on it without fetching anything else. The checkpoint signs an accumulator that commits to every envelope whole, its signature included. A full segment never changes, so a client that has observed the feed fetches only the segments past what it observed, checks each against the digest the head names, and checks the chain from its observation to the checkpoint. A feed that replaces an earlier one must begin with a signed transition naming the earlier feed's final checkpoint, so the history before the change stays verifiable without a reader for the earlier feed's form.
 
@@ -288,9 +288,40 @@ A registry must publish a root public key and must derive its id from the digest
 
 Clients must pin a registry's id and root key through RFC 117 registry configuration and must verify the signature on any index file, manifest, or event before using it. Clients must verify the checkpoint and must refuse content whose checkpoint is older than one already observed for that registry, or older than a staleness bound, so that a stale or frozen copy cannot suppress a yank or an advisory. The default bound is seven days, configurable per registry, and it must not apply in offline mode (RFC 020). Clients must learn endpoints only from configuration and must treat every endpoint whose content verifies as equivalent; a mirror is therefore any endpoint serving the registry's signed content and requires no trust of its own.
 
-A root key rotation must reach clients in two ways: a client must accept a rotation event signed by the root it has pinned, and every toolchain release must ship the newest root, so that a client pinned to a lost or compromised root has a way forward. Key rotation and revocation must be signed events, and the registry should anchor its events in a public transparency log so that a compromised online key can be bounded to the events it signed.
+A root key rotation must reach clients in two ways: a client must accept a rotation event signed by the root it has pinned, and every toolchain release must ship the newest root, so that a client pinned to a lost or compromised root has a way forward. The move from a single root key to a pair is the exception: it is a new identity, not a rotation ([Paired roots](#paired-roots)). Key rotation and revocation must be signed events, and the registry should anchor its events in a public transparency log so that a compromised online key can be bounded to the events it signed.
 
 Two signatures therefore appear on registry state, and they answer different questions. A publisher-originated change (a publish, a yank, an ownership or trusted-publisher change) must be authorized by an identity the scope permits, and that authorization must be recorded in the event; the registry must then sign the event into the log with a delegated key. The first signature says who asked; the second says the registry accepted it and when. Publisher signatures on source Loaves are unchanged by this section.
+
+### Paired roots
+
+A root key lives longer than any other key of a registry, and an attacker who can forge its signature can delegate a signing key of their own. A registry may therefore have a **paired root**: an Ed25519 key and an SLH-DSA-SHA2-128s key (FIPS 205, in its pure form with an empty context). A forgery then needs both algorithms broken: Ed25519, which a large quantum computer would break, and a hash-based scheme, which rests on SHA-256 alone.
+
+The id of a paired root is the SHA-256 digest of these UTF-8 lines, each ending in a line break, with each key's raw bytes in lowercase hexadecimal:
+
+```text
+incan-registry-key-pair-v1
+ed25519=<the Ed25519 public key>
+slh-dsa-sha2-128s=<the SLH-DSA-SHA2-128s public key>
+```
+
+A pin with a key removed, replaced or exchanged therefore has another id. A registry with a single root key keeps its id, the digest of that key's raw bytes, and everything it publishes stays as it is.
+
+A paired root signs delegations and key revocations. Each must carry a signature of both keys over the same bytes, and a client must refuse it when either is missing or does not verify. A client must refuse a paired root of which it was given one key, and must never treat the Ed25519 key of a pair as a root of its own. It must also refuse a second signature under a single root, because it cannot check it. The registry's log commits to both signatures.
+
+Only these two events carry two signatures. Checkpoints, index files, manifests and events are signed by a delegated key. While that key is a single Ed25519 key, whoever can forge Ed25519 can forge them under an existing delegation; a paired root alone does not make a registry safe against a quantum computer.
+
+A registry with a paired root publishes records of its own kinds, so those of a registry with a single root key do not change. The record at `keys/root` holds `registry`, `root` and `post_quantum_root`, the last being the SLH-DSA key as algorithm-prefixed base64 SubjectPublicKeyInfo. A record of the audit feed's segments holds the segment and, for each envelope the root signed, its sequence and its second signature.
+
+A key delegated from the root may be a pair too. The delegation then names the second key beside the first, both root signatures cover both names, and everything the delegated pair signs carries two signatures. The id of a delegated pair has the form of a paired root's id. A client that cannot verify paired delegated keys must refuse such a delegation and say that a newer toolchain is needed.
+
+A registry moves from a single root key to a pair by publishing under a new identity, because the id is the digest of its keys. This is the exception to the signed rotation of a root key. No client converts the pin of a single root into the pin of a pair:
+
+- An installed toolchain keeps the id and root key it was released with. The registry must go on serving that identity until it retires it, and must announce the retirement beforehand. After that the installed toolchain refuses the registry's content as another registry's until it is upgraded.
+- A new toolchain release ships the paired root, so an upgrade brings the new pin.
+- Whoever registered the registry in their own configuration replaces `id` and `root-keys` by hand, with values obtained from the operator.
+- A lock names the registry id its Loaves were resolved from. After the change of identity, the project updates its lock once.
+
+Whether a signed rotation may replace one key of a pair is open. It is decided together with the rotation event of paired roots.
 
 ### Encrypted artifacts
 
@@ -361,7 +392,7 @@ Every Loaf registry endpoint, remote or local, serves one surface, and Oven uses
 3. Before compiling a unit, Oven asks the provider for it by unit identity. A unit Oven compiles because the provider did not have it is recorded in the local store as an `asset` event with builder kind `local`, its archive stored by digest; a remote provider accepts assets only through the publishing protocol and the trust policy for their builder kind.
 4. The local store is a cache in front of the authority, never a second authority (RFC 117): it keeps what `loaves.pub` served and what Oven had to adopt or bake itself, under the same unit identities, and it cannot be selected as a registry.
 
-Registered compatible registries under RFC 117 configuration implement this surface. A private registry is a registered compatible registry with its own root key and id; it implements the same surface and is not a variant of it.
+Registered compatible registries under RFC 117 configuration implement this surface. A private registry is a registered compatible registry with its own root, single or paired, and its own id; it implements the same surface and is not a variant of it.
 
 ### Asset unavailability
 
@@ -500,7 +531,7 @@ Non-normative. The registry client belongs in Oven's build-system ring rather th
 - **Assets are kept while their toolchain is supported,** then may be retired by a signed event, never because of age or size. An asset's record names the full toolchain identity, so that rule can be computed, while a build fact keeps only the Rust compiler identity, so a toolchain release doesn't invalidate every fact.
 - **A published tool runs through RFC 078's `oven tool run`,** and binaries are ordinary assets.
 - **The site renders documents and references,** with RFC 082's bundle as the handoff to renderers. There is no separate documentation asset.
-- **A root rotation reaches clients both ways:** signed by the old root, and shipped with each toolchain release. Checkpoints are at least daily, with a seven-day default bound that does not apply offline.
+- **A root rotation reaches clients both ways:** signed by the old root, and shipped with each toolchain release. The move from a single root key to a pair is a new identity instead. Checkpoints are at least daily, with a seven-day default bound that does not apply offline.
 - **Asset locations are protected by optional per-client credentials at the manifest,** anonymous by default, and fetched by digest.
 - **Registry records are typed, and what the registry publishes is COMIC.** One Crumb model per record kind; published files are COMIC text and payloads are Crumb bytes. Canonical text lets a signature cover the served bytes, keeps the files readable and diffable, and ties the format to no one language. JSON is not a registry format, and no client reads an earlier JSON form.
 - **An event's id is the SHA-256 of its file's COMIC bytes,** and each event file's root is its own kind's model. What the feed signs is what the registry serves, and equal bytes never mean two kinds.
