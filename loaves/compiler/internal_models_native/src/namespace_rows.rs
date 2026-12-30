@@ -3,7 +3,7 @@
 mod extensions;
 
 use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions, callable_result_export_description};
-use crate::crumb_rows::{field_value, operation_budget, required_value};
+use crate::crumb_rows::{field_value, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
 use crate::namespace_schema::{
     API_METHOD_DESCRIPTION, CALLABLE_RESULT_DEPENDENCY, CHECKED_SCALAR_KEYS, METHOD_READ_DECORATORS,
@@ -12,12 +12,16 @@ use crate::namespace_schema::{
     checked_namespace_interface_description, checked_scalar_key_description, decorated_method_description,
     namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root, rich_type_ref_description,
 };
-use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
+#[cfg(test)]
+use crate::plan_wire_rows::write_wire;
+use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire_with_budget};
 use crate::record_lengths::record_length;
 use internal_models_bindings::{
-    AbsentPolicy, Budget, Description, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead,
-    RowRequest, Value, ValueField, binary_message, build_value, codec_allowance, crumb_message, depth_allowance,
-    refusal, settle, value_hash, view_len, view_request,
+    AbsentPolicy, Budget, CompilerRecordWork, Description, IntegerValue, MapEntry, MappedView, Projection,
+    RowAdmission, RowRead, RowRequest, Value, ValueField, binary_message, codec_allowance, crumb_message,
+    depth_allowance, encoded_record_budget, record_work_child, record_work_container, record_work_entry,
+    record_work_field, record_work_finish, record_work_hash_budget, record_work_leaf, record_work_refusal,
+    record_work_wire_budget, refusal, settle, value_hash, view_len, view_request,
 };
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -82,15 +86,21 @@ fn selector_number(value: &[u8]) -> Result<u64, String> {
         .fold(0_u64, |result, byte| (result << 8) | u64::from(*byte)))
 }
 
-/// Convert compiler fields into Crumb value fields, marking the reserved documentation and coordinate selectors
-/// noncanonical.
-fn fields(values: &[NamespaceField], shape: &mut NamespaceShape) -> Result<Vec<ValueField>, String> {
+/// Convert fields with their canonical policies and transfer child metrics into an optional parent record metric.
+fn fields(
+    values: &[NamespaceField],
+    shape: &mut NamespaceShape,
+    mut work: Option<&mut CompilerRecordWork>,
+) -> Result<Vec<ValueField>, String> {
     values
         .iter()
         .map(|field| {
             let key = selector(field.identity)?;
             let canonical = namespace_field_is_canonical(&key);
             let mut projected = field_value(&key, logical_with_shape(&field.value, shape)?, canonical);
+            if let Some(work) = work.as_deref_mut() {
+                record_work_field(work, &shape.take_work()?)?;
+            }
             if field.identity == METHOD_READ_DECORATORS {
                 shape.method_reads = true;
                 projected.absent = AbsentPolicy::Empty;
@@ -119,11 +129,33 @@ struct NamespaceShape {
     result_dependencies: bool,
     registries: bool,
     check_known_scalars: bool,
+    /// Only namespace and callable aggregate boundaries request metrics during their existing projection.
+    track_work: bool,
+    /// The latest projected child's scalar metrics; its parent takes them before visiting another child.
+    last_work: Option<CompilerRecordWork>,
 }
 
-/// Detect declared extensions during projection so ordinary namespaces retain their exact byte format.
+impl NamespaceShape {
+    /// Start aggregate metering without changing extension selection or any executable-item caller.
+    fn tracked() -> Self {
+        Self {
+            track_work: true,
+            ..Self::default()
+        }
+    }
+
+    /// Transfer the latest child's metrics to its parent without retaining a parallel metric tree.
+    fn take_work(&mut self) -> Result<CompilerRecordWork, String> {
+        self.last_work
+            .take()
+            .ok_or_else(|| "compiler record projection has no completed work metric".to_owned())
+    }
+}
+
+/// Detect declared extensions and optionally collect scalar metrics during the same value projection.
 fn logical_with_shape(cell: &NamespaceAtom, shape: &mut NamespaceShape) -> Result<Value, String> {
-    Ok(match cell {
+    let mut work = if shape.track_work { Some(atom_work(cell)?) } else { None };
+    let value = match cell {
         NamespaceAtom::Text(s) => Value::Text(s.clone()),
         NamespaceAtom::Binary(data) => Value::Binary(data.clone()),
         NamespaceAtom::Flag(flag) => Value::Boolean(*flag),
@@ -134,41 +166,80 @@ fn logical_with_shape(cell: &NamespaceAtom, shape: &mut NamespaceShape) -> Resul
         NamespaceAtom::Real(number) => Value::Float(64, number.to_bits().to_be_bytes().to_vec()),
         NamespaceAtom::Missing => Value::NoneValue,
         NamespaceAtom::Present(items) => match items.as_slice() {
-            [item] => Value::Some(vec![logical_with_shape(item, shape)?]),
+            [item] => Value::Some(project_items(std::slice::from_ref(item), shape, &mut work)?),
             _ => return Err("namespace option needs one value".into()),
         },
-        NamespaceAtom::Items(items) => Value::List(
-            items
-                .iter()
-                .map(|item| logical_with_shape(item, shape))
-                .collect::<Result<_, _>>()?,
-        ),
-        NamespaceAtom::TupleItems(items) => Value::Tuple(
-            items
-                .iter()
-                .map(|item| logical_with_shape(item, shape))
-                .collect::<Result<_, _>>()?,
-        ),
+        NamespaceAtom::Items(items) => Value::List(project_items(items, shape, &mut work)?),
+        NamespaceAtom::TupleItems(items) => Value::Tuple(project_items(items, shape, &mut work)?),
         NamespaceAtom::Mapping(pairs) => Value::Map(
             pairs
                 .iter()
                 .map(|entry| {
-                    Ok(MapEntry {
-                        key: logical_with_shape(&entry.key, shape)?,
-                        value: logical_with_shape(&entry.value, shape)?,
-                    })
+                    let key = logical_with_shape(&entry.key, shape)?;
+                    let key_work = if shape.track_work {
+                        Some(shape.take_work()?)
+                    } else {
+                        None
+                    };
+                    let value = logical_with_shape(&entry.value, shape)?;
+                    if let (Some(work), Some(key_work)) = (work.as_mut(), key_work) {
+                        record_work_entry(work, &key_work, &shape.take_work()?)?;
+                    }
+                    Ok(MapEntry { key, value })
                 })
                 .collect::<Result<_, String>>()?,
         ),
-        NamespaceAtom::Fields(items) => Value::Record(fields(items, shape)?),
+        NamespaceAtom::Fields(items) => Value::Record(fields(items, shape, work.as_mut())?),
         NamespaceAtom::Alternative(identity, items) => {
             shape.rich |= *identity == SIGNATURE_PARAM;
             shape.check_known_scalars |= CHECKED_SCALAR_KEYS
                 .iter()
                 .any(|(key, _)| *key == &identity.to_be_bytes()[2..]);
-            Value::Enum(selector(*identity)?, fields(items, shape)?)
+            Value::Enum(selector(*identity)?, fields(items, shape, work.as_mut())?)
         }
-    })
+    };
+    if let Some(work) = work.as_mut() {
+        record_work_finish(work)?;
+    }
+    shape.last_work = work;
+    Ok(value)
+}
+
+/// Start the Incan policy's scalar or container metric using only this node's already available shape and length.
+fn atom_work(cell: &NamespaceAtom) -> Result<CompilerRecordWork, String> {
+    match cell {
+        NamespaceAtom::Text(value) => record_work_leaf(7, record_length(value.len())),
+        NamespaceAtom::Binary(value) => record_work_leaf(8, record_length(value.len())),
+        NamespaceAtom::Flag(_) => record_work_leaf(2, 0),
+        NamespaceAtom::Signed(_) | NamespaceAtom::WideSigned(_) => record_work_leaf(3, 0),
+        NamespaceAtom::Unsigned(_) | NamespaceAtom::WideUnsigned(_) => record_work_leaf(4, 0),
+        NamespaceAtom::Real(_) => record_work_leaf(5, 0),
+        NamespaceAtom::Missing => record_work_leaf(0, 0),
+        NamespaceAtom::Present(_) => record_work_container(1),
+        NamespaceAtom::Items(_) => record_work_container(10),
+        NamespaceAtom::TupleItems(_) => record_work_container(11),
+        NamespaceAtom::Mapping(_) => record_work_container(13),
+        NamespaceAtom::Fields(_) => record_work_container(14),
+        NamespaceAtom::Alternative(_, _) => record_work_container(15),
+    }
+}
+
+/// Project sequence children and transfer each completed metric before the next child reuses the scalar slot.
+fn project_items(
+    items: &[NamespaceAtom],
+    shape: &mut NamespaceShape,
+    work: &mut Option<CompilerRecordWork>,
+) -> Result<Vec<Value>, String> {
+    items
+        .iter()
+        .map(|item| {
+            let value = logical_with_shape(item, shape)?;
+            if let Some(work) = work.as_mut() {
+                record_work_child(work, &shape.take_work()?)?;
+            }
+            Ok(value)
+        })
+        .collect()
 }
 
 /// Reconstruct compiler fields from admitted value fields, decoding each six-byte identity.
@@ -365,33 +436,71 @@ impl PreparedNamespaceReader {
         })
     }
 
-    /// Decode owned namespace bytes.
+    /// Decode one bounded owned namespace with an allowance derived from this envelope's actual length.
     pub fn decode(&self, encoded: &[u8]) -> Result<NamespaceAtom, String> {
-        let mut budget = graph_read_budget()?;
-        let row = self.reader.admit(encoded, &mut budget, &mut Vec::new())?;
-        decode_admitted(&row, &mut budget)
+        let record = "checked_namespace.CheckedNamespaceInterface";
+        let mut budget = record_input_budget(record, record_length(encoded.len()))?;
+        let row = record_phase(record, "admit", &mut budget, |budget| {
+            self.reader.admit(encoded, budget, &mut Vec::new())
+        })?;
+        record_phase(record, "decode", &mut budget, |budget| decode_admitted(&row, budget))
     }
 
-    /// Decode the namespace in place through the same referenced dictionary.
+    /// Decode the mapped namespace through the same dictionary and encoded-length work policy as owned bytes.
     pub fn decode_view(&self, view: &MappedView) -> Result<NamespaceAtom, String> {
-        let mut budget = graph_read_budget()?;
-        let row = self.reader.admit_view(view, &mut budget)?;
-        decode_admitted(&row, &mut budget)
+        let record = "checked_namespace.CheckedNamespaceInterface";
+        let mut budget = record_input_budget(record, view_len(view))?;
+        let row = record_phase(record, "admit", &mut budget, |budget| {
+            self.reader.admit_view(view, budget)
+        })?;
+        record_phase(record, "decode", &mut budget, |budget| decode_admitted(&row, budget))
     }
 
-    /// Read only the advertised identity fields of owned bytes.
+    /// Admit owned bytes under their own extent allowance and materialize only the advertised identity fields.
     pub fn identity(&self, encoded: &[u8], schema: u32) -> Result<NamespaceIdentity, String> {
-        let mut budget = graph_read_budget()?;
-        let row = self.reader.admit(encoded, &mut budget, &mut Vec::new())?;
-        identity_admitted(&row, schema, &mut budget)
+        let record = "checked_namespace.CheckedNamespaceInterface";
+        let mut budget = record_input_budget(record, record_length(encoded.len()))?;
+        let row = record_phase(record, "admit", &mut budget, |budget| {
+            self.reader.admit(encoded, budget, &mut Vec::new())
+        })?;
+        record_phase(record, "identity", &mut budget, |budget| {
+            identity_admitted(&row, schema, budget)
+        })
     }
 
-    /// Recover the exact identity from an older namespace envelope already held by a mapped view.
+    /// Recover mapped identity fields under the same encoded-length allowance and current revisions as owned bytes.
     pub fn identity_view(&self, view: &MappedView, schema: u32) -> Result<NamespaceIdentity, String> {
-        let mut budget = graph_read_budget()?;
-        let row = self.reader.admit_view(view, &mut budget)?;
-        identity_admitted(&row, schema, &mut budget)
+        let record = "checked_namespace.CheckedNamespaceInterface";
+        let mut budget = record_input_budget(record, view_len(view))?;
+        let row = record_phase(record, "admit", &mut budget, |budget| {
+            self.reader.admit_view(view, budget)
+        })?;
+        record_phase(record, "identity", &mut budget, |budget| {
+            identity_admitted(&row, schema, budget)
+        })
     }
+}
+
+/// Derive an independent admission allowance from bounded encoded bytes, naming a refusal before a budget exists.
+fn record_input_budget(record: &str, length: i64) -> Result<Budget, String> {
+    record_setup(record, "prepare read", encoded_record_budget(length))
+}
+
+/// Locate projection or budget-construction errors that occur before any Crumb request spends an allowance.
+fn record_setup<T>(record: &str, phase: &str, result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|reason| format!("INCAN-I0114: {record}: {phase}: {reason}"))
+}
+
+/// Run one existing codec phase and pass its original/remaining counters to the Incan diagnostic policy on refusal.
+fn record_phase<T>(
+    record: &str,
+    phase: &str,
+    budget: &mut Budget,
+    operation: impl FnOnce(&mut Budget) -> Result<T, String>,
+) -> Result<T, String> {
+    let (bytes, elements) = codec_allowance(budget);
+    operation(budget)
+        .map_err(|reason| record_work_refusal(&record.to_owned(), &phase.to_owned(), &reason, budget, bytes, elements))
 }
 
 /// Admit the original type shape or the published extension used by a rich signature.
@@ -481,12 +590,17 @@ pub fn identify_prepared_namespace_view(
     reader.identity_view(view, schema)
 }
 
-/// Encode a checked namespace interface.
+/// Encode a namespace with work measured during its existing projection; extension completion retains its byte form.
 pub fn encode_namespace_interface(root: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    let mut shape = NamespaceShape::default();
-    let mut value = logical_with_shape(root, &mut shape)?;
+    let record = "checked_namespace.CheckedNamespaceInterface";
+    let mut shape = NamespaceShape::tracked();
+    let mut value = record_setup(record, "project", logical_with_shape(root, &mut shape))?;
     extensions::complete(&mut value, &shape)?;
-    namespace_writer(&shape)?.write(value, &mut graph_read_budget()?)
+    let work = shape.take_work()?;
+    let mut budget = record_setup(record, "prepare encode", record_work_wire_budget(&work))?;
+    record_phase(record, "encode", &mut budget, |budget| {
+        namespace_writer(&shape)?.write(value, budget)
+    })
 }
 
 /// Decode a checked namespace interface without a prepared reader.
@@ -806,63 +920,96 @@ crate::incan_debug::incan_debug!(NamespacePublication {
     semantic_interface
 });
 
-/// Hash the same checked rows the compiler emits; canonical field selection preserves expansion identity.
+/// Publish the same checked rows and canonical digest with independent measured write/hash allowances.
 pub fn publish_namespace_interface(root: &NamespaceAtom) -> Result<NamespacePublication, String> {
-    let mut shape = NamespaceShape::default();
-    let mut value = logical_with_shape(root, &mut shape)?;
+    let record = "checked_namespace.CheckedNamespaceInterface";
+    let mut shape = NamespaceShape::tracked();
+    let mut value = record_setup(record, "project", logical_with_shape(root, &mut shape))?;
     extensions::complete(&mut value, &shape)?;
-    let interface = namespace_writer(&shape)?.write(value.clone(), &mut graph_read_budget()?)?;
-    let mut budget = operation_budget(0)?;
-    let semantic = value_hash(value, &Projection::Canonical, &mut budget, false).map_err(|e| crumb_message(&e))?;
+    let work = shape.take_work()?;
+    let mut write_budget = record_setup(record, "prepare encode", record_work_wire_budget(&work))?;
+    let interface = record_phase(record, "encode", &mut write_budget, |budget| {
+        // The writer and canonical hash consume independent owned logical values, as before.
+        namespace_writer(&shape)?.write(value.clone(), budget)
+    })?;
+    let mut budget = record_setup(record, "prepare canonical hash", record_work_hash_budget(&work))?;
+    let semantic = record_phase(record, "canonical hash", &mut budget, |budget| {
+        value_hash(value, &Projection::Canonical, budget, false).map_err(|error| crumb_message(&error))
+    })?;
     Ok(NamespacePublication {
         interface,
         semantic_interface: semantic.digest,
     })
 }
 
-/// Keep the full checked product and its integrity witness in the same schema-bound Crumb row.
+/// Keep the existing product/checksum envelope while measuring each aggregate's work during its normal projection.
 pub fn encode_callable_inventory(root: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    let mut shape = NamespaceShape::default();
-    let mut value = logical_with_shape(root, &mut shape)?;
+    let record = "callable_products.CallableInventory";
+    let mut shape = NamespaceShape::tracked();
+    let mut value = record_setup(record, "project", logical_with_shape(root, &mut shape))?;
     extensions::complete(&mut value, &shape)?;
-    let mut budget = operation_budget(0)?;
-    let checksum = value_hash(value.clone(), &Projection::Object, &mut budget, false).map_err(|e| crumb_message(&e))?;
+    let work = shape.take_work()?;
+    let mut budget = record_setup(record, "prepare object hash", record_work_hash_budget(&work))?;
+    let checksum = record_phase(record, "object hash", &mut budget, |budget| {
+        value_hash(value.clone(), &Projection::Object, budget, false).map_err(|error| crumb_message(&error))
+    })?;
+    let mut envelope_work = record_work_container(14)?;
+    record_work_field(
+        &mut envelope_work,
+        &record_work_leaf(8, record_length(checksum.digest.len()))?,
+    )?;
+    record_work_field(&mut envelope_work, &work)?;
+    record_work_finish(&mut envelope_work)?;
     let envelope = Value::Record(vec![
         required_value(b"digest", Value::Binary(checksum.digest)),
         required_value(b"produc", value),
     ]);
     let (descriptions, _) = callable_descriptions(shape.rich, shape.result_dependencies);
-    write_wire(CALLABLE_PRODUCT, &descriptions, envelope)
+    let mut budget = record_setup(record, "prepare encode", record_work_wire_budget(&envelope_work))?;
+    record_phase(record, "encode", &mut budget, |budget| {
+        write_wire_with_budget(CALLABLE_PRODUCT, &descriptions, envelope, budget)
+    })
 }
 
-/// Authenticate all fields, including the current source positions, before rebuilding any callable.
+/// Restore the admitted product once, then hash its normal projection without cloning its complete logical tree.
 pub fn decode_callable_inventory(encoded: &[u8]) -> Result<NamespaceAtom, String> {
+    let record = "callable_products.CallableInventory";
     let (descriptions, type_ref) = callable_descriptions(false, false);
     let reader = revision_reader(CALLABLE_PRODUCT, &descriptions, type_ref, "callable publication")?
         .with_revision(descriptions.len() - 2, callable_result_export_description())?;
-    let mut budget = graph_read_budget()?;
-    let row = reader.admit(encoded, &mut budget, &mut Vec::new())?;
-    let (bytes, elements) = codec_allowance(&budget);
-    let decoded = row.read_record(0, bytes, elements, depth_allowance(&budget));
-    settle(&decoded, &mut budget).map_err(|error| binary_message(&error))?;
-    let envelope = build_value(decoded).map_err(|error| binary_message(&error))?;
-    let Value::Record(fields) = envelope else {
+    let mut budget = record_input_budget(record, record_length(encoded.len()))?;
+    let row = record_phase(record, "admit", &mut budget, |budget| {
+        reader.admit(encoded, budget, &mut Vec::new())
+    })?;
+    let envelope = record_phase(record, "decode", &mut budget, |budget| decode_admitted(&row, budget))?;
+    let (stored, product) = callable_product(envelope)?;
+    let mut shape = NamespaceShape::tracked();
+    let value = record_setup(record, "project checksum", logical_with_shape(&product, &mut shape))?;
+    let work = shape.take_work()?;
+    let mut budget = record_setup(record, "prepare object hash", record_work_hash_budget(&work))?;
+    let checksum = record_phase(record, "object hash", &mut budget, |budget| {
+        value_hash(value, &Projection::Object, budget, false).map_err(|error| crumb_message(&error))
+    })?;
+    if stored != checksum.digest {
+        return Err("callable publication checksum differs".into());
+    }
+    Ok(product)
+}
+
+/// Transfer the authenticated envelope's digest and product out of their fields without copying either payload.
+fn callable_product(envelope: NamespaceAtom) -> Result<(Vec<u8>, NamespaceAtom), String> {
+    let NamespaceAtom::Fields(fields) = envelope else {
         return Err("invalid callable publication".into());
     };
-    if fields.len() != 2 || fields[0].identity != b"digest" || fields[1].identity != b"produc" {
+    let [digest, product] =
+        <[NamespaceField; 2]>::try_from(fields).map_err(|_| "invalid callable publication fields".to_owned())?;
+    if digest.identity != selector_number(b"digest")? || product.identity != selector_number(b"produc")? {
         return Err("invalid callable publication fields".into());
     }
-    let mut budget = operation_budget(0)?;
-    let checksum =
-        value_hash(fields[1].value.clone(), &Projection::Object, &mut budget, false).map_err(|e| crumb_message(&e))?;
-    match &fields[0].value {
-        Value::Binary(stored) if *stored != checksum.digest => {
-            return Err("callable publication checksum differs".into());
-        }
-        Value::Binary(_) => {}
-        _ => return Err("missing callable publication checksum".into()),
-    }
-    atom(&fields[1].value)
+    let NamespaceAtom::Binary(stored) = digest.value else {
+        return Err("missing callable publication checksum".into());
+    };
+    Ok((stored, product.value))
 }
 
 #[cfg(test)]

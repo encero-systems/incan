@@ -1,0 +1,300 @@
+"""Exercise callable inventory capacity with checked source headers and explicitly opaque owner payloads."""
+
+from rust::incan_frontend::lexer import lex
+from rust::incan_frontend::parser import parse
+from rust::incan_frontend::typechecker import CheckedNamespaceInterface, TypeChecker, to_atom
+from callable_schema import CALLABLE_PRODUCT, callable_descriptions
+from crumb_rows import required_value
+from namespace_rows import NamespaceAtom, NamespaceField, decode_callable_inventory, encode_callable_inventory
+from plan_wire_rows import admit_wire, read_wire, write_wire
+from std.primitives.crumb import Budget, CrumbFailure
+from std.primitives.crumb.hashes import value_hash
+from std.primitives.crumb.values import Projection, Value
+
+# These selectors are the existing callable and checked-namespace schema identities.
+const API: u64 = 22824842343497u64
+const DECLARATIONS: u64 = 59248065014144u64
+const IDENTITIES: u64 = 21746309882096u64
+const ARGUMENT: u64 = 224425159272307u64
+const FUNCTION: u64 = 219917106479829u64
+const NAMESPACE: u64 = 162014550503162u64
+const ENVIRONMENT: u64 = 204863582903206u64
+const ORIGIN: u64 = 26525135469642u64
+const CALLABLES: u64 = 242043267372087u64
+const ENTRIES: u64 = 149328980117527u64
+const IDENTITY: u64 = 115033893925764u64
+const CANONICAL: u64 = 15318956776891u64
+const PUBLIC: u64 = 46552618129525u64
+const MUTATION: u64 = 232217778539102u64
+const PACKAGE: u64 = 207027911002224u64
+const VERSION: u64 = 101863529974988u64
+const SOURCE_PATH: u64 = 146775254747090u64
+const REPLAY: u64 = 225582357629715u64
+const EXPORT: u64 = 133013727972949u64
+const DECLARATION_NAME: u64 = 235552561301414u64
+const KIND: u64 = 12265375465139u64
+const LOCATION: u64 = 253896624236677u64
+const SIGNATURE: u64 = 28792427759594u64
+const SCOPE: u64 = 251177442890846u64
+const SPAN: u64 = 206641408467676u64
+const OWNERSHIP: u64 = 1889809718500u64
+const NAME: u64 = 143637992173787u64
+const EMITTED_NAME: u64 = 233208837448049u64
+const TYPE_PARAMS: u64 = 129638921579902u64
+const PARAMS: u64 = 178169520514428u64
+const RETURN_TYPE: u64 = 70909366234228u64
+const ASYNC: u64 = 85846925962291u64
+const HEADER: u64 = 33009048903071u64
+const MEANING: u64 = 250730523328121u64
+const HEADER_SOURCE: u64 = 147005434159914u64
+const SOURCE: u64 = 72359051835970u64
+const READS: u64 = 58715678174390u64
+const DECLARATION: u64 = 188897206336556u64
+const LOCAL: u64 = 41504653058963u64
+const FINAL: u64 = 128781339699927u64
+const CONTEXTS: u64 = 113353821959793u64
+const BODY: u64 = 38540945185934u64
+
+
+pub def callable_inventory_capacity() -> Result[None, str]:
+    """
+    Exercise the typed callable codec; opaque checker/body bytes make no frontend reuse claim.
+
+    1. Publish generated checked headers with both occurrences retained beyond the old element limit.
+    2. Require the exact old element allowance to refuse their Object hash.
+    3. Preserve the full-object checksum on round-trip and refuse truncation or a forged checksum.
+    """
+    # 1. Repeated headers and their four parameters alone cross the old allowance at this size.
+    count = 5085
+    assert 825 * count > 4194304
+    inventory = generated_inventory(count)?
+    encoded = encode_callable_inventory(inventory)?
+    assert encoded[:4] == b"CRMB"
+    # 2. The public hash API proves this precise generated product exceeds the old element ceiling.
+    old_element_limit_refuses(encoded)?
+    # 3. Ordinary decoding authenticates the stored checksum before reconstructing every field.
+    decoded = decode_callable_inventory(encoded)?
+    require_inventory_count(decoded, count)?
+    assert encode_callable_inventory(decoded)? == encoded
+    checksum_refusal()?
+    print(f"typed callable inventory with {count} checked headers and owners: {len(encoded)} bytes")
+    return Ok(None)
+
+
+def require_inventory_count(inventory: NamespaceAtom, count: int) -> Result[None, str]:
+    """Check every complete inventory; checksum and wire equality cover values without assuming field-vector order."""
+    for selector in [NAMESPACE, CALLABLES, ENTRIES]:
+        match selected(inventory, selector)?:
+            NamespaceAtom.Items(items) => assert len(items) == count
+            _ => return Err(f"decoded callable inventory lacks list selector {selector}")
+    return Ok(None)
+
+
+def generated_inventory(count: int) -> Result[NamespaceAtom, str]:
+    """Use accepted source identities/types in the declared codec shape; checker rows and bodies stay opaque."""
+    mut sources: list[str] = []
+    for index in range(count):
+        suffix = str(index)
+        name = "binding" + "".join(list.repeat("0", 25 - len(suffix))) + suffix
+        assert len(name) == 32
+        sources.append(f"pub def {name}(a: int, b: int, c: int, d: int) -> int:\n    return a\n")
+    checked = checked_source("".join(sources))?
+    declarations = selected(selected(checked, API)?, DECLARATIONS)?
+    identities = selected(checked, IDENTITIES)?
+    match (declarations, identities):
+        (NamespaceAtom.Items(api), NamespaceAtom.Mapping(bindings)) =>
+            assert len(api) == count and len(bindings) == count
+            mut namespace: list[NamespaceAtom] = []
+            mut callables: list[NamespaceAtom] = []
+            mut owners: list[NamespaceAtom] = []
+            for index in range(count):
+                function = function_fields(api[index])?
+                canonical = bindings[index].value
+                assert selected(function, NAME)? == bindings[index].key
+                name = text(selected(function, NAME)?)?
+                header = callable_header(canonical, function, name)?
+                span = selected(canonical, SPAN)?
+                namespace.append(NamespaceAtom.TupleItems([span, NamespaceAtom.Text(name)]))
+                callables.append(NamespaceAtom.TupleItems([header, NamespaceAtom.Text("opaque signature")]))
+                owners.append(callable_owner(header, sources[index]))
+            return Ok(
+                record(
+                    [
+                        field(NAMESPACE, NamespaceAtom.Items(namespace)),
+                        field(ENVIRONMENT, NamespaceAtom.Items([])),
+                        field(ORIGIN, module_origin()),
+                        field(CALLABLES, NamespaceAtom.Items(callables)),
+                        field(ENTRIES, NamespaceAtom.Items(owners)),
+                    ],
+                ),
+            )
+        _ => return Err("checked callable source did not retain its API and identity tables")
+
+
+def checked_source(source: str) -> Result[NamespaceAtom, str]:
+    """Project actual accepted source through the public frontend, without invoking private callable adapters."""
+    tokens = lex(source).map_err((errors) => f"callable capacity lexer: {errors:?}")?
+    program = parse(tokens).map_err((errors) => f"callable capacity parser: {errors:?}")?
+    mut checker = TypeChecker.new()
+    checker.set_current_module_path(Some(["provider"]))
+    checker.check_program(program).map_err((errors) => f"callable capacity checker: {errors:?}")?
+    captured = CheckedNamespaceInterface
+        .from_checked("provider", ["provider"], program, checker)
+        .map_err((error) => error.to_string())?
+    match captured:
+        Some(namespace) => return Ok(to_atom(namespace.wire_value().map_err((error) => error.to_string())?))
+        None => return Err("accepted callable source did not produce its checked namespace")
+
+
+def callable_header(canonical: NamespaceAtom, function: NamespaceAtom, name: str) -> Result[NamespaceAtom, str]:
+    """Retain checked identities and parameter types while assigning codec-only signature and replay witnesses."""
+    stable = record(
+        [
+            field(NAMESPACE, selected(canonical, NAMESPACE)?),
+            field(ORIGIN, selected(canonical, ORIGIN)?),
+            field(DECLARATION_NAME, selected(canonical, DECLARATION_NAME)?),
+            field(KIND, selected(canonical, KIND)?),
+            field(LOCATION, NamespaceAtom.Alternative(106193102122679u64, [])),
+            field(SIGNATURE, NamespaceAtom.Present([NamespaceAtom.Text("opaque source signature")])),
+        ],
+    )
+    package_origin = NamespaceAtom.Alternative(
+        98810321547704u64,
+        [
+            field(201317753900914u64, NamespaceAtom.Text("capacity")),
+            field(142187385412536u64, NamespaceAtom.Items([NamespaceAtom.Text("provider")])),
+        ],
+    )
+    replay = record(
+        [
+            field(NAMESPACE, selected(canonical, NAMESPACE)?),
+            field(ORIGIN, package_origin),
+            field(DECLARATION_NAME, selected(canonical, DECLARATION_NAME)?),
+            field(KIND, selected(canonical, KIND)?),
+            field(SCOPE, selected(canonical, SCOPE)?),
+            field(SPAN, selected(canonical, SPAN)?),
+        ],
+    )
+    export = record(
+        [
+            field(OWNERSHIP, selected(function, OWNERSHIP)?),
+            field(NAME, NamespaceAtom.Text(name)),
+            field(EMITTED_NAME, NamespaceAtom.Missing),
+            field(TYPE_PARAMS, selected(function, TYPE_PARAMS)?),
+            field(PARAMS, selected(function, PARAMS)?),
+            field(RETURN_TYPE, selected(function, RETURN_TYPE)?),
+            field(ASYNC, selected(function, ASYNC)?),
+        ],
+    )
+    return Ok(
+        record(
+            [
+                field(IDENTITY, stable),
+                field(CANONICAL, canonical),
+                field(PUBLIC, NamespaceAtom.Flag(true)),
+                field(MUTATION, NamespaceAtom.Items(list.repeat(NamespaceAtom.Missing, 4))),
+                field(PACKAGE, NamespaceAtom.Text("capacity")),
+                field(VERSION, NamespaceAtom.Text("0.0.0")),
+                field(SOURCE_PATH, NamespaceAtom.Items([NamespaceAtom.Text("provider"), NamespaceAtom.Text(name)])),
+                field(REPLAY, replay),
+                field(EXPORT, export),
+            ],
+        ),
+    )
+
+
+def callable_owner(header: NamespaceAtom, source: str) -> NamespaceAtom:
+    """Repeat the header exactly as production does; opaque byte leaves test transport rather than reuse authority."""
+    return record(
+        [
+            field(HEADER, header),
+            field(SIGNATURE, NamespaceAtom.Text("opaque signature")),
+            field(MEANING, NamespaceAtom.Text("opaque meaning")),
+            field(HEADER_SOURCE, NamespaceAtom.Text(source.split("\n")[0])),
+            field(SOURCE, NamespaceAtom.Text(source)),
+            field(READS, NamespaceAtom.Items([])),
+            field(DECLARATION, NamespaceAtom.Binary(b"opaque declaration")),
+            field(LOCAL, NamespaceAtom.Binary(b"opaque local")),
+            field(FINAL, NamespaceAtom.Binary(b"opaque final")),
+            field(CONTEXTS, NamespaceAtom.Items([])),
+            field(BODY, NamespaceAtom.Binary(b"opaque body")),
+        ],
+    )
+
+
+def old_element_limit_refuses(encoded: bytes) -> Result[None, str]:
+    """Isolate the old element ceiling using the actual stored product and the public Object-hash operation."""
+    descriptions, _ = callable_descriptions(false, false)
+    # Materialization uses the encoded extent; only the hash below keeps the exact old allowance.
+    mut reading = Budget
+        .create(len(encoded) * 64 + 1048576, len(encoded) * 16 + 65536, 128)
+        .map_err((error) => error.message())?
+    rows = admit_wire(encoded, descriptions, reading)?
+    product = rows.read_field(0, b"produc", reading).map_err((error) => f"callable product read: {error:?}")?
+    mut old = Budget.create(268435456, 4194304, 128).map_err((error) => error.message())?
+    match value_hash(product, Projection.Object, old):
+        Err(error) => assert error.kind == CrumbFailure.Limit and error.detail == "elements"
+        Ok(_) => return Err("generated callable product did not exceed the old element allowance")
+    return Ok(None)
+
+
+def checksum_refusal() -> Result[None, str]:
+    """Change only a small frame's checksum under the exact declared schema, avoiding extra large publications."""
+    encoded = encode_callable_inventory(generated_inventory(1)?)?
+    assert decode_callable_inventory(encoded[:len(encoded) - 1]).is_err()
+    descriptions, _ = callable_descriptions(false, false)
+    envelope = read_wire(encoded, CALLABLE_PRODUCT, descriptions)?
+    if let Value.Record(fields) = envelope:
+        for selected in fields:
+            if selected.identity == b"produc":
+                forged = Value.Record(
+                    [required_value(b"digest", Value.Binary(b"00000000000000000000000000000000")), selected],
+                )
+                changed = write_wire(CALLABLE_PRODUCT, descriptions, forged)?
+                match decode_callable_inventory(changed):
+                    Err(reason) => assert "callable publication checksum differs" in reason
+                    Ok(_) => return Err("callable codec accepted a forged full-object checksum")
+                return Ok(None)
+    return Err("callable envelope did not retain its declared product field")
+
+
+def function_fields(value: NamespaceAtom) -> Result[NamespaceAtom, str]:
+    """Require the actual checked API declaration to be a function before borrowing its header fields."""
+    if let NamespaceAtom.Alternative(tag, fields) = value:
+        if tag == FUNCTION:
+            return selected(NamespaceAtom.Fields(fields), ARGUMENT)
+    return Err("generated callable API retained a non-function declaration")
+
+
+def selected(value: NamespaceAtom, selector: u64) -> Result[NamespaceAtom, str]:
+    """Select one schema-owned field while keeping an absent or mismatched fixture explicit."""
+    if let NamespaceAtom.Fields(fields) = value:
+        for entry in fields:
+            if entry.identity == selector:
+                return Ok(entry.value)
+    return Err(f"generated callable record lacks selector {selector}")
+
+
+def text(value: NamespaceAtom) -> Result[str, str]:
+    """Require an accepted declaration name's text form."""
+    if let NamespaceAtom.Text(name) = value:
+        return Ok(name)
+    return Err("generated callable name is not text")
+
+
+def module_origin() -> NamespaceAtom:
+    """Use the one-component source module origin retained by the fixture's checker."""
+    return NamespaceAtom.Alternative(
+        265292115272783u64,
+        [field(ARGUMENT, NamespaceAtom.Items([NamespaceAtom.Text("provider")]))],
+    )
+
+
+def field(selector: u64, value: NamespaceAtom) -> NamespaceField:
+    """Bind a field to its existing six-byte schema selector, represented as u64 across the native ABI."""
+    return NamespaceField(identity=selector, value=value)
+
+
+def record(fields: list[NamespaceField]) -> NamespaceAtom:
+    """Preserve one typed record's declared field values."""
+    return NamespaceAtom.Fields(fields)
