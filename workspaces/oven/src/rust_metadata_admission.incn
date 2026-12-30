@@ -179,7 +179,7 @@ def admitted_library(
     environment = package_environment(facet.project, declared, name)
     toolchain = selected_toolchain(request)?
     current = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
+        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root, prior=true,
     )?
     if current.refusal != "":
         if diagnose and recorded_rust_source_removed(Path(facet.project), directory.joinpath("library.d"), arguments)?:

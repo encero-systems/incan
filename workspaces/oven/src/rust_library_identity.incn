@@ -65,6 +65,7 @@ pub def rust_library_producer_key(
     source_root: str = "",
     dep_info: Option[Path] = None,
     state: Option[Path] = None,
+    prior: bool = false,
 ) -> Result[Key, str]:
     """
     Reconcile a Rust library against the actual compiler and exact inputs, independently of installed Incan Loaves.
@@ -72,6 +73,8 @@ pub def rust_library_producer_key(
     A qualified library's namespace derives from authored and linked content and its effective invocation.
     Iteration keeps the stable namespace from `codegen.rust_metadata` so rustc can reuse incremental work.
     An installed seed's proof is reconciled with its recorded policy so an exact match keeps its original artifact.
+    With `prior`, a retained inventory can refuse source selection only when its attribution matches these sources;
+    a scan belonging to other contents supplies no current evidence. Fresh compiler output is always enforced.
     """
     mut compiler = request.native_compiler.clone()
     if compiler == "":
@@ -101,6 +104,7 @@ pub def rust_library_producer_key(
         request.source_pass,
         request.manifests,
         published,
+        prior=prior,
     )?
     if policy != RustLibrarySymbols.Seed and key.digest != "":
         identity = policy.value()
@@ -130,7 +134,7 @@ pub def baked_key(
 ) -> Result[Option[Key], str]:
     """The native key and observations, when the dependency evidence admits reusable publication."""
     match rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, source_root=source_root,
+        facet, directory, arguments, environment, request, toolchain, source_root=source_root, prior=true,
     ):
         Err(reason) =>
             if directory.joinpath("library.d").is_file():

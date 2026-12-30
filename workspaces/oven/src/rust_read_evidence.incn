@@ -1,0 +1,77 @@
+"""Bind a retained Rust dependency inventory to the input contents its completed producer actually read."""
+
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.record_rows import StoreRow, optional_text, optional_text_cell
+from pub::internal_models.graph_crumb_fields import text
+from build_state import read_build_state
+from publication import publish_binary
+from unit_freshness import Key
+
+pub const READ_SOURCE_MEMBER: str = "library.read-sources"
+
+
+pub def read_source_inputs(directory: Path) -> Result[Option[list[str]], str]:
+    """Read the typed attribution once; old text or another Crumb schema supplies no retained evidence."""
+    return read_build_state(directory.joinpath(READ_SOURCE_MEMBER), (data) => decode_read_sources(data))
+
+
+pub def record_read_sources(directory: Path, key: Key) -> Result[Path, str]:
+    """Publish existing native input facts in typed fields without rereading or hashing compiler inputs."""
+    data = encode_read_sources(key.parts).map_err(
+        (error) => f"{directory.0}: cannot retain Rust read attribution: {error}; "
+        + "scan the current sources and record all native input dimensions before retaining their read evidence",
+    )?
+    path = directory.joinpath(READ_SOURCE_MEMBER)
+    publish_binary(path, data)?
+    return Ok(path)
+
+
+def read_sources_row() -> StoreRow:
+    """Give every native input dimension its own required field; macro facts are a paired optional extension."""
+    return StoreRow.define(b"rrsrc1\x00", "incan.oven.rust-read-sources/1", [
+        ("compiler", "string"), ("command", "string"), ("sources", "string"),
+        ("artifacts", "string"), ("environment", "string"),
+        ("macro_authority", "option<string>"), ("macro_sources", "option<string>"),
+    ])
+
+
+def encode_read_sources(parts: list[str]) -> Result[bytes, str]:
+    """Project the native key's fixed dimensions before its symbol-policy wrapper into the typed row."""
+    inputs = [part for part in parts if not part.startswith("symbols ")]
+    if len(inputs) != 5 and len(inputs) != 7:
+        return Err("the native producer does not name five input dimensions and an optional macro pair")
+    prefixes = ["compiler ", "command ", "sources ", "artifacts ", "environment "]
+    mut cells = [Value.Text(input_dimension(inputs[index], prefixes[index])?) for index in range(5)]
+    mut authority: Option[str] = None
+    mut sources: Option[str] = None
+    if len(inputs) == 7:
+        authority = Some(input_dimension(inputs[5], "macro-authority ")?)
+        sources = Some(input_dimension(inputs[6], "macro-sources ")?)
+    cells.extend([optional_text_cell(authority), optional_text_cell(sources)])
+    return store_result(read_sources_row().encode(READ_SOURCE_MEMBER, cells))
+
+
+def input_dimension(part: str, prefix: str) -> Result[str, str]:
+    """Require the producer's exact ordered dimension and retain only its value in the stored field."""
+    if not part.startswith(prefix) or len(part) == len(prefix):
+        return Err(f"the native producer has no complete {prefix.strip()} input dimension")
+    return Ok(part[len(prefix):])
+
+
+def decode_read_sources(data: bytes) -> Result[list[str], str]:
+    """Restore the same ordered native dimensions only from the complete current typed attribution."""
+    cells = store_result(read_sources_row().decode(READ_SOURCE_MEMBER, data))?
+    mut parts = [
+        f"compiler {text(cells[0])?}", f"command {text(cells[1])?}", f"sources {text(cells[2])?}",
+        f"artifacts {text(cells[3])?}", f"environment {text(cells[4])?}",
+    ]
+    authority = store_result(optional_text(READ_SOURCE_MEMBER, cells[5]))?
+    sources = store_result(optional_text(READ_SOURCE_MEMBER, cells[6]))?
+    match (authority, sources):
+        (Some(grant), Some(authored)) =>
+            parts.extend([f"macro-authority {grant}", f"macro-sources {authored}"])
+        (None, None) => pass
+        _ => return Err("Rust read attribution has an incomplete macro input pair")
+    return Ok(parts)

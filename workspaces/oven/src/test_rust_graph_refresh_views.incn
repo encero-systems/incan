@@ -14,6 +14,7 @@ from rust_bakery import seal_rust
 from rust_library_item_paths import declaration_set, graph_fact_set_suffix
 from rust_library_items import graph_members
 from rust_portable import record_portable
+from rust_read_evidence import READ_SOURCE_MEMBER
 from unit_freshness import Key
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from freshness_fixtures import counted_rust_compilers, write
@@ -127,7 +128,9 @@ pub def test_a_graph_refresh_keeps_the_project_view_of_its_library(mut env: Test
     record_portable(old_directory, native, outputs)?
     _ = seal_rust(
         store, fingerprint(["previous receipt publication", root.0])?, first_fact.name, native.digest, [],
-        old_directory, outputs, [old_directory.joinpath("library.portable-inputs")], facet.project, [],
+        old_directory, outputs, [
+            old_directory.joinpath("library.portable-inputs"), old_directory.joinpath(READ_SOURCE_MEMBER),
+        ], facet.project, [],
     )?
 
     # 2. Only the graph observer changes; the new build folder starts from the prior unit's view.

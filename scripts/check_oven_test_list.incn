@@ -29,7 +29,9 @@ const ROOT_ARGUMENT: int = 2
 
 
 def main() -> None:
-    """Report each id the list and the sources disagree on, exiting 1 on a finding and 2 on a source-read or import-syntax failure."""
+    """
+    Report each id the list and sources disagree on; exit 1 on a finding, 2 on a read or import-syntax failure.
+    """
     match options().and_then((root) => check(root)):
         Ok(findings) =>
             for finding in findings:

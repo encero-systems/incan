@@ -79,6 +79,7 @@ from preparation_evidence import PreparationCause, record_compiler_refusal
 from rust_registry import selected_registry
 from target_link import cross_link
 from target_selection import baked_selection
+from rust_read_evidence import READ_SOURCE_MEMBER, record_read_sources
 from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_build import (
     BuiltUnit,
@@ -984,7 +985,7 @@ def compile_local_rust_library(
         outputs = [artifact] + graph_members(graph) + [dependencies]
         record_portable(directory, key, outputs)?
         portable = directory.joinpath("library.portable-inputs")
-        evidence = macro_library_evidence(directory, key, portable)?
+        evidence = macro_library_evidence(directory, key, portable)? + [record_read_sources(directory, key)?]
         seal_rust(
             store,
             identity,
@@ -1030,7 +1031,9 @@ def view_baked_library(
     if not baked_rust(
         store, identity, directory, facet.project, name, toolchain.sysroot,
         private_test_view=request.private_rust_test_views, requires_macro_receipt=has_macro_grant(native),
-        required_members=["library.d", "library.portable-inputs", f"{declared.crate_name}.incngraph"],
+        required_members=[
+            "library.d", "library.portable-inputs", READ_SOURCE_MEMBER, f"{declared.crate_name}.incngraph",
+        ],
     )?:
         return Ok(None)
     marker = declaration_set(directory.joinpath(f"{declared.crate_name}.incngraph"))
@@ -1090,7 +1093,7 @@ def refresh_baked_rust_graph(
     dependencies = directory.joinpath("library.d")
     prior_outputs = [artifact] + graph_members(graph) + [dependencies]
     native = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
+        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root, prior=true,
     )?
     if native.refusal != "" or not portable_reusable(directory, native, prior_outputs)?:
         return Ok(None)
@@ -1111,7 +1114,7 @@ def refresh_baked_rust_graph(
     identity = rust_library_graph_key(native, toolchain.driver)?.digest
     portable = directory.joinpath("library.portable-inputs")
     private_test_view = request.private_rust_test_views
-    evidence = macro_library_evidence(directory, native, portable)?
+    evidence = macro_library_evidence(directory, native, portable)? + [record_read_sources(directory, native)?]
     seal_rust(
         store,
         identity,

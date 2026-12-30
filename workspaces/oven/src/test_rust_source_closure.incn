@@ -14,10 +14,12 @@ from registry_units import RegistryUnits
 from rust_activation import DependencyDomain
 from rust_build import BuiltUnit, RustBuild, rust_output
 from rust_manifest import rust_facet
+from rust_read_evidence import READ_SOURCE_MEMBER, read_source_inputs, record_read_sources
 from rust_units import compile_rust_library
 from scratch import scratch_directory
 from source_loaf import create_source_loaf
 from toolchain import load_toolchain, rust_compiler
+from unit_freshness import Key
 
 
 pub def test_a_rust_input_no_consumer_can_read_is_refused_before_packing() -> Result[None, str]:
@@ -123,10 +125,35 @@ pub def test_a_rust_input_a_condition_or_declaration_covers_is_packed() -> Resul
 pub def test_a_refused_computed_input_is_one_the_compile_cannot_read(mut env: TestEnv) -> Result[None, str]:
     """
     A file can travel and still be closed to the compile: the author's own build refuses the README that admission
-    refuses. It builds from the author's directory and from the admitted copy once the input is declared.
+    refuses. Declared inputs build from the author's directory and its admitted copy. A retained read inventory
+    belongs to its source identity: another library or a removed include is rescanned, while unchanged and restored
+    native producers remain reusable.
     """
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
+    legacy = root.joinpath("legacy")
+    make_directory(legacy)?
+    assert read_source_inputs(legacy)? is None
+    write(
+        legacy.joinpath(READ_SOURCE_MEMBER),
+        "incan.oven.rust-read-sources/0\ncompiler old\ncommand old\nsources old\nartifacts old\nenvironment old",
+    )?
+    assert read_source_inputs(legacy)? is None, "an earlier stored attribution supplied current evidence"
+    dimensions = [
+        "compiler selected", "command selected", "sources authored", "artifacts linked", "environment observed",
+    ]
+    marker = record_read_sources(legacy, Key(digest="fixture", parts=dimensions + ["symbols policy"]))?
+    assert io_result(marker.read_bytes())?[:4] == b"CRMB", "read attribution must be a typed Crumb"
+    assert read_source_inputs(legacy)? == Some(dimensions), "the typed fields changed native input dimensions"
+    governed = dimensions + ["macro-authority granted", "macro-sources authored"]
+    _ = record_read_sources(legacy, Key(digest="fixture", parts=governed))?
+    assert read_source_inputs(legacy)? == Some(governed), "the typed fields lost the macro input pair"
+    match record_read_sources(legacy, Key(digest="fixture", parts=dimensions + ["macro-authority granted"])):
+        Ok(_) => return Err("a producer retained an unpaired macro dimension")
+        Err(reason) => assert "optional macro pair" in reason, reason
+    match record_read_sources(legacy, Key(digest="fixture", parts=["compiler "] + dimensions[1:])):
+        Ok(_) => return Err("a producer retained an empty compiler dimension")
+        Err(reason) => assert "complete compiler input dimension" in reason, reason
     env.set("INCAN_BAKERY", root.joinpath("bakery").0)
     source = 'pub const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));\n'
     loaf = input_loaf(root.joinpath("author"), source, "")?
@@ -147,11 +174,26 @@ pub def test_a_refused_computed_input_is_one_the_compile_cannot_read(mut env: Te
         None => return Err("the declared copy was not admitted")
     _ = compiled(copy, root)?
     # A computed path to one of the unit's own Rust sources needs no declaration.
-    # A store of its own: the reads recorded for one library also judge another of the same name in the same store.
-    env.set("INCAN_BAKERY", root.joinpath("own-bakery").0)
     own = input_loaf(root.joinpath("own"), 'pub const A: &str = include_str!(concat!("inn", "er.rs"));\n', "")?
     _ = loaf_entries(own)?
-    _ = compiled(own, root.joinpath("own-consumer"))?
+    own_consumer = root.joinpath("own-consumer")
+    _ = compiled(own, own_consumer)?
+    assert compiled(own, own_consumer)?.reused, "an unchanged same-named library lost its baked result"
+    # The author's old inventory names README.md. Removing its include and declaration together needs a new scan.
+    write(loaf.joinpath("src/lib.rs"), "pub const A: &str = \"independent\";\n")?
+    write(manifest, str(MANIFEST))?
+    _ = loaf_entries(loaf)?
+    _ = compiled(loaf, root)?
+    assert compiled(loaf, root)?.reused, "the refreshed source inventory was not retained"
+    # Returning to the original content finds its earlier native producer in the same store.
+    write(loaf.joinpath("src/lib.rs"), "\n" + source)?
+    write(manifest, str(MANIFEST) + "[rust.source]\ninputs = ['README.md']\n")?
+    assert compiled(loaf, root)?.reused, "restoring known sources rebuilt their native producer"
+    # Keeping an include while removing only its declaration must still be refused.
+    write(manifest, str(MANIFEST))?
+    match compiled(loaf, root):
+        Ok(_) => return Err("a current inventory authorized an undeclared computed input")
+        Err(reason) => assert 'inputs = ["README.md"] under [rust.source]' in reason, reason
     return Ok(None)
 
 

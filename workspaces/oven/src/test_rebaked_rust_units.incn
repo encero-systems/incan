@@ -15,11 +15,13 @@ from provider_body_work import ProviderBodyWork
 from rust_bakery import baked_rust, seal_rust
 from rust_build import RustBuild
 from rust_macro_files import macro_receipt_name
+from rust_read_evidence import record_read_sources
 from rust_registry import read_registry_units
 from rust_units import build_rust
 from scratch import scratch_directory
 from store_path_conversion import payload_path
 from toolchain import load_toolchain, rust_compiler
+from unit_freshness import Key
 
 # Two unit identities, as fingerprints.
 const FIRST: str = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -81,8 +83,11 @@ def bake(root: Path, identity: str, receipt: str) -> Result[Fact, str]:
         unit="unit", compiler=receipt, invocation="invocation", diagnostics="diagnostics", mode="governed",
         macros=[], policy=[], terminal="success", containment=None, sdk=None,
     ).encode()?)?
+    sources = record_read_sources(directory, Key(digest=identity, parts=[
+        "compiler selected", "command selected", f"sources {identity}", "artifacts linked", "environment observed",
+    ]))?
     return seal_rust(
-        bakery()?, identity, "rust library", "producer", [], directory, outputs, [evidence], root.0, [],
+        bakery()?, identity, "rust library", "producer", [], directory, outputs, [evidence, sources], root.0, [],
     )
 
 

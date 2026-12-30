@@ -627,7 +627,7 @@ def verify_local_installed_producer_rebuild(
     graph_attempts: Path,
     graphs: str,
 ) -> Result[None, str]:
-    """Rebuild the installed fixture with a different compiler, then require shipped source for another rebuild."""
+    """Rebuild from portable evidence in a fresh home, retain warm reuse, then require shipped source again."""
     # An installed producer from another compiler generation is rebuilt from source into this home's store.
     installed_arguments = library_compile_arguments(facet, declared, installed_directory, request, {}, [])?
     installed_environment = package_environment(facet.project, declared, declared.crate_name)
@@ -641,11 +641,13 @@ def verify_local_installed_producer_rebuild(
     )?
     installed_graph = installed_directory.joinpath(f"{declared.crate_name}.incngraph")
     installed_dependencies = installed_directory.joinpath("library.d")
-    record(
-        installed_directory.joinpath("library.oven-inputs"),
-        installed_key,
-        [installed_artifact, installed_graph, installed_dependencies],
-    )?
+    # A release bundle ships a content proof, not this home's location-bound stamp (#4692).
+    record_portable(installed_directory, installed_key, [installed_artifact, installed_graph, installed_dependencies])?
+    for state in [installed_directory, installed_native_state(installed_directory)?]:
+        stamp = state.joinpath("library.oven-inputs")
+        if stamp.is_file():
+            remove(stamp)?
+        assert not stamp.is_file(), f"the fresh installed producer retained a local build stamp at {stamp.0}"
     record(
         installed_directory.joinpath("library.graph-inputs"),
         rust_library_graph_key(installed_key, toolchain.driver)?,
@@ -658,6 +660,12 @@ def verify_local_installed_producer_rebuild(
     assert rebuilt.artifact != installed_artifact.0
     assert read(native_attempts)? == "xxx"
     assert read(graph_attempts)? == graphs + "xx"
+
+    # The first command must settle the same reusable producer as a previously used home would.
+    retained = compile_rust_library(facet, declared, scratch.joinpath("installed-rebuild"), request, {}, [])?
+    assert retained.reused and retained.artifact == rebuilt.artifact
+    assert read(native_attempts)? == "xxx", "warm reuse compiled the installed producer again"
+    assert read(graph_attempts)? == graphs + "xx", "warm reuse observed the installed producer again"
 
     # Without shipped source, the stale installed producer cannot be replaced and says exactly what is missing.
     remove(source)?
