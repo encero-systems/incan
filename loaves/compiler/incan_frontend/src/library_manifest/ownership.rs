@@ -702,8 +702,6 @@ mod tests {
         property_manifest_roundtrip()?;
         let export = source_export()?;
         let replay = CheckedExportReplay::from_checked("provider", "1.0.0", &export)?;
-        let serialized = serde_json::to_string(&replay)?;
-        let replay: CheckedExportReplay = serde_json::from_str(&serialized)?;
         let mut recovered = replay.to_checked()?.renamed("forwarded_view");
         let target = vec!["provider".to_owned(), "view".to_owned()];
         recovered.identity = crate::library_exports::CheckedExportIdentity::reexport(target.clone(), target)

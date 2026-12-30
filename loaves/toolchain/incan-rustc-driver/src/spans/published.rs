@@ -12,27 +12,6 @@ use rustc_span::{
     SourceFileLines, Span, StableSourceFileId, Symbol, SyntaxContext,
 };
 
-/// Serialize each file's coordinate payload once in a native worker packet, without Serde's optional Arc support.
-pub(crate) fn serialize_sources<S: serde::Serializer>(
-    sources: &super::PublishedSources,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(sources.iter().map(|(file, source)| (file, source.as_ref())))
-}
-
-/// Restore the typed packet's file indexes and share them with the worker's frame registrations.
-pub(crate) fn deserialize_sources<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<super::PublishedSources, D::Error> {
-    use serde::Deserialize;
-    std::collections::BTreeMap::<String, PublishedFile>::deserialize(deserializer).map(|sources| {
-        sources
-            .into_iter()
-            .map(|(file, source)| (file, Arc::new(source)))
-            .collect()
-    })
-}
-
 /// Register a file once through the invocation's captured-source registry. Its hash identifies coordinate evidence,
 /// not unavailable text: Blake3 deliberately emits no DWARF source checksum. The custom name prevents a source read.
 pub(super) fn register(map: &SourceMap, logical: &str, index: &PublishedFile) -> Result<Arc<SourceFile>, String> {

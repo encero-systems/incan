@@ -8,6 +8,8 @@
 //! never grants a hit.
 
 mod wire;
+#[cfg(test)]
+pub(crate) use wire::test_fixtures;
 pub use wire::{CallableCheckerRows, CallableProductsError, CallableRowFamily};
 
 use std::collections::btree_map::Entry;
@@ -19,10 +21,9 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::stable_identity::StableIdentityProjection;
 use incan_semantics_core::{CanonicalStableDeclarationContext, CanonicalSymbolId};
 use internal_models_native::CheckerFields;
-use serde::{Deserialize, Serialize};
 
 use super::callable_module::{CheckedCallableModule, CheckedCallableRead, current_candidates_match};
-use super::{CheckedCallableInterface, CheckedDeclarationFingerprints, decode_record, encode_record, invalid};
+use super::{CheckedCallableInterface, CheckedDeclarationFingerprints, invalid};
 use crate::ast::{
     BindingKind, CallArg, Declaration, Expr, FunctionDecl, ImportKind, Literal, ParamKind, Program, Span, Spanned,
     Statement, Type,
@@ -34,37 +35,12 @@ use crate::vocab_ast_bridge::is_synthetic_span;
 
 /// One accepted module's independently reusable scalar declarations. The private codec retains checked evidence,
 /// never an AST that a consumer could mistake for an accepted declaration environment.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct CallableBodyProducts {
     namespace: Vec<(Span, String)>,
     environment: Vec<(Span, String)>,
     interface: CheckedCallableModule,
     entries: Vec<BodyProduct>,
-}
-
-/// Deserialize through the existing admission checks before an immutable product owner can be observed. Derived
-/// deserialization of the public type must obey the same contract as the explicit byte and Crumb readers.
-impl<'de> Deserialize<'de> for CallableBodyProducts {
-    /// Admit the existing transport fields before returning an immutable product set.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            namespace: Vec<(Span, String)>,
-            environment: Vec<(Span, String)>,
-            interface: CheckedCallableModule,
-            entries: Vec<BodyProduct>,
-        }
-        let fields = Fields::deserialize(deserializer)?;
-        let products = Self {
-            namespace: fields.namespace,
-            environment: fields.environment,
-            interface: fields.interface,
-            entries: fields.entries,
-        };
-        products.validate().map_err(serde::de::Error::custom)?;
-        Ok(products)
-    }
 }
 
 /// Accepted scalar headers and exact source inputs retained until the ordinary Body IR producer completes.
@@ -90,8 +66,7 @@ struct BodyInput {
 }
 
 /// One complete positive lookup and the exact source headers that produced its previously accepted signatures.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 struct ReadGuard {
     name: String,
     checked: CheckedCallableRead,
@@ -102,19 +77,15 @@ struct ReadGuard {
 type SignatureInputs = BTreeMap<String, Vec<(Span, String)>>;
 
 /// The complete ordinary Body and its accepted input, bound to the existing callable contract and meaning digest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 struct BodyProduct {
     header: CheckedCallableInterface,
     fingerprints: CheckedDeclarationFingerprints,
     header_source: String,
     source: String,
     reads: Vec<ReadGuard>,
-    #[serde(with = "internal_models_native::checker_record_transport::declaration")]
     declaration: CheckerFields,
-    #[serde(with = "internal_models_native::checker_record_transport::local")]
     local: CheckerFields,
-    #[serde(with = "internal_models_native::checker_record_transport::final_value")]
     final_value: CheckerFields,
     contexts: Vec<(CanonicalSymbolId, CanonicalSymbolId, u32)>,
     body: Body,
@@ -140,6 +111,17 @@ impl CallableBodyProducts {
             entry.fingerprints.body = "forged".into();
         }
         forged
+    }
+
+    /// Remove one owner's read witnesses to test that typed transport never authorizes an incomplete caller.
+    pub(crate) fn with_missing_reads(&self, owner: usize) -> Result<Self, LibraryManifestError> {
+        let mut incomplete = self.clone();
+        let entry = incomplete
+            .entries
+            .get_mut(owner)
+            .ok_or_else(|| invalid("missing callable fixture owner"))?;
+        entry.reads.clear();
+        Ok(incomplete)
     }
 }
 
@@ -273,24 +255,6 @@ impl CallableBodyProducts {
             owner,
             producer_package: package.to_owned(),
         })
-    }
-
-    /// Encode legacy scalar test products with the original checksummed framing. Typed holder facts require
-    /// [`Self::crumb_fields`]; refusing them here prevents the legacy serde adapter from dropping ownership facts.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        if self.entries.iter().any(|entry| {
-            [&entry.declaration, &entry.local, &entry.final_value]
-                .iter()
-                .any(|fields| !fields.held.is_empty())
-        }) {
-            return Err(invalid("value-held dependencies require typed Crumb callable products"));
-        }
-        encode_record(&serde_json::to_vec(self).map_err(|error| invalid(&error.to_string()))?)
-    }
-
-    /// Decode damaged, incomplete or unfamiliar records as a refusal the store owner treats as a cache miss.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        serde_json::from_slice(decode_record(bytes)?).map_err(|error| invalid(&error.to_string()))
     }
 
     /// Admit untrusted products once, authenticating the stored fingerprints against their complete bodies.

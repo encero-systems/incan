@@ -231,6 +231,11 @@ impl LibraryMetadata {
     }
 }
 
+/// Borrow the registered current root and its exact description for publication field-index admission.
+pub(crate) fn publication_model() -> Result<(&'static [u8], &'static Description), String> {
+    Ok((ROOT, &DESCRIPTION))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -58,7 +58,7 @@ pub def decode_native_type_names(encoded: bytes) -> Result[NativeTypeNames, str]
         None => return Err("native type names have no complete view")
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
-    rows = binary_result(read_rows(view, [description()], registry, false, budget))?
+    rows = binary_result(read_rows(view, [native_type_names_description()], registry, false, budget))?
     if rows.len() != 1 or rows.key(0) != SELECTOR[:]:
         return Err("invalid native type names root")
     cells = [
@@ -82,17 +82,17 @@ pub def encode_native_type_names(definitions: Value, roots: Value) -> Result[byt
     # 2. Crumb checks the cells against the declaration while encoding them.
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
-    return crumb_result(write_rows([description()], [row], registry, false, budget))
+    return crumb_result(write_rows([native_type_names_description()], [row], registry, false, budget))
 
 
 pub def native_type_names_schema() -> Result[tuple[bytes, bytes], str]:
     """The archive's exact type-name model identity and root selector, shared with the writer and reader."""
     mut budget = allowance()?
-    digest = crumb_result(description_hash(description().metadata, budget, false))?
+    digest = crumb_result(description_hash(native_type_names_description().metadata, budget, false))?
     return Ok((digest.digest, SELECTOR))
 
 
-def description() -> Description:
+pub def native_type_names_description() -> Description:
     """The native type-name model has one independently addressed field per route group."""
     return model_description(SELECTOR, MODEL, [
         (DEFINITIONS, "definitions", "list<tuple<string,u64,u64>>"),
@@ -291,7 +291,7 @@ pub def decode_native_paths(encoded: bytes) -> Result[NativePathIndex, str]:
         None => return Err("native path index has no complete view")
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
-    rows = binary_result(read_rows(view, [path_description()], registry, false, budget))?
+    rows = binary_result(read_rows(view, [native_paths_description()], registry, false, budget))?
     if rows.len() != 1 or rows.key(0) != PATH_SELECTOR[:]:
         return Err("invalid native path index root")
     # 2. Each list transfers its facts to the lookup that owns them.
@@ -320,17 +320,17 @@ pub def encode_native_paths(
     # 2. Crumb checks the projected cells against the model.
     mut budget = allowance()?
     registry = crumb_result(KindRegistry.create([], budget))?
-    return crumb_result(write_rows([path_description()], [row], registry, false, budget))
+    return crumb_result(write_rows([native_paths_description()], [row], registry, false, budget))
 
 
 pub def native_paths_schema() -> Result[tuple[bytes, bytes], str]:
     """The exact native path-index form bound by the archive's model roster."""
     mut budget = allowance()?
-    digest = crumb_result(description_hash(path_description().metadata, budget, false))?
+    digest = crumb_result(description_hash(native_paths_description().metadata, budget, false))?
     return Ok((digest.digest, PATH_SELECTOR))
 
 
-def path_description() -> Description:
+pub def native_paths_description() -> Description:
     """Declare native paths, substitutions, authority and revisions as separate fields."""
     return model_description(PATH_SELECTOR, PATH_MODEL, [
         (DECLARATIONS, "declarations", "list<tuple<string,u64,option<string>>>"),

@@ -10,8 +10,8 @@ use crate::checker_record_models::CodecFault;
 use crate::checker_records::{CHECKER_PROFILE, from_native_final_fields};
 use crate::compiler_records::{CanonicalSymbolId, DeclarationKind, HirSourceSpan, SymbolNamespace, SymbolOrigin};
 use crate::manifest_cache::{
-    ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_cache,
-    encode_manifest_inventory,
+    ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_identity,
+    encode_manifest_inventory, encode_manifest_inventory_cache,
 };
 use crate::namespace_order::{
     certified_namespace_order, checking_basis_key, encode_checking_basis, encode_import_closures, read_checking_basis,
@@ -265,21 +265,46 @@ fn checker_publication_round_trip() -> Result<(), String> {
     Ok(())
 }
 
-/// A facts record round-trips a payload close to its 128 MiB bound.
-///
-/// The decoded facts of a dependency whose manifest embeds a large Rust ABI (internal_models: 176 MB of JSON) are
-/// retained in this record. Its codec work budget must cover every byte of a record the family admits, or the cache is
-/// never written and each compiler request parses the JSON again.
+/// Retired opaque facts are absent even when their old generic envelope has an intact checksum.
 #[test]
-fn a_facts_record_near_its_bound_round_trips() -> Result<(), String> {
+fn manifest_caches_require_declared_inventory() -> Result<(), String> {
+    use crate::crumb_rows::{ModelField, encode_rows_within, model_description, operation_budget, required_value};
+    use internal_models_bindings::{RowRecord, Value};
+
     let guard = Sha256::digest(b"observed source and compiler").to_vec();
     let digest = Sha256::digest(b"public manifest").to_vec();
-    let payload: Vec<u8> = (0..120 * 1024 * 1024)
-        .map(|index: usize| (index % 251).to_le_bytes()[0])
-        .collect();
-    let facts = encode_manifest_cache("facts", &guard, &digest, &payload)?;
-    let recovered = decode_manifest_cache("facts", &guard, &facts)?;
-    assert!(recovered.digest == digest && recovered.payload == payload);
+    let key = b"lfmfct\x00";
+    let payload = b"retired opaque facts";
+    let mut checksum = Sha256::new();
+    checksum.update(key);
+    checksum.update(&guard);
+    checksum.update(&digest);
+    checksum.update(Sha256::digest(payload));
+    let description = model_description(
+        key,
+        "incan.loaf-manifest-cache/facts/2",
+        &[
+            ModelField::new(b"check_", "checksum", "binary"),
+            ModelField::new(b"guard_", "observed_generation", "binary"),
+            ModelField::new(b"public", "manifest_digest", "binary"),
+            ModelField::new(b"value_", "admitted_value", "binary"),
+        ],
+    );
+    let earlier = encode_rows_within(
+        &description,
+        vec![RowRecord {
+            key: key.to_vec(),
+            value: Value::Record(vec![
+                required_value(b"check_", Value::Binary(checksum.finalize().to_vec())),
+                required_value(b"guard_", Value::Binary(guard.clone())),
+                required_value(b"public", Value::Binary(digest)),
+                required_value(b"value_", Value::Binary(payload.to_vec())),
+            ]),
+        }],
+        8192,
+        &mut operation_budget(8192 * 16)?,
+    )?;
+    assert!(decode_manifest_cache("facts", &guard, &earlier).is_err());
     Ok(())
 }
 
@@ -289,7 +314,7 @@ fn retained_manifest_evidence() -> Result<(), String> {
     let guard = Sha256::digest(b"observed source and compiler").to_vec();
     let other = Sha256::digest(b"changed source or compiler").to_vec();
     let digest = Sha256::digest(b"public manifest").to_vec();
-    let identity = encode_manifest_cache("identity", &guard, &digest, b"")?;
+    let identity = encode_manifest_identity(&guard, &digest)?;
     assert!(identity.starts_with(b"CRMB"));
     assert_eq!(decode_manifest_cache("identity", &guard, &identity)?.digest, digest);
     assert!(decode_manifest_cache("identity", &other, &identity).is_err());
@@ -309,23 +334,20 @@ fn retained_manifest_evidence() -> Result<(), String> {
         install_digest: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
     };
     let summary = encode_manifest_inventory(&row)?;
-    let envelope = encode_manifest_cache("inventory", &guard, &digest, &summary)?;
+    let envelope = encode_manifest_inventory_cache(&guard, &digest, &row)?;
     let recovered = decode_manifest_cache("inventory", &guard, &envelope)?;
     let decoded = decode_manifest_inventory(&recovered.payload)?;
     assert!(recovered.digest == digest && encode_manifest_inventory(&decoded)? == summary);
     assert_eq!(decoded, row);
-    let payload = b"selected native facts";
-    let facts = encode_manifest_cache("facts", &guard, &digest, payload)?;
-    assert_eq!(decode_manifest_cache("facts", &guard, &facts)?.payload, payload);
-    assert!(decode_manifest_cache("facts", &other, &facts).is_err());
-    let index = facts
-        .windows(payload.len())
-        .position(|window| window == payload)
-        .ok_or("payload not stored")?;
-    let mut damaged = facts[..index].to_vec();
-    damaged.extend_from_slice(b"changed! native facts");
-    damaged.extend_from_slice(&facts[index + payload.len()..]);
-    assert!(decode_manifest_cache("facts", &guard, &damaged).is_err());
+    assert!(encode_manifest_inventory_cache(&other[..31], &digest, &row).is_err());
+    assert!(encode_manifest_inventory_cache(&guard, &digest[..31], &row).is_err());
+    let index = envelope
+        .windows(summary.len())
+        .position(|window| window == summary)
+        .ok_or("inventory not stored")?;
+    let mut damaged = envelope;
+    damaged[index + summary.len() - 1] ^= 1;
+    assert!(decode_manifest_cache("inventory", &guard, &damaged).is_err());
     Ok(())
 }
 

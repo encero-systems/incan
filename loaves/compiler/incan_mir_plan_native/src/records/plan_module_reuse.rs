@@ -2,8 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
-
 use super::wire_schema::PLAN_REUSE_SCHEMA;
 use crate::wire::{read_wire, write_wire};
 use crate::{EnumDeclaration, EventReference, ExternalFunction};
@@ -12,8 +10,7 @@ pub(super) mod wire;
 
 /// Compiler-authored attachment to a Plan module. The selected page digest authenticates this attachment together
 /// with the executable products; the context binds it to the checked program and native layout used to produce it.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct PlanModuleReuse {
     /// Checked namespace, exact callable witnesses, linked runtime and joined layout context.
     pub context: String,
@@ -24,13 +21,12 @@ pub struct PlanModuleReuse {
     /// Checked generic requests in first demand order, in their existing producer encoding.
     pub requests: Vec<Vec<u8>>,
     /// Intrinsic carriers introduced in lowering order after the context's exact carrier prefix.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carriers: Vec<EnumDeclaration>,
 }
 
 /// A checked function's contribution beside its independently stored positioned product.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct PlanModuleReuseMember {
     /// The native function, also named in the module directory.
     pub function: String,
@@ -43,8 +39,8 @@ pub struct PlanModuleReuseMember {
 }
 
 /// A nominal declaration used by a member of the admission, at the exact position the joined Plan used.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct PlanModuleReference {
     kind: String,
     index: i64,
@@ -113,23 +109,8 @@ impl PlanModuleReuse {
         write_wire(wire::REUSE.selector, &PLAN_REUSE_SCHEMA, wire::project(self)?)
     }
 
-    /// Decode the compiler-authored attachment from the exact selected page.
+    /// Admit only the current typed attachment from the exact selected page; retired attachments require rebuilding.
     pub fn decode(encoded: &[u8]) -> Result<Self, String> {
-        if encoded.starts_with(b"CRMB") {
-            return Self::decode_typed(encoded);
-        }
-        Self::decode_legacy(encoded)
-    }
-
-    /// Require the typed exchange selector, even when the bytes are an attachment of another record.
-    pub(super) fn decode_typed(encoded: &[u8]) -> Result<Self, String> {
         wire::restore(&read_wire(encoded, wire::REUSE.selector, &PLAN_REUSE_SCHEMA)?)
-    }
-
-    /// Decode the legacy JSON attachment only under a legacy page selector or standalone exchange.
-    pub(super) fn decode_legacy(encoded: &[u8]) -> Result<Self, String> {
-        let summary: Self = serde_json::from_slice(encoded).map_err(|error| error.to_string())?;
-        summary.validate()?;
-        Ok(summary)
     }
 }

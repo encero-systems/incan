@@ -46,6 +46,11 @@ impl TypedArchiveRow {
         (&self.digest, self.selector)
     }
 
+    /// Lend the same outer model used by encoding to publication's borrowed required-field admission.
+    pub(crate) fn publication_model(&self) -> (&'static [u8], &Description) {
+        (self.selector, &self.description)
+    }
+
     /// Write one archive row whose only field is already validated against its closed typed projection.
     pub(crate) fn encode(&self, body: Vec<u8>) -> Result<Vec<u8>, String> {
         let row = encode_graph_row(

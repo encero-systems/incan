@@ -1,12 +1,9 @@
 //! Exercise the wire boundary with issued checked receipts and the retired whole-Plan packet.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
 use incan_lowering::PlanModuleSelection;
-use incan_mir_plan_native::{PLAN_MODULE_SELECTION_PAGE, Plan, source_span};
+use incan_mir_plan_native::PLAN_MODULE_SELECTION_PAGE;
 use sha2::{Digest, Sha256};
 
 const SELECTION_A: &[u8] = include_bytes!("fixtures/plan_module_selection/selection-a.crumb");
@@ -177,48 +174,14 @@ fn verify_received_selection_refusal(
     }
 }
 
-/// Encode the legacy format with its original field order and empty optional companions.
-/// The nested tuples add no framing in Postcard. This fixture has no legacy decoder.
-fn legacy_packet(root: &Path) -> Result<Vec<u8>, postcard::Error> {
-    let span = source_span("legacy.incn", 1, 1);
-    let plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
-    postcard::to_allocvec(&(
-        (
-            plan,
-            "legacy",
-            root.join("legacy"),
-            root,
-            Vec::<String>::new(),
-            root.join("sysroot"),
-            Vec::<(String, PathBuf)>::new(),
-            Vec::<PathBuf>::new(),
-            Vec::<String>::new(),
-            incan_driver::unit::ToolchainAccess::default(),
-            None::<PathBuf>,
-            crate::native_shared::InstalledNative::default(),
-            incan_driver::unit::UnitKind::Program,
-            true,
-        ),
-        (
-            Vec::<crate::library_exports::LibraryFacade>::new(),
-            None::<PathBuf>, // Plan report
-            None::<super::PlanRecordProducts>,
-            None::<Vec<u8>>,                 // Test roster
-            None::<Vec<u8>>,                 // Capability catalog
-            None::<(PathBuf, ())>,           // Loaf publication
-            Vec::<(PathBuf, String)>::new(), // Checked sources
-            None::<PathBuf>,                 // Captured sources
-        ),
-    ))
-}
-
 /// Reject a legacy whole-Plan packet at format admission, with no executable or published companions.
 #[test]
 fn checked_native_handoff_refuses_a_legacy_fixture_packet() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let packet = root.join("legacy.rustc-handoff");
-    let bytes = legacy_packet(root)?;
+    crate::frontend::qualify_positioned_packet()?;
+    let bytes = b"incan.positioned-native-handoff/8\nretired packet".to_vec();
     fs::write(&packet, &bytes)?;
     let refusal = super::serve(&[packet.to_string_lossy().into_owned()]);
     assert!(matches!(refusal, Err(reason) if reason.to_string() == "unsupported checked native handoff format"));

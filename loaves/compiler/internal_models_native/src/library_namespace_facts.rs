@@ -385,6 +385,11 @@ struct LegacyExport {
     source_signature: Option<String>,
 }
 
+/// Borrow the registered current root and its exact description for publication field-index admission.
+pub(crate) fn publication_model() -> Result<(&'static [u8], &'static Description), String> {
+    Ok((SELECTOR, &SHAPE.as_ref().map_err(Clone::clone)?.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

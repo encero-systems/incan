@@ -203,13 +203,22 @@ pub class TypedCellWriter with Walker[CrumbError]:
         return Ok(None)
 
     def integer(mut self, value: i128) -> Result[None, CrumbError]:
-        """Range-check and encode one signed fixed-width integer."""
+        """Encode RFC 173's i128 carrier at its declared width; u8 through u64 retain unsigned cells."""
         match self.node:
             TypeNode.Scalar(kind) =>
                 match kind.integer_facts():
                     Some((true, bits)) =>
                         self.result = Some(integer_cell(IntegerValue.Signed(value), bits // 8, true, self.budget)?)
                         return Ok(None)
+                    Some((false, bits)) =>
+                        if bits <= 64:
+                            match value.try_resize[u128]():
+                                Some(number) =>
+                                    self.result = Some(integer_cell(
+                                        IntegerValue.Unsigned(number), bits // 8, false, self.budget,
+                                    )?)
+                                    return Ok(None)
+                                None => return Err(CrumbError.invalid_input("typed unsigned integer range"))
                     _ => pass
             _ => pass
         return Err(CrumbError.invalid_input("typed signed integer kind"))
@@ -625,12 +634,19 @@ pub class TypedCellSource with Source[CrumbError]:
         return typed_bytes(self.view, self.origin, self.budget).map_err(as_crumb)
 
     def integer(mut self) -> Result[i128, CrumbError]:
-        """Read one signed fixed-width integer directly."""
+        """Read signed integers and u8 through u64 into RFC 173's lossless i128 callback carrier."""
         match self.node:
             TypeNode.Scalar(kind) =>
-                match typed_integer(kind, self.view, self.origin, self.budget).map_err(as_crumb)?:
-                    IntegerValue.Signed(value) => return Ok(value)
-                    IntegerValue.Unsigned(_) => pass
+                match kind.integer_facts():
+                    Some((signed, bits)) =>
+                        if signed or bits <= 64:
+                            match typed_integer(kind, self.view, self.origin, self.budget).map_err(as_crumb)?:
+                                IntegerValue.Signed(value) => return Ok(value)
+                                IntegerValue.Unsigned(value) =>
+                                    match value.try_resize[i128]():
+                                        Some(number) => return Ok(number)
+                                        None => return Err(CrumbError.invalid_input("typed integer callback range"))
+                    None => pass
             _ => pass
         return Err(CrumbError.invalid_input("typed signed integer"))
 

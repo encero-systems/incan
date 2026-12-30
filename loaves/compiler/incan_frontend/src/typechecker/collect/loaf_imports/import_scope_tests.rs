@@ -493,7 +493,7 @@ fn check_reexported_reader(
         let replay = CheckedExportReplay::from_checked("application", "0.1.0", &projected)?;
         for export in [projected, replay.to_checked()?] {
             let manifest = LibraryManifest::from_checked_exports("application", "0.1.0", &[export]);
-            let manifest = LibraryManifest::decode_checked_receipt(&manifest.encode_checked_receipt()?)?;
+            let manifest = manifest.round_trip_checked_interface()?;
             let method = manifest
                 .exports
                 .classes

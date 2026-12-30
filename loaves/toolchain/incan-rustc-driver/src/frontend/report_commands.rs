@@ -379,16 +379,27 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Write the checked report under its normal metadata names, with the manifest as the last publication.
+/// Print the established public metadata JSON view from an already published typed checked interface.
+/// No source is checked and no private metadata sidecar is written by this report.
+pub fn source_metadata_report(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let [manifest] = arguments else {
+        return Err("usage: --source-metadata-report MANIFEST".into());
+    };
+    let report = incan_frontend::library_manifest::compiler_records::source_metadata_report(Path::new(manifest))?;
+    std::io::stdout().lock().write_all(&report)?;
+    Ok(())
+}
+
+/// Write the checked graph and declared library records, with the manifest as the last publication.
 fn write_checked_source_interface(
     directory: &Path,
     report: checked_program::CheckedSourceMetadata,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stem = incan_loaf_names::artifact_stem(&report.manifest.name);
-    let metadata = report.manifest.source_metadata_json()?;
     std::fs::create_dir_all(directory)?;
     std::fs::write(directory.join(format!("{stem}.incngraph")), report.graph)?;
-    std::fs::write(directory.join(format!("{stem}.metadata.json")), metadata)?;
     report
         .manifest
         .write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;

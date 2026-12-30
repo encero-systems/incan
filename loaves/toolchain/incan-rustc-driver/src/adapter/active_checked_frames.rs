@@ -5,7 +5,7 @@ use std::sync::Arc;
 use incan_lowering::{
     LibraryProjection, LoweringError, NativeBodies, OrdinaryDeclarationTables, PreparedOrdinaryFrames,
 };
-use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_type};
+use incan_mir_plan_native::{ExternalFunction, Plan, PlanType, PositionedFunction, SourceSpan, fold_native_type};
 
 use super::super::{CompilationSession, DriverError};
 use super::NativeBodySource;
@@ -231,23 +231,35 @@ impl NativeBodySource for NativeBodies {
         Some(self.admissions())
     }
 
-    /// Read a frame's settled product and hold the calls it makes to the unit's declared native dependencies.
+    /// Transfer a frame's executable to rustc, checking its dependencies against this request's declarations.
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
-        let (function, externals) = self.open(position)?;
-        for used in &externals {
-            if !declarations.externals_for(&used.path).any(|declared| {
-                declared.parameters == used.parameters
-                    && declared.return_type == used.return_type
-                    && declared.type_arguments == used.type_arguments
-            }) {
-                return Err(format!(
-                    "checked body selected an undeclared native dependency `{}` at {}:{}:{}",
-                    used.path, used.span.file, used.span.line, used.span.column
-                ));
-            }
-        }
-        Ok(function)
+        validate_body_dependencies(self.take(position)?, declarations)
     }
+
+    /// Replay a settled report body without consuming a pending native owner, under identical dependency checks.
+    fn read(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        validate_body_dependencies(self.open(position)?, declarations)
+    }
+}
+
+/// Hold both consuming native bodies and reloadable report bodies to the same per-request external declarations.
+fn validate_body_dependencies(
+    (function, externals): (Arc<PositionedFunction>, Vec<ExternalFunction>),
+    declarations: &DeclarationInputs<'_>,
+) -> Result<Arc<PositionedFunction>, String> {
+    for used in &externals {
+        if !declarations.externals_for(&used.path).any(|declared| {
+            declared.parameters == used.parameters
+                && declared.return_type == used.return_type
+                && declared.type_arguments == used.type_arguments
+        }) {
+            return Err(format!(
+                "checked body selected an undeclared native dependency `{}` at {}:{}:{}",
+                used.path, used.span.file, used.span.line, used.span.column
+            ));
+        }
+    }
+    Ok(function)
 }
 
 #[cfg(test)]

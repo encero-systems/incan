@@ -73,9 +73,18 @@ fn digests_accept_only_the_lowercase_form_writers_emit() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Reopen predecessor and typed vocabularies with the same checked producer authority and grammar.
+/// Keep vocabulary provenance and the predecessor semantic hash while refusing the retired record envelope.
 #[test]
 fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::library_manifest::LibraryManifestError;
+    use internal_models_native::{library_fact_values, library_vocabulary_facts};
+    use sha2::{Digest, Sha256};
+
+    let decode = |value: &serde_json::Value| -> Result<VocabExports, LibraryManifestError> {
+        let fields = library_fact_values::project(value).map_err(LibraryManifestError::Serialize)?;
+        let typed = library_vocabulary_facts::encode(fields).map_err(LibraryManifestError::Serialize)?;
+        VocabExports::decode_fact_value(&typed, "catalog")
+    };
     let mut document = serde_json::json!({
         "metadata_version": 1,
         "unit_identity": "native-registration",
@@ -87,13 +96,14 @@ fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box
         "desugarer_artifact": null,
     });
     let prior_native = fact_value::encode(&document)?;
-    let native = VocabExports::decode_fact_value(&prior_native, "catalog")?;
+    assert!(VocabExports::decode_fact_value(&prior_native, "catalog").is_err());
+    let native = decode(&document)?;
     let native_typed = native.encode_fact_value()?;
     assert_eq!(VocabExports::decode_fact_value(&native_typed, "catalog")?, native);
     let restored = internal_models_native::library_fact_values::read_value(&native_typed)?;
     assert_eq!(
-        internal_models_native::library_fact_values::canonical_bytes(&restored)?,
-        prior_native
+        library_fact_values::canonical_digest(restored)?,
+        Sha256::digest(&prior_native).to_vec()
     );
 
     let mut rich = native.clone();
@@ -123,12 +133,10 @@ fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box
     assert_eq!(VocabExports::decode_fact_value(&typed_rich, "catalog")?, rich);
     let restored = internal_models_native::library_fact_values::read_value(&typed_rich)?;
     assert_eq!(
-        internal_models_native::library_fact_values::canonical_bytes(&restored)?,
-        prior_rich
+        library_fact_values::canonical_digest(restored)?,
+        Sha256::digest(&prior_rich).to_vec()
     );
     println!("vocabulary logical bytes {} -> {}", prior_rich.len(), typed_rich.len());
-
-    let decode = |value: &serde_json::Value| VocabExports::decode_fact_value(&fact_value::encode(value)?, "catalog");
 
     let original = document.clone();
     document["desugarer_artifact"] = serde_json::json!({

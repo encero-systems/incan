@@ -250,7 +250,7 @@ struct SharedSchema {
     contract: bool,
     /// Whether the family holds the Rust fact sets' crate table, which `at` selects by its ordinal and name.
     crate_table: bool,
-    /// A record stored as its own bytes: its payload is the whole record and its prefix is empty.
+    /// A record stored as its own bytes after its current dictionary and root have been admitted.
     whole: bool,
 }
 
@@ -506,15 +506,6 @@ impl SharedSchema {
                 ..Self::default()
             });
         }
-        if self.crate_table
-            && ordinal == REACHABLE_DECLARATION_ORDINAL as u64
-            && name == crate::rust_fact_sets::crate_table_name()
-        {
-            return Ok(Self {
-                whole: true,
-                ..Self::default()
-            });
-        }
         if !self.crate_table || ordinal == 0 {
             return Ok(self);
         }
@@ -560,16 +551,35 @@ impl SharedSchema {
         Ok(Some(self.digest))
     }
 
-    /// Omit the external hash and repeated Crumb reference envelope only when the original header matches exactly.
-    fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
+    /// Admit the exact current dictionary, sole root and required-field index before retaining whole bytes or
+    /// omitting the reference envelope. Nested values stay unopened until the selected family reader asks for them.
+    fn payload(self, bytes: &[u8]) -> Result<Option<&[u8]>, String> {
         if self.whole {
-            return Some(bytes);
+            return crate::library_native_archive::admits_whole(self.selector, bytes)
+                .map(|admitted| admitted.then_some(bytes));
         }
         let framed = if self.external_hash {
-            bytes.strip_prefix(self.digest)?
+            let Some(framed) = bytes.strip_prefix(self.digest) else {
+                return Ok(None);
+            };
+            framed
         } else {
             bytes
         };
+        let admission = crate::library_record_admission::registered(self.selector)?.ok_or_else(|| {
+            format!(
+                "compiler record selector {} has no current model; register its declared family before publishing",
+                crate::hex_text::hexlify(self.selector),
+            )
+        })?;
+        if !admission.admits(framed) {
+            return Ok(None);
+        }
+        Ok(self.framed_payload(bytes, framed))
+    }
+
+    /// Remove only the exact current reference envelope after its prepared model admitted the selected row index.
+    fn framed_payload<'a>(self, bytes: &'a [u8], framed: &'a [u8]) -> Option<&'a [u8]> {
         let framed = framed.strip_prefix(CRUMB_REFERENCE_ROW)?;
         let length_width = framed.iter().take(10).position(|octet| *octet < 128)? + 1;
         let payload = framed.get(length_width + self.description_len()..)?;
@@ -1191,7 +1201,7 @@ pub fn decode_documentation_sections(bytes: &[u8], anchor: &str) -> Result<Optio
     if item.anchor != anchor {
         return Err(format!("documentation anchor mismatch for '{anchor}'"));
     }
-    Ok(item.sections)
+    item.sections.map(|sections| sections.json()).transpose()
 }
 
 /// The value that reflection can observe, independent of archive ordinals and authored indentation.

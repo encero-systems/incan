@@ -1,19 +1,15 @@
 //! Authenticated transport for already positioned native declarations and settled bodies.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
 use incan_lowering::NativeBodies;
-use incan_mir_plan_native::Plan;
 use serde::{Deserialize, Serialize};
 
 use super::{CheckedNativeCompilation, CheckedNativeRoster};
-use crate::native_declarations::{CallableHeader, DeclarationIndexes};
 use crate::native_plan_report::PlanDigest;
-use crate::native_requirements::{InjectedBody, NativeRequirements};
 
 const ROSTER: &str = "native-roster";
 const BODIES: &str = "native-bodies";
@@ -32,15 +28,8 @@ struct Extent {
     digest: [u8; 32],
 }
 
-/// The already positioned native requirements and definition identities, with no executable blocks.
-#[derive(Deserialize)]
-struct RosterReceipt {
-    declarations: Plan,
-    callables: Vec<CallableHeader>,
-    requirements: NativeRequirements,
-    indexes: DeclarationIndexes,
-    injected: BTreeMap<String, InjectedBody>,
-}
+#[path = "active_checked_roster.rs"]
+mod roster;
 
 impl CheckedNativeCompilation {
     /// Seal the unit's native declarations, and where each settled body lies. No body is encoded or hashed here: each
@@ -48,16 +37,8 @@ impl CheckedNativeCompilation {
     pub(crate) fn stage(&self, directory: &Path) -> Result<CheckedNativeReceipt, Box<dyn std::error::Error>> {
         let roster = self.roster();
         let roster = Extent::write(&directory.join(ROSTER), |writer| {
-            postcard::to_io(
-                &(
-                    roster.declarations.as_ref(),
-                    roster.callables.as_ref(),
-                    roster.requirements.as_ref(),
-                    roster.indexes.as_ref(),
-                    roster.injected.as_ref(),
-                ),
-                writer,
-            )?;
+            let encoded = roster::encode(&roster)?;
+            writer.write_all(&encoded)?;
             Ok(())
         })?;
         let settled = self.body_provider();
@@ -73,15 +54,43 @@ impl CheckedNativeCompilation {
 }
 
 impl CheckedNativeReceipt {
+    /// Copy the two issued extent facts into the declared positioned packet without opening either payload.
+    pub(crate) fn handoff_extents(&self) -> [(usize, [u8; 32]); 2] {
+        [
+            (self.roster.size, self.roster.digest),
+            (self.bodies.size, self.bodies.digest),
+        ]
+    }
+
+    /// Restore only the extent authority; ordinary opening still verifies each selected file's size and digest.
+    pub(crate) fn from_handoff_extents(
+        [(roster_size, roster_digest), (body_size, body_digest)]: [(usize, [u8; 32]); 2],
+    ) -> Self {
+        Self {
+            roster: Extent {
+                size: roster_size,
+                digest: roster_digest,
+            },
+            bodies: Extent {
+                size: body_size,
+                digest: body_digest,
+            },
+        }
+    }
+
     /// Reopen the unit's declarations and bodies. `records` is this process's copy of the unit's published products.
     pub(crate) fn open(
         self,
         directory: &Path,
         records: Option<&Path>,
     ) -> Result<CheckedNativeCompilation, Box<dyn std::error::Error>> {
-        let roster: RosterReceipt = postcard::from_bytes(&self.roster.open(&directory.join(ROSTER))?)
-            .map_err(|why| format!("decode checked native roster: {why}"))?;
-        let bodies = NativeBodies::read(&self.bodies.open(&directory.join(BODIES))?, directory, records)
+        let roster = roster::decode(self.roster.open(&directory.join(ROSTER))?).map_err(|why| {
+            format!(
+                "native roster {}: {why}; prepare the request again with the matching compiler",
+                directory.join(ROSTER).display()
+            )
+        })?;
+        let bodies = NativeBodies::read(self.bodies.open(&directory.join(BODIES))?, directory, records)
             .map_err(|why| format!("decode the unit's settled bodies: {why}"))?;
         if !roster.declarations.functions.is_empty() || bodies.len() != roster.callables.len() {
             return Err("native declaration roster and settled bodies disagree".into());
@@ -132,5 +141,13 @@ impl Extent {
             return Err("checked native extent differs from its issued bytes".into());
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+impl CheckedNativeCompilation {
+    /// Qualify declared roster metadata on the existing native-session transfer fixture.
+    pub(crate) fn qualify_declared_roster(&self) -> Result<(), Box<dyn std::error::Error>> {
+        roster::qualify(&self.roster())
     }
 }

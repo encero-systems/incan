@@ -1,0 +1,100 @@
+"""One current-model dictionary for bare native product cells.
+
+A products file carries the canonical empty-row envelope returned by `header` exactly once.
+Changed-function extents contain bare NativeStagedProduct cells. Retained extents pair a bare
+StagedRetainedFrame placement row with unchanged publication bytes. The native boundary compares the file header
+once when it opens a file. The dictionary contains declared compiler metadata only, so one thread can reuse it across
+requests without retaining any request's bytes, functions or positions.
+"""
+
+from native_handoff_models import NativeStagedProduct
+from staged_frame_records import StagedRetainedFrame
+from record_cells import RecordCells
+from std.primitives.views import MappedView
+
+
+model NativeProductFile:
+    """The complete declared closure of independently addressed products."""
+
+    pub products: list[NativeStagedProduct]
+    pub retained: list[StagedRetainedFrame]
+
+
+pub class NativeStagedProductCodec:
+    """The complete invocation product's declared dictionary; no selected body is retained."""
+
+    cells: RecordCells
+
+    @staticmethod
+    pub def create() -> Result[Self, str]:
+        """Prepare this compiler's complete product model once for all cells on the current thread."""
+        return Ok(NativeStagedProductCodec(cells=RecordCells.create[NativeProductFile]()?))
+
+    pub def header(self) -> bytes:
+        """Return the canonical schema-only envelope that each products file carries once."""
+        return self.cells.header()
+
+    pub def encode(self, value: Borrowed[NativeStagedProduct]) -> Result[bytes, str]:
+        """Walk only the changed function under the shared dictionary, without a schema or read-back."""
+        return self.cells.encode[NativeStagedProduct](value)
+
+    pub def decode(self, data: bytes) -> Result[NativeStagedProduct, str]:
+        """Restore only the selected typed cell, under an independently extent-sized allowance."""
+        return self.cells.decode[NativeStagedProduct](data)
+
+    pub def decode_view(self, view: MappedView) -> Result[NativeStagedProduct, str]:
+        """Restore the selected mapped function without copying its immutable extent."""
+        return self.cells.decode_view[NativeStagedProduct](view)
+
+    pub def encode_retained(self, value: Borrowed[StagedRetainedFrame]) -> Result[bytes, str]:
+        """Write only the placement row under the file's existing dictionary, never its published functions."""
+        return self.cells.encode[StagedRetainedFrame](value)
+
+    pub def decode_retained(self, data: bytes) -> Result[StagedRetainedFrame, str]:
+        """Restore one selected placement row with its own extent-sized allowance."""
+        return self.cells.decode[StagedRetainedFrame](data)
+
+
+pub def prepare_native_staged_product_codec() -> Result[NativeStagedProductCodec, str]:
+    """Prepare one native-product dictionary for a Rust caller to retain for its thread's reads and writes."""
+    return NativeStagedProductCodec.create()
+
+
+pub def native_staged_product_header(codec: Borrowed[NativeStagedProductCodec]) -> bytes:
+    """Expose the retained dictionary header through the free-function Rust facade without another admission."""
+    return codec.header()
+
+
+pub def encode_prepared_native_staged_product(
+    codec: Borrowed[NativeStagedProductCodec], value: Borrowed[NativeStagedProduct],
+) -> Result[bytes, str]:
+    """Lend one changed function to the retained Incan writer through its free-function Rust facade."""
+    return codec.encode(value)
+
+
+pub def decode_prepared_native_staged_product(
+    codec: Borrowed[NativeStagedProductCodec], data: bytes,
+) -> Result[NativeStagedProduct, str]:
+    """Restore one selected native product through the retained Incan dictionary without re-preparing it."""
+    return codec.decode(data)
+
+
+pub def decode_prepared_native_staged_product_view(
+    codec: Borrowed[NativeStagedProductCodec], view: MappedView,
+) -> Result[NativeStagedProduct, str]:
+    """Lend one mapped product to the existing Incan reader without copying its extent or preparing a dictionary."""
+    return codec.decode_view(view)
+
+
+pub def encode_prepared_staged_retained_frame(
+    codec: Borrowed[NativeStagedProductCodec], value: Borrowed[StagedRetainedFrame],
+) -> Result[bytes, str]:
+    """Lend one retained placement row to the file dictionary through the free-function Rust facade."""
+    return codec.encode_retained(value)
+
+
+pub def decode_prepared_staged_retained_frame(
+    codec: Borrowed[NativeStagedProductCodec], data: bytes,
+) -> Result[StagedRetainedFrame, str]:
+    """Restore one retained placement row through the existing Incan reader and its retained dictionary."""
+    return codec.decode_retained(data)

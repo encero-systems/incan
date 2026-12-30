@@ -2,7 +2,8 @@
 
 pub from rust::internal_models_native import (
     ManifestCacheValue,
-    encode_manifest_cache,
+    encode_manifest_identity,
+    encode_manifest_inventory_cache,
     decode_manifest_cache,
     ManifestInventory,
     encode_manifest_inventory,

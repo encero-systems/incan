@@ -13,6 +13,10 @@ use crate::typechecker::{CheckedCellProjection, NamespaceCell};
 use incan_semantics_core::CompilerNodeId;
 use internal_models_native::CheckerFields;
 
+#[cfg(test)]
+#[path = "wire/test_fixtures.rs"]
+pub(crate) mod test_fixtures;
+
 /// The driver supplies the ordinary Incan checker row codec to the already checked frontend.
 pub trait CallableCheckerRows {
     /// Encode the checked fields of one row family as a checker record.

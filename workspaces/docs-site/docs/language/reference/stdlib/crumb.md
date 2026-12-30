@@ -16,24 +16,29 @@ The typed conversion contract excludes the standard secret types `SecretStr` and
 | --- | --- | --- |
 | `value.crumble()` | `Result[EncodedCrumb, CrumbError]` | Encode the value's checked fields, including private stored fields. |
 | `Model.from_crumb(value: EncodedCrumb)` | `Result[Model, CrumbError]` | Restore the requested model with its compatible declared fields and final validation. |
-| `encode[T with Walk](value: T, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Encode a supported named value within the supplied allowance. |
-| `decode[T with Reconstruct](crumb: EncodedCrumb, budget: Budget)` | `Result[T, CrumbError]` | Restore the declared type within the supplied allowance. |
-| `EncodedCrumb.read(data: bytes, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Retain and admit exactly one canonical envelope from the supplied bytes. |
+| `encode[T with Walk](value: T, mut budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Encode a supported named value within the supplied allowance. |
+| `decode[T with Reconstruct](crumb: EncodedCrumb, mut budget: Budget)` | `Result[T, CrumbError]` | Restore the declared type within the supplied allowance. |
+| `EncodedCrumb.read(data: bytes, mut budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Retain and admit exactly one canonical envelope from the supplied bytes. |
+| `EncodedCrumb.reconstruct[T with Reconstruct](self, mut budget: Budget)` | `Result[T, CrumbError]` | Restore the requested model from the retained canonical envelope, permitting declared compatible adaptation and applying final validation. |
 | `EncodedCrumb.bytes(self)` | `bytes` | Copy the complete encoded envelope into independent bytes. |
-| `EncodedCrumb.object_hash(self, budget: Budget)` | `Result[str, CrumbError]` | Hash all fields in the written record under `crumb1`. |
-| `EncodedCrumb.canonical_hash(self, budget: Budget)` | `Result[str, CrumbError]` | Hash the canonical projection of the written record under `crumb1`. |
+| `EncodedCrumb.object_hash(self, mut budget: Budget)` | `Result[str, CrumbError]` | Hash all fields in the written record under `crumb1`. |
+| `EncodedCrumb.canonical_hash(self, mut budget: Budget)` | `Result[str, CrumbError]` | Hash the canonical projection of the written record under `crumb1`. |
+| `operation_budget()` | `Result[Budget, CrumbError]` | Create the single-value allowance of 67,108,864 bytes, 1,048,576 elements and 64 active nesting levels. |
 
 ## Request budget
 
 | API | Return type | Contract |
 | --- | --- | --- |
 | `Budget.create(bytes: int, elements: int, depth: int)` | `Result[Budget, CrumbError]` | Create nonnegative caller-selected limits; there are no implicit defaults. |
-| `budget.charge_bytes(count: int)` | `Result[None, CrumbError]` | Consume a byte allowance before reading or producing bytes. |
-| `budget.charge_elements(count: int)` | `Result[None, CrumbError]` | Consume logical element or arithmetic-step work. |
-| `budget.enter()` | `Result[None, CrumbError]` | Enter one nested value if its depth fits. |
-| `budget.leave()` | `Result[None, CrumbError]` | Balance a successful entry; an unmatched leave is invalid input. |
+| `Budget.charge_bytes(mut self, count: int)` | `Result[None, CrumbError]` | Consume a byte allowance before reading or producing bytes. |
+| `Budget.charge_elements(mut self, count: int)` | `Result[None, CrumbError]` | Consume logical element or arithmetic-step work. |
+| `Budget.enter(mut self)` | `Result[None, CrumbError]` | Enter one nested value if its depth fits. |
+| `Budget.leave(mut self)` | `Result[None, CrumbError]` | Balance a successful entry; an unmatched leave is invalid input. |
+| `Budget.snapshot(self)` | `Budget` | Copy the remaining allowances and active depth into an independent budget. |
+| `Budget.codec_allowance(self)` | `tuple[int, int]` | Return the remaining byte and element allowances, in that order. |
+| `Budget.depth_allowance(self)` | `int` | Return the depth limit minus the active nesting depth. |
 
-Pass the same mutable budget through a request and its children. Failed operations do not refund work already charged. Depth entry and exit are explicit; callers must balance a successful entry on their error paths too. Byte allowances count protocol processing and buffers, not exact allocator overhead or total resident process memory.
+A request and its child operations share one mutable budget. Failed operations do not refund work already charged. Depth entry and exit are explicit; callers must balance a successful entry on their error paths too. Negative charges return `CrumbFailure.InvalidInput`; exhausted allowances return `CrumbFailure.Limit`. Byte allowances count protocol processing and buffers, not exact allocator overhead or total resident process memory.
 
 ## Integer and payload framing
 
@@ -52,11 +57,11 @@ Base-128 uses seven payload bits per octet, with bit 7 set except in the final o
 | API | Return type | Contract |
 | --- | --- | --- |
 | `Reader.from_bytes(data: bytes)` | `Reader` | Own the input and start at byte zero. |
-| `reader.position()` | `int` | Return the next unread byte offset. |
-| `reader.remaining()` | `int` | Return the unread byte count. |
-| `reader.read_unsigned(mut budget: Budget)` | `Result[bytes, CrumbError]` | Return one validated shortest unsigned integer as its exact encoded bytes, with no numeric-width restriction. |
-| `reader.read_length(mut budget: Budget)` | `Result[u64, CrumbError]` | Read the same spelling with the Crumb length limit of `u64`. |
-| `reader.read_frame(mut budget: Budget)` | `Result[bytes, CrumbError]` | Read a length and copy exactly that payload; check host size, input bounds and budget before copying. |
+| `reader.position(self)` | `int` | Return the next unread byte offset. |
+| `reader.remaining(self)` | `int` | Return the unread byte count. |
+| `reader.read_unsigned(mut self, mut budget: Budget)` | `Result[bytes, CrumbError]` | Return one validated shortest unsigned integer as its exact encoded bytes, with no numeric-width restriction. |
+| `reader.read_length(mut self, mut budget: Budget)` | `Result[u64, CrumbError]` | Read the same spelling with the Crumb length limit of `u64`. |
+| `reader.read_frame(mut self, mut budget: Budget)` | `Result[bytes, CrumbError]` | Read a length and copy exactly that payload; check host size, input bounds and budget before copying. |
 
 Successful reads advance the cursor. Every failed read preserves its original cursor position, including a truncated payload after a valid length. The budget retains charges already spent. Empty payloads are valid and distinct from truncated input. Returned bytes own their storage; this reader does not expose borrowed or independently retained mapped views. Trailing bytes remain available for the next operation.
 
@@ -73,6 +78,7 @@ Successful reads advance the cursor. Every failed read preserves its original cu
 | `CrumbFailure.Limit` | Resource name | The named request allowance or host payload-length representation cannot accommodate the operation. |
 | `CrumbFailure.MissingModelIdentity` | Package identity requirements | A typed record operation received a shape with an empty closed selector. |
 | `CrumbFailure.ModelIdentityMismatch` | Selector comparison | The requested and written model selectors differ. |
+| `CrumbFailure.UnsupportedStoredField` | `<path> of type <kind>` | A declared field's checked type cannot be stored. |
 
 ## Type descriptions and spellings
 
@@ -139,7 +145,7 @@ Plans permit declared integer range inclusion, `fp32` to `fp64`, optional wrappi
 
 `AdmissionError` stores `kind: AdmissionFailure`, `path: str` and `cause: Option[CrumbError]`. `AdmissionFailure` is a string-valued enum whose values are `IdentityWidth`, `DuplicateIdentity`, `IdentityOrder`, `InvalidType`, `NominalMismatch`, `MissingField`, `IncompatibleType`, `MissingDescription` and `ResourceLimit`. Only `ResourceLimit` sets `cause`; `.message() -> str` renders `<kind> at <path>` without stored contents. Paths use identities, such as `/fields/82244417f956`, rather than treating a display-name match as identity evidence.
 
-Description-digest verification, full metadata admission, display-name rename hints, logical hash projections, codecs and generated-model reconstruction are separate work. Structural success alone must not be advertised as complete-description or record admission.
+The structural adaptation API does not perform description-digest verification, full metadata admission, display-name rename hints, logical hashing, byte encoding or model reconstruction. A successful adaptation plan establishes structural compatibility only.
 
 ## Logical hashes
 
@@ -226,7 +232,7 @@ from std.primitives.crumb.descriptions import Description, DescriptionMode
 
 The complete metadata has the core `kind`, `nominal`, `path` and `properties` fields plus `fields` or `variants`. Stored fields have `id`, `name`, `type`, `canonical`, `absent` and `properties`. Names are display information; exact identities determine dictionary and member lookup. Unknown metadata is retained, including in inline headers. Unknown kinds need an explicit registry entry; unsupported value-changing interpretations still need an admitted binding.
 
-Dictionary entries and stored members use identity order while their complete metadata retains declaration order. Every nominal dependency must exist in this local dictionary before any rows are written. Missing descriptions, duplicate identities, wrong scalar ranges, wrong field types or mismatched canonical/absence flags return `CrumbError.InvalidInput`. Invalid shapes cannot be hidden by an empty record set or by an omitted absent field. Resource failures return `CrumbError.Limit`; no error returns a successful output prefix.
+Dictionary entries and stored members use identity order while their complete metadata retains declaration order. Every nominal dependency must exist in this local dictionary before any rows are written. Missing descriptions, duplicate identities, wrong scalar ranges, wrong field types or mismatched canonical/absence flags return `CrumbFailure.InvalidInput`. Invalid shapes cannot be hidden by an empty record set or by an omitted absent field. Resource failures return `CrumbFailure.Limit`; no error returns a successful output prefix.
 
 Presence bits remove only the declared outer absence. Nested `Some(None)` remains distinct from absence. Maps and sets use the primitive's stored-value comparison and reject duplicate original entries. Numeric conversion is exact: integer widths are range checked, decimal rescaling refuses rounding, and binary64 values must be exactly representable when stored as binary32. NaNs normalize and signed zero remains distinct.
 
@@ -246,18 +252,22 @@ from std.primitives.views import MappedView
 | --- | --- | --- |
 | `read_rows(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, mut budget: Budget)` | `Result[RowSet, BinaryError]` | Admit exactly one complete envelope. Any bytes after its framed boundary are trailing data. Every argument is explicit. |
 | `read_prefix(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, mut budget: Budget)` | `Result[tuple[RowSet, int], BinaryError]` | Admit one complete leading envelope and return its consumed byte length. Remaining bytes belong to the caller; this does not report transport completion. |
-| `rows.len()` | `int` | Return the admitted record count. |
-| `rows.is_sealed()` | `bool` | Report whether the complete logical seal was verified, not merely whether a flag was present. |
-| `rows.descriptions(mut budget: Budget)` | `Result[list[Description], BinaryError]` | Copy complete written descriptions and original inline/reference modes, retaining unknown metadata and declaration order. |
-| `rows.read_record(index: int, mut budget: Budget)` | `Result[RowRecord, BinaryError]` | Explicitly materialize one complete format value with its original K. No application constructor, normalization or final model validation runs. |
-| `rows.field_view(index: int, identity: bytes, mut budget: Budget)` | `Result[Option[MappedView], BinaryError]` | Return an independently retained encoded cell range. `None` means declared stored absence. An unknown field is an error. |
-| `rows.read_field(index: int, identity: bytes, mut budget: Budget)` | `Result[Value, BinaryError]` | Materialize only the selected stored field after complete admission; declared absence becomes its typed `Value`. |
+| `rows.len(self)` | `int` | Return the admitted record count. |
+| `rows.is_sealed(self)` | `bool` | Report whether the complete logical seal was verified, not merely whether a flag was present. |
+| `rows.key(self, index: int)` | `bytes` | Return the written selector, or empty bytes for a negative or out-of-range index. |
+| `rows.selector(self, index: int)` | `Result[bytes, BinaryError]` | Return the written selector. A negative or out-of-range index returns `BinaryFailure.InvalidSelector`. |
+| `rows.record_field_count(self, index: int)` | `int` | Return a root record's field count, or `-1` when the index does not select a root record. |
+| `rows.descriptions(self, mut budget: Budget)` | `Result[list[Description], BinaryError]` | Copy complete written descriptions and original inline/reference modes, retaining unknown metadata and declaration order. |
+| `rows.read_record(self, index: int, mut budget: Budget)` | `Result[RowRecord, BinaryError]` | Explicitly materialize one complete format value with its original K. No application constructor, normalization or final model validation runs. |
+| `rows.field_view(self, index: int, identity: bytes, mut budget: Budget)` | `Result[Option[MappedView], BinaryError]` | Return an independently retained encoded cell range. `None` means declared stored absence. An unknown field is an error. |
+| `rows.read_field(self, index: int, identity: bytes, mut budget: Budget)` | `Result[Value, BinaryError]` | Materialize only the selected stored field after complete admission; declared absence becomes its typed `Value`. |
+| `rows.binary_field_view(self, index: int, identity: bytes, mut budget: Budget)` | `Result[MappedView, BinaryError]` | Retain the payload of one required binary field without copying it. A nonbinary or absent cell returns `BinaryFailure.InvalidCell`. |
 
-Record indexes are zero-based and nonnegative. A field identity is exactly six bytes. Enum records select fields from their admitted variant payload. Selection binary-searches identity order, counts preceding present eligible bits and reads two directly addressed offsets. The offset lookup does not scan preceding offsets; bitmap rank still scans preceding bitmap bytes. It is not a constant-time lookup claim for arbitrarily wide records.
+Record indexes are zero-based and nonnegative. A field identity is exactly six bytes. Enum records select fields from their admitted variant payload. Field access has no constant-time guarantee for arbitrarily wide records.
 
-A `RowSet` retains its backing and row indexes, not all decoded records. Admission may temporarily materialize one row's format-value tree for validation, ordering and sealing. Selection does not reconstruct neighboring fields. The shared byte/work/depth budget governs both admission and subsequent explicit operations; callers may supply a new budget for later access. These allowances are not an exact allocator or process-memory bound.
+A `RowSet` retains encoded backing independently of selected decoded records. Selection does not reconstruct neighboring fields. Admission and subsequent explicit operations consume a byte/work/depth budget; each later access accepts a new budget. These allowances are not an exact allocator or process-memory bound.
 
-A returned `MappedView` independently retains the complete backing, even when the original owner or `RowSet` leaves scope. It is not a lifetime-bound borrowed model reference, and it does not copy the selected bytes. `view.to_bytes()` explicitly copies. Keeping a small view can therefore keep a much larger backing alive. A mapped file's stable contents remain the caller/store's responsibility; retaining a handle does not prevent another process from changing a file. Use immutable owned backing when that guarantee cannot be made.
+A returned `MappedView` independently retains the complete backing, even when the original owner or `RowSet` leaves scope. It is not a lifetime-bound borrowed model reference, and it does not copy the selected bytes. `view.to_bytes()` explicitly copies. A small view can keep a much larger backing alive. A mapped file's stable contents remain the caller/store's responsibility; retaining a handle does not prevent another process from changing a file.
 
 An absent-policy optional cell omits its outer option tag. `field_view` returns that encoded inner cell; `read_field` restores the outer `Some`. Neither operation applies constructor defaults or virtual construction inputs. Binding-specific final validation and reconstruction remain separate from the byte codec.
 
@@ -289,7 +299,7 @@ No failed finite admission exposes a partial set or unchecked view. The prefix A
 | `TextContext.create(registrations: list[KindRegistration], admitted_type_names: list[str], mut budget: Budget)` | `Result[TextContext, CrumbError]` | Build a text context through the checked shared kind registry. Registration names and ordering facts consume the supplied budget. |
 | `TextContext.core(mut budget: Budget)` | `Result[TextContext, CrumbError]` | Build a context containing only the core `Record` and `Enum` kinds. |
 | `read_comic(data: bytes, context: TextContext, mut budget: Budget)` | `Result[TextDocument, TextError]` | Decode one UTF-8 COMIC snapshot. Input bytes, retained token bytes, token elements and nesting consume the shared budget. Invalid UTF-8, malformed grammar, unknown or duplicate declarations, type mismatches, ambiguous selections and limit exhaustion return `TextError`. |
-| `read_comic_text(source: str, context: TextContext, mut budget: Budget)` | `Result[TextDocument, TextError]` | Read an already decoded string under the same token, element and nesting limits. Callers that begin with bytes use `read_comic` so UTF-8 validation and the input-byte charge remain part of the operation. |
+| `read_comic_text(source: str, context: TextContext, mut budget: Budget)` | `Result[TextDocument, TextError]` | Read an already decoded string under the same token, element and nesting limits. `read_comic_text` accepts decoded text; it does not perform input-byte UTF-8 validation. |
 | `print_comic(document: TextDocument, context: TextContext, mut budget: Budget)` | `Result[bytes, TextError]` | Return the unique canonical UTF-8 form with LF separators and a final newline. Output bytes and traversed document elements consume the shared budget. Invalid typed carriers, unknown kinds and limit exhaustion return `TextError`. |
 
 `TextError(kind: TextFailure, position: TextPosition)` reports a stable refusal category. `TextFailure` is a string-valued enum. `TextPosition(line: int, column: int)` is one-based and counts Unicode scalar values. `TextError.message() -> str` returns `"<kind> at <line>:<column>"`. Printer errors use position `1:1`.
@@ -331,11 +341,11 @@ from std.primitives.crumb.column_types import BlockEncoding, ColumnChoice, Group
 
 A group column shares one sorted distinct-key dictionary whenever any block chooses a code encoding. It includes values occurring in all of that column's blocks, including blocks using other encodings. String/binary keys use longest byte prefixes; numeric keys use exact positive differences. Both restart every 16 keys. Blocks do not create independent dictionaries. Counts and widths can exceed 255 where the profile permits; caller budgets still apply.
 
-Only the declared outer absence is removed. `Some(None)` remains present, a required empty collection retains its typed cell, and a block containing only absent values requires `Indexed`. Invalid choice cardinalities, incompatible encodings, wrong field identities/contracts, invalid stored values and missing descriptions return `CrumbError.InvalidInput`. Resource failures return `CrumbError.Limit`. No failure returns a successful byte prefix.
+Only the declared outer absence is removed. `Some(None)` remains present, a required empty collection retains its typed cell, and a block containing only absent values requires `Indexed`. Invalid choice cardinalities, incompatible encodings, wrong field identities/contracts, invalid stored values and missing descriptions return `CrumbFailure.InvalidInput`. Resource failures return `CrumbFailure.Limit`. No failure returns a successful byte prefix.
 
 Every selected encoding has exact canonical bytes, but column bytes are not canonical across choices or writers. Two choices can encode the same records differently. The optional seal hashes ordered logical values exactly as the row codec does; it is independent of group packing, dictionaries and encoding IDs. It does not authenticate the sender.
 
-This finite writer transposes groups in memory under the shared request budget. It does not promise minimum-size encoding, streaming output, spooling or native-array borrowing. Byte/work allowances are explicit protocol accounting rather than an exact allocator or resident-memory bound.
+The finite writer does not guarantee minimum-size encoding, streaming output, spooling or native-array borrowing. Byte/work allowances are explicit protocol accounting rather than an exact allocator or resident-memory bound.
 
 ## Finite column reader
 
@@ -351,18 +361,18 @@ from std.primitives.crumb.column_errors import ColumnError, ColumnFailure
 | --- | --- | --- |
 | `read_columns(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, mut budget: Budget)` | `Result[ColumnSet, ColumnError]` | Admit exactly one complete envelope, rejecting trailing bytes. Every argument is explicit. |
 | `read_prefix(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, mut budget: Budget)` | `Result[tuple[ColumnSet, int], ColumnError]` | Admit a complete leading envelope and return its consumed byte length. This is an explicit framed boundary, not transport completion or partial admission. |
-| `columns.len()` | `int` | Return the logical record count, including zero-field records. |
-| `columns.is_sealed()` | `bool` | Report successful complete logical-seal verification. |
-| `columns.descriptions(mut budget: Budget)` | `Result[list[Description], ColumnError]` | Copy complete descriptions and their original inline/reference modes. |
-| `columns.choices(mut budget: Budget)` | `Result[list[GroupChoice], ColumnError]` | Return admitted physical encoding choices for explicit original-shape re-encoding. |
-| `columns.read_record(index: int, mut budget: Budget)` | `Result[RowRecord, ColumnError]` | Materialize one format record and its nominal key. |
-| `columns.field(index: int, identity: bytes, mut budget: Budget)` | `Result[ColumnField, ColumnError]` | Retain the selected block, backing and type/dictionary facts independently of the set's scope. |
-| `columns.read_field(index: int, identity: bytes, mut budget: Budget)` | `Result[Value, ColumnError]` | Select and materialize one field. Unknown identities differ from valid declared absence. |
-| `field.read(mut budget: Budget)` | `Result[Value, ColumnError]` | Decode an independently retained selection under an explicit access budget. |
+| `columns.len(self)` | `int` | Return the logical record count, including zero-field records. |
+| `columns.is_sealed(self)` | `bool` | Report successful complete logical-seal verification. |
+| `columns.descriptions(self, mut budget: Budget)` | `Result[list[Description], ColumnError]` | Copy complete descriptions and their original inline/reference modes. |
+| `columns.choices(self, mut budget: Budget)` | `Result[list[GroupChoice], ColumnError]` | Return admitted physical encoding choices for explicit original-shape re-encoding. |
+| `columns.read_record(self, index: int, mut budget: Budget)` | `Result[RowRecord, ColumnError]` | Materialize one format record and its nominal key. |
+| `columns.field(self, index: int, identity: bytes, mut budget: Budget)` | `Result[ColumnField, ColumnError]` | Retain the selected block, backing and type/dictionary facts independently of the set's scope. |
+| `columns.read_field(self, index: int, identity: bytes, mut budget: Budget)` | `Result[Value, ColumnError]` | Select and materialize one field. Unknown identities differ from valid declared absence. |
+| `field.read(self, mut budget: Budget)` | `Result[Value, ColumnError]` | Decode an independently retained selection under an explicit access budget. |
 
-Record positions are zero-based and field identities are six bytes. Group lookup binary-searches logical prefixes; a column selects its 256-position block directly. Packed values use addressed bits. Delta values replay at most the selected block's preceding deltas; runs scan only the selected block. Dictionary lookup begins at the selected 16-key restart. These are bounded accesses, not a constant-time claim for all representations. Root-enum columns contain complete enum cells, so selecting one payload field can decode that one enum value.
+Record positions are zero-based and field identities are six bytes. Access is bounded to the selected 256-position block and, for dictionary lookup, its selected 16-key restart. Access has no constant-time guarantee across all representations. Selecting one root-enum payload field can decode that one complete enum value.
 
-Packed values do not necessarily occupy an independent byte slice. `ColumnField` therefore provides explicit decoding rather than pretending to be a native-array borrow or an encoded row-cell view. It retains the complete underlying allocation, and can keep a large envelope alive. Mapped-file contents must remain stable through the caller/store's own protocol; a retained mapping cannot prevent external writes. The set retains indexes and encoded backing rather than all decoded records. Admission temporarily materializes bounded blocks, and seal checking may revisit selected values within a block.
+`ColumnField.read` returns a decoded `Value`; a `ColumnField` is neither a native-array borrow nor an encoded row-cell view. It retains the complete underlying allocation and can keep a large envelope alive. Mapped-file contents must remain stable through the caller/store's own protocol; a retained mapping cannot prevent external writes. A `ColumnSet` retains encoded backing independently of selected decoded records.
 
 Both admission and later access consume shared byte/work/depth allowances. Reconstructed dictionary prefixes and repeated run payloads are charged, not merely their compact physical bytes. Callers can supply fresh access budgets after admission. Allowances are conservative protocol accounting, not an exact allocator or resident-memory bound. Original-shape re-encoding uses both descriptions and `choices()`; equal logical records alone do not imply equal column bytes.
 
@@ -388,16 +398,21 @@ A failed finite admission returns no partial set or unchecked selection. This su
 
 | Declaration | Contract |
 | --- | --- |
-| `TypedRowWriter.create(descriptions: list[Description], registry: KindRegistry, sealed: bool, budget: Budget) -> Result[TypedRowWriter, CrumbError]` | Admits the descriptions. `sealed=true` is refused with `typed row seals are not available`. |
-| `TypedColumnWriter.create(descriptions, registry, sealed, budget) -> Result[TypedColumnWriter, CrumbError]` | The same for columns; `sealed=true` is refused with `typed column seals are not available`. |
-| `writer.root(shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]` | A cell writer for one root value of the shape. |
-| `writer.append(writer: TypedCellWriter) -> Result[None, CrumbError]` | Adds one written root. |
-| `writer.finish() -> Result[bytes, CrumbError]` | The complete envelope. |
-| `TypedRowReader.create(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, budget: Budget) -> Result[TypedRowReader, CrumbError]` | Admits the framing, the descriptions and every root range before exposing a source. |
-| `TypedColumnReader.create(view, supplied, registry, require_sealed, budget) -> Result[TypedColumnReader, CrumbError]` | Admits the descriptions, group directories and every indexed block before exposing a source; another profile is refused with `typed column profile`. |
-| `reader.len() -> int` | The number of roots. |
-| `reader.source(index: int, shape: ShapeInfo) -> Result[TypedCellSource, CrumbError]` | A typed source for the root at `index`. |
+| `TypedRowWriter.create(descriptions: list[Description], registry: KindRegistry, sealed: bool, budget: Budget) -> Result[TypedRowWriter, CrumbError]` | Admit the descriptions. `sealed=true` returns `CrumbFailure.InvalidInput`. |
+| `TypedColumnWriter.create(descriptions: list[Description], registry: KindRegistry, sealed: bool, budget: Budget) -> Result[TypedColumnWriter, CrumbError]` | Admit the descriptions. `sealed=true` returns `CrumbFailure.InvalidInput`. |
+| `TypedRowWriter.root(self, shape: ShapeInfo, references: Option[ReferenceInventory] = None) -> Result[TypedCellWriter, CrumbError]` | Return a cell writer for one root value of the shape, with optional reference collection. |
+| `TypedColumnWriter.root(self, shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]` | Return a cell writer for one record root of the shape. A non-record root returns `CrumbFailure.InvalidInput`. |
+| `writer.append(mut self, writer: TypedCellWriter) -> Result[None, CrumbError]` | Add one completed root whose selector is in the writer's dictionary. |
+| `writer.finish(self) -> Result[bytes, CrumbError]` | Return the complete envelope. |
+| `TypedRowReader.create(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, budget: Budget, compatibility: RowCompatibility = RowCompatibility.create()) -> Result[TypedRowReader, CrumbError]` | Admit the framing, descriptions and every root range before exposing a source. An unsupported profile, nonzero flags or `require_sealed=true` returns `CrumbFailure.InvalidInput`. |
+| `TypedColumnReader.create(view: MappedView, supplied: list[Description], registry: KindRegistry, require_sealed: bool, budget: Budget) -> Result[TypedColumnReader, CrumbError]` | Admit the descriptions, group directories and every indexed block before exposing a source. An unsupported profile, nonzero flags or `require_sealed=true` returns `CrumbFailure.InvalidInput`. |
+| `reader.len(self) -> int` | Return the number of roots. |
+| `reader.source(self, index: int, shape: ShapeInfo) -> Result[TypedCellSource, CrumbError]` | Return a typed source for the root at `index`. A negative or out-of-range index returns `CrumbFailure.InvalidInput`. |
 
-`writer.root` and `reader.source` return `MissingModelIdentity` for an empty `shape.identity`. Its detail is `shape.identity_absence` when supplied, with a generic description for handwritten shapes without a cause. Known causes include a standalone script, an unscoped package name, and a missing `registry-id` on a toolchain without a default registry ID. `reader.source` returns `ModelIdentityMismatch` when the selected root's closed selector differs from the requested one. The typed cell writer and source also compare the selector at `begin_model`.
+`writer` denotes either typed writer and `reader` denotes either typed reader. `ReferenceInventory` is defined in `.reference_fields`; `RowCompatibility` is defined in `.typed_schema`. Both typed readers refuse sealed envelopes and unsupported codec/value profiles with `CrumbFailure.InvalidInput`. Typed column readers admit indexed blocks; other block encodings return `CrumbFailure.InvalidInput`.
+
+`writer.root` and `reader.source` return `MissingModelIdentity` for an empty `shape.identity`. Its detail is `shape.identity_absence` when supplied, with a generic description for handwritten shapes without a cause. `reader.source` returns `ModelIdentityMismatch` when the selected root's closed selector differs from the requested one. The typed cell writer and source also compare the selector at `begin_model`.
 
 For application-level checks on restored data, see [Authorizing restored records](../../explanation/reflection.md#authorizing-restored-records).
+
+The [retained-envelope explanation](../../explanation/reflection.md#reading-retained-crumb-envelopes) describes budget use, mapped backing and access costs.

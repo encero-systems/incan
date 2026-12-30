@@ -21,6 +21,8 @@ use crate::ast;
 use crate::library_manifest::VocabDesugarerArtifact;
 use crate::loaf_index::{LoafEntry, LoafIndex};
 
+mod cache;
+mod cache_identity;
 mod publication;
 
 /// Externally tagged serde Result::Ok reply in the native vocabulary protocol.
@@ -332,7 +334,7 @@ impl NativeDesugarerRuntime {
             };
             malformed |= matches!(reply, Err(ReplyFailure::Malformed(_)));
             let stored = if let (Some(frame), Ok(_)) = (frame, &reply) {
-                self.write_cached(&item.digest, &frame);
+                self.write_cached(&item.digest, frame, item.span);
                 item.digest.as_str()
             } else {
                 ""
@@ -445,20 +447,29 @@ impl NativeDesugarerRuntime {
 
     /// Revalidate cached public output against this request before accepting persistence as evidence of reuse.
     fn read_cached(&self, item: &Pending) -> Option<Result<Expansion, VocabDesugarPassError>> {
-        let bytes = fs::read(self.directory.join(format!("{}.json", item.digest))).ok()?;
-        let value = serde_json::from_slice(&bytes).ok()?;
+        let value = cache::read(&self.directory, item).ok()?;
         validate_reply(&item.provider, &value, item.span, &item.digest)
             .ok()
             .map(Ok)
     }
 
     /// Atomically retain a validated pure response; optional persistence failure never changes compilation semantics.
-    fn write_cached(&self, digest: &str, reply: &Value) {
-        if !self.directory.as_os_str().is_empty()
-            && let Ok(bytes) = serde_json::to_vec(reply)
-        {
-            let path = self.directory.join(format!("{digest}.json"));
-            let _ = crate::loaf_index::publish_private_record(&path, &bytes, "vocab-response");
+    fn write_cached(&self, digest: &str, reply: Value, span: ast::Span) {
+        if self.directory.as_os_str().is_empty() {
+            return;
+        }
+        let result = cache::encode(digest, reply, span).and_then(|bytes| {
+            let path = cache::path(&self.directory, digest);
+            crate::loaf_index::publish_private_record(&path, &bytes, "vocab-response")
+                .map_err(|error| error.to_string())
+        });
+        match result {
+            Ok(()) => {
+                let _ = fs::remove_file(self.directory.join(format!("{digest}.json")));
+            }
+            Err(reason) => write_trace(&[format!(
+                "vocabulary response cache write failed for {digest}: {reason}; recompute on the next request"
+            )]),
         }
     }
 
@@ -852,6 +863,8 @@ fn pump_output(pipe: impl Read, completed: SyncSender<Result<Value, PipeFailure>
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::{NativeDesugarerRuntime, Output, Pending, PreparedNode, Provider, ast, is_ntstatus_error, json};
     use crate::loaf_index::LoafIndex;
     use incan_vocab::{DesugarTarget, KeywordPlacement, KeywordSurfaceKind, LEGACY_VOCAB_SYNTAX_VERSION};
@@ -904,6 +917,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut runtime = NativeDesugarerRuntime::new();
         runtime.directory = root.path().to_owned();
+        super::cache::tests::check_contract(root.path())?;
         runtime.begin_module();
         let span = ast::Span::new(1, 8);
         let provider = Provider {
@@ -932,9 +946,24 @@ mod tests {
             not_checked: false,
         };
         for (digest, answer) in [("first", 7), ("second", 9)] {
+            let earlier = runtime.directory.join(format!("{digest}.json"));
+            fs::write(
+                &earlier,
+                br#"{"Ok":{"schema_version":3,"output":{"Expression":{"kind":{"Int":99}}}}}"#,
+            )?;
+            let legacy = Pending {
+                provider: provider.clone(),
+                request: json!({}),
+                span,
+                digest: digest.into(),
+            };
+            assert!(
+                runtime.read_cached(&legacy).is_none(),
+                "earlier JSON responses count as absent"
+            );
             runtime.write_cached(
                 digest,
-                &json!({
+                json!({
                     (incan_lang::lang::surface::constructors::as_str(
                         incan_lang::lang::surface::constructors::ConstructorId::Ok
                     )): {
@@ -942,6 +971,12 @@ mod tests {
                         "output": { "Expression": { "kind": { "Int": answer } } }
                     }
                 }),
+                span,
+            );
+            assert!(super::cache::path(&runtime.directory, digest).is_file());
+            assert!(
+                !earlier.exists(),
+                "a successful current publication releases the prior form"
             );
             runtime.pending.push(Pending {
                 provider: provider.clone(),

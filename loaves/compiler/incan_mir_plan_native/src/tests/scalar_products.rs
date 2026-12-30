@@ -21,6 +21,7 @@ fn relocate_product(encoded: &[u8], file: &str, line: i64) -> Result<Vec<u8>, St
     transform_product_positions(encoded, &WirePositions::new(change), &mut Vec::new())
 }
 
+/// A static text operand with the fixture's authored source position.
 fn text(value: &str, span: &SourceSpan) -> Operand {
     Operand {
         kind: OperandKind::Literal(Constant::Text(value.to_owned())),
@@ -28,6 +29,7 @@ fn text(value: &str, span: &SourceSpan) -> Operand {
     }
 }
 
+/// Copy one fixture local through its ordinary whole-local projection.
 fn copy(local: i64, span: &SourceSpan) -> Operand {
     copy_at(local, Projection::Whole, span)
 }
@@ -99,6 +101,7 @@ fn formatting_frame(span: &SourceSpan) -> Function {
 fn native_product_round_trips_formatting_frame() -> Result<(), String> {
     let span = source_span("formatting_frame.incn", 1, 1);
     let function = formatting_frame(&span);
+    super::staged_handoff::qualify(&function)?;
     assert!(decode_scalar(&encode_scalar(&function)?)? == function);
     let relative = relocate_product(&encode_product(&function, &[], &[], &[])?, "<owner>", 1)?;
     let (moved, runtime) = decode_product(&relocate_product(&relative, "moved.incn", 17)?, &[])?;
@@ -143,6 +146,7 @@ fn native_product_keeps_a_frozen_collection() -> Result<(), String> {
     Ok(())
 }
 
+/// One complete fixture runtime signature with no generic arguments or retained loans.
 fn external(path: &str, parameters: Vec<PlanType>, return_type: PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
         loan_contract: Default::default(),
@@ -154,6 +158,7 @@ fn external(path: &str, parameters: Vec<PlanType>, return_type: PlanType, span: 
     }
 }
 
+/// Whether a stored record retains the exact expected readable binding spelling.
 fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle.as_bytes())
 }

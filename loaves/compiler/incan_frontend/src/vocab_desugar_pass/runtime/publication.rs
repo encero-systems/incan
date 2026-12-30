@@ -111,6 +111,7 @@ fn retire_superseded(directory: &Path, previous: &[VocabularyReplyRow], rows: &[
         .filter(|reply| !referenced.contains(reply) && is_reply_digest(reply))
         .collect();
     for reply in superseded {
+        let _ = std::fs::remove_file(super::cache::path(directory, reply));
         let _ = std::fs::remove_file(directory.join(format!("{reply}.json")));
     }
 }

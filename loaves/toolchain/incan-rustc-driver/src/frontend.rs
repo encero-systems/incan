@@ -66,6 +66,8 @@ use checked_program::{
 use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
 use unit_compilation::compile_unit;
+#[cfg(test)]
+pub(crate) use unit_compilation::qualify_positioned_packet;
 pub(crate) use unit_compilation::{CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
 #[cfg(test)]
 pub(crate) use unit_compilation::{prepare_fixture_native, prepare_fixture_sibling_scalar};

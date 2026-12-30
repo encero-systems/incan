@@ -155,6 +155,35 @@ pub struct NativePositionMap {
 }
 
 impl NativePositionMap {
+    /// Restore already checked elision coordinates from a declared compiler record, refusing crossed extents and
+    /// endpoints before they can influence a native source registration. No source text is read or reconstructed.
+    pub fn from_retained_elisions(elisions: Vec<(Range<usize>, [AnchorPoint; 4])>) -> Result<Self, String> {
+        let mut previous_end = 0;
+        let mut restored = Vec::with_capacity(elisions.len());
+        for (bytes, [authored_start, authored_end, native_start, native_end]) in elisions {
+            let points = [authored_start, authored_end, native_start, native_end];
+            if bytes.start < previous_end
+                || bytes.end <= bytes.start
+                || authored_start >= authored_end
+                || native_start > native_end
+                || points.iter().any(|point| {
+                    point.bytes.line < 1 || point.bytes.column < 1 || point.scalars.line < 1 || point.scalars.column < 1
+                })
+            {
+                return Err("invalid retained source elisions; prepare the positioned native request again".into());
+            }
+            previous_end = bytes.end;
+            restored.push(Elision {
+                bytes,
+                authored_start,
+                authored_end,
+                native_start,
+                native_end,
+            });
+        }
+        Ok(Self { elisions: restored })
+    }
+
     /// Build from checked documentation, ordinary lexer trivia, and the exact source both stages saw.
     pub fn from_checked_source(
         source: &str,

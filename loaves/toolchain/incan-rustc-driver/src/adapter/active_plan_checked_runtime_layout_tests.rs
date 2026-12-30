@@ -144,7 +144,7 @@ fn verify_collection_claims(
     let handoff = tempfile::tempdir()?;
     let mut encoded = Vec::new();
     native.bodies.write(&mut encoded, handoff.path())?;
-    let transferred = NativeBodies::read(&encoded, handoff.path(), None)?;
+    let transferred = NativeBodies::read(encoded, handoff.path(), None)?;
     let indexes = DeclarationIndexes::for_names(
         native.callables.iter().map(|header| header.name.as_str()),
         &native.declarations.externals,

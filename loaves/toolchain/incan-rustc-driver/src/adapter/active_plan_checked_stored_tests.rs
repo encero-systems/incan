@@ -197,8 +197,8 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
     };
     let reader = |header: &CallableHeader| from_reader(header) && header.parameters.is_empty();
     let path = "incan_native_runtime::read_static_int_in_unit";
-    let resident_body = claim_fixture_body(&resident, reader)?;
-    let transferred_body = claim_fixture_body(&transferred, reader)?;
+    let resident_body = read_fixture_body(&resident, reader)?;
+    let transferred_body = read_fixture_body(&transferred, reader)?;
     assert!(**resident_body == **transferred_body);
     for native in [&resident, &transferred] {
         let declaration = native
@@ -219,8 +219,8 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
     });
     assert!(read, "sibling scalar lost the selected literal runtime read");
     let combiner = |header: &CallableHeader| from_reader(header) && header.parameters.len() == 1;
-    let resident_operands = claim_fixture_body(&resident, combiner)?;
-    let transferred_operands = claim_fixture_body(&transferred, combiner)?;
+    let resident_operands = read_fixture_body(&resident, combiner)?;
+    let transferred_operands = read_fixture_body(&transferred, combiner)?;
     assert!(**resident_operands == **transferred_operands);
     let int_reads = resident_operands
         .blocks
@@ -241,8 +241,8 @@ fn sibling_literal_scalar_has_the_same_checked_native_read_in_both_placements() 
             && matches!(header.parameters.as_slice(), [parameter] if parameter.ty == PlanType::Int)
             && header.return_type == PlanType::Unit
     };
-    let resident_write = claim_fixture_body(&resident, setter)?;
-    let transferred_write = claim_fixture_body(&transferred, setter)?;
+    let resident_write = read_fixture_body(&resident, setter)?;
+    let transferred_write = read_fixture_body(&transferred, setter)?;
     assert!(**resident_write == **transferred_write);
     let emitted = |check: fn(&CalleeKind) -> bool| {
         resident_write
@@ -545,7 +545,7 @@ fn verify_body_omits(
     name: &str,
     absent: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let body = claim_fixture_body(native, |header| header.name.ends_with(name))?;
+    let body = read_fixture_body(native, |header| header.name.ends_with(name))?;
     let requested = body.blocks.iter().any(|block| match &block.terminator.kind {
         TerminatorKind::Call(callee, ..) => matches!(
             &callee.kind,
@@ -565,7 +565,7 @@ fn verify_static_change(
     operation: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let accessor = format!("{name}__incan_projected_write");
-    let body = claim_fixture_body(native, |header| header.name.ends_with(name))?;
+    let body = read_fixture_body(native, |header| header.name.ends_with(name))?;
     assert!(
         body.blocks.iter().any(|block| {
             matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
@@ -583,7 +583,7 @@ fn verify_externals(
     matches_owner: impl Fn(&CallableHeader) -> bool,
     accessors: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let body = claim_fixture_body(native, matches_owner)?;
+    let body = read_fixture_body(native, matches_owner)?;
     let calls = body
         .blocks
         .iter()
@@ -602,8 +602,8 @@ fn verify_externals(
     Ok(())
 }
 
-/// Open the exact checked owner through the fixture's admitted native declaration and body provider.
-fn claim_fixture_body(
+/// Read the exact checked owner through the fixture's admitted declarations without consuming its native offer.
+fn read_fixture_body(
     native: &CheckedNativeCompilation,
     matches_owner: impl Fn(&CallableHeader) -> bool,
 ) -> Result<std::sync::Arc<incan_mir_plan_native::PositionedFunction>, Box<dyn std::error::Error>> {
@@ -620,7 +620,7 @@ fn claim_fixture_body(
         )
         .into());
     };
-    Ok(native.body_provider().claim(position, &declarations)?)
+    Ok(native.body_provider().read(position, &declarations)?)
 }
 
 /// Demand a checked body that needs to materialize an owned nominal from borrowed storage.
@@ -632,7 +632,7 @@ fn verify_model_clone(native: &CheckedNativeCompilation, name: &str) -> Result<(
         .iter()
         .position(|header| header.name.ends_with(name))
         .ok_or_else(|| format!("the native copy fixture has no declared function {name}"))?;
-    let body = native.body_provider().claim(position, &declarations)?;
+    let body = native.body_provider().read(position, &declarations)?;
     assert!(body.blocks.iter().any(|block| {
         matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
             if matches!(&callee.kind, CalleeKind::CloneModel(..)))
@@ -649,7 +649,7 @@ fn verify_optional_callable(native: &CheckedNativeCompilation) -> Result<(), Box
         .iter()
         .position(|header| header.name.ends_with("register_callback"))
         .ok_or("the optional callable fixture has no declared constructor caller")?;
-    let body = native.body_provider().claim(position, &declarations)?;
+    let body = native.body_provider().read(position, &declarations)?;
     assert!(body.blocks.iter().any(|block| {
         matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
             if matches!(&callee.kind, CalleeKind::Planned(owner)
@@ -708,7 +708,7 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             .iter()
             .position(|header| header.name.ends_with(name))
             .ok_or_else(|| format!("{name} has no checked declaration"))?;
-        let body = native.body_provider().claim(root, &declarations).map_err(|why| {
+        let body = native.body_provider().read(root, &declarations).map_err(|why| {
             let admitted = headers
                 .iter()
                 .filter(|header| authored_at(header.span.line, "field"))
@@ -738,7 +738,7 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
                 position,
                 native
                     .body_provider()
-                    .claim(position, &declarations)
+                    .read(position, &declarations)
                     .map_err(|why| format!("{name} specialization {}: {why}", headers[position].name))?,
             )
         } else {

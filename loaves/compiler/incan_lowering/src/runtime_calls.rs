@@ -1,5 +1,8 @@
 //! Bind runtime operations to authenticated compiled frames or ordinary governed body instances.
 
+#[path = "runtime_receipts.rs"]
+mod receipts;
+
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -214,7 +217,7 @@ pub struct RuntimeRedirect {
 }
 
 /// Settled runtime signatures, indexed without repeatedly walking already-built function plans.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 pub struct RuntimeRedirects {
     pub entries: BTreeMap<String, Vec<usize>>,
     pub bindings: Vec<RuntimeRedirect>,

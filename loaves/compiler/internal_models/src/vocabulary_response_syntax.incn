@@ -1,0 +1,210 @@
+"""Concrete cached vocabulary output excludes input-only syntax while preserving every public output field."""
+
+from rust::serde import Deserialize as RustDeserialize, Serialize as RustSerialize
+from std.primitives.vocab import Span, VocabTypeExpr, VOCAB_SYNTAX_VERSION
+
+
+@derive(RustSerialize, RustDeserialize)
+pub model StoredDesugarResponse:
+    """The response's schema identity and complete accepted output, independent of input syntax traits."""
+
+    pub output: StoredDesugarOutput
+    pub schema_version: int = VOCAB_SYNTAX_VERSION
+
+
+@derive(RustSerialize, RustDeserialize)
+pub enum StoredDesugarOutput:
+    """The three accepted output positions, retaining their original ordered children."""
+
+    Statements(list[StoredStatement])
+    Expression(StoredExpression)
+    Declarations(list[StoredDeclaration])
+
+
+@derive(RustSerialize, RustDeserialize)
+pub model StoredExpression:
+    """An output expression's original source range and executable syntax payload."""
+
+    pub span: Span
+    pub kind: StoredExpressionKind
+
+
+@derive(RustSerialize, RustDeserialize)
+pub enum StoredExpressionKind:
+    """The complete executable output vocabulary; input-only syntax and opaque helper tokens are unrepresentable."""
+
+    NoneLiteral
+    Bool(bool)
+    Int(int)
+    Float(float)
+    Str(str)
+    Path(list[str])
+    List(list[StoredExpression])
+    Tuple(list[StoredExpression])
+    Dict(list[Tuple[StoredExpression, StoredExpression]])
+    Call(list[StoredExpression])
+    Attribute(list[StoredExpression], str)
+    Index(list[StoredExpression])
+    Binary(str, list[StoredExpression])
+    Unary(str, list[StoredExpression])
+
+
+@derive(RustSerialize, RustDeserialize)
+pub model StoredStatement:
+    """An output statement's original source range and ordered expression or statement children."""
+
+    pub span: Span
+    pub kind: StoredStatementKind
+
+
+@derive(RustSerialize, RustDeserialize)
+pub enum StoredStatementKind:
+    """Every public statement form, with expression children constrained to accepted output syntax."""
+
+    Pass
+    Expr(StoredExpression)
+    Return(Option[StoredExpression])
+    Assign(str, StoredExpression)
+    Let(str, bool, StoredExpression)
+    TypedLet(str, bool, VocabTypeExpr, StoredExpression)
+    If(StoredExpression, list[StoredStatement], list[StoredStatement])
+    While(StoredExpression, list[StoredStatement])
+    For(str, StoredExpression, list[StoredStatement])
+    Unsafe(list[StoredStatement])
+
+
+@derive(RustSerialize, RustDeserialize)
+pub model StoredParameter:
+    """A parameter's source range, name, optional annotation and optional accepted default expression."""
+
+    pub span: Span
+    pub name: str
+    pub param_type: Option[VocabTypeExpr] = None
+    pub default_value: Option[StoredExpression] = None
+
+
+@derive(RustSerialize, RustDeserialize)
+pub model StoredField:
+    """A field's source range, name, optional annotation and optional accepted default expression."""
+
+    pub span: Span
+    pub name: str
+    pub field_type: Option[VocabTypeExpr] = None
+    pub default_value: Option[StoredExpression] = None
+
+
+@derive(RustSerialize, RustDeserialize)
+pub model StoredDeclaration:
+    """A declaration's original range, name, concrete payload and explicit public visibility."""
+
+    pub span: Span
+    pub name: str
+    pub kind: StoredDeclarationKind
+    pub is_public: bool = false
+
+
+@derive(RustSerialize, RustDeserialize)
+pub enum StoredDeclarationKind:
+    """All output declarations, preserving function signatures, model fields and constant annotations."""
+
+    Function(list[StoredParameter], VocabTypeExpr, list[StoredStatement])
+    Model(list[StoredField])
+    Const(Option[VocabTypeExpr], StoredExpression)
+
+
+pub def validate_output(value: Borrowed[StoredDesugarResponse]) -> Result[None, str]:
+    """Validate the concrete output once; input-only and opaque alternatives cannot deserialize into this model."""
+    match value.output:
+        StoredDesugarOutput.Expression(item) => return expression(item)
+        StoredDesugarOutput.Statements(values) => return statements(values)
+        StoredDesugarOutput.Declarations(values) =>
+            for item in values:
+                declaration(item)?
+    return Ok(None)
+
+
+def expression(value: Borrowed[StoredExpression]) -> Result[None, str]:
+    """Visit the declared output children once, refusing nonfinite floating-point payloads."""
+    match value.kind:
+        StoredExpressionKind.Float(number) =>
+            if not number.is_finite():
+                return Err("vocabulary response cache contains a nonfinite float; recompute the response")
+        StoredExpressionKind.List(values) => return expressions(values)
+        StoredExpressionKind.Tuple(values) => return expressions(values)
+        StoredExpressionKind.Dict(values) =>
+            for first, second in values:
+                expression(first)?
+                expression(second)?
+        StoredExpressionKind.Call(values) => return expressions(values)
+        StoredExpressionKind.Attribute(values, _) => return expressions(values)
+        StoredExpressionKind.Index(values) => return expressions(values)
+        StoredExpressionKind.Binary(_, values) => return expressions(values)
+        StoredExpressionKind.Unary(_, values) => return expressions(values)
+        StoredExpressionKind.NoneLiteral => pass
+        StoredExpressionKind.Bool(_) => pass
+        StoredExpressionKind.Int(_) => pass
+        StoredExpressionKind.Str(_) => pass
+        StoredExpressionKind.Path(_) => pass
+    return Ok(None)
+
+
+def expressions(values: Borrowed[list[StoredExpression]]) -> Result[None, str]:
+    """Validate each expression once in its producer order."""
+    for value in values:
+        expression(value)?
+    return Ok(None)
+
+
+def statements(values: Borrowed[list[StoredStatement]]) -> Result[None, str]:
+    """Follow only the typed expression and statement children of each output statement."""
+    for value in values:
+        match value.kind:
+            StoredStatementKind.Pass => pass
+            StoredStatementKind.Expr(item) => expression(item)?
+            StoredStatementKind.Return(item) => optional_expression(item)?
+            StoredStatementKind.Assign(_, item) => expression(item)?
+            StoredStatementKind.Let(_, _, item) => expression(item)?
+            StoredStatementKind.TypedLet(_, _, _, item) => expression(item)?
+            StoredStatementKind.If(condition, yes, no) =>
+                expression(condition)?
+                statements(yes)?
+                statements(no)?
+            StoredStatementKind.While(condition, body) =>
+                expression(condition)?
+                statements(body)?
+            StoredStatementKind.For(_, iterator, body) =>
+                expression(iterator)?
+                statements(body)?
+            StoredStatementKind.Unsafe(body) => statements(body)?
+    return Ok(None)
+
+
+def optional_expression(value: Borrowed[Option[StoredExpression]]) -> Result[None, str]:
+    """Inspect an explicit optional expression without manufacturing a default node."""
+    if let Some(item) = value:
+        expression(item)?
+    return Ok(None)
+
+
+def parameter(value: Borrowed[StoredParameter]) -> Result[None, str]:
+    """Keep parameter annotations and defaults in the same declared syntax closure."""
+    return optional_expression(value.default_value)
+
+
+def field(value: Borrowed[StoredField]) -> Result[None, str]:
+    """Keep field annotations and defaults in the same declared syntax closure."""
+    return optional_expression(value.default_value)
+
+
+def declaration(value: Borrowed[StoredDeclaration]) -> Result[None, str]:
+    """Visit every concrete declaration alternative without a generic syntax or byte wrapper."""
+    match value.kind:
+        StoredDeclarationKind.Function(parameters, _, body) =>
+            for item in parameters:
+                parameter(item)?
+            statements(body)?
+        StoredDeclarationKind.Model(fields) =>
+            for item in fields:
+                field(item)?
+        StoredDeclarationKind.Const(_, item) => expression(item)?
+    return Ok(None)

@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(restored.select(&parse(&edited)?, &edited, package, &modules)?.len(), 1);
         assert!(decode(&encoded, &body.module_id, "src/other.incn").is_err());
         assert!(decode(&encoded, &CompilerNodeId::module("foreign"), path).is_err());
-        assert!(decode(&products.to_bytes()?, &body.module_id, path).is_err());
+        assert!(decode(b"obsolete callable payload", &body.module_id, path).is_err());
         let mut damaged = encoded;
         if let Some(last) = damaged.last_mut() {
             *last ^= 1;

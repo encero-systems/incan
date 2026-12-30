@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule};
 
 use super::positioned_modules::SelectedPages;
 use super::settling::FrameScope;
-use super::staged_products::{ProductExtent, RecordPlacement, RetainedFrame, StagedProducts};
+use super::staged_products::{NativeProduct, RecordPlacement, RetainedFrame, StagedProducts};
 use crate::SourceInputs;
 use crate::async_::evaluator_name;
 use crate::function_frames::{FrameRequests, LoweredFrame};
@@ -52,8 +52,8 @@ pub(super) struct ProductDemand<'a> {
     inputs: Option<ProductInputs<'a>>,
 }
 
-/// A frame's product from an earlier build, and the staged record that rustc reads it from.
-pub(super) type HeldProduct = (LoweredFrame, ProductExtent);
+/// A frame's admitted publication and independently staged owner/helper products, in declaration order.
+pub(super) type HeldProduct = (LoweredFrame, Vec<NativeProduct>);
 
 impl OrdinaryProducts {
     /// Begin the keyed route only when a caller selected both the producer profile and its report. A unit that resumes
@@ -182,7 +182,7 @@ impl OrdinaryProducts {
             return Ok(None);
         };
         let frame = retained_frame(inputs, references.iter().map(event_reference).collect());
-        let record = staged.retain(&function.name, capture.encoded(), &frame)?;
+        let rows = staged.retain(&function, capture.encoded(), &frame, &helpers)?;
         report_retained_scalar(
             Some(&self.report),
             &demand.owner.event(
@@ -198,7 +198,7 @@ impl OrdinaryProducts {
         )?;
         self.pages.report(&demand.owner.module);
         frame_product("reused", "ordinary", &frame_label(demand.body));
-        Ok(Some(((function, runtime, requests, helpers), record)))
+        Ok(Some(((function, runtime, requests, helpers), rows)))
     }
 
     /// Read a callable's product from its module's selected page, and keep the evidence that admits it there.
@@ -240,7 +240,7 @@ impl OrdinaryProducts {
             positions: event_nodes(&inputs.positions),
         });
         let frame = retained_frame(inputs, references.clone());
-        let record = staged.retain(&function.name, restored.record.0.as_bytes(), &frame)?;
+        let rows = staged.retain(&function, restored.record.0.as_bytes(), &frame, &helpers)?;
         let admission = AdmittedFunction {
             function: event.function,
             identity: owner.identity.clone(),
@@ -253,7 +253,7 @@ impl OrdinaryProducts {
             helpers: helpers.iter().map(|helper| helper.name.clone()).collect(),
         };
         self.pages.restored(event.module, demand.position, (admission, product));
-        Ok(Some(((function, runtime, requests, helpers), record)))
+        Ok(Some(((function, runtime, requests, helpers), rows)))
     }
 
     /// Publish the product this build lowered for a callable, and tell whether publication can hold it.
@@ -316,11 +316,11 @@ impl OrdinaryProducts {
             return Ok(None);
         };
         let frame = retained_frame(key.inputs(), product.references.iter().map(event_reference).collect());
-        let record = staged.retain(&product.function.name, capture.encoded(), &frame)?;
+        let rows = staged.retain(&product.function, capture.encoded(), &frame, &product.frames)?;
         report_reused_instance(&self.instances, key, &product, capture)?;
         Ok(Some((
             (product.function, product.runtime, product.requests, product.frames),
-            record,
+            rows,
         )))
     }
 

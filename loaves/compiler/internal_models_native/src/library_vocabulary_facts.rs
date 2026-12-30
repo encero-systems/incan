@@ -5,7 +5,7 @@ mod schema;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use internal_models_bindings::{Metadata, MetadataEntry};
+use internal_models_bindings::{Description, Metadata, MetadataEntry};
 
 use crate::crumb_rows::ModelField;
 use crate::library_typed_row::{TypedArchiveRow, TypedLibraryProjection};
@@ -386,4 +386,9 @@ fn model_fields(shape: &[(&str, Cell)]) -> Vec<ModelField> {
             ModelField::new(&key[2..], name, &cell.selector())
         })
         .collect()
+}
+
+/// Borrow the registered current root and its exact description for publication field-index admission.
+pub(crate) fn publication_model() -> Result<(&'static [u8], &'static Description), String> {
+    Ok(ARCHIVE_SCHEMA.as_ref().map_err(Clone::clone)?.publication_model())
 }

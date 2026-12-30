@@ -5,7 +5,9 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::{CompilerRecord, INDEX_LENGTH_BYTES, PublishedFactSet, RecordFamily, decode_directory, encode};
-use crate::library_documentation::{LibraryDocumentation, encode_library_documentation};
+use crate::library_documentation::{
+    LibraryDocumentation, encode_library_documentation_with_hash, library_documentation_hash,
+};
 use crate::library_metadata::{LibraryMetadata, encode_library_metadata};
 use crate::shared_signature_extents::SIGNATURE_EXTENTS_FILE;
 
@@ -103,16 +105,29 @@ fn directory_profiles_keep_their_own_schema_roster() -> Result<(), String> {
 fn documentation_slots_follow_the_admitted_directory() -> Result<(), String> {
     let mut records = Vec::new();
     for (index, anchor) in ["single", "repeat", "repeat"].into_iter().enumerate() {
+        let (value, hash) = encode_library_documentation_with_hash(LibraryDocumentation {
+            anchor: anchor.to_owned(),
+            position: index,
+            text: None,
+            sections: Some(crate::library_documentation::LibraryDocstring {
+                summary: Some(anchor.to_owned()),
+                params: Vec::new(),
+                returns: None,
+                fields: Vec::new(),
+                aliases: Vec::new(),
+                decorators: Vec::new(),
+            }),
+        })?;
+        assert_eq!(
+            library_documentation_hash(&value, anchor)?.1,
+            hash,
+            "the producer hashes the value in hand"
+        );
         records.push(CompilerRecord {
             family: RecordFamily::Documentation,
             index,
             name: anchor.to_owned(),
-            value: encode_library_documentation(LibraryDocumentation {
-                anchor: anchor.to_owned(),
-                position: index,
-                text: None,
-                sections: Some(anchor.to_owned()),
-            })?,
+            value,
         });
     }
     records.push(CompilerRecord {
@@ -279,9 +294,8 @@ fn fact_set_bytes(name: &str) -> Result<Vec<u8>, String> {
     Ok(encode(vec![record])?.0)
 }
 
-/// A Rust fact set's typed crate table passes the archive beside the fact-value supplements of its ordinal: every
-/// record the archive returns is the bytes written, so the table still leads with its description digest and reads
-/// back as the table.
+/// A Rust fact set's typed supplements retain their exact bytes through the archive, while their registered
+/// record addresses cannot publish generic trees under binary or text wrappers.
 #[test]
 fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
     crate::library_native_item::tests::check_roundtrip()?;
@@ -290,7 +304,9 @@ fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
         CRATE_TABLE_RECORD, RustCrateTable, RustSetCrate, encode_crate_table, published_rust_crates,
         write_crate_table_fixture,
     };
+    use incan_lang::interop::metadata::{RustItemKind, RustItemMetadata, RustVisibility};
 
+    // ---- Fixtures: every registered native supplement retains its own model. ----
     let root = std::env::temp_dir().join(format!("fact-crate-table-{}", std::process::id()));
     std::fs::create_dir_all(&root).map_err(|why| why.to_string())?;
     let table = RustCrateTable {
@@ -311,7 +327,68 @@ fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
                 name: "native-paths/4".into(),
                 value: crate::library_native_paths::encode(Vec::new(), Vec::new(), None, Vec::new(), None, Vec::new())?,
             },
+            CompilerRecord {
+                family: RecordFamily::ContractMetadata,
+                index: REACHABLE_DECLARATION_ORDINAL + 1,
+                name: "native::item".into(),
+                value: crate::library_native_item::encode(&RustItemMetadata {
+                    canonical_path: "native::item".into(),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind: RustItemKind::Unsupported {
+                        description: "unrepresented native declaration".into(),
+                    },
+                })?,
+            },
         ];
+
+        // ---- Ordinary publication: an asserted current prefix cannot replace required root fields. ----
+        refuse_missing_required_roots()?;
+
+        // ---- Publication: registered supplement addresses refuse generic binary and text wrappers. ----
+        let tree = crate::library_fact_values::encode(&["serialized", "tree"])?;
+        let wrappers = [
+            crate::library_fact_values::Metadata::Binary(tree.clone()),
+            crate::library_fact_values::Metadata::Text(crate::hex_text::hexlify(&tree)),
+        ];
+        for wrapper in wrappers {
+            let bytes = crate::library_fact_values::canonical_bytes(&wrapper)?;
+            for position in [0, 1, 2] {
+                let key = records[position].key();
+                let (_, ordinal, name) = super::split_address(&key)?;
+                let schema = super::shared_schema(
+                    RecordFamily::ContractMetadata,
+                    super::DirectoryProfile::Contract {
+                        install: false,
+                        implementations: false,
+                    },
+                )?
+                .at(ordinal, &name)?;
+                for asserted_prefix in 0..3 {
+                    if asserted_prefix == 2 && schema.whole {
+                        continue;
+                    }
+                    let mut wrapped = records.clone();
+                    let mut header = [0; super::MAX_PREFIX];
+                    let mut impostor = match asserted_prefix {
+                        0 => Vec::new(),
+                        1 => schema.digest.to_vec(),
+                        _ => schema
+                            .prefix(super::wire_length(bytes.len())?, &mut header)
+                            .ok_or("missing current outer prefix")?
+                            .to_vec(),
+                    };
+                    impostor.extend_from_slice(&bytes);
+                    wrapped[position].value = impostor;
+                    let refusal = encode(wrapped)
+                        .err()
+                        .ok_or("a generic wrapper crossed a declared record address")?;
+                    assert!(refusal.contains(&key), "{refusal}");
+                }
+            }
+        }
+
+        // ---- Selection: known typed supplements remain byte-identical and unknown addresses are refused. ----
         let mut unknown = records.clone();
         unknown.push(CompilerRecord {
             family: RecordFamily::ContractMetadata,
@@ -321,7 +398,13 @@ fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
         });
         assert!(encode(unknown).is_err());
         let manifest = root.join("mixed.incnlib");
+        crate::crumb_rows::take_owned_input_copies();
         let (bytes, _) = encode(records.clone())?;
+        assert_eq!(
+            crate::crumb_rows::take_owned_input_copies(),
+            (0, 0),
+            "publication admission copied its input"
+        );
         std::fs::write(manifest.with_extension(super::FACT_SET_EXTENSION), bytes).map_err(|why| why.to_string())?;
         let mut set = PublishedFactSet::open(&manifest)?;
         for record in &records {
@@ -338,4 +421,62 @@ fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
     })();
     std::fs::remove_dir_all(&root).map_err(|why| why.to_string())?;
     result
+}
+
+/// Refuse empty and truncated required-field indexes for every current ordinary family and native lookup model.
+fn refuse_missing_required_roots() -> Result<(), String> {
+    let profile = super::DirectoryProfile::Contract {
+        install: true,
+        implementations: false,
+    };
+    for family in RecordFamily::ALL {
+        let schema = super::shared_schema(family, profile)?;
+        refuse_root_frames(family, 0, "required-field-control", schema)?;
+    }
+    let contract = super::shared_schema(RecordFamily::ContractMetadata, profile)?;
+    for name in [
+        crate::library_native_names::TYPE_NAME_INDEX,
+        crate::library_native_paths::NATIVE_PATH_INDEX,
+    ] {
+        let index = crate::library_fact_families::REACHABLE_DECLARATION_ORDINAL;
+        let identity: [u8; 32] = Sha256::digest(name).into();
+        let ordinal = u64::try_from(index).map_err(|why| why.to_string())?;
+        let schema = contract.at(ordinal, &identity)?;
+        refuse_root_frames(RecordFamily::ContractMetadata, index, name, schema)?;
+    }
+    Ok(())
+}
+
+/// Keep a valid current prefix while replacing only the root-field frame, and exercise the ordinary archive writer.
+fn refuse_root_frames(
+    family: RecordFamily,
+    index: usize,
+    name: &str,
+    schema: super::SharedSchema,
+) -> Result<(), String> {
+    assert!(
+        crate::library_record_admission::registered(schema.selector)?.is_some(),
+        "{} has no prepared ordinary model",
+        family.as_str(),
+    );
+    for malformed in [&[1u8, 0, 0][..], &[1u8, 0, 1, 0][..]] {
+        let mut header = [0; super::MAX_PREFIX];
+        let mut value = schema
+            .prefix(super::wire_length(malformed.len())?, &mut header)
+            .ok_or("required-field fixture has no current prefix")?
+            .to_vec();
+        value.extend_from_slice(malformed);
+        let record = CompilerRecord {
+            family,
+            index,
+            name: name.to_owned(),
+            value,
+        };
+        let key = record.key();
+        let refusal = encode(vec![record])
+            .err()
+            .ok_or_else(|| format!("missing required fields crossed compiler record {key}"))?;
+        assert!(refusal.contains(&key), "{refusal}");
+    }
+    Ok(())
 }

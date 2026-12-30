@@ -13,7 +13,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from api_markdown import api_markdown
 from features import FeatureRequest
-from files import parse_json, read, read_json
+from files import parse_json, read
 from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
@@ -234,20 +234,32 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
     """
     Inspect the checked source interface at or around `path`, including readable API types and the source's registries.
 
-    1. Describe the source as a library unit and bind its exact dependencies.
-    2. Read the checked source interface from this invocation's private directory.
-    3. Read the selected producer's descriptors from the resulting manifest.
+    1. Prepare the library's checked interface with its exact dependencies in a private directory.
+    2. Read the public metadata report from those typed records without retaining another document.
+    3. Select the checked metadata and registrations together with their producing unit.
     """
+    # 1. Bind the selected library's dependencies while the temporary interface stays owned here.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
     ready = checked_interface(path, include_vocabulary, directory)?
-    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.metadata.json")
-    manifest = read_json(manifest_path)?
+    # 2. Read the public view of the admitted typed interface without retaining another document.
+    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
+    manifest = source_metadata_report(ready, manifest_path)?
+    # 3. Expose only the checked public metadata and registrations with their producing unit.
     return Ok(CheckedSource(
         metadata=contract_metadata(manifest, manifest_path)?,
         unit=ready,
         registration=manifest.get("vocab"),
     ))
+
+
+def source_metadata_report(unit: UnitDescription, manifest: Path) -> Result[JsonValue, str]:
+    """Adapt admitted typed records to the established transient public JSON view, without a private JSON sidecar."""
+    report = caller_driver_bytes(toolchain_for(unit)?, ["--source-metadata-report", manifest.0])?
+    text = report.decode("utf-8", "strict").map_err(
+        (_) => f"{manifest.0}: source metadata report is not UTF-8; rebuild the toolchain and retry",
+    )?
+    return parse_json(text)
 
 
 pub def inspect_caller(arguments: list[str]) -> Result[i32, str]:

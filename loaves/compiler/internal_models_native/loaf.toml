@@ -13,6 +13,7 @@ edition = "2024"
 inputs = ["tests/fixtures/publisher_receipts.txt"]
 
 [dependencies]
+incan_crumb_codec = { path = "../../kernel/incan_crumb_codec" }
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1" }

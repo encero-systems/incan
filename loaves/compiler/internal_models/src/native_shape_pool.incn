@@ -1,0 +1,224 @@
+"""Request-local exact declaration sharing for the private native roster transport.
+
+Selectors only narrow equality candidates; every retained declaration fact must match before reuse. A newly unique
+borrowed declaration is cloned once into this owner. Restoring today's owning NativeStoredShape copies each selected
+declaration explicitly, with spelling-byte accounting. No spelling is expanded, serialized or used as a map key here.
+The file codec binds this pool and its descriptors to one authenticated request; integer ordinals have no global scope.
+"""
+
+from native_handoff_models import NativeShapeDeclaration, NativeStoredShape
+from rust::std::ops import Index
+from rust::std::primitive import str as NativeText
+from std.derives.copying import Clone
+
+
+pub model ShapeDescriptor:
+    """One exact root and its original ordered closure, using only this request's declaration ordinals."""
+
+    pub root: int
+    pub declarations: list[int]
+
+
+pub class ShapePool:
+    """Own one request's unique declarations and small descriptors until its final selected shape is restored.
+
+    The encoder admits borrowed shapes. The decoder creates an empty owner, then moves decoded rows into load().
+    Counters describe successful requests; discard this owner after any failed operation. Payloads never enter TLS.
+    """
+
+    pub entries: list[NativeShapeDeclaration] = []
+    pub shapes: list[ShapeDescriptor] = []
+    buckets: dict[str, list[int]] = {}
+    initialized: bool = false
+    pub admitted_shapes: int = 0
+    pub admitted_declarations: int = 0
+    pub admission_spelling_bytes: int = 0
+    pub restored_shapes: int = 0
+    pub restored_declarations: int = 0
+    pub restoration_spelling_bytes: int = 0
+
+    @staticmethod
+    pub def create() -> Self:
+        """Start an empty owner; its declaration ordinals are valid only inside this request."""
+        return ShapePool()
+
+    pub def load(
+        mut self, entries: Owned[list[NativeShapeDeclaration]], shapes: Owned[list[ShapeDescriptor]],
+    ) -> Result[None, str]:
+        """
+        1. Require a fresh owner and move its decoded rows without copying declaration payloads.
+        2. Validate every local reference and index the admitted selectors before exposing any shape.
+
+        Discard this owner after a failure. The primitive success result avoids the frozen provider's unsupported
+        dependency proof for a Result payload containing this dictionary-bearing class.
+        """
+        # 1. Admission or any prior load permanently closes this owner's initialization boundary.
+        if self.initialized:
+            return Err("native shape pool load requires a fresh owner")
+        self.initialized = true
+        self.entries = entries
+        self.shapes = shapes
+        # 2. No restored value escapes until references and the small selector index are ready.
+        self.validate()?
+        for index in range(len(self.entries)):
+            match self.entry_selector(index)?:
+                Some(selector) => self.register(selector, index)
+                None => pass
+        return Ok(None)
+
+    pub def admit(mut self, shape: Borrowed[NativeStoredShape]) -> Result[int, str]:
+        """
+        1. Share only exact complete declarations within their selector bucket.
+        2. Validate and retain the root and closure order in one small descriptor.
+        """
+        # 1. Native Index loans inspect the incoming closure without owning another complete shape.
+        self.initialized = true
+        root = self.admit_declaration(shape.root)?
+        mut declarations: list[int] = []
+        let closure: Borrowed[list[NativeShapeDeclaration]] = shape.declarations
+        for index in range(len(closure)):
+            let declaration: Borrowed[NativeShapeDeclaration] = Index.index(closure, index.saturating_resize[usize]())
+            declarations.append(self.admit_declaration(declaration)?)
+        # 2. Descriptors are intentionally not deduplicated; each occurrence keeps its exact ordered references.
+        selected = len(self.shapes)
+        descriptor = ShapeDescriptor(root=root, declarations=declarations)
+        self.validate_descriptor(descriptor)?
+        self.shapes.append(descriptor)
+        self.admitted_shapes = counted(self.admitted_shapes, 1)?
+        return Ok(selected)
+
+    def admit_declaration(mut self, declaration: Borrowed[NativeShapeDeclaration]) -> Result[int, str]:
+        """Inspect an occurrence once, cloning only a newly unique complete declaration into its request owner."""
+        self.admitted_declarations = counted(self.admitted_declarations, 1)?
+        match declaration.selector:
+            Some(selector) =>
+                if let Some(index) = self.find(selector, declaration)?:
+                    return Ok(index)
+            None => pass
+        index = len(self.entries)
+        self.admission_spelling_bytes = counted(self.admission_spelling_bytes, spelling_bytes(declaration))?
+        self.entries.append(declaration.clone())
+        match declaration.selector:
+            Some(selector) => self.register(selector, index)
+            None => pass
+        return Ok(index)
+
+    def find(self, selector: Borrowed[str], declaration: Borrowed[NativeShapeDeclaration]) -> Result[Option[int], str]:
+        """Use a short selector bucket before comparing complete borrowed declaration values."""
+        if selector not in self.buckets:
+            return Ok(None)
+        let candidates: Borrowed[list[int]] = self.buckets[selector]
+        let entries: Borrowed[list[NativeShapeDeclaration]] = self.entries
+        for position in range(len(candidates)):
+            index = candidates[position]
+            self.require_declaration(index)?
+            let candidate: Borrowed[NativeShapeDeclaration] = Index.index(entries, index.saturating_resize[usize]())
+            if candidate == declaration:
+                return Ok(Some(index))
+        return Ok(None)
+
+    def register(mut self, selector: Borrowed[str], index: int) -> None:
+        """Own only a small selector key; unequal complete declarations may occupy the same bucket."""
+        if selector not in self.buckets:
+            self.buckets[selector.clone()] = []
+        self.buckets[selector].append(index)
+
+    def entry_selector(self, index: int) -> Result[Option[str], str]:
+        """Copy only a small selector when building a decoded owner's lookup index, never its spelling payload."""
+        self.require_declaration(index)?
+        let entries: Borrowed[list[NativeShapeDeclaration]] = self.entries
+        let declaration: Borrowed[NativeShapeDeclaration] = Index.index(entries, index.saturating_resize[usize]())
+        return Ok(declaration.selector.clone())
+
+    pub def restore(mut self, index: int) -> Result[NativeStoredShape, str]:
+        """
+        1. Validate the descriptor and each declaration reference before its indexed loan.
+        2. Copy each referenced declaration at the existing owning-model boundary.
+        3. Record the exact shape, declaration and spelling-byte copies.
+        """
+        # 1. All metadata loans end before this owner's counters change.
+        self.require_shape(index)?
+        let descriptors: Borrowed[list[ShapeDescriptor]] = self.shapes
+        let descriptor: Borrowed[ShapeDescriptor] = Index.index(descriptors, index.saturating_resize[usize]())
+        self.require_declaration(descriptor.root)?
+        let entries: Borrowed[list[NativeShapeDeclaration]] = self.entries
+        let root: Borrowed[NativeShapeDeclaration] = Index.index(entries, descriptor.root.saturating_resize[usize]())
+        mut bytes = spelling_bytes(root)
+        mut count = 1
+        # 2. Today's DTO owns strings and vectors; these explicit copies are the accepted compatibility boundary.
+        owned_root = root.clone()
+        mut declarations: list[NativeShapeDeclaration] = []
+        let closure: Borrowed[list[int]] = descriptor.declarations
+        for position in range(len(closure)):
+            selected = closure[position]
+            self.require_declaration(selected)?
+            let declaration: Borrowed[NativeShapeDeclaration] = Index.index(
+                entries, selected.saturating_resize[usize](),
+            )
+            bytes = counted(bytes, spelling_bytes(declaration))?
+            count = counted(count, 1)?
+            declarations.append(declaration.clone())
+        # 3. No declaration payload changes while recording the owning copies.
+        self.restored_shapes = counted(self.restored_shapes, 1)?
+        self.restored_declarations = counted(self.restored_declarations, count)?
+        self.restoration_spelling_bytes = counted(self.restoration_spelling_bytes, bytes)?
+        return Ok(NativeStoredShape(root=owned_root, declarations=declarations))
+
+    def validate(self) -> Result[None, str]:
+        """Validate each decoded descriptor once before its request owner becomes available to readers."""
+        let descriptors: Borrowed[list[ShapeDescriptor]] = self.shapes
+        for index in range(len(descriptors)):
+            let descriptor: Borrowed[ShapeDescriptor] = Index.index(descriptors, index.saturating_resize[usize]())
+            self.validate_descriptor(descriptor)?
+        return Ok(None)
+
+    def validate_descriptor(self, descriptor: Borrowed[ShapeDescriptor]) -> Result[None, str]:
+        """Require local bounds and the producer's strictly selector-ordered closure, excluding its own root.
+
+        An unkeyed root remains valid. Every closure entry has a closed selector because the producer reaches only
+        declarations with selectors. These structural checks neither expand spelling nor prove semantic reachability.
+        """
+        root_selector = self.entry_selector(descriptor.root)?
+        mut previous: Option[str] = None
+        let closure: Borrowed[list[int]] = descriptor.declarations
+        for position in range(len(closure)):
+            selected = closure[position]
+            if selected == descriptor.root:
+                return Err("native shape pool closure contains its root declaration")
+            selector = match self.entry_selector(selected)?:
+                Some(closed) => closed
+                None => return Err("native shape pool closure declaration has no closed selector")
+            if let Some(root) = root_selector:
+                if selector == root:
+                    return Err("native shape pool closure contains its root selector")
+            if let Some(prior) = previous:
+                if selector <= prior:
+                    return Err("native shape pool closure selectors are not strictly ascending")
+            previous = Some(selector)
+        return Ok(None)
+
+    def require_declaration(self, index: int) -> Result[None, str]:
+        """Refuse missing and negative declaration ordinals before any native indexed loan."""
+        if index < 0 or index >= len(self.entries):
+            return Err("native shape pool declaration index is outside this request")
+        return Ok(None)
+
+    def require_shape(self, index: int) -> Result[None, str]:
+        """Refuse a missing or negative descriptor ordinal before restoring an owning shape."""
+        if index < 0 or index >= len(self.shapes):
+            return Err("native shape pool descriptor index is outside this request")
+        return Ok(None)
+
+
+def spelling_bytes(declaration: Borrowed[NativeShapeDeclaration]) -> int:
+    """Observe the exact UTF-8 spelling length without cloning or expanding its text."""
+    match declaration.spelling:
+        Some(spelling) => return int(NativeText.as_bytes(spelling).len())
+        None => return 0
+
+
+def counted(current: int, amount: int) -> Result[int, str]:
+    """Keep copy-accounting arithmetic representable without changing any record or file safety ceiling."""
+    if amount < 0 or amount > 9223372036854775807 - current:
+        return Err("native shape pool copy counter exceeds its integer range")
+    return Ok(current + amount)

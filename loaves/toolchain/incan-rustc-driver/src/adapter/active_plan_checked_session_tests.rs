@@ -116,13 +116,13 @@ fn checked_session(
         }
         return Err("checked session did not publish its native interface".into());
     }
-    let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
-    requested.sort_unstable();
-    // rustc reads the bodies whose MIR it builds. Whole-interface publication reads every plan body, including
-    // constructors whose MIR rustc emits itself.
-    requested.dedup();
+    let mut reported = checked.reported.lock().map_err(|why| why.to_string())?.clone();
+    reported.sort_unstable();
+    // Publication uses the replayable read route, independently of rustc's consuming claims. It still reads every
+    // plan body, including constructors whose MIR rustc emits itself.
+    reported.dedup();
     let expected = (0..roster.callables.len()).collect::<Vec<_>>();
-    assert_eq!(requested, expected);
+    assert_eq!(reported, expected);
     assert!(
         checked
             .executables
@@ -369,6 +369,7 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
     let reach = prepared
         .compile_at(inputs.session(&output, None), None, NativePlacement::Retiring)?
         .ok_or("the fixture did not settle its native reach before transfer")?;
+    prepared.qualify_declared_roster()?;
     let receipt = prepared.stage(directory)?;
     std::fs::write(directory.join("native-receipt"), postcard::to_allocvec(&receipt)?)?;
     compile_fixture_process(directory, &inputs, &reach, "resident")?;
@@ -378,17 +379,30 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         &output.with_extension("interface"),
         &directory.join("fresh").join(LIBRARY).with_extension("interface"),
     )?;
-    let reopened = receipt.open(directory, None)?;
     let products = directory.join("native-products");
     let mut bytes = std::fs::read(&products)?;
-    *bytes.first_mut().ok_or("missing settled products")? ^= 1;
+    let magic = b"incan.native-products/2\n";
+    assert!(bytes.starts_with(magic));
+    let schema = incan_mir_plan_native::staged_native_product_schema()?;
+    let payload = magic
+        .len()
+        .checked_add(8)
+        .and_then(|start| start.checked_add(schema.len()))
+        .ok_or("settled product header length overflow")?;
+    *bytes.get_mut(payload).ok_or("missing settled product cell")? ^= 1;
     std::fs::write(products, bytes)?;
+    // The file schema is admitted once; corrupt a selected cell before creating its immutable mapped reader.
+    let reopened = receipt.open(directory, None)?;
     let refusals: Vec<_> = (0..reopened.body_provider().len())
-        .filter_map(|position| reopened.body_provider().open(position).err())
+        .filter_map(|position| reopened.body_provider().open(position).err().map(|why| (position, why)))
         .collect();
+    assert_eq!(refusals.len(), 1);
+    let (position, refusal) = refusals.first().ok_or("missing corrupted-product refusal")?;
     assert_eq!(
-        refusals,
-        ["staged frame product differs from the one its frame settled"]
+        refusal,
+        &format!(
+            "native body at position {position}: staged frame product differs from the one its frame settled; rebuild the native request"
+        )
     );
     let receipt: CheckedNativeReceipt = postcard::from_bytes(&std::fs::read(directory.join("native-receipt"))?)?;
     let settled = directory.join("native-bodies");

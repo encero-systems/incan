@@ -942,12 +942,18 @@ fn append_admitted_events<'a>(
     let mut selected_pages = 0;
     let modules = admissions.modules();
     let frames = admissions.staged(Path::new(products))?;
-    let candidates = modules
-        .values()
-        .map(|module| module.members.note.functions.len())
-        .sum::<usize>();
-    let needs_products = functions_in_plan <= scalar.len() + candidates;
+    let candidates = modules.values().try_fold(0usize, |total, module| {
+        total
+            .checked_add(module.count())
+            .ok_or("native admission function count overflows its directory; rebuild the native request")
+    })?;
+    let available = scalar
+        .len()
+        .checked_add(candidates)
+        .ok_or("native publication function count overflows; rebuild the native request")?;
+    let needs_products = functions_in_plan <= available;
     for module in modules.values() {
+        let module = module.get()?;
         let SettledMembers {
             note,
             products: settled,

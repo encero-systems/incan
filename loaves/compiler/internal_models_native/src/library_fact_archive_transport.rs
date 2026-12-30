@@ -104,9 +104,9 @@ pub(super) fn encode_transport(
             entry.declaration.payload()
         } else {
             schema
-                .payload(bytes)
+                .payload(bytes)?
                 .filter(|payload| !payload.is_empty())
-                .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`"))?
+                .ok_or_else(|| format!("empty or invalid schema for compiler record `{key}`; republish with its declared compiler model"))?
         };
         // Keep the logical revision shared with the Bakery. Only the transport uses archive-local identity slots.
         let start = output.len();
@@ -172,7 +172,7 @@ fn shared_signatures(
             continue;
         }
         let payload = schema
-            .payload(bytes)
+            .payload(bytes)?
             .ok_or_else(|| format!("invalid implementation row {key}"))?;
         let declaration = EmittedDeclaration::new(payload)?;
         let signature = declaration.signature_cell()?;

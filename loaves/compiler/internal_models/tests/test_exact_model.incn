@@ -1,0 +1,403 @@
+"""Exact compiler record models refuse generic wrappers and adaptable extra fields."""
+
+from exact_model import decode_exact
+from roster_row_controls import roster_row_controls
+from record_cells import RecordCells
+from record_cell_writer import RecordCellWriter
+from native_record_budget import encoding_allowance
+from native_receipt_types import NativeReceiptType
+from rust::std::rc import Rc
+from std.derives.copying import Clone
+from positioned_native_records import PositionedNativePacket, PositionedNativePacketCodec, PositionedSourceIndex
+from std.primitives.crumb import Budget, CrumbError, CrumbFailure, EncodedCrumb
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.description_dictionary import Dictionary
+from std.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, as_crumb
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.typed_schema import model_key
+from std.primitives.crumb.typed_value import encode_bytes, decode, descriptions
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy, ScalarKind, TypeNode
+from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from std.primitives.reflection import ShapeInfo, Source, Walk, Walker
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedFile
+
+
+model ExactModel:
+    """The fixed current declaration required by a private record consumer."""
+
+    pub value: int
+
+
+model ExactBoolean:
+    """A second direct root whose selector must stay distinct under a shared dictionary."""
+
+    pub selected: bool
+
+
+model GenericTree:
+    """An arbitrary logical-value wrapper must not impersonate a concrete application model."""
+
+    pub tree: Value
+
+
+model ExactMap:
+    """One required map whose physical keys must remain strictly ordered before reconstruction."""
+
+    pub values: dict[str, int]
+
+
+model ExactSet:
+    """One required set whose duplicate physical members must not collapse during reconstruction."""
+
+    pub values: set[int]
+
+
+model ExactEmpty:
+    """An empty-default collection whose absence bitmap must omit its empty representation."""
+
+    pub values: list[int] = []
+
+
+model ExactIntegerEndpoints:
+    """Every unsigned width and a negative signed value retain their declared domains through each codec."""
+
+    pub tiny: u8
+    pub small: u16
+    pub medium: u32
+    pub large: u64
+    pub wide: u128
+    pub negative: i128
+
+
+pub def test_exact_model_admission() -> Result[None, str]:
+    """
+    Inspect exact written metadata before reconstruction.
+
+    1. Accept the current model and reconstruct its value.
+    2. Refuse an unrelated generic-tree wrapper.
+    3. Refuse an added field that ordinary reconstruction can adapt.
+    4. Preserve physical collection ordering and empty-presence checks before typed reconstruction.
+    5. Preserve every fixed integer domain through the protocol's two integer callbacks.
+    6. Keep positioned packet enum payloads inside independently selected declared record roots.
+    7. Preserve every roster shape path and select callables under one authenticated pooled dictionary.
+    """
+    # 1. The declared current model passes exact admission and ordinary reconstruction.
+    mut budget = crumb_result(Budget.create(16777216, 1048576, 64))?
+    bytes = crumb_result(encode_bytes(ExactModel(value=7), budget))?
+    restored = crumb_result(decode_exact[ExactModel](bytes, budget))?
+    assert restored.value == 7
+    prepared = RecordCells.create[ExactModel]()?
+    same_root = RecordCells.create_shapes([ShapeInfo.of[ExactModel](), ShapeInfo.of[ExactModel]()])?
+    assert same_root.header() == prepared.header()
+    multiple = RecordCells.create_shapes([ShapeInfo.of[ExactModel](), ShapeInfo.of[ExactBoolean]()])?
+    first_root = multiple.encode(ExactModel(value=11))?
+    second_root = multiple.encode(ExactBoolean(selected=true))?
+    assert multiple.decode[ExactModel](first_root)?.value == 11
+    assert multiple.decode[ExactBoolean](second_root)?.selected
+    assert multiple.decode[ExactBoolean](first_root).is_err()
+    assert multiple.decode[ExactModel](second_root).is_err()
+    assert RecordCells.create_shapes([]).is_err()
+    empty_dictionary = Rc.new(Dictionary(entries=[], slots={}))
+    for index in [-1, 0]:
+        refuses(RecordCellWriter.create_shared_root(index, empty_dictionary, budget), CrumbFailure.InvalidInput)?
+    assert prepared.encode_envelope[ExactModel](ExactModel(value=7))? == bytes
+    assert decode_exact[ExactModel](bytes + b"tail", budget).is_err()
+
+    # 2. A generic logical tree has no authority to impersonate the requested model.
+    arbitrary = crumb_result(encode_bytes(GenericTree(tree=Value.Text("opaque")), budget))?
+    refuses(decode_exact[ExactModel](arbitrary, budget), CrumbFailure.InvalidInput)?
+
+    # 3. Compatible adaptation remains available, while exact admission refuses the same extra field.
+    changed_record = extended_model_record(budget)?
+    # Ordinary typed reconstruction intentionally accepts this compatible added field.
+    adapted = crumb_result(decode[ExactModel](changed_record, budget))?
+    assert adapted.value == 7
+    refuses(decode_exact[ExactModel](changed_record.bytes(), budget), CrumbFailure.InvalidInput)?
+    # 4. Direct typed reconstruction preserves strict map/set order and empty-presence admission.
+    # behavior: malformed collection keys cannot collapse into an apparently valid typed dict or set.
+    canonical_map = crumb_result(encode_bytes(ExactMap(values={"a": 1, "b": 2}), budget))?
+    restored_map = crumb_result(decode_exact[ExactMap](canonical_map, budget))?
+    assert restored_map.values == {"a": 1, "b": 2}
+    canonical_set = crumb_result(encode_bytes(ExactSet(values={1, 2}), budget))?
+    restored_set = crumb_result(decode_exact[ExactSet](canonical_set, budget))?
+    assert restored_set.values == {1, 2}
+    canonical_empty = crumb_result(encode_bytes(ExactEmpty(), budget))?
+    assert len(crumb_result(decode_exact[ExactEmpty](canonical_empty, budget))?.values) == 0
+    first = b"\x01a"
+    second = b"\x01b"
+    integer = b"\x01\x00\x00\x00\x00\x00\x00\x00"
+    for keys in [[first, first], [second, first]]:
+        mut map = EncodingBuffer.create()
+        crumb_result(map.count(2, budget))?
+        crumb_result(map.append(crumb_result(indexed([keys[0], integer, keys[1], integer], budget))?, budget))?
+        malformed = field_envelope[ExactMap](crumb_result(map.finish(budget))?, false, budget)?
+        refuses(decode_exact[ExactMap](malformed, budget), CrumbFailure.InvalidInput)?
+    for members in [[integer, integer], [b"\x02\x00\x00\x00\x00\x00\x00\x00", integer]]:
+        mut collection = EncodingBuffer.create()
+        crumb_result(collection.count(2, budget))?
+        crumb_result(collection.append(crumb_result(indexed(members, budget))?, budget))?
+        malformed = field_envelope[ExactSet](crumb_result(collection.finish(budget))?, false, budget)?
+        refuses(decode_exact[ExactSet](malformed, budget), CrumbFailure.InvalidInput)?
+    mut empty = EncodingBuffer.create()
+    crumb_result(empty.count(0, budget))?
+    crumb_result(empty.append(crumb_result(indexed([], budget))?, budget))?
+    redundant = field_envelope[ExactEmpty](crumb_result(empty.finish(budget))?, true, budget)?
+    refuses(decode_exact[ExactEmpty](redundant, budget), CrumbFailure.InvalidInput)?
+    # Size discovery must refuse recursive input before an unbounded walk precedes the writer's budget.
+    mut nested = NativeReceiptType.Unit
+    for _ in range(600):
+        nested = NativeReceiptType.Future([nested])
+    assert encoding_allowance(nested).is_err()
+    # 5. Smaller unsigned widths use integer(i128); only u128 selects the unsigned callback.
+    # behavior: unsigned fields through u64 cannot be rejected as signed callback kinds or silently narrowed.
+    integer_endpoint_controls(budget)?
+    integer_callback_refusals(budget)?
+    # 6. The actual packet codec prepares a record closure and reads only the selected source row.
+    # behavior: an enum payload cannot replace a record root or force an unselected neighbor to reconstruct.
+    positioned_packet_controls()?
+    # 7. Shape pooling changes only transport; every original fact and selected-row boundary survives.
+    # behavior: repeated shapes are encoded once and cannot be paired with another request's callable view.
+    roster_row_controls()?
+    return Ok(None)
+
+
+def positioned_packet_controls() -> Result[None, str]:
+    """Exercise all four packet row variants and preserve selected reads beside a malformed unchecked neighbor."""
+    codec = PositionedNativePacketCodec.create()?
+    packet = positioned_packet_fixture()
+    encoded = codec.encode(packet)?
+    owner = MappedFile.owned(encoded)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("test positioned packet has no complete view")
+    metadata, documentation, published, checked = codec.open(view)?
+    assert metadata.arguments == ["unit", "positioned-control"]
+    assert metadata.descriptor == b"descriptor"
+    assert len(metadata.documentation) == 0
+    assert len(metadata.published_sources) == 0
+    assert len(metadata.checked_sources) == 0
+    assert len(documentation) == 1
+    assert len(published) == 1
+    assert len(checked) == 1
+    document_offset, document_size = documentation[0]
+    file, elisions = codec.documentation(view, document_offset, document_size)?
+    assert file == "documented.incn"
+    assert elisions == [(0, 4, [(1, 1, 1, 1), (1, 5, 1, 5), (1, 1, 1, 1), (1, 1, 1, 1)])]
+    assert codec.read(view, document_offset, document_size).is_err()
+    assert codec.checked(view, document_offset, document_size).is_err()
+    published_offset, published_size = published[0]
+    source = codec.read(view, published_offset, published_size)?
+    assert source.file == "positions.incn"
+    assert source.starts == [0, 7]
+    assert source.characters == [(0, 2)]
+    assert source.native_end == 9
+    assert codec.documentation(view, published_offset, published_size).is_err()
+    assert codec.checked(view, published_offset, published_size).is_err()
+    checked_offset, checked_size = checked[0]
+    checked_source = codec.checked(view, checked_offset, checked_size)?
+    assert checked_source == ("checked.incn", "def checked() -> int:\n    return 3\n")
+    assert codec.read(view, checked_offset, checked_size).is_err()
+    assert codec.documentation(view, checked_offset, checked_size).is_err()
+    restored = codec.decode(view)?
+    assert len(restored.documentation) == 1
+    assert len(restored.published_sources) == 1
+    assert len(restored.checked_sources) == 1
+    # Only this tiny fixture's selected cell is altered; outer framing and every neighboring row stay intact.
+    assert checked_size > 0
+    damaged = encoded[:checked_offset] + b"\x00" + encoded[checked_offset + 1:]
+    damaged_owner = MappedFile.owned(damaged)?
+    damaged_view = match damaged_owner.view(0, damaged_owner.len()):
+        Some(found) => found
+        None => return Err("test damaged positioned packet has no complete view")
+    damaged_metadata, damaged_documentation, damaged_published, damaged_checked = codec.open(damaged_view)?
+    assert damaged_metadata.descriptor == b"descriptor"
+    assert len(damaged_documentation) == 1
+    assert len(damaged_published) == 1
+    assert len(damaged_checked) == 1
+    selected_offset, selected_size = damaged_published[0]
+    selected_source = codec.read(damaged_view, selected_offset, selected_size)?
+    assert selected_source.file == "positions.incn"
+    assert codec.checked(damaged_view, checked_offset, checked_size).is_err()
+    return Ok(None)
+
+
+def positioned_packet_fixture() -> PositionedNativePacket:
+    """Supply the header and all source variants required by the actual positioned packet codec."""
+    source = PositionedSourceIndex(
+        file="positions.incn", starts=[0, 7], end=9, elisions=[], native_starts=[0, 7],
+        characters=[(0, 2)], native_end=9,
+    )
+    return PositionedNativePacket(
+        descriptor=b"descriptor", arguments=["unit", "positioned-control"], roster_size=123,
+        roster_digest=b"roster", bodies_size=456, bodies_digest=b"bodies", externs=[], directories=[],
+        rustc_args=[], features=[], components=[], dependencies=[], shared_native=None, installed_store=None,
+        installed_home=None, installed_externs=[], installed_tools=[], kind=0, overflow_checks=true,
+        facades=[], report=None, products=None, capture=None,
+        documentation=[("documented.incn", [(0, 4, [(1, 1, 1, 1), (1, 5, 1, 5), (1, 1, 1, 1), (1, 1, 1, 1)])])],
+        published_sources=[source], project_root="project", staging="checked-unit-test", governed=false,
+        tests=None, capabilities=None, publication=None, archive_receipt=None,
+        checked_sources=[("checked.incn", "def checked() -> int:\n    return 3\n")], body_count=None,
+    )
+
+
+def integer_endpoint_controls(mut budget: Budget) -> Result[None, str]:
+    """Round-trip full unsigned domains and a signed negative through ordinary and compiler-local typed cells."""
+    value = ExactIntegerEndpoints(
+        tiny=255u8, small=65535u16, medium=4294967295u32, large=18446744073709551615u64,
+        wide=340282366920938463463374607431768211455u128, negative=-7i128,
+    )
+    prepared = RecordCells.create[ExactIntegerEndpoints]()?
+    envelope = prepared.encode_envelope[ExactIntegerEndpoints](value)?
+    assert_integer_endpoints(crumb_result(decode_exact[ExactIntegerEndpoints](envelope, budget))?)
+    cell = prepared.encode[ExactIntegerEndpoints](value)?
+    assert_integer_endpoints(prepared.decode[ExactIntegerEndpoints](cell)?)
+    ordinary = crumb_result(encode_bytes(value, budget))?
+    assert ordinary == envelope
+    admitted = crumb_result(EncodedCrumb.read(ordinary, budget))?
+    assert_integer_endpoints(crumb_result(decode[ExactIntegerEndpoints](admitted, budget))?)
+    return Ok(None)
+
+
+def assert_integer_endpoints(value: ExactIntegerEndpoints) -> None:
+    """Require exact values rather than an encoder/decoder pair agreeing on the same narrowed representation."""
+    assert value.tiny == 255u8
+    assert value.small == 65535u16
+    assert value.medium == 4294967295u32
+    assert value.large == 18446744073709551615u64
+    assert value.wide == 340282366920938463463374607431768211455u128
+    assert value.negative == -7i128
+
+
+def integer_callback_refusals(mut budget: Budget) -> Result[None, str]:
+    """Keep unsigned sign/width checks and the dedicated u128 callback visible at the direct scalar boundary."""
+    for kind, maximum in [
+        (ScalarKind.U8, 255i128), (ScalarKind.U16, 65535i128),
+        (ScalarKind.U32, 4294967295i128), (ScalarKind.U64, 18446744073709551615i128),
+    ]:
+        node = TypeNode.Scalar(kind)
+        mut standard = TypedCellWriter.create(node, budget)
+        refuses(standard.integer(-1i128), CrumbFailure.InvalidInput)?
+        refuses(standard.integer(maximum + 1i128), CrumbFailure.InvalidInput)?
+        mut compiler = RecordCellWriter.create(node, budget)
+        refuses(compiler.integer(-1i128), CrumbFailure.InvalidInput)?
+        refuses(compiler.integer(maximum + 1i128), CrumbFailure.InvalidInput)?
+    node = TypeNode.Scalar(ScalarKind.U128)
+    for value in [0u128, 340282366920938463463374607431768211455u128]:
+        mut standard = TypedCellWriter.create(node, budget)
+        refuses(standard.integer(0i128), CrumbFailure.InvalidInput)?
+        mut compiler = RecordCellWriter.create(node, budget)
+        refuses(compiler.integer(0i128), CrumbFailure.InvalidInput)?
+        crumb_result(standard.unsigned(value))?
+        crumb_result(compiler.unsigned(value))?
+        cell = crumb_result(standard.finish())?
+        assert crumb_result(compiler.finish())? == cell
+        owner = MappedFile.owned(cell)?
+        view = match owner.view(0, owner.len()):
+            Some(found) => found
+            None => return Err("test unsigned cell has no complete view")
+        mut source = TypedCellSource.create(node, view, 0, Dictionary(entries=[], slots={}), budget)
+        refuses(source.integer(), CrumbFailure.InvalidInput)?
+        assert crumb_result(source.unsigned())? == value
+        short = match view.slice(0, view.len() - 1):
+            Some(found) => found
+            None => return Err("test unsigned cell has no truncated view")
+        mut truncated = TypedCellSource.create(node, short, 0, Dictionary(entries=[], slots={}), budget)
+        refuses(truncated.unsigned(), CrumbFailure.InvalidInput)?
+    return Ok(None)
+
+
+def field_envelope[T with Walk](cell: bytes, presence: bool, mut budget: Budget) -> Result[bytes, str]:
+    """Keep the exact current one-field model dictionary while deliberately substituting malformed physical data."""
+    prepared = RecordCells.create[T]()?
+    owner = MappedFile.owned(prepared.header())?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("test schema has no view")
+    mut outer = crumb_result(EncodingCursor.create(view).map_err(as_crumb))?
+    _ = crumb_result(outer.take(7, budget).map_err(as_crumb))?
+    payload = crumb_result(outer.frame(budget).map_err(as_crumb))?
+    prefix = match payload.slice(0, payload.len() - 1):
+        Some(found) => found
+        None => return Err("test schema has no dictionary prefix")
+    mut record = EncodingBuffer.create()
+    if presence:
+        crumb_result(record.octet(1, budget))?
+    crumb_result(record.append(crumb_result(indexed([cell], budget))?, budget))?
+    mut body = EncodingBuffer.create()
+    crumb_result(body.append(prefix.to_bytes(), budget))?
+    crumb_result(body.count(1, budget))?
+    # These models contain one root description and no nominal child descriptions.
+    crumb_result(body.count(0, budget))?
+    crumb_result(body.frame(crumb_result(record.finish(budget))?, budget))?
+    mut envelope = EncodingBuffer.create()
+    crumb_result(envelope.append(b"CRMB\x01\x01\x00", budget))?
+    crumb_result(envelope.frame(crumb_result(body.finish(budget))?, budget))?
+    return crumb_result(envelope.finish(budget))
+
+
+def extended_model_record(mut budget: Budget) -> Result[EncodedCrumb, str]:
+    """Encode the current root selector with one valid unknown stored member for the adaptation control."""
+    shape = ShapeInfo.of[ExactModel]()
+    current = crumb_result(descriptions(shape, budget))?
+    assert len(current) == 1
+    extended = extra_field(current[0])?
+    key = crumb_result(model_key(shape, budget))?
+    value = Value.Record([
+        ValueField(
+            identity=copy_frozen_bytes(shape.fields[0].identity), canonical=true, absent=AbsentPolicy.Required,
+            value=Value.Integer(IntegerValue.Signed(7i128)),
+        ),
+        ValueField(
+            identity=b"extral", canonical=true, absent=AbsentPolicy.Required,
+            value=Value.Integer(IntegerValue.Signed(9i128)),
+        ),
+    ])
+    registry = crumb_result(KindRegistry.create([], budget))?
+    changed = crumb_result(write_rows([extended], [RowRecord(key=key, value=value)], registry, false, budget))?
+    return crumb_result(EncodedCrumb.read(changed, budget))
+
+
+def extra_field(description: Description) -> Result[Description, str]:
+    """Keep the root selector while adding a valid unknown stored member to its complete description."""
+    extra = Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(b"extral")),
+        MetadataEntry(key="name", value=Metadata.Text("extra")),
+        MetadataEntry(key="type", value=Metadata.Text("i64")),
+        MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+        MetadataEntry(key="absent", value=Metadata.Text("required")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])
+    mut entries: list[MetadataEntry] = []
+    match description.metadata:
+        Metadata.Map(values) =>
+            for entry in values:
+                if entry.key == "fields":
+                    match entry.value:
+                        Metadata.List(fields) =>
+                            # Copy only this one-field fixture list; keep the current description unchanged.
+                            mut extended = fields.clone()
+                            extended.append(extra)
+                            entries.append(MetadataEntry(key="fields", value=Metadata.List(extended)))
+                        _ => return Err("test description lacks stored fields")
+                else:
+                    entries.append(entry)
+        _ => return Err("test description is not a map")
+    return Ok(Description(metadata=Metadata.Map(entries), mode=DescriptionMode.Inline))
+
+
+def crumb_result[T](value: Result[T, CrumbError]) -> Result[T, str]:
+    """Expose the selected codec failure in this focused compiler test."""
+    return value.map_err((error) => error.message())
+
+
+def refuses[T](result: Result[T, CrumbError], expected: CrumbFailure) -> Result[None, str]:
+    """Require the precise refusal before a private record can be exposed."""
+    match result:
+        Ok(_) => return Err("compiler record admitted a different model")
+        Err(error) => assert error.kind == expected, error.message()
+    return Ok(None)

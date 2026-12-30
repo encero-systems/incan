@@ -30,7 +30,6 @@ static CAPTURED_SOURCES: Mutex<Option<CapturedSources>> = Mutex::new(None);
 
 #[path = "spans/published.rs"]
 mod published;
-pub(crate) use published::{deserialize_sources, serialize_sources};
 
 /// One text-free source registration per admitted logical dependency file.
 pub(crate) type PublishedSources =

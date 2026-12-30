@@ -62,3 +62,5 @@ mod prelude {
         required, text, unit, unsigned_value, wire_fields, wire_variant,
     };
 }
+
+pub(crate) mod native_handoff_fields;

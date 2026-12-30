@@ -1,11 +1,9 @@
 //! The plan's shared source-file handle, kept shared across the serialized rustc handoff.
 //!
-//! A plan span names its file through [`SpanFile`], so copying a span copies a pointer, never the path text. The
-//! driver hands a finished plan to a fresh rustc process as serde data. serde serializes `Arc` only behind a feature
-//! the registry's serde unit does not carry, and decoding through that feature would give every span its own
-//! allocation. This handle serializes as its path text and decodes each distinct path once, so a decoded plan shares
-//! one allocation per file exactly as the lowered plan does. Incan cannot implement serde's generic traits, so the
-//! handle lives in this facet.
+//! A plan span names its file through [`SpanFile`], so copying a span shares one path allocation. Declared native
+//! receipt adapters restore paths inside the same scoped interning owner as the existing Plan reader. The retained
+//! serde implementation remains for semantic hash inputs and fixture transports; it spells only the path and interns
+//! distinct paths while a reader's scope is active. The shared handle implements serde's generic traits in this facet.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -48,7 +46,7 @@ impl SpanFile {
     }
 
     /// Share the path in the active decode, or give a standalone span ownership of its own path.
-    fn decoded(path: &str) -> Self {
+    pub(crate) fn decoded(path: &str) -> Self {
         DECODED.with(|decoded| {
             let mut active = decoded.borrow_mut();
             let Some(decoded) = active.as_mut() else {
@@ -216,7 +214,7 @@ impl Visitor<'_> for PathVisitor {
 #[cfg(test)]
 mod tests {
     use super::{logical_name, with_decoded_span_files};
-    use crate::{Function, Plan, PlanType, SpanFile, source_span};
+    use crate::{EnumDeclaration, Function, ModelDeclaration, Parameter, Plan, PlanType, SpanFile, source_span};
     use std::path::Path;
 
     /// A source below the digest root has one logical name on every host and under every spelling of the root; a
@@ -258,7 +256,7 @@ mod tests {
 
     /// Each decode shares its own path handles and releases the temporary interner at its boundary.
     #[test]
-    fn decoded_spans_share_one_allocation_per_file() -> Result<(), serde_json::Error> {
+    fn decoded_spans_share_one_allocation_per_file() -> Result<(), Box<dyn std::error::Error>> {
         let file = "/source/main.incn";
         let span = source_span(file, 1, 1);
         let body = Function::new(
@@ -277,6 +275,35 @@ mod tests {
         assert!(first.span.file.shares(&first.functions[0].span.file));
         assert!(!first.span.file.shares(&independent.span.file));
         assert!(!first.span.file.shares(&plan.span.file));
+
+        // Declared tables share the same scoped path owner across root, declaration and nested field spans.
+        let mut tables = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+        tables.models.push(ModelDeclaration::new(
+            "Record".into(),
+            true,
+            vec![Parameter {
+                name: "value".into(),
+                ty: PlanType::Int,
+                span: plan.span.clone(),
+            }],
+            vec![true],
+            Vec::new(),
+            plan.span.clone(),
+        ));
+        tables.enums.push(EnumDeclaration::new(
+            "Kind".into(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            plan.span.clone(),
+        ));
+        let restored = crate::restore_native_declaration_tables(crate::capture_native_declaration_tables(&tables)?)?;
+        let independent = crate::restore_native_declaration_tables(crate::capture_native_declaration_tables(&tables)?)?;
+        assert!(restored.span.file.shares(&restored.models[0].span.file));
+        assert!(restored.span.file.shares(&restored.models[0].fields[0].span.file));
+        assert!(restored.span.file.shares(&restored.enums[0].span.file));
+        assert!(!restored.span.file.shares(&independent.span.file));
+        assert!(!restored.span.file.shares(&tables.span.file));
 
         let _ = with_decoded_span_files(|| serde_json::from_str::<Vec<SpanFile>>(r#"["/old.incn",false]"#));
         assert!(super::DECODED.with(|active| active.borrow().is_none()));

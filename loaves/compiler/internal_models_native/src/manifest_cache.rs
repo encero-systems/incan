@@ -26,14 +26,14 @@ fn family(kind: &str) -> Result<(&'static [u8], i64), String> {
     match kind {
         "identity" => Ok((b"lfmdig\x00", 8192)),
         "inventory" => Ok((b"lfminv\x00", 4_194_304)),
-        "facts" => Ok((b"lfmfct\x00", 134_217_728)),
-        _ => Err("unknown Loaf manifest cache family".into()),
+        _ => Err(format!(
+            "unsupported Loaf manifest cache family `{kind}`; discard this optional cache and read the published Loaf"
+        )),
     }
 }
 
-/// Codec work allowed per byte of a cache record's bound. Writing and admitting one binary payload charges each of its
-/// bytes for the copy, the digest and the framing; the default of four per byte refuses a facts record well inside its
-/// bound, so the cache of a dependency with a large Rust ABI was never written.
+/// Codec work allowed per byte of a cache record's bound, including the typed inventory's encoding, checksum and
+/// framing.
 const WORK_PER_BOUND_BYTE: i64 = 16;
 
 /// Declare the version 2 cache row of one family: checksum, observed generation, manifest digest and admitted value.
@@ -61,8 +61,23 @@ fn checksum(key: &[u8], guard: &[u8], digest: &[u8], payload: &[u8]) -> Vec<u8> 
     hasher.finalize().to_vec()
 }
 
-/// Bind a full digest, the observed file generation and the admitted facts before publication.
-pub fn encode_manifest_cache(kind: &str, guard: &[u8], digest: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+/// Retain only the observed file generation and public manifest digest; an identity carries no payload.
+pub fn encode_manifest_identity(guard: &[u8], digest: &[u8]) -> Result<Vec<u8>, String> {
+    encode_cache("identity", guard, digest, &[])
+}
+
+/// Bind an admitted inventory to its source observation without accepting arbitrary binary or serialized facts.
+pub fn encode_manifest_inventory_cache(
+    guard: &[u8],
+    digest: &[u8],
+    inventory: &ManifestInventory,
+) -> Result<Vec<u8>, String> {
+    let payload = encode_manifest_inventory(inventory)?;
+    encode_cache("inventory", guard, digest, &payload)
+}
+
+/// Frame only the concrete identity or inventory encoder's value, keeping their established checksums and bytes.
+fn encode_cache(kind: &str, guard: &[u8], digest: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
     let (key, maximum) = family(kind)?;
     if guard.len() != 32
         || digest.len() != 32

@@ -235,7 +235,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 let stored = request
                     .modules()
                     .get(module)
-                    .ok_or("request did not retain its admission")?;
+                    .ok_or("request did not retain its admission")?
+                    .get()?;
                 assert_eq!(stored.members.note.functions, whole);
                 assert_eq!(stored.members.products, carried);
             }

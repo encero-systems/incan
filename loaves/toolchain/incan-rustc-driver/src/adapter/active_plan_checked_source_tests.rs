@@ -159,6 +159,7 @@ struct CheckedFrames {
     executables: Arc<ObservedBodies>,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
+    reported: Mutex<Vec<usize>>,
 }
 
 impl CheckedFrames {
@@ -166,6 +167,14 @@ impl CheckedFrames {
     fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, String> {
         let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
         self.claim(position, &DeclarationInputs::from_plan(plan, &indexes))
+    }
+
+    /// Keep declared-storage checks identical for consuming native claims and replayable report reads.
+    fn check_storage(&self, position: usize, function: &PositionedFunction) {
+        if let Some(types) = &self.local_types[position] {
+            assert!(function.locals.len() >= types.len());
+            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
+        }
     }
 }
 
@@ -178,11 +187,16 @@ impl NativeBodySource for CheckedFrames {
     /// Observe the requested order and declared locals after the native provider releases the selected checked body.
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let function = self.native.claim(position, declarations)?;
-        if let Some(types) = &self.local_types[position] {
-            assert!(function.locals.len() >= types.len());
-            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
-        }
+        self.check_storage(position, &function);
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
+        Ok(function)
+    }
+
+    /// Observe successful optional report reads separately, without consuming a native owner or recording a claim.
+    fn read(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        let function = self.native.read(position, declarations)?;
+        self.check_storage(position, &function);
+        self.reported.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)
     }
 }
@@ -391,6 +405,7 @@ fn prepare_frames(
             executables,
             local_types,
             requested: Mutex::new(Vec::new()),
+            reported: Mutex::new(Vec::new()),
         }),
     ))
 }

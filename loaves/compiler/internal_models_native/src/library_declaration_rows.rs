@@ -612,6 +612,12 @@ fn decode_reference(value: Value) -> Result<LibraryDeclarationKey, String> {
     Ok(LibraryDeclarationKey { kind, identity })
 }
 
+/// Borrow the declaration registry's exact root model without opening any checked signature or body.
+pub(crate) fn publication_model(kind: LibraryDeclarationKind) -> Result<(&'static [u8], &'static Description), String> {
+    let schema = declaration_schema(kind)?;
+    Ok((&schema.selector, &schema.description))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -1,5 +1,5 @@
 [dependencies]
-internal_models = { loaf = "internal_models", path = "../internal_models" }
+internal_models = { loaf = "incan/internal-models", path = "../internal_models" }
 internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../kernel/incan_loaf_names" }
 postcard = { default-features = false, features = ["use-std"], loaf = "crates-io/postcard", version = "1.1" }
@@ -61,6 +61,7 @@ inputs = [
 
 # Filesystem fixtures belong to the frontend's own test harness, not its library artifact.
 [envs.test.dependencies]
+internal_models_bindings = { path = "../internal_models_bindings" }
 incan_test_rows = { path = "../../kernel/incan_test_rows" }
 tempfile = { loaf = "crates-io/tempfile", version = "3" }
 incan_lowering = { loaf = "incan_lowering", path = "../incan_lowering" }

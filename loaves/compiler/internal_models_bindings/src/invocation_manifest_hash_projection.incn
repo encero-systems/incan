@@ -1,0 +1,40 @@
+"""The historical library-fact hash projection, kept private to semantic digest computation."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy
+from std.primitives.crumb.values import Metadata, Value, ValueField
+from std.primitives.hash import sha256
+from native_lookup_records import model_description
+
+
+pub def invocation_manifest_hash_projection_description() -> Description:
+    """Describe the historical semantic projection without admitting it as a published compiler record."""
+    return model_description(b"libval\x00", "compiler.library.fact-value/1", [(b"value_", "value", "binary")])
+
+
+pub def invocation_manifest_digest(value: Metadata) -> Result[bytes, str]:
+    """Return only the historical projection's SHA-256; generic record bytes cannot escape this hash boundary."""
+    encoded = semantic_projection(value)?
+    return Ok(sha256.digest(encoded))
+
+
+def semantic_projection(value: Metadata) -> Result[bytes, str]:
+    """Preserve the exact predecessor hash input in memory until its digest consumes it."""
+    mut budget = result(Budget.create(1073741824, 16777216, 512))?
+    encoded = result(encode(value, budget))?
+    registry = result(KindRegistry.create([], budget))?
+    row = RowRecord(key=b"libval\x00", value=Value.Record([
+        ValueField(identity=b"value_", canonical=true, absent=AbsentPolicy.Required, value=Value.Binary(encoded)),
+    ]))
+    return result(write_rows([invocation_manifest_hash_projection_description()], [row], registry, false, budget))
+
+
+def result[T](value: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the standard codec refusal at the semantic hash boundary."""
+    return value.map_err((error) => error.message())

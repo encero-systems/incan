@@ -1,0 +1,201 @@
+"""Keep exact native declaration spellings in bounded UTF-8 rows under one request's dictionary.
+
+Each wire declaration retains every original fact except its separately referenced spelling. Splitting borrows the
+original text and copies each bounded chunk once. Restoration allocates one owning string with its complete capacity
+before appending borrowed chunk text. No canonical grammar, declaration identity or logical spelling changes here.
+"""
+
+from native_handoff_models import NativeShapeDeclaration
+from rust::std::mem import take
+from rust::std::ops import Index, Range
+from rust::std::primitive import str as NativeText
+from rust::std::str import from_utf8
+from rust::std::string import String as NativeString
+
+const CHUNK_BYTES: int = 33554432
+const LOGICAL_SPELLING_BYTES: int = 1073741824
+
+
+pub model WireDeclaration:
+    """One exact declaration with its spelling absent from the base and selected by ordered local chunk ordinals."""
+
+    pub base: NativeShapeDeclaration
+    pub spelling: Option[list[int]]
+
+
+pub model SpellingChunk:
+    """One nonempty UTF-8 piece of at most 32 MiB; its ordinal belongs only to its authenticated request."""
+
+    pub text: str
+
+
+pub class ShapeRows:
+    """Own bounded spelling pieces and one drained output at each declaration conversion boundary.
+
+    The encoder drains pending declarations after pack. The decoder owns the authenticated chunk rows and drains
+    restored declarations after restore. Discard this owner after a failure; partial chunks never become a receipt.
+    File counts, total encoded extent and the pool/view binding remain the enclosing codec's responsibility.
+    """
+
+    pub chunks: list[SpellingChunk] = []
+    pub pending: list[WireDeclaration] = []
+    pub restored: list[NativeShapeDeclaration] = []
+    pub packed_spelling_bytes: int = 0
+    pub restored_spelling_bytes: int = 0
+    initialized: bool = false
+    available_spelling_bytes: int = 0
+
+    @staticmethod
+    pub def create() -> Self:
+        """Start an empty request-local spelling owner with no published output."""
+        return ShapeRows()
+
+    pub def load_chunks(mut self, chunks: Owned[list[SpellingChunk]]) -> Result[None, str]:
+        """Move pieces into a fresh owner, validate every extent and reserve their complete physical spelling total."""
+        if self.initialized:
+            return Err("native spelling chunks require a fresh owner")
+        self.initialized = true
+        self.chunks = chunks
+        self.available_spelling_bytes = self.validate_chunks()?
+        return Ok(None)
+
+    def validate_chunks(self) -> Result[int, str]:
+        """Inspect the installed owner through local loans without an escaping view or another payload owner."""
+        mut total = 0
+        let chunks: Borrowed[list[SpellingChunk]] = self.chunks
+        for position in range(len(chunks)):
+            let chunk: Borrowed[SpellingChunk] = Index.index(chunks, position.saturating_resize[usize]())
+            size = text_bytes(chunk.text)
+            if size <= 0 or size > CHUNK_BYTES:
+                return Err("native spelling chunk has an invalid byte extent")
+            if size > LOGICAL_SPELLING_BYTES - total:
+                return Err("native spelling chunks exceed their complete request extent")
+            total += size
+        return Ok(total)
+
+    pub def pack(mut self, mut value: Owned[NativeShapeDeclaration]) -> Result[None, str]:
+        """
+        1. Require the previous conversion's output to have been drained.
+        2. Move the declaration's spelling into bounded pieces and publish its exact remaining facts.
+        """
+        # 1. Competing outputs cannot silently replace a previously completed declaration.
+        self.require_empty_outputs()?
+        self.initialized = true
+        # 2. Fresh take transfers only this Option; the complete declaration is never cloned.
+        match take(value.spelling):
+            None => self.pending.append(WireDeclaration(base=value, spelling=None))
+            Some(text) =>
+                references = self.split(text)?
+                mut spelling = Some(references)
+                self.pending.append(WireDeclaration(base=value, spelling=spelling))
+        return Ok(None)
+
+    def split(mut self, text: Borrowed[str]) -> Result[list[int], str]:
+        """Validate and copy each selected UTF-8 piece once, retaining no second complete spelling string.
+
+        Frozen interop admits byte-slice get followed by from_utf8. The latter scans each bounded piece once; it
+        borrows its bytes, and only String.from copies the selected text into its owning chunk allocation.
+        """
+        size = text_bytes(text)
+        if size > LOGICAL_SPELLING_BYTES - self.available_spelling_bytes:
+            return Err("native declaration spelling exceeds its logical extent")
+        mut references: list[int] = []
+        mut start = 0
+        while start < size:
+            mut end = start + CHUNK_BYTES
+            if end > size:
+                end = size
+            while not NativeText.is_char_boundary(text, end.saturating_resize[usize]()):
+                end -= 1
+            if end <= start:
+                return Err("native declaration spelling has no bounded UTF-8 piece")
+            raw = match NativeText.as_bytes(text).get(native_range(start, end)?):
+                Some(selected) => selected
+                None => return Err("native declaration spelling piece is outside its text")
+            match from_utf8(raw):
+                Ok(piece) =>
+                    references.append(len(self.chunks))
+                    self.chunks.append(SpellingChunk(text=NativeString.from(piece)))
+                Err(_) => return Err("native declaration spelling piece is not UTF-8")
+            start = end
+        self.available_spelling_bytes += size
+        self.packed_spelling_bytes = copied_total(self.packed_spelling_bytes, size)?
+        return Ok(references)
+
+    pub def restore(mut self, mut value: Owned[WireDeclaration]) -> Result[None, str]:
+        """
+        1. Refuse an undrained output or a competing spelling embedded in the base.
+        2. Charge aggregate unique spelling against admitted text before its one-buffer reconstruction.
+        """
+        # 1. The wire base never provides an alternate value for the same spelling.
+        self.require_empty_outputs()?
+        self.initialized = true
+        if value.base.spelling.is_some():
+            return Err("native wire declaration embeds a competing spelling")
+        # 2. None and Some(empty) remain different original facts.
+        match take(value.spelling):
+            None => pass
+            Some(references) =>
+                total = self.spelling_extent(references)?
+                if total > self.available_spelling_bytes - self.restored_spelling_bytes:
+                    return Err("native declaration spelling expands beyond its admitted chunk extent")
+                value.base.spelling = Some(self.join(references, total)?)
+                self.restored_spelling_bytes = copied_total(self.restored_spelling_bytes, total)?
+        self.restored.append(value.base)
+        return Ok(None)
+
+    def join(self, references: Borrowed[list[int]], total: int) -> Result[str, str]:
+        """Move one newly allocated String out after appending the previously checked borrowed pieces."""
+        mut text = NativeString.with_capacity(total.saturating_resize[usize]())
+        let chunks: Borrowed[list[SpellingChunk]] = self.chunks
+        for position in range(len(references)):
+            let chunk: Borrowed[SpellingChunk] = Index.index(chunks, references[position].saturating_resize[usize]())
+            text.push_str(chunk.text)
+        return Ok(text)
+
+    def spelling_extent(self, references: Borrowed[list[int]]) -> Result[int, str]:
+        """Validate every ordinal and bounded piece before allocating the one complete restored text buffer."""
+        mut total = 0
+        let chunks: Borrowed[list[SpellingChunk]] = self.chunks
+        for position in range(len(references)):
+            index = references[position]
+            if index < 0 or index >= len(chunks):
+                return Err("native spelling chunk index is outside this request")
+            let chunk: Borrowed[SpellingChunk] = Index.index(chunks, references[position].saturating_resize[usize]())
+            size = text_bytes(chunk.text)
+            if size <= 0 or size > CHUNK_BYTES:
+                return Err("native spelling chunk has an invalid byte extent")
+            if size > LOGICAL_SPELLING_BYTES - total:
+                return Err("native declaration spelling exceeds its logical extent")
+            total += size
+        return Ok(total)
+
+    def require_empty_outputs(self) -> Result[None, str]:
+        """Require the caller to consume each completed output before starting another conversion."""
+        if len(self.pending) != 0 or len(self.restored) != 0:
+            return Err("native spelling row output was not drained")
+        return Ok(None)
+
+
+def text_bytes(text: Borrowed[str]) -> int:
+    """Observe UTF-8 bytes directly without converting or copying the borrowed text."""
+    return int(NativeText.as_bytes(text).len())
+
+
+def native_range(start: int, end: int) -> Result[Range[usize], str]:
+    """Keep range conversion isolated from the native get method's generic index inference."""
+    first: Option[usize] = start.try_resize()
+    last: Option[usize] = end.try_resize()
+    match (first, last):
+        (Some(left), Some(right)) =>
+            if left <= right:
+                return Ok(Range[usize](start=left, end=right))
+        _ => pass
+    return Err("native declaration spelling range is not representable")
+
+
+def copied_total(current: int, amount: int) -> Result[int, str]:
+    """Keep cumulative explicit copy accounting representable independently of each spelling's safety ceiling."""
+    if amount < 0 or amount > 9223372036854775807 - current:
+        return Err("native spelling copy counter exceeds its integer range")
+    return Ok(current + amount)

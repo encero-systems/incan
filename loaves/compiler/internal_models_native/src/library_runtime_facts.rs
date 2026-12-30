@@ -405,6 +405,11 @@ fn decode_identity(value: Value) -> Result<CanonicalSymbolId, String> {
     incan_semantics_core::emitted_symbol::decode_checked_declaration_bytes(&bytes).map_err(|error| error.to_string())
 }
 
+/// Borrow the same registered runtime description that encodes the addressed family.
+pub(crate) fn publication_model(family: RecordFamily) -> Result<Option<(&'static [u8], &'static Description)>, String> {
+    Ok(shape(family)?.map(|shape| (shape.selector, &shape.description)))
+}
+
 #[cfg(test)]
 mod tests {
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};

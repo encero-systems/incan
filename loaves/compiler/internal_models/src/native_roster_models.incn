@@ -1,0 +1,75 @@
+"""Complete private native roster facts, independent of their addressed file transport."""
+
+from native_declaration_tables import NativeDeclarationTables
+from native_handoff_models import NativeCallableRecord, NativeCallee, NativeForeignFunction, NativeStoredShape
+from native_receipt_types import NativeReceiptType, NativeReceiptTupleElement
+
+
+pub enum NativeRosterTransfer:
+    """The checked transfer operation for one lifted closure capture."""
+
+    Move
+    Reborrow
+    BorrowOwned
+    BorrowSharedOwner
+    Clone
+    Copy
+
+
+pub enum NativeRosterGuard:
+    """A selected local or linked static guard, in its producer's first-use order."""
+
+    Local(int, str)
+    Linked(str, str)
+
+
+pub model NativeRosterClosure:
+    """A lifted callback's complete checked environment ABI and authored location."""
+
+    pub evaluator: str
+    pub arity: int
+    pub consumes: bool
+    pub exclusive: bool
+    pub has_exclusive_capture: bool
+    pub transfers: list[NativeRosterTransfer]
+    pub span: tuple[str, int, int]
+
+
+pub model NativeRosterInjected:
+    """One body's independently declared generator, closure and open-call environment."""
+
+    pub generator: Option[NativeCallee]
+    pub closure: Option[NativeRosterClosure]
+    pub shared: bool
+    pub open_callees: list[NativeCallee]
+
+
+pub model NativeRosterRequirements:
+    """Exactly the retained native obligations; admission never recomputes them from executable bodies."""
+
+    pub roots: list[str]
+    pub nominal_paths: list[tuple[str, str]]
+    pub foreign: list[tuple[str, NativeForeignFunction]]
+    pub clone_bounds: list[NativeCallee]
+    pub closure_clones: list[tuple[str, list[NativeReceiptType]]]
+    pub static_loads: list[int]
+    pub static_guards: list[NativeRosterGuard]
+    pub injected_bodies: list[tuple[str, NativeRosterInjected]]
+    pub formats: list[bool]
+    pub field_metadata: list[tuple[int, int]]
+    pub shape_metadata: list[tuple[str, int, NativeStoredShape]]
+    pub future_outputs: list[NativeReceiptType]
+    pub zip_shapes: list[tuple[NativeReceiptTupleElement, NativeReceiptTupleElement]]
+    pub shared_signatures: list[list[NativeReceiptType]]
+    pub cloned_signatures: list[list[NativeReceiptType]]
+    pub panic_signatures: list[list[NativeReceiptType]]
+
+
+pub model NativeRosterReceipt:
+    """One matched native roster with complete declaration tables, requirements and callable facts."""
+
+    pub format: int
+    pub declarations: NativeDeclarationTables
+    pub callables: list[NativeCallableRecord]
+    pub requirements: NativeRosterRequirements
+    pub injected: list[tuple[str, NativeRosterInjected]]
