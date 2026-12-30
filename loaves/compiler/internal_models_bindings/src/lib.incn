@@ -6,7 +6,13 @@ pub from rust::incan_std_primitives::crumb import RowAdmission, RowRead, RowRequ
 pub from rust::incan_std_primitives::errors import json_decode_error_string
 pub from rust::incan_std_primitives::file_status import FileStatus
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
-pub from pub::incan_platform.store import BindingLookup, Snapshot, lookup_binding, lookup_binding_metadata, lookup_members
+pub from pub::incan_platform.store import (
+    BindingLookup,
+    Snapshot,
+    lookup_binding,
+    lookup_binding_metadata,
+    lookup_members,
+)
 pub from pub::incan_platform.store.failure_kind import StoreFailure
 pub from std.primitives.crumb import Budget
 pub from std.primitives.crumb.descriptions import Description, DescriptionMode
@@ -15,6 +21,19 @@ pub from std.primitives.crumb.registrations import KindRegistry
 pub from std.primitives.crumb.row_reader import RowSet, read_rows
 pub from std.primitives.crumb.row_writer import write_encoded_rows, write_rows
 pub from item_writer import write_encoded_item
+pub from compiler_record_work import (
+    CompilerRecordWork,
+    encoded_record_budget,
+    record_work_refusal,
+    record_work_leaf,
+    record_work_container,
+    record_work_child,
+    record_work_field,
+    record_work_entry,
+    record_work_finish,
+    record_work_hash_budget,
+    record_work_wire_budget,
+)
 pub from std.primitives.crumb.row_values import build_value, refusal, settle
 pub from std.primitives.crumb.types import AbsentPolicy
 pub from std.primitives.crumb.values import IntegerValue, MapEntry, Metadata, MetadataEntry, Value, ValueField
@@ -33,19 +52,28 @@ from pub::incan_platform.error_text import io_result
 pub from library_fact_text import render_compiler_facts
 pub from native_item_models import native_item_descriptions
 pub from native_lookup_records import (
-    NativeAliasTarget, NativeIndexAlias, NativePathIndex, NativeStorageField, NativeTypeNames,
-    decode_native_alias_target, decode_native_paths, decode_native_storage, decode_native_type_names,
-    encode_native_alias_target, encode_native_paths, encode_native_storage,
-    encode_native_type_names, native_alias_target_schema, native_paths_schema, native_storage_schema,
-    native_type_names_schema, native_type_names_description, native_paths_description,
+    NativeAliasTarget,
+    NativeIndexAlias,
+    NativePathIndex,
+    NativeStorageField,
+    NativeTypeNames,
+    decode_native_alias_target,
+    decode_native_paths,
+    decode_native_storage,
+    decode_native_type_names,
+    encode_native_alias_target,
+    encode_native_paths,
+    encode_native_storage,
+    encode_native_type_names,
+    native_alias_target_schema,
+    native_paths_schema,
+    native_storage_schema,
+    native_type_names_schema,
+    native_type_names_description,
+    native_paths_description,
 )
 pub from record_text import read_record, render_record
-pub from executable_publication import (
-    LibraryDesugarer,
-    LibraryHeader,
-    select_library_header,
-    encode_library_header,
-)
+pub from executable_publication import LibraryDesugarer, LibraryHeader, select_library_header, encode_library_header
 
 
 pub def create_budget(octets: int, elements: int, depth: int) -> Result[Budget, CrumbError]:
@@ -120,7 +148,13 @@ pub def view_request(view: MappedView, sealed: bool, strict: bool) -> RowRequest
     return RowRequest.from_view(view.0.clone(), sealed, strict)
 
 
-pub def item_view(dictionary: Borrowed[RowAdmission], view: MappedView, bytes: int, elements: int, depth: int) -> RowAdmission:
+pub def item_view(
+    dictionary: Borrowed[RowAdmission],
+    view: MappedView,
+    bytes: int,
+    elements: int,
+    depth: int,
+) -> RowAdmission:
     """Admit one bare item under the dictionary, retaining a shared anchor without copying its mapped bytes."""
     return dictionary.item_view(view.0.clone(), bytes, elements, depth)
 
@@ -155,19 +189,29 @@ pub def read_field_at(rows: RowSet, index: int, identity: bytes, mut budget: Bud
     return rows.read_field(index, identity, budget)
 
 
-pub def binary_field_at(rows: RowSet, index: int, identity: bytes, mut budget: Budget) -> Result[MappedView, BinaryError]:
+pub def binary_field_at(
+    rows: RowSet,
+    index: int,
+    identity: bytes,
+    mut budget: Budget,
+) -> Result[MappedView, BinaryError]:
     """Return one binary field of an admitted row as a view of the envelope."""
     return rows.binary_field_view(index, identity, budget)
 
 
 pub def binary_list_field_views(
-    native: Borrowed[RowAdmission], backing: Borrowed[MappedView], identity: bytes, expected: int, mut budget: Budget,
+    native: Borrowed[RowAdmission],
+    backing: Borrowed[MappedView],
+    identity: bytes,
+    expected: int,
+    mut budget: Budget,
 ) -> Result[list[MappedView], BinaryError]:
     """Return mapped payloads of one admitted binary-list field under the caller's count and budget."""
     rows = RowSet.create(native.clone(), [], backing.clone())
     cell = match rows.field_view(0, identity, budget)?:
         Some(view) => view
         None => return Err(failure(BinaryFailure.InvalidCell, 0))
+
     mut sequence = EncodingCursor.create(cell)?
     count = sequence.length(budget)?
     if count != expected:
@@ -248,10 +292,16 @@ pub def path_suffixed(path: Path, suffix: str) -> Path:
 
 
 pub from invocation_manifest_hash_projection import (
-    invocation_manifest_digest, invocation_manifest_hash_projection_description,
+    invocation_manifest_digest,
+    invocation_manifest_hash_projection_description,
 )
-
 pub from library_documentation import (
-    DocumentationRecord, DocumentationSections, decode_documentation, documentation_description, encode_documentation,
-    documentation_row, prepare_documentation, restore_documentation,
+    DocumentationRecord,
+    DocumentationSections,
+    decode_documentation,
+    documentation_description,
+    encode_documentation,
+    documentation_row,
+    prepare_documentation,
+    restore_documentation,
 )

@@ -1,6 +1,10 @@
 """Exercise the path-bound unit-admission reader through its typed field selectors."""
 
 from loaf.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
+from loaf.compiler_record_work import CompilerRecordWork, encoded_record_budget, record_work_refusal
+from std.primitives.crumb import Budget, CrumbFailure
+from std.primitives.crumb.hashes import value_hash
+from std.primitives.crumb.values import MapEntry, Projection, Value
 
 
 pub def test_unit_admission_preserves_fields_and_reports_a_path_bound_refusal() -> Result[None, str]:
@@ -29,4 +33,49 @@ pub def test_unit_admission_preserves_fields_and_reports_a_path_bound_refusal() 
             assert message.startswith(path)
             assert "admit envelope" in message
         _ => assert false, "unit admission accepted an invalid envelope"
+    record_work_contract()?
+    return Ok(None)
+
+
+def record_work_contract() -> Result[None, str]:
+    """Keep located charged counters, independent records and bounded heterogeneous map hashing observable."""
+    # 1. A failed bulk charge leaves its unspent allowance visible in the located refusal.
+    mut tiny = Budget.create(11, 7, 128).map_err((error) => error.message())?
+    tiny.charge_bytes(3).map_err((error) => error.message())?
+    tiny.charge_elements(5).map_err((error) => error.message())?
+    match tiny.charge_elements(3):
+        Err(error) =>
+            message = record_work_refusal("fixture.Record", "object hash", error.message(), tiny, 11, 7)
+            assert message == ("INCAN-I0114: fixture.Record: object hash: Crumb request limit exceeded: elements; " + "byte work 3/11, element work 5/7; report this compiler record and phase")
+        Ok(_) => return Err("a bulk charge crossed the selected element allowance")
+    first = encoded_record_budget(1)?
+    mut second = encoded_record_budget(1)?
+    before = first.codec_allowance()
+    second.charge_elements(1).map_err((error) => error.message())?
+    assert first.codec_allowance() == before
+    assert encoded_record_budget(-1).is_err()
+    assert encoded_record_budget(67108865).is_err()
+    # 2. Unsorted, unequal-length Unicode keys exercise complete text comparison and merge scratch.
+    mut entries: list[MapEntry] = []
+    mut work = CompilerRecordWork.container(13)?
+    for index in range(1024):
+        key = "".join(list.repeat("é", 1024 - index)) + str(index)
+        value = Value.Binary(b"payload")
+        entries.append(MapEntry(key=Value.Text(key), value=value))
+        key_work = CompilerRecordWork.leaf(7, len(key.encode()))?
+        value_work = CompilerRecordWork.leaf(8, 7)?
+        work.entry(key_work, value_work)?
+    work.finish()?
+    assert work.hash_elements() > 4194304
+    mut old = Budget.create(268435456, 4194304, 128).map_err((error) => error.message())?
+    match value_hash(Value.Map(entries), Projection.Object, old):
+        Err(error) => assert error.kind == CrumbFailure.Limit and error.detail == "elements"
+        Ok(_) => return Err("the ordering fixture did not cross the old element limit")
+    mut measured = work.hash_budget()?
+    mut generous = Budget.create(67108864, 67108864, 128).map_err((error) => error.message())?
+    actual = value_hash(Value.Map(entries), Projection.Object, measured).map_err((error) => error.message())?
+    expected = value_hash(Value.Map(entries), Projection.Object, generous).map_err((error) => error.message())?
+    assert actual.digest == expected.digest
+    scalar = CompilerRecordWork.leaf(7, 1)?
+    assert work.entry(scalar, scalar).is_err(), "finished work was mutable"
     return Ok(None)
