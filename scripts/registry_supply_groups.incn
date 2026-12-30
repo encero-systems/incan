@@ -1,0 +1,60 @@
+"""Decide which registry requests a release locks together, so their compiled products can be used in one program."""
+
+
+pub def shared_carriers(requests: list[tuple[str, str]]) -> list[list[str]]:
+    """
+    Group dependency `requests`, each beside its `LOAF@VERSION`, into as few carriers as hold them. Only another
+    request for the same version of a Loaf, with other features, starts a new carrier.
+    """
+    mut carriers: list[Dict[str, str]] = []
+    for key, request in requests:
+        mut added = false
+        for position in range(len(carriers)):
+            mut carrier = carriers[position].clone()
+            if key not in carrier or carrier[key] == request:
+                carrier[key] = request
+                carriers[position] = carrier
+                added = true
+                break
+        if not added:
+            carriers.append({key: request})
+    return [[carrier[key] for key in sorted(list(carrier.keys()))] for carrier in carriers]
+
+
+pub def joined_requests(sources: list[list[Dict[str, str]]], installed: set[str]) -> list[list[int]]:
+    """
+    Group the requests, by position, that must be locked together. `sources` holds, for each request and each version
+    mode, the features its own lock enables of every `LOAF@VERSION DOMAIN` it selects.
+
+    Two locks that enable different features of one Loaf version each compile their own unit of it, and a program links
+    only one: `Hmac[Sha256]` needs the digest traits of `hmac` and of `sha2` to be the same. A version in `installed`
+    already has a unit that locks reuse, and joining their requests could ask for two installed units at once, so it
+    joins nothing.
+    """
+    mut group = [position for position in range(len(sources))]
+    for right in range(len(sources)):
+        for left in range(right):
+            if group[left] == group[right] or not compile_apart(sources[left], sources[right], installed):
+                continue
+            kept = min([group[left], group[right]])
+            retired = max([group[left], group[right]])
+            for position in range(len(group)):
+                if group[position] == retired:
+                    group[position] = kept
+    mut groups: list[list[int]] = []
+    for first in range(len(group)):
+        members = [position for position in range(len(group)) if group[position] == first]
+        if len(members) > 0:
+            groups.append(members)
+    return groups
+
+
+def compile_apart(left: list[Dict[str, str]], right: list[Dict[str, str]], installed: set[str]) -> bool:
+    """Whether two requests enable different features of one Loaf version that has no installed unit, in any mode."""
+    for mode in range(len(left)):
+        for source in left[mode].keys():
+            if source.split(" ")[0] in installed:
+                continue
+            if source in right[mode] and right[mode][source] != left[mode][source]:
+                return true
+    return false

@@ -66,6 +66,35 @@ def test_declared_supply_holds_markdown_caseless_and_brotli() -> Result[None, st
     return Ok(None)
 
 
+def test_declared_supply_holds_the_sha2_and_hmac_pair() -> Result[None, str]:
+    """
+    The supply binds sha2 0.11.0 beside 0.10, and the hmac that shares its digest traits, for the toolchain built next.
+
+    1. Each exact request binds one pinned version, and the earlier sha2 request keeps its own.
+    2. The offers cover the requests as a standard Loaf's manifest writes them.
+    """
+    contracts = match Path("fixtures").is_dir():
+        true => Path(".")
+        false => Path("workspaces/contracts")
+    scripts = contracts.joinpath("../../scripts")
+    pins = parse_json(read(scripts.joinpath("registry-checksums.json"))?)?
+    checksums = json_result(pins.require("checksums"))?
+    offers = bind_declarations(requests(scripts.joinpath("contract-registry.toml"))?, pins, checksums)?
+    # 1. The two sha2 lines stay apart.
+    no_features: list[str] = []
+    assert sorted(bound_versions(offers, "crates-io/sha2", no_features)) == ["0.10.9", "0.11.0"]
+    assert bound_versions(offers, "crates-io/hmac", no_features) == ["0.13.0"]
+    # 2. Both are requested with their default features.
+    for loaf, requirement in [("crates-io/sha2", "=0.11.0"), ("crates-io/hmac", "=0.13.0")]:
+        wanted = RegistryRequest(loaf=loaf, requirement=requirement, features=[], default_features=true)
+        mut served = false
+        for offer in offers:
+            if offer.request.loaf == wanted.loaf and offer.covers(wanted)?:
+                served = true
+        assert served, f"no declared offer covers {wanted.loaf} {wanted.requirement}"
+    return Ok(None)
+
+
 def bound_versions(offers: list[RegistryOffer], loaf: str, features: list[str]) -> list[str]:
     """Name the pinned versions bound to the declaration of `loaf` with exactly `features`."""
     return [offer.version for offer in offers if offer.request.loaf == loaf and offer.request.features == features]
