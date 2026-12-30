@@ -133,7 +133,7 @@ impl TypeChecker {
             return;
         }
 
-        self.check_local_element_borrow(
+        self.check_local_borrow_source(
             &assign.value,
             annotated_ty.as_ref(),
             place_mode.or_else(|| explicit_mode.as_ref().map(|mode| mode.mode)),
@@ -313,8 +313,8 @@ impl TypeChecker {
         }
     }
 
-    /// An element loan must reach existing storage of its referent type without a value conversion.
-    fn check_local_element_borrow(
+    /// An explicit local loan must reach existing storage or an existing reference, without a value conversion.
+    fn check_local_borrow_source(
         &mut self,
         initializer: &Spanned<Expr>,
         annotation: Option<&ResolvedType>,
@@ -326,6 +326,17 @@ impl TypeChecker {
             Some(ty) if matches!(access, Some(OwnershipMode::Borrowed | OwnershipMode::BorrowedMut)) => ty,
             _ => return,
         };
+        if let Some(span) = self.type_info.computed_match_borrow(initializer) {
+            self.errors.push(
+                CompileError::type_error(
+                    "This match produces a value. A local borrow needs a stored place".into(),
+                    span,
+                )
+                .with_stable_code("INCAN-T0123")
+                .with_hint("Bind the match result to a local first, then borrow that local"),
+            );
+            return;
+        }
         let problem = match self.type_info.local_element_borrow(initializer) {
             None => return,
             Some(Err(span)) => (

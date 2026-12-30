@@ -1,4 +1,4 @@
-//! Distinguish borrowed subscript paths from value-producing initializers before lowering.
+//! Distinguish stored borrow sources and reference-valued matches from value-producing initializers before lowering.
 
 use super::{TypeCheckInfo, builtins};
 use crate::ast::{Expr, Span, Spanned};
@@ -20,6 +20,22 @@ impl TypeCheckInfo {
     /// Non-subscript initializers keep their existing local-reference rules.
     pub(crate) fn local_element_borrow(&self, source: &Spanned<Expr>) -> Option<Result<(), Span>> {
         self.element_borrow_source(source).map(|result| result.map(|_| ()))
+    }
+
+    /// Locate a value-producing match that cannot supply storage for an explicit local borrow. A match of existing
+    /// references keeps its checked reference carrier; unresolved and diverging expressions keep their own diagnostics.
+    pub(crate) fn computed_match_borrow(&self, source: &Spanned<Expr>) -> Option<Span> {
+        match &source.node {
+            Expr::Paren(inner) => self.computed_match_borrow(inner),
+            Expr::Match(..) => self.expr_type(source.span).and_then(|ty| {
+                (!matches!(
+                    ty,
+                    ResolvedType::Ref(_) | ResolvedType::RefMut(_) | ResolvedType::Never | ResolvedType::Unknown
+                ))
+                .then_some(source.span)
+            }),
+            _ => None,
+        }
     }
 
     /// The source graph also needs to know whether evaluating the path creates a returned-view loan.
