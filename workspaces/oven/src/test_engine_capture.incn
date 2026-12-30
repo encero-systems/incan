@@ -32,6 +32,7 @@ from engine_capture import (
     read_file,
 )
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
+from captured_source_fixtures import prove_source_reuse
 from engine_epochs import CapturedRequest, capture_submit, prepare_submit, after_projection
 from pub::incan_platform.store import FrameRead, begin, commit, fork, get, keys_with_prefix, put
 from store_path_conversion import snapshot
@@ -151,8 +152,8 @@ def touched(epoch: BuildEpoch, path: Path) -> bool:
     return epoch.input(path.0) is not None or path.0 in [item.path for item in epoch.absent]
 
 
-pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[None, str]:
-    """A repeated `run` with nothing changed reads and hashes nothing, and gets back the very epoch it had."""
+pub def test_capture_reuses_only_available_source_custody() -> Result[None, str]:
+    """A capture reuses retained bytes; an epoch-only publication readmits modules without rewriting the epoch."""
     scratch = scratch_directory()?
     admitted = installed_home(scratch.path())?
     app = project(scratch.path().joinpath("app"))?
@@ -220,11 +221,12 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
         None => return Err("first capture did not prepare its records")
     first_rerun = prepare_submit(store, submit)?
     assert first_rerun.counters.in_reach.listings == 0, "an unchanged capture relisted the projected source directory"
-    assert first_rerun.counters.in_reach.reads == 0 and first_rerun.counters.in_reach.hashes == 0
+    # Capture alone published no raw source records: admit the two compiler modules again, with the same digests.
+    assert first_rerun.counters.in_reach.reads == 2 and first_rerun.counters.in_reach.hashes == 2
     assert first_rerun.encodings == 0 and first_rerun.commits == 0
     assert first_rerun.identity_encodings == 0
     workspace_version_capture(scratch.path(), admitted)?
-    return Ok(None)
+    return prove_source_reuse(scratch.path().joinpath("source-reuse"), admitted)
 
 
 def hold_projection_tick(directory: Path) -> Result[None, str]:
@@ -1132,8 +1134,8 @@ def retired_paths(values: list[InputPath]) -> Value:
 
 
 def prove_retired_captures(store: Path, submit: Submit, current: CapturedRequest) -> Result[None, str]:
-    """Recapture an obsolete epoch once, then reuse current evidence without reading or hashing source bytes."""
-    for version in [7, 8]:
+    """Recapture obsolete epochs once; capture-only repeats admit source bytes until a compiler retains them."""
+    for version in [7, 8, 10]:
         encoded = retired_epoch(version, Some(current.epoch))?
         revision = hexlify(sha256.digest(encoded))
         selected = store_result(snapshot(store, submit.view))?
@@ -1147,7 +1149,7 @@ def prove_retired_captures(store: Path, submit: Submit, current: CapturedRequest
         assert refreshed.counters.in_reach.reads > 0
         repeated = capture_submit(store, submit)?
         assert repeated.encodings == 0 and repeated.commits == 0
-        assert repeated.counters.in_reach.reads == 0 and repeated.counters.in_reach.hashes == 0
+        assert repeated.counters.in_reach.reads == 2 and repeated.counters.in_reach.hashes == 2
     selected = store_result(snapshot(store, submit.view))?
     _ = store_result(commit(put(begin(selected), current.head, current.revision.encode("utf-8"))))?
     assert capture_submit(store, submit)?.first

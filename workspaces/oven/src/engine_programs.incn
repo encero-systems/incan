@@ -9,7 +9,7 @@ from request_environment import get_or
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from engine_body_selection import body_graph_view, select_bodies, trust_mark_key
-from engine_capture import BuildEpoch, InputRole, SelectedHome
+from engine_capture import BuildEpoch, CapturedInput, InputRole, SelectedHome
 from bakery_records import Fact
 from bakery_selection_roots import displaced_standalone_selectors
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
@@ -511,7 +511,7 @@ def obtain_record_program(
         ask_installed_read_report(plan_report)?
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
-    recompile = projected.changes_plan_inputs(source_origin(ready), selection.reached.cutoff)?
+    recompile = projected.changes_plan_inputs(source_origin(ready), selection.reached)?
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
     mut produced = match library:
@@ -750,15 +750,27 @@ def checked_records_unit(request_transaction: Transaction, shared_graph: bool) -
 
 
 def verify_captured_program(request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch]) -> Result[None, str]:
-    """Require the same captured source epoch before staging a native unit."""
+    """Require captured snapshots for staged sources and unchanged authored generations for every other input."""
     verifying_inputs = begin_work()
     installed = toolchain_directory()?.0
     for input in epoch.inputs:
-        if frozen_path(input.path, installed, request.toolchain.sysroot):
+        if frozen_path(input.path, installed, request.toolchain.sysroot) or staged_captured_input(request, input):
             continue
         require_captured_file(Path(input.path), input.metadata)?
     record_work(Operation.EngineInputVerification, epoch.roots[0], verifying_inputs)
     return Ok(None)
+
+
+def staged_captured_input(request: Borrowed[RecordProgramRequest], input: Borrowed[CapturedInput]) -> bool:
+    """The compiler's leased source directory, rather than a later file generation, proves a staged input."""
+    if not input.role.supplies_module_text():
+        return false
+    if not request.toolchain.captured_source_inputs or request.toolchain.captured_source_directory == "":
+        return false
+    if let Some(readings) = request.unit.source_readings:
+        captured = readings.as_ref()
+        return input.path in captured and captured[input.path].raw_digest == input.digest
+    return false
 
 
 def index_baked_program(

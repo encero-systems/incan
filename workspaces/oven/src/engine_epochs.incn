@@ -22,6 +22,7 @@ from engine_capture import (
     selected_home,
 )
 from engine_messages import Submit
+from captured_source_readings import CapturedSources
 from compiler_observations import CompilerObservations
 from engine_overlay import is_editor_view
 from engine_view_names import project_view_source
@@ -64,7 +65,7 @@ pub model CapturedRequest:
     pub reach: Option[SourceGraph] = None
     # Whether the request permits capture to select a project's native provider.
     pub project_library: bool = false
-    # The authority doing this capture shares changed bytes only for this activation.
+    # The authority shares newly read and restored source bytes only for this activation.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
     # A missing or changed native witness set must be resolved before announcing a replayable identity.
     pub refresh_compiler_inputs: bool = false
@@ -256,7 +257,10 @@ pub def observe_submit(
         defer_environment=defer_compiler_inputs,
     )
     checking = begin_work()
-    captured = capture(request, previous, admitted, probe_only, reach_reads)?
+    source_graph = selected_source_graph(admission, before, previous)?
+    captured = capture(
+        request, previous, admitted, probe_only, reach_reads, CapturedSources(selected=Some(source_graph)),
+    )?
     record_work(Operation.EngineCaptureInputs, source.0, checking)
     match captured.epoch:
         None =>
@@ -277,6 +281,16 @@ pub def observe_submit(
                 defer_compiler_inputs=defer_compiler_inputs,
             )))
 
+
+
+def selected_source_graph(
+    mut admission: SnapshotAdmission, before: Snapshot, previous: Borrowed[Option[BuildEpoch]],
+) -> Result[Snapshot, str]:
+    """Open the exact graph the preceding capture published, including editor and library-linked views."""
+    if let Some(epoch) = previous:
+        if epoch.source_view != "":
+            return store_result(admission.open(epoch.source_view))
+    return Ok(before)
 
 def select_capture_reach(
     source: Path,
@@ -354,33 +368,52 @@ def diagnostic_features() -> Result[list[str], str]:
         None => return Ok([])
 
 
-pub def after_projection(captured: CapturedRequest, entry_only: bool = false) -> Result[CapturedRequest, str]:
+pub def after_projection(
+    captured: CapturedRequest, entry_only: bool = false, source_view: str = "",
+) -> Result[CapturedRequest, str]:
     """
-    Capture post-projection metadata before the atomic commit; refuse semantic changes during production.
+    Keep compiler source snapshots and recheck other inputs before the atomic commit.
 
     1. A request that publishes nothing has nothing to refresh.
     2. Use the source reach proved by the result when it captures the same identity. A native index hit can
        prove the reach without recording a local source graph. The first repeat checks the published reach.
-    3. Otherwise capture the request's own reach again. Settle changed directory stamps before reading listings.
-       Refuse publication if input contents changed.
+    3. Otherwise capture the request's own reach again, preserving the exact source snapshots supplied to the
+       compiler. Settle changed directory stamps before reading listings; changed non-source inputs still refuse.
     """
+    current = source_graph_placement(captured, source_view)?
     # 1. An unchanged request staged no epoch.
-    if captured.commits == 0:
-        return Ok(captured)
+    if current.commits == 0:
+        return Ok(current)
     # 2. The same inputs by name instead of by listing.
-    if captured.reach is None:
-        if let Some(graphed) = capture_selected_reach(captured, entry_only)?:
+    if current.reach is None:
+        if let Some(graphed) = capture_selected_reach(current, entry_only)?:
             return Ok(graphed)
     # 3. The reach the request was captured with.
-    checked = capture(recaptured(captured, captured.reach), Some(captured.epoch), captured.selected.admitted)?
+    checked = capture(
+        recaptured(current, current.reach), Some(current.epoch), current.selected.admitted,
+        sources=publication_sources(current),
+    )?
     match checked.epoch:
         None => return Err("inputs did not settle before request publication")
         Some(epoch) =>
             if checked.outcome == CaptureOutcome.Changed:
                 return Err("captured inputs changed before request publication")
             if checked.outcome == CaptureOutcome.Unchanged:
-                return Ok(captured)
-            return refreshed_request(captured, epoch, captured.reach)
+                return Ok(current)
+            return refreshed_request(current, epoch, current.reach)
+
+
+def source_graph_placement(captured: CapturedRequest, view: str) -> Result[CapturedRequest, str]:
+    """Change placement once without mutating a borrowed pending request or copying its shared source payloads."""
+    if view == "" or captured.epoch.source_view == view:
+        return Ok(captured)
+    # The pending request keeps its original metadata; the new epoch shares its Rc-owned readings and snapshots.
+    mut placed = captured.clone()
+    placed.epoch.source_view = view
+    placed.commits = 1
+    placed.encodings += 1
+    stage_epoch(placed)?
+    return Ok(placed)
 
 
 pub def initial_program_epoch(
@@ -483,13 +516,24 @@ def capture_selected_reach(captured: CapturedRequest, entry_only: bool) -> Resul
         false => recorded_reach(Path(source), captured.epoch.selection.profile)
     if reach is None:
         return Ok(None)
-    graphed = capture(recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted)?
+    graphed = capture(
+        recaptured(captured, reach), Some(captured.epoch), captured.selected.admitted,
+        sources=publication_sources(captured),
+    )?
     match graphed.epoch:
         None => return Ok(None)
         Some(epoch) =>
             if graphed.outcome != CaptureOutcome.Refreshed:
                 return Ok(None)
             return Ok(Some(refreshed_request(captured, epoch, reach)?))
+
+
+def publication_sources(captured: Borrowed[CapturedRequest]) -> CapturedSources:
+    """Keep source snapshots only with a compiler generation that consumes them for checks and builds alike."""
+    toolchain = captured.selected.toolchain
+    if toolchain.captured_source_inputs and toolchain.captured_source_checks:
+        return CapturedSources(held=captured.readings)
+    return CapturedSources()
 
 
 def recaptured(captured: CapturedRequest, reach: Option[SourceGraph]) -> CaptureRequest:

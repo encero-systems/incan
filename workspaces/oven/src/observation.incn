@@ -40,6 +40,7 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
 from publication import publish_binary
 from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, read_page_lanes
+pub from source_readings import SourceReading, source_reading
 from semantic_text import positioned_source
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.capacity import anonymous_clock, followed_status, item_replacement_scratch
@@ -421,26 +422,6 @@ pub model ReachRead:
     pub content: Rc[bytes]
 
 
-pub model SourceReading:
-    """An editable source read once for this request, with both identities its consumers need."""
-
-    pub text: str
-    pub raw_digest: str
-    pub positioned_digest: str
-    pub comments: str = ""
-    # Set only by capture after it proves the file's metadata and rechecks it across the read.
-    pub stamp: str = ""
-
-
-pub def source_reading(text: str, raw_digest: str, retain_comments: bool = false) -> SourceReading:
-    """Keep the raw and positioned identities and collect comments for a durable request projection."""
-    positioned, comments = positioned_source(text, retain_comments)
-    mut digest = raw_digest.clone()
-    if positioned != text:
-        digest = hexlify(sha256.digest(positioned.encode("utf-8")))
-    return SourceReading(text=text, raw_digest=raw_digest, positioned_digest=digest, comments=comments)
-
-
 @derive(Eq)
 model FileEntry:
     """
@@ -616,7 +597,7 @@ pub model Ledger:
 
     pub def digest(mut self, path: Path) -> Result[str, str]:
         """The digest of `path`'s bytes, reusing a matching retained observation or current pass read."""
-        if let Some(captured) = self.captured_source(path.0):
+        if let Some(captured) = self.captured_source(path.0)?:
             self.record_authored_source(path, captured.digest)
             return Ok(captured.digest)
         metadata = observed_metadata(path)?
@@ -653,7 +634,7 @@ pub model Ledger:
         The digest of `path`'s text without its comments, every line and column of code kept. A comment edit that
         moves no code leaves it unchanged. A raw digest computed in this pass supplies the bytes for positioning.
         """
-        if let Some(captured) = self.captured_source(path.0):
+        if let Some(captured) = self.captured_source(path.0, positioned=true)?:
             return Ok(captured.code)
         self.reconcile_file(path, observed_metadata(path)?, true)?
         return Ok(self.files[path.0].code)
@@ -710,17 +691,22 @@ pub model Ledger:
         self.remember_file(path.0, entry)
         return Ok(None)
 
-    def captured_source(mut self, path: str) -> Option[FileEntry]:
-        """Carry a proved capture's two digests into the ledger without keeping its source text."""
+    def captured_source(mut self, path: str, positioned: bool = false) -> Result[Option[FileEntry], str]:
+        """Carry captured identity without scanning text unless the caller asks for positioned code."""
         if let Some(readings) = self.readings:
             captured = readings.as_ref()
             if path in captured:
                 reading = captured[path]
-                entry = FileEntry(stamp=reading.stamp, digest=reading.raw_digest, code=reading.positioned_digest)
+                mut code = ""
+                if path in self.files and self.files[path].digest == reading.raw_digest:
+                    code = self.files[path].code
+                if positioned and code == "":
+                    code = reading.positioned_digest()?
+                entry = FileEntry(stamp=reading.stamp, digest=reading.raw_digest, code=code)
                 if entry.stamp != "":
                     self.remember_file(path, entry)
-                return Some(entry)
-        return None
+                return Ok(Some(entry))
+        return Ok(None)
 
     def remember_file(mut self, path: str, entry: FileEntry) -> None:
         """Retain new evidence for a file and leave identical observations out of the next write."""
@@ -1016,7 +1002,11 @@ pub def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
 def positioned_digest(raw: Borrowed[bytes], content: str) -> str:
     """Project positioned source from the read, using the raw digest for bytes that are not UTF-8."""
     match borrowed_text(raw):
-        Ok(text) => return source_reading(str(text), content).positioned_digest
+        Ok(text) =>
+            positioned, _ = positioned_source(str(text))
+            if positioned == str(text):
+                return content
+            return hexlify(sha256.digest(positioned.encode("utf-8")))
         Err(_) => return content
 
 

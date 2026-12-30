@@ -1013,7 +1013,7 @@ def verify_crlf_source_record(
     reading = rows[physical.0]
     assert input.role == InputRole.Root
     assert reading.raw_digest == input.digest and input.digest == file_digest(physical)?
-    assert reading.text.encode("utf-8") == expected, "the capture must retain original CRLF"
+    assert reading.text()?.encode("utf-8") == expected, "the capture must retain original CRLF"
     unit.source_readings = Some(readings)
     assert unit.source_text(physical)? == source, "the unit must use its selected capture reading"
     captured_store = verify_crlf_values(unit, root.joinpath("captured-crlf"), input, witnesses, expected, comments)?

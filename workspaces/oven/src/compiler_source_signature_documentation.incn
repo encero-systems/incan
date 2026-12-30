@@ -49,7 +49,7 @@ model LibraryDocInputs:
                 reading = captured[path.0]
                 if reading.raw_digest != self.authored[path.0]:
                     return Err(source_changed(path))
-                source = Some(reading.text)
+                source = Some(reading.text()?)
         if source is None:
             content = read_bytes(path)?
             if hexlify(sha256.digest(content)) != self.authored[path.0]:

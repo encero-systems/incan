@@ -286,7 +286,9 @@ def selected_program(
     """
     # 3. A completed native descriptor is selected independently for each caller.
     selecting = begin()
-    mut captured = after_projection(pending.capture, entry_only=produced.entry_only)?
+    mut captured = after_projection(
+        pending.capture, entry_only=produced.entry_only, source_view=produced_source_view(produced),
+    )?
     handle = match produced.transient:
         true => program_handle(unit.identity, unit.payload, pending.view)?
         false => pending.handle
@@ -342,6 +344,15 @@ def selected_program(
     )
     incomplete = produced.incomplete_provider_proof
     return Ok(Some(Ready(message=complete, console=produced.console, pin=Some(pin), incomplete_proof=incomplete)))
+
+
+def produced_source_view(produced: Borrowed[ProgramOutcome]) -> str:
+    """Name the source graph a completed request publishes, without changing the caller's selection view."""
+    if let Some(transaction) = produced.view_transaction:
+        return transaction.view
+    if let Some(transaction) = produced.transaction:
+        return transaction.view
+    return ""
 
 
 def request_group(
@@ -487,7 +498,7 @@ pub def settled_library(
     views its Fact and retains its Bakery identities, as it does when it reused a sealed one. It returns nothing, to
     run again, when a record it read changed in the shared view.
     """
-    mut captured = after_projection(pending.capture)?
+    mut captured = after_projection(pending.capture, source_view=produced_source_view(produced))?
     mut snapshot = captured.snapshot.digest.clone()
     mut group, graph = request_group(captured, produced)
     mut warning_claim: Option[LockGuard] = None
@@ -580,7 +591,10 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
             ),
             console=outcome.console,
         ))
-    mut captured = after_projection(pending.capture)?
+    source_view = match outcome.projections:
+        Some(projections) => projections.transaction.view
+        None => ""
+    mut captured = after_projection(pending.capture, source_view=source_view)?
     mut status = CompletionStatus.Success
     if outcome.code != 0:
         status = CompletionStatus.Failed

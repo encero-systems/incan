@@ -35,12 +35,14 @@ from compiler_source_signature_documentation import SourceDocRead, SourceDocValu
 from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
 from pub::incan_platform.store.segment_data import payload_hash_work
 from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_captured_sources import PreparedSourceInputs
 from compiler_rust_witnesses import (
     RustWitnessValues, read_rust_witnesses, rust_replay_demand, rust_slot_key, stage_rust_replay,
 )
 from compiler_body_keys import IDENTITY_PROFILE, body_key, namespace_key
 from compiler_graph_records import (
-    EditCutoff, output_index_key, prepare_evaluation, retire_output, reusable_evaluation, stale_readers,
+    EditCutoff, EditReaders, output_index_key, prepare_evaluation, retire_output, reusable_evaluation,
+    select_edit_readers, stale_readers,
     supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
@@ -140,6 +142,24 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
     assert receipt.operations == 3 and len(receipt.witnesses) == 3
     after = read_counts()
     assert after.records - membership.records == 2
+    # Demand can discover another digest-addressed declaration while an already-read selector also changes.
+    discovered = RecordKey(
+        family=declaration.family, identity_profile=declaration.identity_profile, origin=origin,
+        identity="another::[rust-value:new-signature]", facet="function", context="",
+    )
+    reached = select_edit_readers(committed, [discovered, declaration, slot], [CHECKER_PROFILE], true)?
+    assert origin in reached.cutoff.reader_origins
+    mut projected = PreparedSourceInputs(transaction=begin(committed), keys=[discovered])
+    reads = read_counts()
+    assert not projected.changes_plan_inputs(origin, reached)?, "an unread declaration forced native code generation"
+    projected.keys = [declaration]
+    assert projected.changes_plan_inputs(origin, reached)?, "retiring a declaration with a reader kept a stale plan"
+    projected.keys = [slot]
+    assert projected.changes_plan_inputs(origin, reached)?, "a changed native selector kept a stale plan"
+    projected.keys = [discovered]
+    unbounded = EditReaders(direct=[], cutoff=EditCutoff())
+    assert projected.changes_plan_inputs(origin, unbounded)?, "full validation lost its conservative decision"
+    assert read_counts().records == reads.records, "plan invalidation reread the graph after its reader sweep"
     documentation_form_migration()?
     source_documentation_witnesses()?
     return Ok(None)

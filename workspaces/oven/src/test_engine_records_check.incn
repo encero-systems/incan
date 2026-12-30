@@ -11,6 +11,7 @@ from std.testing import fixture as test_fixture
 from files import parse_json, write
 from json_fields import required_int, required_text
 from lowering_record_fixtures import stop_example_engine
+from target_selection import host_program
 from pub::incan_platform.error_text import io_result
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
 
@@ -117,6 +118,26 @@ pub def test_a_test_module_checks_with_the_dependencies_its_tests_compile_with()
     assert "Rust crate `support` is not declared by this project" in production_report, production_report
     return Ok(None)
 
+pub def test_a_build_uses_the_reused_module_bytes_its_capture_names() -> Result[None, str]:
+    """A held build publishes and runs its unchanged helper's original bytes, then sees the edit (#4592)."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    trace = scratch.path().joinpath("trace")
+    io_result(project.mkdir(true, true))?
+    io_result(trace.mkdir(true, true))?
+    source = project.joinpath("main.incn")
+    helper = project.joinpath("helper.incn")
+    write(source, 'from helper import value\n\ndef main() -> None:\n    println(value())\n')?
+    write(helper, "pub def value() -> int:\n    return 17\n")?
+    wait_past_ticks([source, helper])?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    result = build_across_a_reused_edit(binary, source, helper, store, trace)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    return result
+
+
 
 def checked_output(binary: str, project: Path, source: Path, store: Path) -> Result[Output, str]:
     """Run `binary check` of one source of `project` against `store`."""
@@ -209,6 +230,7 @@ def exercise_records_check(binary: str, source: Path, store: Path, project: Path
 
     # 5. The compiler checks the captured bytes from their staged copies (#4578).
     check_across_an_edit(binary, source, store, project, trace)?
+    check_across_a_reused_edit(binary, source, store, project, trace)?
 
     # 6. A refused census check reports its diagnostic and generates no code.
     write(source, refused_census())?
@@ -272,15 +294,52 @@ def check_across_an_edit(binary: str, source: Path, store: Path, project: Path, 
     return Ok(None)
 
 
-def held_check(binary: str, source: Path, store: Path, trace: Path, edited: str) -> Result[Output, str]:
+
+def check_across_a_reused_edit(
+    binary: str, source: Path, store: Path, project: Path, trace: Path,
+) -> Result[None, str]:
+    """A held edit check publishes the settled helper's captured bytes, then observes its later edit (#4592)."""
+    helper = project.joinpath("helper.incn")
+    original = io_result(helper.read_text("utf-8", "strict"))?
+    write(source, checked_census("Reused"))?
+    wait_past_ticks([source, helper])?
+    before = observed_module_sources(trace)?
+    held = held_check(
+        binary, source, store, trace,
+        "pub def shout(text: str) -> str:\n    return 17\n", Some(helper),
+    )?
+    after = observed_module_sources(trace)?
+    assert held.status.success() and held.stdout == accepted_report() and held.stderr == b"", (
+        f"the reused helper was not checked and published from its captured bytes: {lossy(held.stderr)}"
+    )
+    assert after.authored.get("helper.incn", 0) == before.authored.get("helper.incn", 0)
+    assert after.staged.get("helper.incn", 0) > before.staged.get("helper.incn", 0)
+    assert after.reads.get("helper.incn", 0) == before.reads.get("helper.incn", 0)
+    subsequent = records_check(binary, source, store, trace)?
+    assert not subsequent.status.success() and "INCAN-T0001" in lossy(subsequent.stdout)
+    write(helper, original)?
+    wait_past_ticks([helper])?
+    accepted_check(binary, source, store, project, trace)?
+    return Ok(None)
+
+
+def held_check(
+    binary: str, source: Path, store: Path, trace: Path, edited: str, changed: Option[Path] = None,
+) -> Result[Output, str]:
     """
     Check `source` with the fault switch armed to hold the settlement once it has announced its capture, write
     `edited` to `source` while it holds, then resume it and return the check's output.
     """
+    return held_source_command(
+        records_check_command(binary, source, store, trace), trace, changed.unwrap_or(source), edited,
+    )
+
+
+def held_source_command(mut command: Command, trace: Path, changed: Path, edited: str) -> Result[Output, str]:
+    """Edit one authored file after a check or build has announced its capture, then resume the request."""
     armed = fault_switch(trace)
     write(armed, "pause captured")?
     marker = Path(f"{armed.0}.paused")
-    mut command = records_check_command(binary, source, store, trace)
     command.stdout(Stdio.piped()).stderr(Stdio.piped())
     mut held = command.spawn().map_err((error) => str(error))?
     mut paused = false
@@ -292,13 +351,59 @@ def held_check(binary: str, source: Path, store: Path, trace: Path, edited: str)
             break
         sleep(Duration.from_millis(2))
     if paused:
-        write(source, edited)?
+        write(changed, edited)?
         io_result(marker.unlink())?
     else:
         _ = held.kill()
     outcome = held.wait_with_output().map_err((error) => str(error))?
-    assert paused, "the check never held after its capture"
+    assert paused, "the request never held after its capture"
     return Ok(outcome)
+
+
+
+
+def build_across_a_reused_edit(
+    binary: str, source: Path, helper: Path, store: Path, trace: Path,
+) -> Result[None, str]:
+    """Compare a captured build with a fresh build and require the following build to observe a later refusal."""
+    cold = records_build_command(binary, source, store, trace).output().map_err((error) => str(error))?
+    assert cold.status.success(), lossy(cold.stderr)
+    write(source, 'from helper import value\n\ndef main() -> None:\n    println("captured " + str(value()))\n')?
+    wait_past_ticks([source, helper])?
+    before = observed_module_sources(trace)?
+    held = held_source_command(
+        records_build_command(binary, source, store, trace), trace, helper,
+        'pub def value() -> int:\n    return "later"\n',
+    )?
+    assert held.status.success(), f"the captured build did not publish: {lossy(held.stderr)}"
+    after = observed_module_sources(trace)?
+    assert after.authored.get("helper.incn", 0) == before.authored.get("helper.incn", 0)
+    assert after.staged.get("helper.incn", 0) > before.staged.get("helper.incn", 0)
+    assert after.reads.get("helper.incn", 0) == before.reads.get("helper.incn", 0)
+    executable = source.parent().joinpath("target/incan/debug/bin").joinpath(host_program("main"))
+    output = Command.new(executable.0).output().map_err((error) => str(error))?
+    assert output.status.success() and output.stdout == b"captured 17\n"
+    subsequent = records_build_command(binary, source, store, trace).output().map_err((error) => str(error))?
+    assert not subsequent.status.success(), "the next build did not observe the edited helper"
+    write(helper, "pub def value() -> int:\n    return 17\n")?
+    fresh_store = store.parent().joinpath("fresh-store")
+    fresh = records_build_command(binary, source, fresh_store, trace).output().map_err((error) => str(error))
+    if fresh_store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, fresh_store)?
+    fresh_output = fresh?
+    assert fresh_output.status.success(), lossy(fresh_output.stderr)
+    independently_built = Command.new(executable.0).output().map_err((error) => str(error))?
+    assert independently_built.status.success() and independently_built.stdout == output.stdout
+    return Ok(None)
+
+
+def records_build_command(binary: str, source: Path, store: Path, trace: Path) -> Command:
+    """Build with the same source-capture hold switch and trace as the check fixture."""
+    mut command = Command.new(binary)
+    command.arg("build").arg(source.0)
+    command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    command.env("INCAN_ENGINE_INTERNAL_FAULT", fault_switch(trace).0)
+    return command
 
 
 def lossy(output: bytes) -> str:
@@ -331,13 +436,14 @@ def records_check_command(binary: str, source: Path, store: Path, trace: Path) -
 model ModuleSources:
     """
     Each fixture module's physical source projections and file reads in the engine trace so far, and how often the
-    compiler opened each module file or read its captured copy.
+    compiler opened each module file or read its captured copy, and how often the request staged that copy.
     """
 
     projections: Dict[str, int] = {}
     reads: Dict[str, int] = {}
     authored: Dict[str, int] = {}
     captured: Dict[str, int] = {}
+    staged: Dict[str, int] = {}
 
 
 def observed_module_sources(trace: Path) -> Result[ModuleSources, str]:
@@ -351,11 +457,16 @@ def observed_module_sources(trace: Path) -> Result[ModuleSources, str]:
             if "incan_driver::read_" in line:
                 count_compiler_read(observed, parse_json(line)?)?
                 continue
-            if not engine or line == "" or ("source-projection" not in line and "file_read" not in line):
+            if not engine or line == "" or (
+                "source-projection" not in line and "file_read" not in line and "captured-source" not in line
+            ):
                 continue
             event = parse_json(line)?
             key = required_text(event, "key")?
-            if key.startswith("source-projection\t"):
+            if key.startswith("captured-source\t"):
+                module = key.split("/")[-1]
+                observed.staged[module] = observed.staged.get(module, 0) + required_int(event, "calls")?
+            elif key.startswith("source-projection\t"):
                 module = key.split("\t")[-1]
                 observed.projections[module] = observed.projections.get(module, 0) + 1
             elif required_text(event, "operation")? == "file_read" and "/project/" in key and key.endswith(".incn"):

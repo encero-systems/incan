@@ -1,0 +1,176 @@
+"""Focused capture proofs for exact stored text, direct lookup counts and ordinary admission after evidence loss."""
+
+from rust::std::rc import Rc
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from pub::internal_models.records import encode_record_key
+from pub::internal_models.source_value_records import encode_source_text
+from pub::incan_platform.store import Snapshot, begin, commit, put
+from pub::incan_platform.store.memory import root as memory_store
+from pub::incan_platform.store import snapshot
+from pub::incan_platform.error_text import store_result
+from captured_source_readings import CapturedSources, source_reference_key, stage_source_reference
+from compiler_source_projection import raw_source_key
+from engine_capture import (
+    AdmittedHome, CaptureOutcome, CaptureRequest, InputRole, InputSelection, LookupWitness, capture,
+)
+from engine_epoch_records import encode_epoch, read_epoch
+from observation import Ledger, SourceReading
+from files import make_directory, read_bytes, write
+from toolchain import load_toolchain
+from unit_transport import CompilerSourceCapture
+from scratch import wait_past_ticks
+
+
+pub def prove_source_reuse(root: Path, admitted: AdmittedHome) -> Result[None, str]:
+    """
+    1. Capture small and larger module sets cold, then edit one module.
+    2. Require one authored edit read and two direct lookups per reused module, without a per-module scan.
+    3. Treat absent, obsolete and wrong-digest evidence as a fresh source admission.
+    """
+    for count in [2, 17]:
+        project = root.joinpath(str(count))
+        make_directory(project)?
+        paths = [project.joinpath(f"module{index}.incn") for index in range(count)]
+        text = "# exact trivia\r\npub def value() -> int:\r\n    return 17\r\n"
+        for path in paths:
+            write(path, text)?
+        wait_past_ticks(paths)?
+        mut request = CaptureRequest(
+            roots=[paths[0].0], selection=InputSelection(command="run"),
+            witnesses=[LookupWitness(path=path.0, resolved=true) for path in paths[1:]],
+        )
+        store = memory_store()
+        mut selected = store_result(snapshot(store, "sources"))?
+        # 1. No previous epoch means no source-record lookup, and exactly one read per module.
+        first = capture(request, None, admitted, sources=CapturedSources(selected=Some(selected)))?
+        assert first.counters.in_reach.reads == count and first.counters.source_lookups == 0
+        epoch = match first.epoch:
+            None => return Err("cold sources did not settle")
+            Some(found) => found
+        mut transaction = begin(selected)
+        for path in paths:
+            key = raw_source_key("captured", path.name())
+            transaction = put(transaction, encode_record_key(key)?, encode_source_text(text)?)
+            stage_source_reference(transaction, path.0, "captured", path.name(), encode_source_text(text)?)?
+        selected = store_result(commit(transaction))?
+        # 2. Only module zero changes; every other module is restored directly from its single raw source record.
+        write(paths[0], text.replace("17", "29"))?
+        wait_past_ticks([paths[0]])?
+        mut edited = capture(request, Some(epoch), admitted, sources=CapturedSources(selected=Some(selected)))?
+        assert edited.counters.in_reach.reads == 1
+        assert edited.counters.source_lookups == 2 * (count - 1)
+        assert edited.outcome == CaptureOutcome.Changed
+        readings = match edited.readings:
+            None => return Err("the edit did not own its source readings")
+            Some(found) => found
+        assert len(readings.as_ref()) == count
+        for path in paths[1:]:
+            assert readings.as_ref()[path.0].work() == (0, 0)
+            assert readings.as_ref()[path.0].text()? == text
+            assert readings.as_ref()[path.0].work() == (0, 1)
+        # Publication holds the admitted text even when an authored source is edited after capture.
+        mut edited_epoch = match edited.epoch:
+            None => return Err("edited sources did not settle")
+            Some(found) => found
+        identity_before_placement = edited_epoch.identity()?
+        edited_epoch.source_view = selected.view
+        restored_epoch = match read_epoch(encode_epoch(edited_epoch)?)?:
+            None => return Err("the source graph placement did not round-trip")
+            Some(found) => found
+        assert restored_epoch.source_view == selected.view
+        assert restored_epoch.identity()? == identity_before_placement
+        repeated = capture(
+            request, Some(edited_epoch), admitted, sources=CapturedSources(selected=Some(selected)),
+        )?
+        assert repeated.outcome == CaptureOutcome.Unchanged and repeated.counters.in_reach.reads == 1
+        assert repeated.counters.source_lookups == 2 * count
+        # Publish the edited module too: a completely retained rerun reads no authored file.
+        mut updated = begin(selected)
+        changed_text = text.replace("17", "29")
+        updated = put(updated, encode_record_key(raw_source_key("captured", paths[0].name()))?,
+            encode_source_text(changed_text)?)
+        stage_source_reference(updated, paths[0].0, "captured", paths[0].name(), encode_source_text(changed_text)?)?
+        selected = store_result(commit(updated))?
+        unchanged = capture(request, Some(edited_epoch), admitted, sources=CapturedSources(selected=Some(selected)))?
+        assert unchanged.counters.in_reach.reads == 0 and unchanged.counters.in_reach.hashes == 0
+        assert unchanged.counters.source_lookups == 2 * count
+        prove_source_demands(unchanged.readings, paths, project)?
+        missing_view = store_result(snapshot(memory_store(), "missing-sources"))?
+        absent = capture(
+            request, Some(edited_epoch), admitted, sources=CapturedSources(selected=Some(missing_view)),
+        )?
+        assert absent.outcome == CaptureOutcome.Unchanged and absent.counters.in_reach.reads == count
+        assert absent.counters.source_lookups == count
+        println(
+            f"source reuse modules={count}: cold reads={first.counters.in_reach.reads}, "
+            + f"edit reads={edited.counters.in_reach.reads}, edit lookups={edited.counters.source_lookups}, "
+            + f"missing reads={absent.counters.in_reach.reads}"
+        )
+        write(paths[1], "later bytes")?
+        staged = CompilerSourceCapture.stage(load_toolchain()?, Some(readings))?
+        filename = hexlify(sha256.digest(paths[1].0.encode("utf-8"))) + ".source"
+        assert read_bytes(Path(staged.path).joinpath(filename))? == text.encode("utf-8")
+        request.after_projection = true
+        request.roots = [paths[1].0]
+        held = capture(
+            request, Some(edited_epoch), admitted, sources=CapturedSources(held=Some(readings)),
+        )?
+        assert held.counters.in_reach.reads == 0
+        if let Some(held_epoch) = held.epoch:
+            if let Some(input) = held_epoch.input(paths[1].0):
+                assert input.role == InputRole.Root
+            else:
+                return Err("the held root was lost")
+        else:
+            return Err("the held capture did not settle")
+        if count == 2:
+            prove_source_misses(selected, paths[1], text)?
+    return Ok(None)
+
+
+def prove_source_demands(
+    readings: Option[Rc[Dict[str, SourceReading]]], paths: list[Path], project: Path,
+) -> Result[None, str]:
+    """Staging and raw identity leave restored text untouched; semantic consumers share one decode and scan."""
+    held = match readings:
+        Some(found) => found
+        None => return Err("a fully reused capture lost its readings")
+    staged = CompilerSourceCapture.stage(load_toolchain()?, Some(held))?
+    filename = hexlify(sha256.digest(paths[1].0.encode("utf-8"))) + ".source"
+    expected = "# exact trivia\r\npub def value() -> int:\r\n    return 17\r\n"
+    assert read_bytes(Path(staged.path).joinpath(filename))? == expected.encode("utf-8")
+    for path in paths:
+        reading = held.as_ref()[path.0]
+        assert reading.work() == (0, 0), "restoring and staging source must neither scan nor decode text"
+    println(f"source reuse modules={len(paths)}: reused scans=0, reused decodes=0, unchanged reads=0")
+    mut ledger = Ledger(location=project.joinpath("ledger"), readings=Some(held))
+    _ = ledger.digest(paths[1])?
+    reading = held.as_ref()[paths[1].0]
+    assert reading.work() == (0, 0)
+    digest = reading.positioned_digest()?
+    assert reading.work() == (1, 1)
+    assert ledger.code_digest(paths[1])? == digest and reading.work() == (1, 1)
+    assert reading.projection()?[0] == digest and reading.work() == (1, 1)
+    return Ok(None)
+
+
+def prove_source_misses(selected: Snapshot, path: Path, text: str) -> Result[None, str]:
+    """Absence, obsolete envelopes and a replaced raw source cannot authenticate a previous capture's bytes."""
+    digest = hexlify(sha256.digest(text.encode("utf-8")))
+    mut reader = CapturedSources(selected=Some(selected))
+    assert reader.read(path.0 + ".absent", digest)? is None and reader.lookups == 1
+    assert reader.read(path.0, "another digest")? is None and reader.lookups == 3
+    raw_key = raw_source_key("captured", path.name())
+    mut legacy = begin(selected)
+    legacy = put(legacy, encode_record_key(raw_key)?, text.encode("utf-8"))
+    legacy_view = store_result(commit(legacy))?
+    reader = CapturedSources(selected=Some(legacy_view))
+    assert reader.read(path.0, digest)? is None and reader.lookups == 2
+    mut retired = begin(selected)
+    retired = put(retired, source_reference_key(path.0), b"obsolete source reference")
+    retired_view = store_result(commit(retired))?
+    reader = CapturedSources(selected=Some(retired_view))
+    assert reader.read(path.0, digest)? is None and reader.lookups == 1
+    return Ok(None)

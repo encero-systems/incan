@@ -32,7 +32,7 @@ pub model CompilerSourceCapture:
 
     @staticmethod
     pub def stage(toolchain: Toolchain, readings: Option[Rc[Dict[str, SourceReading]]]) -> Result[CompilerSourceCapture, str]:
-        """Publish changed source bytes once in a private request directory shared by the compiler's consumers."""
+        """Publish admitted source bytes, including reused modules, once in the compiler's leased request directory."""
         if not toolchain.captured_source_inputs:
             return Ok(CompilerSourceCapture())
         if let Some(found) = readings:
@@ -40,7 +40,7 @@ pub model CompilerSourceCapture:
             captured = found.as_ref()
             for path in captured.keys():
                 filename = hexlify(sha256.digest(str(path).encode("utf-8"))) + ".source"
-                content = captured[path].text.encode("utf-8")
+                content = captured[path].bytes()
                 clock = begin()
                 publish_binary(directory.path().joinpath(filename), content)?
                 record(Operation.EngineGraphStaging, f"captured-source\t{path}", clock, len(content))
