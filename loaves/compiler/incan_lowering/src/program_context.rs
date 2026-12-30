@@ -97,6 +97,9 @@ pub struct ProgramContext {
     pub recorded: Arc<RecordedLayouts>,
     /// Authenticated positions and coverage reasons for the dependencies of this request.
     pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
+    /// Whether the unit is selected for testing, independently of whether it currently contains any tests. The
+    /// producer identity includes unit kind, so main's setup role stays stable when its first test is added.
+    pub(crate) test_unit: bool,
     /// The test entries of a test unit, which install the panic hook as a program's entry does.
     pub collected_tests: Arc<CollectedTests>,
 }
@@ -125,7 +128,8 @@ fn static_storage_declaration(declaration: &StaticDeclaration) -> StaticDeclarat
 }
 
 impl ProgramContext {
-    /// Record the tests a test unit's session collected from its entry file.
+    /// Record the tests a test unit's session collected from its entry file. Layout admission has already fixed the
+    /// unit's kind, so an empty roster cannot change main's process setup role.
     pub fn collect_tests(&mut self, entry_file: &str, names: &[String]) {
         self.collected_tests = Arc::new(CollectedTests::new(entry_file, names));
     }
@@ -155,6 +159,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         described: Arc::default(),
         recorded: Arc::default(),
         dependency_diagnostics: Arc::default(),
+        test_unit: false,
         collected_tests: Arc::default(),
     }
 }

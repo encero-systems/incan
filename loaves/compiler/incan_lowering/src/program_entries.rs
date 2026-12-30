@@ -1107,16 +1107,14 @@ pub(crate) fn async_export_name(context: &BodyIrModule, body: &Body, kind: &str)
     (kind == "library" && body.is_async).then(|| function_name(context, body))
 }
 
-/// Whether a checked module's body lowers as an ordinary function, for compilation and the census alike.
+/// Whether a checked module's body lowers as an ordinary function, for compilation and the census alike. A test
+/// unit retains its main as a callable; only a program's selected entry is lowered separately.
 pub fn ordinary_body(context: &BodyIrModule, body: &Body, emitted_frames: &EmittedFrames, kind: &str) -> bool {
     if !body.type_parameters.is_empty() || is_lazy_method_body(context, body) || emitted_frames.contains(context, body)
     {
         return false;
     }
-    if kind == "test" && function_name(context, body) == "main" {
-        return false;
-    }
-    context.program_entrypoints.is_empty() || function_name(context, body) != "main"
+    kind == "test" || context.program_entrypoints.is_empty() || function_name(context, body) != "main"
 }
 
 /// Schedule the lazy method bodies that native comparison bridges call. No checked call selects them: an inherited

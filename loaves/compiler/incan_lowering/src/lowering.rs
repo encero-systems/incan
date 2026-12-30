@@ -297,6 +297,7 @@ pub fn program_context(
         described: Arc::default(),
         recorded: Arc::default(),
         dependency_diagnostics: Arc::default(),
+        test_unit: false,
         collected_tests: Arc::default(),
     })
 }
@@ -887,6 +888,7 @@ fn initial_plan_layouts(
         overflow_checks,
         recorded,
     )?;
+    program.test_unit = kind == "test";
     program.enum_equality_bridges = Arc::new(
         enums
             .iter()

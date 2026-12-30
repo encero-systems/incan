@@ -151,6 +151,7 @@ fn lowered_as(
     )?;
     let mut program = synthetic_program_context(module, constructors);
     program.body_indices = crate::body_index::body_index(module);
+    program.test_unit = true;
     program.collect_tests("reads.incn", tests);
     let selection = FrameSelection {
         module,
@@ -242,6 +243,23 @@ fn a_collected_test_declares_the_capturing_panic_hook() -> Result<(), String> {
     assert!(declared(&collected).contains(&test));
     assert_eq!(calls_of(&collected.0, test), 1);
     assert_eq!(calls_of(&collected.0, program), 0);
+
+    // Calling main from a test leaves process setup to the harness, including retained import output.
+    let mut entry_module = declarations();
+    let main = function("main");
+    entry_module
+        .entrypoint_effects
+        .push(incan_semantics_core::body_ir::EntrypointEffect::PrintText {
+            text: "startup only".into(),
+            span: main.span,
+        });
+    for tests in [Vec::new(), vec!["test_lookup".to_owned()]] {
+        let ordinary_main = lowered_in(&entry_module, &main, &[], &tests)?;
+        assert!(!declared(&ordinary_main).contains(&program));
+        assert_eq!(calls_of(&ordinary_main.0, program), 0);
+        assert!(!declared(&ordinary_main).contains(&test));
+        assert!(!declared(&ordinary_main).contains(&crate::frame_runtime::PRINTLN_TEXT));
+    }
     Ok(())
 }
 

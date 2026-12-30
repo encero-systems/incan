@@ -1,0 +1,16 @@
+"""An entry error returns to direct and function-item callers."""
+
+def main() -> Result[int, str]:
+    """Return an error for the caller to inspect without ending its process."""
+    return Err("ordinary return")
+
+
+def test_result_entry_call() -> None:
+    """A failed entry Result is returned, also through a function item."""
+    match main():
+        Err(message) => assert message == "ordinary return"
+        Ok(_) => assert false
+    entry = main
+    match entry():
+        Err(message) => assert message == "ordinary return"
+        Ok(_) => assert false

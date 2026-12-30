@@ -10,7 +10,7 @@ use incan_semantics_core::{
 };
 
 use crate::call_arguments::{CallFrame, stored_parameter_type_for_frame};
-use crate::classes::{frame_type, function_name, is_named_program_entry, is_program_entry};
+use crate::classes::{frame_type, function_name, is_named_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{
@@ -305,7 +305,8 @@ pub(crate) fn construct_future(
     )
 }
 
-/// Close capture and output storage identically for an authored call and its future helper declaration.
+/// Close capture and output storage identically for an authored call and its future helper declaration. Calling an
+/// async main constructs its evaluator's future like any async function; only program startup uses its executor.
 pub(crate) fn source_future_storage(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -314,9 +315,6 @@ pub(crate) fn source_future_storage(
     unions: &[IncanType],
     generator: bool,
 ) -> Result<(Vec<PlanType>, PlanType), String> {
-    if is_program_entry(module, body) {
-        return Err("unsupported Body IR calling async main".into());
-    }
     let captures = capture_types(constructors, module, body, intrinsics, generator)?;
     let output = native_source_type(
         constructors,

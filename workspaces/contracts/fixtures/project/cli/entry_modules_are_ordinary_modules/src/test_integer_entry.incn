@@ -1,0 +1,12 @@
+"""An integer main returns to direct and function-item callers."""
+
+def main() -> int:
+    """Return a value that would stop a process with a nonzero status."""
+    return 17
+
+
+def test_integer_entry_call() -> None:
+    """A direct call and a function item return the integer to their caller."""
+    assert main() == 17
+    entry = main
+    assert entry() == 17
