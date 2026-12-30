@@ -2,6 +2,7 @@
 
 from host_programs import program_name
 from rust::std::cell import RefCell
+from rust::std::ops import DerefMut
 from rust::std::fs import File, symlink_metadata
 from rust::std::io import ErrorKind
 from rust::std::os::unix::process import CommandExt
@@ -19,7 +20,7 @@ from std.json import JsonValue
 from std.regex import Regex
 from pub::incan_platform.directory_retention import portable_tree_digest, remove_retained_tree
 from pub::incan_platform.toolchain_location import selected_generation
-from check_support import compile_pattern, io_result, json_result, make_directory, read, write
+from check_support import compile_pattern, io_result, json_result, make_directory, read, write, write_stderr
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, traced_result
 from release_census_fields import parse_baseline_keys, positive_or_zero, reference_census_jobs
 from bounded_child import ChildPoll, deadline_elapsed, poll_child
@@ -213,6 +214,22 @@ model RunningStep:
     worker: BackgroundStep
 
 
+pub model StepWait:
+    """One child's progress cadence, shared by every copy of its background handle."""
+
+    pub name: str
+    pub process: int
+    pub log: Path
+    next_report: u64 = 120u64
+
+    pub def report(mut self, elapsed: u64) -> Option[str]:
+        """Name the awaited child every two minutes; a delayed poll emits once and starts a fresh interval."""
+        if elapsed < self.next_report:
+            return None
+        self.next_report = elapsed + 120u64
+        return Some(f"waiting for {self.name} (process {self.process}, elapsed {elapsed}s); log: {self.log.0}\n")
+
+
 pub model BackgroundStep:
     """One child retained across release phases until its explicit join or cancellation."""
 
@@ -222,6 +239,7 @@ pub model BackgroundStep:
     pub child: Rc[RefCell[Child]]
     pub trace: Option[ReleaseTrace]
     pub span: Option[ReleaseSpan]
+    pub progress: Rc[RefCell[StepWait]]
     # The home and Bakery whose engines run the step's builds; their work outlives the step's process group.
     pub residents: Option[ReleaseResidents] = None
 
@@ -619,9 +637,11 @@ pub def start_background_step(step: Step, wait_ns: Option[int] = None) -> Result
         Err(reason) =>
             closed = finish_step_trace(step.trace, span, "spawn-error")
             return traced_result(Err(reason), closed)
+    progress = StepWait(name=name, process=int(child.id()), log=log)
     return Ok(BackgroundStep(
         name=name, log=log, started=started, child=Rc.new(RefCell.new(child)), trace=step.trace, span=span,
         residents=step_residents(step),
+        progress=Rc.new(RefCell.new(progress)),
     ))
 
 
@@ -662,7 +682,8 @@ pub def finish_background_step(step: BackgroundStep, timeout_seconds: int) -> Re
 def poll_background_step(step: BackgroundStep, timeout_seconds: int, end_work: bool = true) -> Result[Option[int], str]:
     """
     Observe one child once, fully settling a terminal status or an expired deadline. An expired step's engine work ends
-    with it, unless the caller ends it once no sibling step shares the Bakery.
+    with it, unless the caller ends it once no sibling step shares the Bakery. A running child reports its phase,
+    process, elapsed time and log on standard error every two minutes without changing either child stream.
     """
     polled = poll_child(step.child, step.started, timeout_seconds)
     match polled:
@@ -676,7 +697,11 @@ def poll_background_step(step: BackgroundStep, timeout_seconds: int, end_work: b
             if end_work:
                 return traced_result(Err(reason), stopped.and_then((_) => end_step_work(step)))
             return traced_result(Err(reason), stopped)
-        Ok(ChildPoll.Running) => return Ok(None)
+        Ok(ChildPoll.Running) =>
+            mut progress = step.progress.borrow_mut()
+            if let Some(line) = progress.deref_mut().report(step.started.elapsed().as_secs()):
+                write_stderr(line)
+            return Ok(None)
         Err(error) =>
             return traced_result(Err(f"cannot wait for {step.name}: {error}"), stop_background(step, "poll-error"))
 

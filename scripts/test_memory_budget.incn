@@ -9,7 +9,9 @@ from pub::incan_platform.resident_processes import ENGINE_ROLE, engine_store, pr
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import git, io_result, json_result, make_directory, read, repository_from_working_directory, write
+from check_support import (
+    git, io_result, json_result, make_directory, read, repository_from_working_directory, required_text, write,
+)
 from memory_budget import (
     MIB,
     Measurement,
@@ -27,6 +29,8 @@ from memory_budget import (
     shipped_native_inputs,
 )
 from release_residents import ReleaseResidents
+from release_support import Step, described_executable, require_step
+from release_trace import RELEASE_PROGRESS, RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace
 
 
 def test_cold_measurement_does_not_use_a_workers_previous_process_tree() -> Result[None, str]:
@@ -91,12 +95,161 @@ def check_primed_measurement(residents: ReleaseResidents, scratch: Path) -> Resu
 
 
 def test_options_keep_runs_and_budget_explicit() -> Result[None, str]:
-    """Two operands and positive run and MiB choices parse in any option position."""
+    """Parse explicit run choices, then schedule each cold command once through the linked normal executable entry."""
     options = parse_options(["--runs", "1", "/usr/bin/true", "evidence", "--budget", "1536"])?
     assert options.oven == "/usr/bin/true"
     assert options.runs == 1
     assert options.budget_bytes == 1536 * MIB
     assert parse_options(["/usr/bin/true", "evidence"])?.runs == 3
+    check_memory_progress_schedule()?
+    return Ok(None)
+
+
+def check_memory_progress_schedule() -> Result[None, str]:
+    """Observe normal-entry success, early refusal and incomplete trace links without compiling a measured project."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    fixture = MemoryEntryFixture(
+        root=root, checkout=memory_progress_repository(root)?, executable=memory_progress_executable(root)?,
+    )
+    fixture.check_run("passed", "/usr/bin/true", ["oven", "stdlib-primitives", "contracts", "hello"], "passed")?
+    fixture.check_run("refused", "/usr/bin/false", ["oven"], "refused")?
+    for missing in [str(RELEASE_TRACE_DIR), str(RELEASE_TRACE_PARENT)]:
+        fixture.check_missing_link(missing)?
+    return Ok(None)
+
+
+def memory_progress_repository(root: Path) -> Result[Path, str]:
+    """Commit only the repository landmarks so real cold clones remain small and contain no runnable build input."""
+    checkout = root.joinpath("checkout")
+    make_directory(checkout.joinpath("scripts"))?
+    write(checkout.joinpath("AGENTS.md"), "")?
+    write(checkout.joinpath("scripts/check_support.incn"), "")?
+    _ = git(checkout, ["init", "-q", "--template="])?
+    _ = git(checkout, ["add", "AGENTS.md", "scripts/check_support.incn"])?
+    _ = git(checkout, [
+        "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "memory fixture",
+    ])?
+    return Ok(checkout)
+
+
+def memory_progress_executable(root: Path) -> Result[Path, str]:
+    """Build only the sampler script with the installed compiler and ask its builder for the executable path."""
+    checkout = repository_from_working_directory()?
+    installed = Path(get_or("INCAN_HOME", "")).joinpath(program_name("bin/incan")).0
+    build = Step(
+        name="memory-progress-fixture", executable=get_or("INCAN", installed),
+        arguments=["build", checkout.joinpath("scripts/memory_budget.incn").0, "--profile", "release"],
+        environment={}, remove_environment=[str(RELEASE_PROGRESS), str(RELEASE_TRACE_DIR), str(RELEASE_TRACE_PARENT)],
+        directory=Some(checkout), log=root.joinpath("memory-budget-build.log"), timeout_seconds=600,
+    )
+    executable = match described_executable(build):
+        Some(path) => path
+        None => return Err("the memory-budget builder did not name its executable")
+    require_step(build)?
+    return Ok(executable)
+
+
+class MemoryEntryFixture:
+    """One real sampler executable and tiny repository, with a separate empty home and evidence for each child."""
+
+    pub root: Path
+    pub checkout: Path
+    pub executable: Path
+
+    pub def check_run(self, name: str, oven: str, names: list[str], outcome: str) -> Result[None, str]:
+        """Require one ordered progress pair and linked trace result for each command reached by the real entry."""
+        evidence = self.root.joinpath(name)
+        directory = evidence.joinpath("trace")
+        trace = ReleaseTrace.open(directory)?
+        parent = trace.begin("fixture-parent")?
+        mut command = self.command(oven, evidence)?
+        command.env(str(RELEASE_TRACE_DIR), directory.0).env(str(RELEASE_TRACE_PARENT), parent.id)
+        output = command.output().map_err((error) => str(error))?
+        trace.finish(parent)?
+        diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+        assert output.status.success() == (outcome == "passed"), diagnostic
+        rows = read(evidence.joinpath("configured-progress.txt"))?.strip().split("\n")
+        mut expected: list[str] = []
+        for selected in names:
+            expected += [f"memory-{selected}-1\tstarted", f"memory-{selected}-1\t{outcome}"]
+        actual = ["\t".join(row.split("\t")[2:4]) for row in rows]
+        assert actual == expected, str(actual)
+        logs = io_result(evidence.joinpath("output").glob("memory-*.log"))?
+        assert sorted([path.name() for path in logs]) == sorted([f"memory-{name}-1.log" for name in names])
+        check_memory_trace(directory, parent.id, names, outcome)?
+        records = evidence.joinpath("output/memory.tsv")
+        if outcome == "passed":
+            results = read(records)?.strip().split("\n")[1:]
+            assert [row.split("\t")[0] for row in results] == names
+        else:
+            assert "oven run 1 refused:" in diagnostic, diagnostic
+            assert not records.exists()
+        work = evidence.joinpath("output/memory-work")
+        assert work.is_dir() and len(io_result(work.iterdir())?) == 0, "cold clones survived the sampler"
+        return Ok(None)
+
+    pub def check_missing_link(self, missing: str) -> Result[None, str]:
+        """An incomplete environment link refuses before any cold command or progress event starts."""
+        evidence = self.root.joinpath(missing)
+        mut command = self.command("/usr/bin/true", evidence)?
+        if missing == str(RELEASE_TRACE_PARENT):
+            command.env(str(RELEASE_TRACE_DIR), evidence.joinpath("trace").0)
+        else:
+            command.env(str(RELEASE_TRACE_PARENT), "fixture-parent")
+        output = command.output().map_err((error) => str(error))?
+        diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+        assert not output.status.success(), diagnostic
+        assert "INCAN-C0006" in diagnostic and "scripts/memory_budget.incn" in diagnostic, diagnostic
+        assert not evidence.joinpath("configured-progress.txt").exists()
+        assert not evidence.joinpath("output/memory-work").exists()
+        assert not evidence.joinpath("output/memory.tsv").exists()
+        assert not evidence.joinpath("trace").exists()
+        return Ok(None)
+
+    def command(self, oven: str, evidence: Path) -> Result[Command, str]:
+        """Run the sampler against an empty fixture home, removing every inherited release link before selection."""
+        home = evidence.joinpath("home")
+        make_directory(home)?
+        mut command = Command.new(self.executable.0)
+        command.args([oven, evidence.joinpath("output").0, "--runs", "1"])
+        command.current_dir(self.checkout.0).stdin(Stdio.null()).env("INCAN_HOME", home.0)
+        for key in ["INCAN_BAKERY", "OVEN_ENGINE_BINARY", str(RELEASE_TRACE_DIR), str(RELEASE_TRACE_PARENT)]:
+            command.env_remove(key)
+        command.env(str(RELEASE_PROGRESS), evidence.joinpath("configured-progress.txt").0)
+        return Ok(command)
+
+
+def check_memory_trace(directory: Path, parent: str, names: list[str], outcome: str) -> Result[None, str]:
+    """Match every selected phase's unique begin/end identity and the child's inherited parent, without clock checks."""
+    mut starts: list[tuple[str, str]] = []
+    mut endings: list[tuple[str, str]] = []
+    mut parents: list[str] = []
+    streams = io_result(directory.glob("*.jsonl"))?
+    assert len(streams) == 2, "the parent and sampler should each own one trace stream"
+    for stream in streams:
+        for line in read(stream)?.split("\n"):
+            if line == "":
+                continue
+            record = json_result(JsonValue.parse(line))?
+            kind = required_text(record, "kind")?
+            if kind == "process" and required_text(record, "executable")? == "scripts/memory_budget.incn":
+                parents.append(required_text(record, "parent")?)
+            elif kind == "begin":
+                selected = required_text(record, "function")?
+                if selected.startswith("memory-"):
+                    assert required_text(record, "parent")? == parent
+                    starts.append((selected, required_text(record, "id")?))
+            elif kind == "end":
+                fields = json_result(record.require("fields"))?
+                endings.append((required_text(record, "id")?, required_text(fields, "outcome")?))
+    assert parents == [parent]
+    assert len(starts) == len(names) and len(endings) == len(names) + 1
+    for name in names:
+        matches = [identity for selected, identity in starts if selected == f"memory-{name}-1"]
+        assert len(matches) == 1, name
+        assert [result for identity, result in endings if identity == matches[0]] == [outcome], name
     return Ok(None)
 
 

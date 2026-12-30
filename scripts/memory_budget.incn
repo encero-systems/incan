@@ -45,6 +45,7 @@ from candidate_residents import CandidateResidents
 from oven_test_program import LOWERING_RESERVATION_BYTES
 from release_programs import bundle_programs
 from release_residents import ReleaseResidents, compiler_worker_of
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, traced_result
 
 pub const MIB: int = 1048576
 pub const DEFAULT_BUDGET_MIB: int = 2048
@@ -243,15 +244,37 @@ pub def measure(options: Options) -> Result[str, str]:
         if options.runs != 1:
             return Err("--reuse-oven requires --runs 1")
         results.append(read_observation(Path(options.reused_oven))?)
+    trace = measurement_trace()?
     for planned in commands(options.reused_oven != ""):
         for run in range(1, options.runs + 1):
-            results.append(measure_once(options, home, root, source, planned, run)?)
+            if let Some(selected) = trace:
+                selected.phase(f"memory-{planned.name}-{run}")?
+            mut measured = measure_once(options, home, root, source, planned, run)
+            if let Some(selected) = trace:
+                outcome = match measured:
+                    Ok(_) => "passed"
+                    Err(_) => "refused"
+                measured = traced_result(measured, selected.complete(outcome))
+            results.append(measured?)
     tsv = measurements_tsv(results, options.budget_bytes)
     report = measurements_report(results, options.budget_bytes)
     write(options.output.joinpath("memory.tsv"), tsv)?
     write(options.output.joinpath("memory-report.txt"), report)?
     return Ok(report)
 
+
+def measurement_trace() -> Result[Option[ReleaseTrace], str]:
+    """Link cold-build phase progress to the release while leaving standalone measurements independent."""
+    parent = get_or(str(RELEASE_TRACE_PARENT), "")
+    directory = get_or(str(RELEASE_TRACE_DIR), "")
+    if parent == "" and directory == "":
+        return Ok(None)
+    if parent == "" or directory == "":
+        return Err(
+            "INCAN-C0006: scripts/memory_budget.incn cannot link phase progress; "
+            + "set both INCAN_RELEASE_TRACE_DIR and INCAN_RELEASE_TRACE_PARENT",
+        )
+    return ReleaseTrace.linked(Path(directory), parent, "scripts/memory_budget.incn").map((trace) => Some(trace))
 
 pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     """

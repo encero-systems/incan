@@ -3,7 +3,7 @@
 # Temporary fixtures are created by their tests. tool: names an executable, and file: and directory: name checkout inputs.
 test_archive_registry_generation.incn	-	-	-	-
 test_bundle_sizes.incn	tool:tar	-	-	-
-test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml,tool:bash	-	-	-
+test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml,file:.github/workflows/docs_site_deploy.yml,tool:bash,tool:jq,tool:sort,tool:tail	-	-	-
 test_census_baseline.incn	-	-	-	-
 test_check_changed_rustdocs.incn	-	-	-	-
 test_check_doc_paths.incn	tool:git,tool:make,tool:/bin/sh,tool:xargs,file:Makefile,file:README.md,file:CONTRIBUTING.md,file:scripts/check_doc_paths.incn,file:scripts/check_support.incn,file:scripts/release_paths.incn,file:workspaces/docs-site/mkdocs.yml,directory:workspaces/docs-site/docs,file:workspaces/docs-site/scripts/check_learning_journey.incn,file:workspaces/docs-site/scripts/check_incapunk_components.incn,file:workspaces/docs-site/scripts/docs_check_support.incn	-	-	-
@@ -21,7 +21,7 @@ test_host_tools.incn	tool:/bin/sh,tool:/bin/sleep,tool:/bin/kill,tool:/bin/ps	-	
 test_installed_registry_files.incn	-	-	-	-
 test_line_version.incn	tool:git	-	-	-
 test_link_owners.incn	installed-incan,file:scripts/fixtures/host_programs/loaf.toml,file:scripts/fixtures/host_programs/environment.incn	-	-	-
-test_memory_budget.incn	tool:/usr/bin/true,file:loaves/compiler/incan_mir_plan_native/src/carriers.rs	-	-	-
+test_memory_budget.incn	tool:/usr/bin/true,tool:/usr/bin/false,tool:git,file:loaves/compiler/incan_mir_plan_native/src/carriers.rs	-	-	-
 test_name_glob_imports.incn	installed-clippy	-	-	-
 test_native_build.incn	tool:/bin/sh,tool:/bin/sleep,tool:awk,tool:chmod,tool:mv	-	-	-
 test_oven_test_ids.incn	-	-	-	-

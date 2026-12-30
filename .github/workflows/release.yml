@@ -170,6 +170,7 @@ jobs:
           STAMP: ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
           PINNED_BUNDLE: ${{ steps.seed.outputs.bundle }}
           SELFBUILD_SEED_SOURCE: ${{ steps.seed.outputs.source }}
+          INCAN_RELEASE_PROGRESS: ${{ runner.temp }}/release-progress.log
         run: |
           # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
           # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
@@ -196,6 +197,12 @@ jobs:
             echo "::error::no release arm for $RUNNER_OS"
             exit 1
           fi
+          # Every process appends phase starts and outcomes to one small stream, even while its own log is private.
+          : > "$INCAN_RELEASE_PROGRESS"
+          tail -n +1 -f "$INCAN_RELEASE_PROGRESS" &
+          progress_reader=$!
+          sampler=""
+          trap 'kill "$progress_reader" 2>/dev/null || true; if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null || true; fi' EXIT
           if [ "$RUNNER_OS" = "Linux" ]; then
             # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
             while true; do
@@ -206,15 +213,22 @@ jobs:
               sleep 30
             done &
             sampler=$!
-            trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
           if [ "$FROM_SOURCE" = "true" ]; then
             mode=(--prove-fixed-point $STAMP)
           else
             mode=(--verify-pinned "$PINNED_BUNDLE")
           fi
+          status=0
           env -u INCAN_STDLIB incan run scripts/relink_start/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
-            --jobs "$jobs" --timeout 3600
+            --jobs "$jobs" --timeout 3600 || status=$?
+          # Retire the follower and publish the closed stream once more, so its polling cannot lose the final row.
+          kill "$progress_reader" 2>/dev/null || true
+          wait "$progress_reader" 2>/dev/null || true
+          progress_reader=""
+          echo "Release phase summary (complete stream):"
+          cat "$INCAN_RELEASE_PROGRESS"
+          exit "$status"
       - name: Name the release phase and gates that were running
         if: always()
         run: |
