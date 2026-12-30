@@ -360,6 +360,62 @@ def check_typed_hover(mut peer: Peer, uri: str, source: str) -> Result[None, str
     first = json_result(required(expected, "character")?.expect_int())?
     if not editor_range_matches(required(hover, "range")?, line, first, first + len("read_item"))?:
         return Err("LSP changed the private declaration's name range")
+    return check_token_alias_hover(peer, uri, source)
+
+
+def check_token_alias_hover(mut peer: Peer, uri: str, source: str) -> Result[None, str]:
+    """Keep Type[Count] in real LSP diagnostics and hovers, then restore the caller's checked buffer."""
+    buffer = (source + "\n\ntype Count = int\n\ndef accept_count_token(target: Type[Count]) -> None:\n"
+        + "    pass\n\ndef token_alias_mismatch() -> None:\n    accept_count_token(str)\n")
+    peer.change_document(uri, 5, buffer)?
+    observed = token_alias_answers(peer, uri, buffer)
+    peer.change_document(uri, 6, source)?
+    peer.diagnostics(uri, 6)?
+    return observed
+
+
+def token_alias_answers(mut peer: Peer, uri: str, source: str) -> Result[None, str]:
+    """
+    1. Match the alias mismatch to its exact source argument.
+    2. Compare declaration and reference hovers, preserving the alias and canonical source identity.
+    """
+    # 1. The error belongs to the argument of this buffer's token call.
+    diagnostics = peer.diagnostic_items(uri, Some(5))?
+    errors = [item for item in diagnostics if required(item, "severity")?.as_int() == Some(1)]
+    if len(errors) != 1:
+        return Err("the token-alias buffer did not publish exactly one error")
+    message = required_text(errors[0], "message")?
+    if "'accept_count_token'" not in message or "expected 'Type[Count]'" not in message:
+        return Err(f"the LSP token mismatch lost its source alias: {message}")
+    if "found 'Type[Str]'" not in message or "Type[int]" in message:
+        return Err(f"the LSP token mismatch changed its written types: {message}")
+    declaration = cursor(uri, source, "def accept_count_token(", "accept_count_token")?
+    call = cursor(uri, source, "accept_count_token(str)", "accept_count_token")?
+    at_argument = cursor(uri, source, "accept_count_token(str)", "str")?
+    start = required(required(errors[0], "range")?, "start")?
+    expected_start = required(at_argument, "position")?
+    if (
+        required(start, "line")?.as_int() != required(expected_start, "line")?.as_int()
+        or required(start, "character")?.as_int() != required(expected_start, "character")?.as_int()
+    ):
+        return Err("the token mismatch names a different source occurrence")
+    # 2. Reading either name token returns the same authored signature and canonical declaration.
+    mut identities: list[str] = []
+    for identifier, position in [(108, declaration), (109, call)]:
+        hover = peer.request(identifier, "textDocument/hover", position)?
+        markdown = required_text(required(hover, "contents")?, "value")?
+        expected = "def accept_count_token(target: Type[Count]) -> None:"
+        marker = "Canonical declaration: "
+        if marker not in markdown or "Type[int]" in markdown:
+            return Err(f"the LSP token hover lost its canonical identity: {markdown}")
+        if identifier == 108 and expected not in markdown:
+            return Err(f"the LSP declaration hover lost its token alias: {markdown}")
+        identity = markdown.split(marker)[1].split("\n")[0].replace("`", "")
+        if identity not in message:
+            return Err("the token hover and diagnostic have different source identities")
+        identities.append(identity)
+    if identities[0] != identities[1]:
+        return Err("the token declaration and mismatched call have different canonical identities")
     return Ok(None)
 
 

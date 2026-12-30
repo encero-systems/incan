@@ -36,7 +36,11 @@ pub(super) fn identities(
     // A stable identity names one declaration, except overloads whose source signature cannot be projected, such as
     // one naming a `rusttype`: they share every field. Each such overload adds its collision-local ordinal in export
     // order, which stays put while the overloads keep their order.
-    let stable = records.iter().map(stable_declaration).collect::<Result<Vec<_>, _>>()?;
+    // An alias shares its target's stable identity too, and is keyed by where it is declared instead.
+    let stable = records
+        .iter()
+        .map(|record| stable_declaration(record, physical_root.as_deref()))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut shared = BTreeMap::<&[u8], usize>::new();
     for identity in stable.iter().flatten() {
         *shared.entry(identity).or_default() += 1;
@@ -73,9 +77,22 @@ pub(super) fn identities(
     Ok(result)
 }
 
-/// The serialized stable identity of an Incan declaration: the edit-stable basis of its graph ID.
-fn stable_declaration(record: &CodegraphRecord) -> Result<Option<Vec<u8>>, GraphArtifactError> {
+/// The edit-stable basis of an Incan declaration's graph ID: its serialized stable identity, or an alias's own module
+/// and name, since the identity an alias carries is the one of the declaration it resolves to.
+fn stable_declaration(
+    record: &CodegraphRecord,
+    physical_root: Option<&str>,
+) -> Result<Option<Vec<u8>>, GraphArtifactError> {
     Ok(match record {
+        CodegraphRecord::Declaration(alias)
+            if alias.language == crate::CodegraphLanguage::Incan && alias.kind == crate::ALIAS_DECLARATION_KIND =>
+        {
+            let module = match physical_root {
+                Some(root) => alias.module_id.replace(root, "@loaf"),
+                None => alias.module_id.clone(),
+            };
+            Some(format!("{}\0{module}\0{}", alias.kind, alias.name).into_bytes())
+        }
         CodegraphRecord::Declaration(declaration)
             if declaration.language == crate::CodegraphLanguage::Incan && declaration.stable_identity.is_some() =>
         {

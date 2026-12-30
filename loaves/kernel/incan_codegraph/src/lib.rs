@@ -290,6 +290,10 @@ pub struct CodegraphModuleRecord {
     pub degraded: bool,
 }
 
+/// The declaration kind of a source alias. Its row carries the canonical identity of the declaration it resolves to,
+/// which that declaration's own row declares.
+pub const ALIAS_DECLARATION_KIND: &str = incan_semantics_core::HirDeclarationKind::Alias.as_str();
+
 /// Top-level declaration node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegraphDeclarationRecord {

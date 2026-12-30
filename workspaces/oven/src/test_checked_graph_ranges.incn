@@ -55,7 +55,7 @@ pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv)
         if line == "":
             continue
         record = parse_json(line)?
-        if field_text(record, "name") == "helper_0":
+        if field_text(record, "record") == "declaration" and field_text(record, "name") == "helper_0":
             identity = json_text(nested(record, "canonical_identity"))?
             point = project_rows(entry, root, "declaration", {}, toolchain, identity)?
             assert line in point and len(point.strip().split("\n")) == 2

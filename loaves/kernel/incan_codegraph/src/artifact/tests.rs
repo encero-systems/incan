@@ -15,10 +15,12 @@ fn span(file: &str, start: u64) -> Value {
     })
 }
 
+/// A package origin shared by the graph fixture identities.
 fn package(library: &str, module: &str) -> Value {
     json!({"kind": "package", "library": library, "module_path": [module]})
 }
 
+/// A span-carrying function identity independent of its public spelling.
 fn canonical(origin: Value, name: &str) -> Value {
     json!({
         "namespace": "value",
@@ -30,6 +32,7 @@ fn canonical(origin: Value, name: &str) -> Value {
     })
 }
 
+/// An edit-stable function identity used for portable declaration IDs.
 fn stable(origin: Value, name: &str) -> Value {
     json!({
         "namespace": "value",
@@ -40,6 +43,7 @@ fn stable(origin: Value, name: &str) -> Value {
     })
 }
 
+/// A minimal strict Incan graph header.
 fn header() -> Value {
     json!({
         "record": "header",
@@ -260,6 +264,19 @@ fn expected(records: &[CodegraphRecord]) -> Result<Vec<Value>, serde_json::Error
 #[test]
 fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<dyn std::error::Error>> {
     let mut records = every_kind()?;
+    // An alias precedes its original in export order but keeps that original's callable identity in its payload.
+    let original = records
+        .iter()
+        .find_map(|record| match record {
+            CodegraphRecord::Declaration(declaration) if declaration.canonical_identity.is_some() => Some(declaration),
+            _ => None,
+        })
+        .ok_or("no checked declaration to alias")?;
+    let mut alias = original.clone();
+    alias.id = "decl:alias".into();
+    alias.kind = "alias".into();
+    alias.name = "public_owner".into();
+    records.insert(1, CodegraphRecord::Declaration(alias));
     let encoded = encode_graph(&records, Path::new("."))?;
     let graph = GraphArtifact::decode(&encoded)?;
     let expected = expected(&records)?;
@@ -271,6 +288,7 @@ fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<d
         assert_eq!(graph.find(Path::new("."), id)?, vec![record.clone()], "{id}");
     }
     assert!(graph.find(Path::new("."), "missing")?.is_empty());
+    check_alias_transfer_selector(&graph)?;
     let (origins, rows) = transferred_rows(&graph)?;
     let (origins_value, extent, version) = super::decode_origins(&origins)?;
     assert_eq!(extent, origins.len());
@@ -345,6 +363,82 @@ fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<d
     let (_, moved) = transferred_rows(&edited)?;
     assert_eq!(moved[0], rows[0]);
     assert_eq!(moved[2..], rows[1..]);
+    Ok(())
+}
+
+/// Alias payloads retain canonical provenance, while only defining declarations supply canonical index entries.
+fn check_alias_transfer_selector(graph: &GraphArtifact) -> Result<(), Box<dyn std::error::Error>> {
+    use incan_crumb_codec::crumb::{
+        columns::Budget,
+        hash::Value as Cell,
+        rows::{ReadInputs, read_rows},
+    };
+    use sha2::{Digest, Sha256};
+
+    let alias_id = graph
+        .records(Path::new("."), "declaration")?
+        .into_iter()
+        .find(|row| row["kind"] == "alias")
+        .and_then(|row| row["id"].as_str().map(str::to_owned))
+        .ok_or("missing public alias")?;
+    let names = ["position", "kind", "id", "identity"];
+    let types = [
+        "i64",
+        "string",
+        "string",
+        "option<tuple<string,string,string,list<string>,string,string,option<u64>,u64,u64>>",
+    ];
+    let hashes = names.map(Sha256::digest);
+    let fields = std::array::from_fn::<_, 4, _>(|index| (&hashes[index][..6], names[index], types[index]));
+    let description = super::crumb::description(b"cgaadr\0", "incan.codegraph.transfer-address/10", &fields);
+    let identity_field = &hashes[3][..6];
+    let mut transfer = Vec::new();
+    graph.write_store_rows(&mut transfer)?;
+    let mut frames = transfer.as_slice();
+    let _ = super::store_rows::read_frame(&mut frames)?.ok_or("missing origins")?;
+    let mut saw_alias = false;
+    let mut saw_original = false;
+    while let Some(address) = super::store_rows::read_frame(&mut frames)? {
+        let payload = super::store_rows::read_frame(&mut frames)?.ok_or("missing payload")?;
+        let rows = read_rows(
+            &address,
+            &ReadInputs {
+                encoded_descriptions: None,
+                supplied: std::slice::from_ref(&description),
+                kinds: &[],
+                require_sealed: false,
+                exact: true,
+            },
+            None,
+            &mut Budget::new(1_048_576, 4096, 32),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let record = rows.records.first().ok_or("missing address")?;
+        let Cell::Record(fields) = &record.value else {
+            return Err("address is not a record".into());
+        };
+        let identity = &fields
+            .iter()
+            .find(|field| field.identity == identity_field)
+            .ok_or("missing selector")?
+            .value;
+        if fields
+            .iter()
+            .any(|field| matches!(&field.value, Cell::Text(text) if text == &alias_id))
+        {
+            assert!(
+                matches!(identity, Cell::Absent),
+                "an alias must not compete with its original's canonical selector"
+            );
+            // Removing an index entry must never erase the alias row's checked identity.
+            let projected = super::crumb::StoreProjection::new()?.project(&payload, &BTreeMap::new())?;
+            assert!(!projected["canonical_identity"].is_null());
+            saw_alias = true;
+        } else if matches!(identity, Cell::Some(_)) {
+            saw_original = true;
+        }
+    }
+    assert!(saw_alias && saw_original);
     Ok(())
 }
 
@@ -804,5 +898,68 @@ fn overloads_sharing_a_stable_identity_get_distinct_graph_ids() -> Result<(), Bo
     assert_ne!(first, second, "two overloads share one graph ID");
     let alone = super::graph_identities(&[records[0].clone(), records[3].clone()], Path::new("/loaf"))?;
     assert_eq!(ids.get("decl:main"), alone.get("decl:main"));
+    Ok(())
+}
+
+/// One declaration of the module `lib` that carries the identity of the function `target`.
+fn resolving_to(kind: &str, id: &str, name: &str, target: &str) -> Value {
+    let mut record = unsigned_function(id, name);
+    record["kind"] = json!(kind);
+    record["module_id"] = json!("module:/loaf/src/lib.incn:lib");
+    record["canonical_identity"] = canonical(package("demo", "lib"), target);
+    record["stable_identity"] = stable(package("demo", "lib"), target);
+    record
+}
+
+/// An alias is keyed by its own module and name: its target keeps the graph ID it has without the alias, and no other
+/// alias, reordering or change of the target moves the alias's ID.
+#[test]
+fn an_alias_has_its_own_graph_id_beside_the_declaration_it_resolves_to() -> Result<(), Box<dyn std::error::Error>> {
+    let ids = |values: &[Value]| -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+        let records = values
+            .iter()
+            .cloned()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<CodegraphRecord>, _>>()?;
+        Ok(super::graph_identities(&records, Path::new("/loaf"))?)
+    };
+    let one = resolving_to("function", "decl:one", "one", "one");
+    let other = resolving_to("alias", "decl:other", "other", "one");
+    let again = resolving_to("alias", "decl:again", "again", "one");
+    let alone = ids(&[header(), one.clone()])?;
+    let all = ids(&[header(), again, other.clone(), one])?;
+    assert_eq!(all["decl:one"], alone["decl:one"]);
+    assert_eq!(all.values().collect::<std::collections::BTreeSet<_>>().len(), all.len());
+    let moved = ids(&[header(), resolving_to("alias", "decl:other", "other", "two")])?;
+    assert_eq!(all["decl:other"], moved["decl:other"]);
+    assert_eq!(all["decl:other"], ids(&[header(), other])?["decl:other"]);
+    assert!(!all["decl:other"].contains("/loaf"));
+    Ok(())
+}
+
+/// A stored row is addressed by a canonical identity only when it declares it: an alias and its target are two rows,
+/// and the identity selects the target's.
+#[test]
+fn a_canonical_identity_addresses_its_declaration_and_no_alias_of_it() -> Result<(), Box<dyn std::error::Error>> {
+    let records = [
+        header(),
+        resolving_to("function", "decl:one", "original", "the_target"),
+        resolving_to("alias", "decl:other", "renamed", "the_target"),
+    ]
+    .into_iter()
+    .map(serde_json::from_value)
+    .collect::<Result<Vec<CodegraphRecord>, _>>()?;
+    let graph = GraphArtifact::open(encode_graph(&records, Path::new("/loaf"))?)?;
+    let mut transfer = Vec::new();
+    graph.write_store_rows(&mut transfer)?;
+    let mut frames = transfer.as_slice();
+    super::store_rows::read_frame(&mut frames)?.ok_or("missing transfer origins")?;
+    let names_target = |bytes: &[u8]| bytes.windows(10).any(|window| window == b"the_target");
+    let mut rows = Vec::new();
+    while let Some(address) = super::store_rows::read_frame(&mut frames)? {
+        let payload = super::store_rows::read_frame(&mut frames)?.ok_or("missing transfer payload")?;
+        rows.push((names_target(&address), names_target(&payload)));
+    }
+    assert_eq!(rows, [(false, false), (true, true), (false, true)]);
     Ok(())
 }
