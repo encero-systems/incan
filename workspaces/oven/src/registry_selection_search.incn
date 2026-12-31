@@ -27,7 +27,6 @@ pub class RegistrySearch:
     solutions: list[Tuple[ProfileClosure, Dict[str, str]]] = []
     pub attempts: int = 0
     pub cache_hits: int = 0
-    pub first_refusal: Option[Refusal] = None
 
     @staticmethod
     pub def create(
@@ -70,7 +69,6 @@ pub class RegistrySearch:
         result = self.visit(index, graph.roots[index])
         match result:
             Err(refusal) =>
-                self.remember_refusal(refusal)
                 self.failed[key] = Some(refusal)
             Ok(_) =>
                 if len(self.solutions) == before:
@@ -86,7 +84,6 @@ pub class RegistrySearch:
             for entry in candidates:
                 match self.try_candidate(index, root, entry):
                     Err(refusal) =>
-                        self.remember_refusal(refusal)
                         deepest = refusal.deeper_than(deepest)
                     Ok(_) => pass
                 if len(self.solutions) > 1:
@@ -115,11 +112,6 @@ pub class RegistrySearch:
         result = self.search(index + 1)
         _ = HashMap.remove(self.bindings, key)
         return result
-
-    def remember_refusal(mut self, refusal: Borrowed[Refusal]) -> None:
-        """Retain the first failed branch once for optional build tracing; ordered final diagnostics stay separate."""
-        if self.first_refusal is None:
-            self.first_refusal = Some(refusal)
 
     def failure_key(self, index: int, relevant: Borrowed[list[str]]) -> str:
         """Encode only slots any remaining producer can read; earlier root bindings never control a later root."""

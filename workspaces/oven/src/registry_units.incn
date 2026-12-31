@@ -5,9 +5,6 @@ from registry_version_match import version_matches
 from rust::std::rc import Rc
 from registry_profile_selection import ProfileClosure
 from registry_selection_search import RegistrySearch
-from registry_selection_trace import (
-    enabled as selection_traced, record as record_selection,
-)
 from semver_req import compare_version_order, parse_version
 pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
 from pub::incan_registry_contract.registry_offers import RegistryOffers
@@ -134,48 +131,7 @@ pub model RegistryUnits:
                 kept.direct = true
             requests[demand.key()] = kept
         roots = [requests[key] for key in sorted([key for key in requests.keys()])]
-        tracing = selection_traced()
-        if tracing:
-            record_selection(
-                f"begin roots={len(roots)} entries={len(entries)} profile={profile} mode={self.resolution_mode}",
-            )
-            for key in sorted(self.bindings.keys()):
-                record_selection(f"resolved key={key} entry={self.bindings[key]}")
-            for domain, entry in self.recorded_bindings:
-                record_selection(f"recorded domain={domain} entry={entry}")
-            for domain, entry in self.installation_bindings:
-                record_selection(f"installation domain={domain} entry={entry}")
-            for domain, entry in self.anchors:
-                record_selection(f"anchor domain={domain} entry={entry}")
-            for index in range(len(roots)):
-                root = roots[index]
-                record_selection(f"root depth={index} key={root.key()} direct={root.direct}")
-            for unit in entries.values():
-                record_selection(
-                    f"entry={unit.identity()} loaf={unit.loaf} version={unit.version} domain={unit.domain}",
-                )
-                record_selection(
-                    f"entry={unit.identity()} features={unit.features} profile={unit.profile} kind={unit.kind}",
-                )
-                record_selection(
-                    f"entry={unit.identity()} dependencies={unit.dependencies} recorded={unit.recorded}",
-                )
-                record_selection(f"entry={unit.identity()} refusal={unit.refusal}")
-                match unit.resolved_modes:
-                    None => record_selection(f"entry={unit.identity()} modes=unqualified")
-                    Some(modes) =>
-                        record_selection(f"entry={unit.identity()} mode-count={len(modes)}")
-                        for mode in modes:
-                            record_selection(f"entry={unit.identity()} mode={mode}")
         restricted = restrict_demands(roots, self.offers)?
-        if tracing:
-            for index in range(len(restricted)):
-                match restricted[index].versions:
-                    None => record_selection(f"permitted depth={index} versions=unrestricted")
-                    Some(versions) =>
-                        record_selection(f"permitted depth={index} version-count={len(versions)}")
-                        for version in sorted(versions.keys()):
-                            record_selection(f"permitted depth={index} version={version} default={versions[version]}")
         # 2. A root can be chosen only when every recorded dependency agrees with the selected graph.
         catalog = Rc.new(entries)
         mut pinned = ProfileClosure(entries=catalog.clone(), chosen={})
@@ -188,15 +144,7 @@ pub model RegistryUnits:
             restricted, pinned, self.bindings, self.recorded_bindings,
             self.installation_bindings, profile, self.resolution_mode,
         )
-        result = search.resolve(0)
-        if tracing:
-            record_selection(f"work attempts={search.attempts} cached_failures={search.cache_hits}")
-            if let Some(first) = search.first_refusal:
-                record_selection(f"first-refusal depth={first.depth} reason={first.reason}")
-            match result:
-                Err(refusal) => record_selection(f"refusal depth={refusal.depth} reason={refusal.reason}")
-                Ok(found) => record_selection(f"answers={len(found)}")
-        solutions = result.map_err(
+        solutions = search.resolve(0).map_err(
             (refusal) => f"no coherent compiled registry closure for {names}: {refusal.reason}",
         )?
         # 3. No ordering of stored artifacts is permission to break a tie between coherent feature graphs.
