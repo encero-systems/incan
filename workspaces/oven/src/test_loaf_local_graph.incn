@@ -21,6 +21,7 @@ from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import index_offers
+from test_registry_search_controls import check_search_contract
 
 
 def root(defaults: bool) -> Result[LocalDemand, str]:
@@ -230,6 +231,7 @@ def registry_closure_controls() -> Result[None, str]:
         Ok(_) => fail("a producer whose exact dependency is absent was accepted")
         Err(reason) =>
             assert "absent dependency entry core-b" in reason
+    check_search_contract()?
     return Ok(None)
 
 

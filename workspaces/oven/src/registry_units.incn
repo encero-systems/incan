@@ -1,9 +1,14 @@
 """Select compiled registry roots together, preserving every producer's exact dependency entries."""
 
 from std.fs import Path
-from rust_activation import version_matches
+from registry_version_match import version_matches
+from rust::std::rc import Rc
+from registry_profile_selection import ProfileClosure
+from registry_selection_search import RegistrySearch
+from registry_selection_trace import (
+    enabled as selection_traced, record as record_selection,
+)
 from semver_req import compare_version_order, parse_version
-from error_text import intake_result
 pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
 from pub::incan_registry_contract.registry_offers import RegistryOffers
 pub from registry_demand import RegistryDemand
@@ -53,7 +58,7 @@ pub model RegistryUnit:
         """Require the authored version and every requested feature without treating feature supersets as identity."""
         if self.loaf != selection.loaf:
             return Ok(false)
-        if not intake_result(version_matches(selection.requirement, self.version, self.loaf))?:
+        if not version_matches(selection.requirement, self.version, self.loaf).map_err((error) => error.message())?:
             return Ok(false)
         return Ok(len([feature for feature in selection.features if feature not in self.features]) == 0)
 
@@ -114,8 +119,8 @@ pub model RegistryUnits:
         Resolve all requested compiled roots as one graph; never mix independently chosen producers.
 
         1. Index exact entries and canonicalize the requests.
-        2. Search compatible roots while each producer pins its complete dependency closure.
-        3. Refuse missing or ambiguous graphs, otherwise retain exact root bindings.
+        2. Search compatible roots with reversible exact pins and reuse failed suffixes under their relevant pins.
+        3. Refuse missing or ambiguous graphs with the deepest root's reason, otherwise retain exact root bindings.
         """
         # 1. Entry identity is authoritative; directory spelling is only a legacy synthetic-test fallback.
         mut entries: Dict[str, RegistryUnit] = {}
@@ -129,33 +134,78 @@ pub model RegistryUnits:
                 kept.direct = true
             requests[demand.key()] = kept
         roots = [requests[key] for key in sorted([key for key in requests.keys()])]
+        tracing = selection_traced()
+        if tracing:
+            record_selection(
+                f"begin roots={len(roots)} entries={len(entries)} profile={profile} mode={self.resolution_mode}",
+            )
+            for key in sorted(self.bindings.keys()):
+                record_selection(f"resolved key={key} entry={self.bindings[key]}")
+            for domain, entry in self.recorded_bindings:
+                record_selection(f"recorded domain={domain} entry={entry}")
+            for domain, entry in self.installation_bindings:
+                record_selection(f"installation domain={domain} entry={entry}")
+            for domain, entry in self.anchors:
+                record_selection(f"anchor domain={domain} entry={entry}")
+            for index in range(len(roots)):
+                root = roots[index]
+                record_selection(f"root depth={index} key={root.key()} direct={root.direct}")
+            for unit in entries.values():
+                record_selection(
+                    f"entry={unit.identity()} loaf={unit.loaf} version={unit.version} domain={unit.domain}",
+                )
+                record_selection(
+                    f"entry={unit.identity()} features={unit.features} profile={unit.profile} kind={unit.kind}",
+                )
+                record_selection(
+                    f"entry={unit.identity()} dependencies={unit.dependencies} recorded={unit.recorded}",
+                )
+                record_selection(f"entry={unit.identity()} refusal={unit.refusal}")
+                match unit.resolved_modes:
+                    None => record_selection(f"entry={unit.identity()} modes=unqualified")
+                    Some(modes) =>
+                        record_selection(f"entry={unit.identity()} mode-count={len(modes)}")
+                        for mode in modes:
+                            record_selection(f"entry={unit.identity()} mode={mode}")
         restricted = restrict_demands(roots, self.offers)?
+        if tracing:
+            for index in range(len(restricted)):
+                match restricted[index].versions:
+                    None => record_selection(f"permitted depth={index} versions=unrestricted")
+                    Some(versions) =>
+                        record_selection(f"permitted depth={index} version-count={len(versions)}")
+                        for version in sorted(versions.keys()):
+                            record_selection(f"permitted depth={index} version={version} default={versions[version]}")
         # 2. A root can be chosen only when every recorded dependency agrees with the selected graph.
-        mut pinned: Dict[str, str] = {}
+        catalog = Rc.new(entries)
+        mut pinned = ProfileClosure(entries=catalog.clone(), chosen={})
         for domain, entry in self.anchors:
-            if entry not in entries:
+            if entry not in catalog.as_ref():
                 return Err(f"installed registry producer entry is absent: {entry}")
-            pinned = extend(entries[entry], entries, pinned, domain)?
+            pinned.pin(entry, domain, catalog.as_ref()[entry].loaf)?
         names = ", ".join(sorted([request.selection.loaf for request in roots]))
-        solutions = resolve(
-            restricted,
-            0,
-            entries,
-            pinned,
-            {},
-            self.bindings,
-            self.recorded_bindings,
-            self.installation_bindings,
-            profile,
-            self.resolution_mode,
-        ).map_err((reason) => f"no coherent compiled registry closure for {names}: {reason}")?
+        mut search = RegistrySearch.create(
+            restricted, pinned, self.bindings, self.recorded_bindings,
+            self.installation_bindings, profile, self.resolution_mode,
+        )
+        result = search.resolve(0)
+        if tracing:
+            record_selection(f"work attempts={search.attempts} cached_failures={search.cache_hits}")
+            if let Some(first) = search.first_refusal:
+                record_selection(f"first-refusal depth={first.depth} reason={first.reason}")
+            match result:
+                Err(refusal) => record_selection(f"refusal depth={refusal.depth} reason={refusal.reason}")
+                Ok(found) => record_selection(f"answers={len(found)}")
+        solutions = result.map_err(
+            (refusal) => f"no coherent compiled registry closure for {names}: {refusal.reason}",
+        )?
         # 3. No ordering of stored artifacts is permission to break a tie between coherent feature graphs.
         if len(solutions) == 0:
             return Err(f"no coherent compiled registry closure for {names}")
         if len(solutions) > 1:
             return Err(f"ambiguous compiled registry closure for {names}; specify an exact producer closure")
         chosen, bindings = solutions[0]
-        units = [entries[chosen[key]] for key in sorted([key for key in chosen.keys()])]
+        units = chosen.planned_units()
         return Ok(
             RegistryUnits(
                 units=units,
@@ -170,104 +220,12 @@ pub model RegistryUnits:
         )
 
 
-def resolve(
-    roots: list[RuntimeRegistryDemand],
-    index: int,
-    entries: Dict[str, RegistryUnit],
-    chosen: Dict[str, str],
-    bindings: Dict[str, str],
-    resolved: Dict[str, str],
-    recorded: list[Tuple[str, str]],
-    installation: list[Tuple[str, str]],
-    profile: str,
-    mode: str,
-) -> Result[list[Tuple[Dict[str, str], Dict[str, str]]], str]:
-    """Backtrack exact producer closures, stopping after two distinct solutions prove ambiguity."""
-    if index == len(roots):
-        return Ok([(chosen, bindings)])
-    demand: RegistryDemand = roots[index].demand
-    groups = candidate_groups(
-        [unit for unit in entries.values()],
-        roots[index],
-        resolved,
-        recorded,
-        installation,
-        profile,
-        mode,
-    )?
-    mut refusals: list[str] = []
-    for candidates in groups:
-        mut solutions: list[Tuple[Dict[str, str], Dict[str, str]]] = []
-        for unit in candidates:
-            match extend(unit, entries, chosen, demand.domain):
-                Err(reason) => refusals.append(reason)
-                Ok(next) =>
-                    mut linked = bindings.clone()
-                    linked[demand.key()] = unit.identity()
-                    match resolve(
-                        roots,
-                        index + 1,
-                        entries,
-                        next,
-                        linked,
-                        resolved,
-                        recorded,
-                        installation,
-                        profile,
-                        mode,
-                    ):
-                        Err(reason) => refusals.append(reason)
-                        Ok(found) => solutions = solutions + found
-                    if len(solutions) > 1:
-                        return Ok(solutions)
-        if len(solutions) > 0:
-            return Ok(solutions)
-    if len(refusals) > 0:
-        return Err(refusals[0])
-    return Ok([])
-
-
-def extend(
-    root: RegistryUnit,
-    entries: Dict[str, RegistryUnit],
-    selected: Dict[str, str],
-    domain: str,
-) -> Result[Dict[str, str], str]:
-    """Pin the producer and every transitive entry, refusing missing evidence and conflicting identities."""
-    mut chosen = selected.clone()
-    mut root_domain = domain.clone()
-    if root.kind == "proc-macro":
-        root_domain = "host"
-    mut pending = [(root.identity(), root_domain)]
-    while len(pending) > 0:
-        entry, role = pending.pop()
-        if entry not in entries:
-            return Err(f"registry producer {root.loaf} names absent dependency entry {entry}")
-        unit = entries[entry]
-        if unit.refusal != "":
-            return Err(unit.refusal)
-        key = unit.slot(role)
-        if key in chosen:
-            if chosen[key] != entry:
-                return Err(f"{root.loaf} pins {unit.loaf} {entry}, conflicting with selected {chosen[key]}")
-            continue
-        if not unit.recorded:
-            return Err(f"registry producer {unit.loaf} {entry} has no recorded dependency identities")
-        chosen[key] = entry
-        for dependency in unit.dependencies:
-            mut child_role = role.clone()
-            if dependency in entries and entries[dependency].kind == "proc-macro":
-                child_role = "host"
-            pending.append((dependency, child_role))
-    return Ok(chosen)
-
-
-def candidate_groups(
-    units: list[RegistryUnit],
-    restricted: RuntimeRegistryDemand,
-    resolved: Dict[str, str],
-    recorded: list[Tuple[str, str]],
-    installation: list[Tuple[str, str]],
+pub def candidate_groups(
+    units: Borrowed[list[RegistryUnit]],
+    restricted: Borrowed[RuntimeRegistryDemand],
+    resolved: Borrowed[Dict[str, str]],
+    recorded: Borrowed[list[Tuple[str, str]]],
+    installation: Borrowed[list[Tuple[str, str]]],
     profile: str,
     mode: str,
 ) -> Result[list[list[RegistryUnit]], str]:

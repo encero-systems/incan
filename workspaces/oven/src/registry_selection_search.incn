@@ -1,0 +1,207 @@
+"""Search the seed's ordered compiled roots with reversible exact pins and memoized failed relevant assignments."""
+
+from rust::std::collections import HashMap
+from rust::std::rc import Rc
+from registry_units import RegistryUnit, candidate_groups
+from registry_demand import RegistryDemand
+from registry_runtime_demand import RuntimeRegistryDemand
+from registry_profile_selection import ProfileClosure
+
+
+pub class RegistrySearch:
+    """
+    Own one canonical root search's active pins, bindings and failed suffixes.
+
+    Preparation visits at most R complete catalog graphs, O(R(V+E)), and retains O(RV) slot/control facts. Each
+    distinct failed (root, relevant pin vector) is searched once. A visit tries only that root's ordered candidates,
+    pins their reachable graph and undoes new slots. Unrelated earlier choices do not multiply a failed suffix.
+    Interacting alternatives can still have exponentially many relevant assignments; no heuristic or limit changes
+    selection. Failure records expire with this invocation. Only complete answers copy state, at most twice. Shared
+    handles keep one immutable catalog and root-plan payload alive until the search and its answers are released.
+    """
+
+    graph: Rc[SearchGraph]
+    chosen: ProfileClosure
+    bindings: Dict[str, str] = {}
+    failed: Dict[str, Option[Refusal]] = {}
+    solutions: list[Tuple[ProfileClosure, Dict[str, str]]] = []
+    pub attempts: int = 0
+    pub cache_hits: int = 0
+    pub first_refusal: Option[Refusal] = None
+
+    @staticmethod
+    pub def create(
+        roots: list[RuntimeRegistryDemand], chosen: ProfileClosure, resolved: Dict[str, str],
+        recorded: list[Tuple[str, str]], installation: list[Tuple[str, str]], profile: str, mode: str,
+    ) -> RegistrySearch:
+        """Prepare the seed's fixed preference groups once; defer each candidate refusal to its original root depth."""
+        units = [unit for unit in chosen.entries.as_ref().values()]
+        plans = [RootChoices.create(units, root, resolved, recorded, installation, profile, mode) for root in roots]
+        relevant = suffix_slots(roots, chosen.entries.as_ref(), resolved)
+        return RegistrySearch(graph=Rc.new(SearchGraph(roots=plans, relevant=relevant)), chosen=chosen)
+
+    pub def resolve(mut self, index: int) -> Result[list[Tuple[ProfileClosure, Dict[str, str]]], Refusal]:
+        """
+        Resolve the suffix with the first deepest refusal and at most two complete answers.
+
+        1. Traverse original preference groups with reversible candidate transactions.
+        2. Expose the two snapshots that suffice to establish ambiguity.
+        """
+        # 1. Candidates share one active pin and binding assignment.
+        self.solutions = []
+        self.search(index)?
+        # 2. Only completed coherent answers own snapshots.
+        return Ok(self.solutions)
+
+    def search(mut self, index: int) -> Result[None, Refusal]:
+        """Reuse a failed relevant assignment, or visit this suffix once under its current exact pins."""
+        shared = self.graph.clone()
+        graph = shared.as_ref()
+        if index == len(graph.roots):
+            self.solutions.append((self.chosen.fork(), self.bindings.clone()))
+            return Ok(None)
+        key = self.failure_key(index, graph.relevant[index])
+        if key in self.failed:
+            self.cache_hits += 1
+            match self.failed[key]:
+                Some(refusal) => return Err(refusal)
+                None => return Ok(None)
+        before = len(self.solutions)
+        result = self.visit(index, graph.roots[index])
+        match result:
+            Err(refusal) =>
+                self.remember_refusal(refusal)
+                self.failed[key] = Some(refusal)
+            Ok(_) =>
+                if len(self.solutions) == before:
+                    self.failed[key] = None
+        return result
+
+    def visit(mut self, index: int, root: Borrowed[RootChoices]) -> Result[None, Refusal]:
+        """Keep the original group order and the first deepest refusal, stopping after ambiguity is established."""
+        groups = root.groups.map_err((reason) => Refusal(depth=index, reason=reason))?
+        mut deepest: Option[Refusal] = None
+        for candidates in groups:
+            before = len(self.solutions)
+            for entry in candidates:
+                match self.try_candidate(index, root, entry):
+                    Err(refusal) =>
+                        self.remember_refusal(refusal)
+                        deepest = refusal.deeper_than(deepest)
+                    Ok(_) => pass
+                if len(self.solutions) > 1:
+                    return Ok(None)
+            if len(self.solutions) > before:
+                return Ok(None)
+        match deepest:
+            Some(refusal) => return Err(refusal)
+            None => return Ok(None)
+
+    def try_candidate(mut self, index: int, root: Borrowed[RootChoices], entry: str) -> Result[None, Refusal]:
+        """Undo one candidate's complete transaction, including partial state left by a pin or suffix refusal."""
+        self.attempts += 1
+        mark = self.chosen.checkpoint()
+        catalog = self.chosen.entries.clone()
+        pinned = self.chosen.pin(entry, root.demand.domain, catalog.as_ref()[entry].loaf)
+        result = match pinned:
+            Err(reason) => Err(Refusal(depth=index, reason=reason))
+            Ok(_) => self.search_bound(index, root.demand.key(), entry)
+        self.chosen.restore(mark)
+        return result
+
+    def search_bound(mut self, index: int, key: str, entry: str) -> Result[None, Refusal]:
+        """Keep one root binding visible only while its remaining roots are searched."""
+        self.bindings[key] = entry
+        result = self.search(index + 1)
+        _ = HashMap.remove(self.bindings, key)
+        return result
+
+    def remember_refusal(mut self, refusal: Borrowed[Refusal]) -> None:
+        """Retain the first failed branch once for optional build tracing; ordered final diagnostics stay separate."""
+        if self.first_refusal is None:
+            self.first_refusal = Some(refusal)
+
+    def failure_key(self, index: int, relevant: Borrowed[list[str]]) -> str:
+        """Encode only slots any remaining producer can read; earlier root bindings never control a later root."""
+        return f"{index}:" + "|".join([self.chosen.state(slot) for slot in relevant])
+
+
+pub model Refusal:
+    """The deepest root reached by a failed selection and its original diagnostic text."""
+
+    pub depth: int
+    pub reason: str
+
+    pub def deeper_than(self, kept: Option[Refusal]) -> Option[Refusal]:
+        """Preserve the earlier refusal at equal depth, retaining the ordered search's diagnostic precedence."""
+        match kept:
+            Some(other) =>
+                if other.depth >= self.depth:
+                    return Some(other)
+            None => pass
+        return Some(self)
+
+
+model SearchGraph:
+    """Immutable static root choices and the exact slot identities every suffix may inspect."""
+
+    roots: list[RootChoices]
+    relevant: list[list[str]]
+
+
+model RootChoices:
+    """The seed's fixed candidate groups; an existing pin never introduces the later dev.17 preference override."""
+
+    demand: RegistryDemand
+    groups: Result[list[list[str]], str]
+
+    @staticmethod
+    def create(
+        units: Borrowed[list[RegistryUnit]], root: Borrowed[RuntimeRegistryDemand], resolved: Borrowed[Dict[str, str]],
+        recorded: Borrowed[list[Tuple[str, str]]], installation: Borrowed[list[Tuple[str, str]]],
+        profile: str, mode: str,
+    ) -> RootChoices:
+        """Index entry identities in precisely the seed's recorded, installation, profile and mode group order."""
+        groups = candidate_groups(units, root, resolved, recorded, installation, profile, mode).map(
+            (groups) => [[unit.identity() for unit in group] for group in groups],
+        )
+        return RootChoices(demand=root.demand, groups=groups)
+
+
+def suffix_slots(
+    roots: Borrowed[list[RuntimeRegistryDemand]], entries: Borrowed[Dict[str, RegistryUnit]],
+    resolved: Borrowed[Dict[str, str]],
+) -> list[list[str]]:
+    """Overapproximate suffix reads, retaining transitive macro domains and resolved entries outside the demand loaf."""
+    mut own: list[list[str]] = []
+    for root in roots:
+        mut pending = [(entry, root.demand.domain) for entry in entries.keys()
+                   if entries[entry].loaf == root.demand.selection.loaf]
+        if root.demand.key() in resolved:
+            pending.append((resolved[root.demand.key()], root.demand.domain))
+        mut seen: set[str] = set()
+        mut slots: set[str] = set()
+        while len(pending) > 0:
+            entry, domain = pending.pop()
+            if entry not in entries:
+                continue
+            unit = entries[entry]
+            role = match unit.kind:
+                "proc-macro" => "host"
+                _ => domain
+            identity = f"{role}:{entry}"
+            if identity in seen:
+                continue
+            seen.add(identity)
+            slots.add(unit.slot(role))
+            for child in unit.dependencies:
+                pending.append((child, role))
+        own.append(list(slots))
+    mut suffix: set[str] = set()
+    mut result: list[list[str]] = [[] for root in roots]
+    for offset in range(len(roots)):
+        index = len(roots) - offset - 1
+        for slot in own[index]:
+            suffix.add(slot)
+        result[index] = sorted(list(suffix))
+    return result

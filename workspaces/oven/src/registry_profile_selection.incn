@@ -1,0 +1,76 @@
+"""Pin the seed's exact compiled producer closure with reversible additions and shared immutable catalog rows."""
+
+from rust::std::collections import HashMap
+from rust::std::rc import Rc
+from registry_units import RegistryUnit
+
+
+pub class ProfileClosure:
+    """One active exact producer assignment; profile preference remains entirely in the seed's candidate groups."""
+
+    pub entries: Rc[Dict[str, RegistryUnit]]
+    pub chosen: Dict[str, str]
+    trail: list[str] = []
+
+    pub def planned_units(self) -> list[RegistryUnit]:
+        """Expose the selected catalog rows in the same slot order the seed's dictionary extension produced."""
+        catalog = self.entries.as_ref()
+        return [catalog[self.chosen[key]] for key in sorted(self.chosen.keys())]
+
+    pub def fork(self) -> ProfileClosure:
+        """Capture one complete answer; the cloned shared handle retains one immutable catalog allocation."""
+        return ProfileClosure(entries=self.entries.clone(), chosen=self.chosen.clone())
+
+    pub def checkpoint(self) -> int:
+        """Mark the active pin prefix without copying any chosen state."""
+        return len(self.trail)
+
+    pub def restore(mut self, checkpoint: int) -> None:
+        """Remove only slots introduced after a candidate began, including pins left by a partial refusal."""
+        while len(self.trail) > checkpoint:
+            key = self.trail.pop()
+            _ = HashMap.remove(self.chosen, key)
+
+    pub def state(self, key: str) -> str:
+        """Frame one suffix-relevant exact assignment, distinguishing absent and empty entry identities."""
+        if key not in self.chosen:
+            return "0:"
+        entry = self.chosen[key]
+        return f"1:{len(entry)}:{entry}"
+
+    pub def pin(mut self, entry: str, domain: str, root: str) -> Result[None, str]:
+        """
+        Extend an exact closure in the seed's original last-dependency-first order, without copying its prefix.
+
+        An already chosen identical slot ends that edge, including a cycle, as the seed's previous extend did.
+        Refusals precede the existing-slot check, and partial additions remain on the trail for caller rollback.
+        """
+        # A cloned shared handle keeps immutable catalog rows alive while the active assignment changes.
+        shared = self.entries.clone()
+        entries = shared.as_ref()
+        role = match entry in entries and entries[entry].kind == "proc-macro":
+            true => "host"
+            false => domain
+        mut pending = [(entry, role)]
+        while len(pending) > 0:
+            current, current_domain = pending.pop()
+            if current not in entries:
+                return Err(f"registry producer {root} names absent dependency entry {current}")
+            unit = entries[current]
+            if unit.refusal != "":
+                return Err(unit.refusal)
+            key = unit.slot(current_domain)
+            if key in self.chosen:
+                if self.chosen[key] != current:
+                    return Err(f"{root} pins {unit.loaf} {current}, conflicting with selected {self.chosen[key]}")
+                continue
+            if not unit.recorded:
+                return Err(f"registry producer {unit.loaf} {current} has no recorded dependency identities")
+            self.trail.append(key)
+            self.chosen[key] = current
+            for dependency in unit.dependencies:
+                child_domain = match dependency in entries and entries[dependency].kind == "proc-macro":
+                    true => "host"
+                    false => current_domain
+                pending.append((dependency, child_domain))
+        return Ok(None)

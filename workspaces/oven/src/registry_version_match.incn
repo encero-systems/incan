@@ -1,0 +1,20 @@
+"""Match one declared version requirement without importing local-facet activation or build state."""
+
+from semver_req import parse_requirement, parse_version, requirement_matches
+from manifest_errors import IntakeError, IntakeErrorKind
+
+
+pub def version_matches(requirement: str, selected_version: str, manifest: str) -> Result[bool, IntakeError]:
+    """Check a supplied selected version with Incan SemVer policy; this performs no source selection."""
+    wanted = parse_requirement(requirement).map_err(
+        (error) => IntakeError(
+            manifest=manifest, field=["version"], kind=IntakeErrorKind.Invalid, location=None, detail=str(error),
+        ),
+    )?
+    selected = parse_version(selected_version).map_err(
+        (error) => IntakeError(
+            manifest=manifest, field=["selected-version"], kind=IntakeErrorKind.Invalid,
+            location=None, detail=str(error),
+        ),
+    )?
+    return Ok(requirement_matches(wanted, selected))
