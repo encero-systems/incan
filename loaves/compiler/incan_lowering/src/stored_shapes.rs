@@ -12,8 +12,12 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::nominal_symbol;
 use crate::stored_types::{
     StoredDeclaration, StoredNominal, close_stored_slot, collection_spelling, composite_spelling, primitive_selector,
-    reference_referent, result_variants, stored_nominal, stored_type,
+    reference_referent, result_variants, stored_nominal, stored_type, stored_type_with_budget,
 };
+
+/// Maximum retained structural text for one seed declaration. Oversized text is absent; consumers must refuse it or
+/// derive canonical text from the complete field graph.
+const MAX_SPELLING_BYTES: usize = 64 * 1024;
 
 /// Describe one closed type. The closure is a flat, selector-ordered inventory with no repeated declaration.
 pub(super) fn stored_shape(
@@ -49,7 +53,8 @@ struct Shapes<'a> {
 impl Shapes<'_> {
     /// Build the complete record, independently of whether it has a persistent selector.
     fn declaration(&mut self, ty: &IncanType, selector: Option<String>) -> Result<ShapeDeclaration, String> {
-        let spelling = self.spelling(ty, &mut Vec::new());
+        let mut remaining = MAX_SPELLING_BYTES;
+        let spelling = self.spelling(ty, &mut Vec::new(), &mut remaining);
         let Some(nominal) = shape_nominal(self.module, self.constructors, ty) else {
             self.reach(ty)?;
             let mut shape = empty_declaration(ty.to_string(), spelling);
@@ -211,23 +216,33 @@ impl Shapes<'_> {
         }
     }
 
-    /// Fold canonical structural types. Only active ancestors contribute a distance-based back-reference.
-    fn spelling(&self, ty: &IncanType, active: &mut Vec<String>) -> Option<String> {
+    /// Fold exact canonical text while charging its final bytes before descending. Exhaustion leaves no partial text.
+    /// Only active ancestors contribute a distance-based back-reference; a shared budget stops repeated DAG paths.
+    fn spelling(&self, ty: &IncanType, active: &mut Vec<String>, remaining: &mut usize) -> Option<String> {
         match ty {
-            IncanType::Primitive(primitive) => return primitive_selector(primitive),
-            IncanType::Decimal { precision, scale } => return Some(format!("decimal<{precision},{scale}>")),
+            IncanType::Primitive(primitive) => {
+                let text = primitive_selector(primitive)?;
+                charge_spelling(remaining, text.len())?;
+                return Some(text);
+            }
+            IncanType::Decimal { precision, scale } => {
+                let text = format!("decimal<{precision},{scale}>");
+                charge_spelling(remaining, text.len())?;
+                return Some(text);
+            }
             _ => {}
         }
         if let Some((kind, components)) = composite(ty) {
+            charge_composite(remaining, kind, components.len())?;
             let components = components
                 .iter()
-                .map(|component| self.spelling(component, active))
+                .map(|component| self.spelling(component, active, remaining))
                 .collect::<Option<Vec<_>>>()?;
             return Some(composite_spelling(kind, components));
         }
         let nominal = shape_nominal(self.module, self.constructors, ty)?;
         if reference_referent(&nominal).is_some() {
-            return stored_type(self.module, self.constructors, ty).ok();
+            return stored_type_with_budget(self.module, self.constructors, ty, remaining).ok();
         }
         let (identity, arguments) = match &nominal {
             StoredNominal::Fields(declaration, arguments) => (&declaration.canonical, arguments),
@@ -235,30 +250,38 @@ impl Shapes<'_> {
         };
         let carrier = nominal_symbol(&nominal_carrier_key(identity)?, arguments);
         if let Some(distance) = active.iter().rev().position(|ancestor| ancestor == &carrier) {
-            return Some(format!("backref<{}>", distance + 1));
+            let text = format!("backref<{}>", distance + 1);
+            charge_spelling(remaining, text.len())?;
+            return Some(text);
         }
         active.push(carrier);
-        let spelling = self.nominal_spelling(nominal, active);
+        let spelling = self.nominal_spelling(nominal, active, remaining);
         active.pop();
         spelling
     }
 
-    /// Fold only stored identities, types, canonical settings and absent-value behavior.
-    fn nominal_spelling(&self, nominal: StoredNominal<'_>, active: &mut Vec<String>) -> Option<String> {
+    /// Charge each enclosing record, variant and field before expanding its children, preserving canonical order.
+    fn nominal_spelling(
+        &self,
+        nominal: StoredNominal<'_>,
+        active: &mut Vec<String>,
+        remaining: &mut usize,
+    ) -> Option<String> {
         match nominal {
             StoredNominal::Fields(declaration, arguments) => {
                 let close = |ty| close_stored_slot(ty, &declaration.type_parameters, arguments).ok();
                 if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
                     let inner = close(declaration.field_types.first()?)?;
-                    return self.spelling(&inner, active);
+                    return self.spelling(&inner, active, remaining);
                 }
-                let mut fields = declaration.reflection_metadata.as_ref()?.iter().collect::<Vec<_>>();
+                let fields = declaration.reflection_metadata.as_ref()?;
+                charge_composite(remaining, "record", fields.len())?;
+                let mut fields = fields.iter().collect::<Vec<_>>();
                 fields.sort_unstable_by(|left, right| left.record_identity.cmp(&right.record_identity));
                 let entries = fields
                     .into_iter()
                     .map(|field| {
                         let ty = close(declaration.field_types.get(field.position)?)?;
-                        let spelling = self.spelling(&ty, active)?;
                         let absent = if composite(&ty).is_some_and(|(kind, _)| kind == "option") {
                             "none"
                         } else if field.default_is_empty {
@@ -266,12 +289,16 @@ impl Shapes<'_> {
                         } else {
                             "required"
                         };
-                        Some(field_spelling(field, absent, &spelling))
+                        let prefix = field_spelling(field, absent, "");
+                        charge_spelling(remaining, prefix.len())?;
+                        let spelling = self.spelling(&ty, active, remaining)?;
+                        Some(prefix + &spelling)
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(composite_spelling("record", entries))
             }
             StoredNominal::Enum(declaration, arguments) => {
+                charge_composite(remaining, "enum", declaration.variants.len())?;
                 let mut variants = declaration
                     .variants
                     .iter()
@@ -281,6 +308,8 @@ impl Shapes<'_> {
                 let entries = variants
                     .into_iter()
                     .map(|(identity, variant)| {
+                        let identity = hex::encode(identity);
+                        charge_composite(remaining, &identity, variant.fields.len())?;
                         let payload = variant
                             .fields
                             .iter()
@@ -288,11 +317,13 @@ impl Shapes<'_> {
                             .map(|(position, ty)| {
                                 let ty = close_stored_slot(ty, &declaration.type_parameters, arguments).ok()?;
                                 let field = positional_field(position, &ty);
-                                let spelling = self.spelling(&ty, active)?;
-                                Some(field_spelling(&field, "required", &spelling))
+                                let prefix = field_spelling(&field, "required", "");
+                                charge_spelling(remaining, prefix.len())?;
+                                let spelling = self.spelling(&ty, active, remaining)?;
+                                Some(prefix + &spelling)
                             })
                             .collect::<Option<Vec<_>>>()?;
-                        Some(composite_spelling(&hex::encode(identity), payload))
+                        Some(composite_spelling(&identity, payload))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(composite_spelling("enum", entries))
@@ -402,4 +433,72 @@ fn field_spelling(field: &CheckedField, absent: &str, spelling: &str) -> String 
         hex::encode(&field.record_identity),
         field.record_canonical
     )
+}
+
+/// Reserve final text bytes before allocating a fragment or visiting its children.
+fn charge_spelling(remaining: &mut usize, bytes: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(bytes)?;
+    Some(())
+}
+
+/// Count a constructor's name, angle brackets and separators without constructing child text.
+fn charge_composite(remaining: &mut usize, kind: &str, count: usize) -> Option<()> {
+    charge_spelling(remaining, kind.len())?;
+    charge_spelling(remaining, 2)?;
+    charge_spelling(remaining, count.saturating_sub(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SPELLING_BYTES, Shapes, stored_shape};
+    use crate::native_type_identity::constructor_index;
+    use incan_semantics_core::body_ir::BodyIrModule;
+    use incan_semantics_core::{IncanPrimitiveType, IncanType};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// Exact-length output is retained, overflow stops, and independent declarations receive fresh allowances.
+    #[test]
+    fn structural_spelling_retains_only_complete_bounded_text() -> Result<(), String> {
+        let module = BodyIrModule::declarations_only("app".into());
+        let constructors = constructor_index(&module.nominal_declarations);
+        let shapes = Shapes {
+            module: &module,
+            constructors: &constructors,
+            closure: BTreeMap::new(),
+            selected: BTreeSet::new(),
+        };
+        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
+        let ty = IncanType::Tuple(vec![integer.clone(), integer.clone()]);
+        for (limit, expected) in [(13, None), (14, Some("tuple<i64,i64>")), (15, Some("tuple<i64,i64>"))] {
+            let mut remaining = limit;
+            assert_eq!(
+                shapes.spelling(&ty, &mut Vec::new(), &mut remaining).as_deref(),
+                expected
+            );
+        }
+        let float = IncanType::Primitive(IncanPrimitiveType::Float);
+        let union = |items| incan_semantics_core::generic(incan_lang::lang::types::UNION_TYPE_NAME.into(), items);
+        let first = stored_shape(&module, &constructors, &union(vec![integer.clone(), float.clone()]))?;
+        let second = stored_shape(&module, &constructors, &union(vec![float, integer.clone()]))?;
+        assert_eq!(first.root.spelling, second.root.spelling);
+        assert!(first.root.spelling.is_some());
+        let mut elements = vec![integer.clone(); (MAX_SPELLING_BYTES - 6) / 4];
+        for element in elements.iter_mut().take((MAX_SPELLING_BYTES - 6) % 4) {
+            *element = IncanType::Primitive(IncanPrimitiveType::Float);
+        }
+        let exact = stored_shape(&module, &constructors, &IncanType::Tuple(elements.clone()))?;
+        assert_eq!(exact.root.spelling.as_ref().map(String::len), Some(MAX_SPELLING_BYTES));
+        elements.push(integer);
+        assert!(
+            stored_shape(&module, &constructors, &IncanType::Tuple(elements))?
+                .root
+                .spelling
+                .is_none()
+        );
+        assert_eq!(
+            stored_shape(&module, &constructors, &ty)?.root.spelling.as_deref(),
+            Some("tuple<i64,i64>")
+        );
+        Ok(())
+    }
 }

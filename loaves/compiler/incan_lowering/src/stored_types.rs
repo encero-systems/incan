@@ -74,7 +74,24 @@ pub fn stored_type(
     constructors: &ConstructorIndex,
     ty: &IncanType,
 ) -> Result<String, StoredTypeUnavailable> {
-    type_selector(module, constructors, ty, &[])
+    let mut remaining = usize::MAX;
+    stored_type_with_budget(module, constructors, ty, &mut remaining)
+}
+
+/// Spell a selector under the enclosing structural-text allowance, stopping before oversized child expansion.
+pub(super) fn stored_type_with_budget(
+    module: &BodyIrModule,
+    constructors: &ConstructorIndex,
+    ty: &IncanType,
+    remaining: &mut usize,
+) -> Result<String, StoredTypeUnavailable> {
+    type_selector(module, constructors, ty, &[], remaining)
+}
+
+/// Reserve final selector bytes before visiting children; exhaustion supplies no partial selector.
+fn charge_selector(remaining: &mut usize, bytes: usize) -> Result<(), StoredTypeUnavailable> {
+    *remaining = remaining.checked_sub(bytes).ok_or(StoredTypeUnavailable::Unsupported)?;
+    Ok(())
 }
 
 /// Spell a checked type's selector or report its refusal. `unwrapping` holds newtypes along the current path.
@@ -83,20 +100,31 @@ fn type_selector(
     constructors: &ConstructorIndex,
     ty: &IncanType,
     unwrapping: &[String],
+    remaining: &mut usize,
 ) -> Result<String, StoredTypeUnavailable> {
     match ty {
-        IncanType::Primitive(primitive) => primitive_selector(primitive).ok_or(StoredTypeUnavailable::Unsupported),
-        IncanType::Decimal { precision, scale } => Ok(format!("decimal<{precision},{scale}>")),
-        IncanType::Tuple(elements) => composite_selector(module, constructors, "tuple", elements, unwrapping),
-        IncanType::Named(name) => nominal_selector(module, constructors, name, &[], unwrapping),
+        IncanType::Primitive(primitive) => {
+            let text = primitive_selector(primitive).ok_or(StoredTypeUnavailable::Unsupported)?;
+            charge_selector(remaining, text.len())?;
+            Ok(text)
+        }
+        IncanType::Decimal { precision, scale } => {
+            let text = format!("decimal<{precision},{scale}>");
+            charge_selector(remaining, text.len())?;
+            Ok(text)
+        }
+        IncanType::Tuple(elements) => {
+            composite_selector(module, constructors, "tuple", elements, unwrapping, remaining)
+        }
+        IncanType::Named(name) => nominal_selector(module, constructors, name, &[], unwrapping, remaining),
         IncanType::Generic { base, args } => {
             if ty.is_union() {
-                return composite_selector(module, constructors, "union", args, unwrapping);
+                return composite_selector(module, constructors, "union", args, unwrapping, remaining);
             }
             let Some(kind) = collection_spelling(base) else {
-                return nominal_selector(module, constructors, base, args, unwrapping);
+                return nominal_selector(module, constructors, base, args, unwrapping, remaining);
             };
-            composite_selector(module, constructors, kind, args, unwrapping)
+            composite_selector(module, constructors, kind, args, unwrapping, remaining)
         }
         _ => Err(StoredTypeUnavailable::Unsupported),
     }
@@ -137,10 +165,11 @@ fn selectors(
     constructors: &ConstructorIndex,
     arguments: &[IncanType],
     unwrapping: &[String],
+    remaining: &mut usize,
 ) -> Result<Vec<String>, StoredTypeUnavailable> {
     arguments
         .iter()
-        .map(|argument| type_selector(module, constructors, argument, unwrapping))
+        .map(|argument| type_selector(module, constructors, argument, unwrapping, remaining))
         .collect()
 }
 
@@ -151,8 +180,12 @@ fn composite_selector(
     kind: &str,
     arguments: &[IncanType],
     unwrapping: &[String],
+    remaining: &mut usize,
 ) -> Result<String, StoredTypeUnavailable> {
-    let names = selectors(module, constructors, arguments, unwrapping)?;
+    charge_selector(remaining, kind.len())?;
+    charge_selector(remaining, 2)?;
+    charge_selector(remaining, arguments.len().saturating_sub(1))?;
+    let names = selectors(module, constructors, arguments, unwrapping, remaining)?;
     Ok(composite_spelling(kind, names))
 }
 
@@ -185,12 +218,14 @@ fn nominal_selector(
     base: &str,
     arguments: &[IncanType],
     unwrapping: &[String],
+    remaining: &mut usize,
 ) -> Result<String, StoredTypeUnavailable> {
     let Some(selection) = stored_nominal(module, constructors, base, arguments) else {
         return Err(StoredTypeUnavailable::Unsupported);
     };
     if let Some(referent) = reference_referent(&selection) {
-        let target = type_selector(module, constructors, referent.as_ref(), unwrapping)?;
+        charge_selector(remaining, "ref<>".len())?;
+        let target = type_selector(module, constructors, referent.as_ref(), unwrapping, remaining)?;
         return Ok(format!("ref<{target}>"));
     }
     match selection {
@@ -204,7 +239,7 @@ fn nominal_selector(
             let inner = close_stored_slot(&declaration.field_types[0], &declaration.type_parameters, arguments)?;
             let mut nested = unwrapping.to_vec();
             nested.push(carrier);
-            type_selector(module, constructors, &inner, &nested)
+            type_selector(module, constructors, &inner, &nested, remaining)
         }
         StoredNominal::Fields(declaration, arguments)
             if declaration.canonical.kind == SemanticSourceTargetKind::Model =>
@@ -215,6 +250,7 @@ fn nominal_selector(
                 StoredDeclaration::model(declaration),
                 arguments,
                 unwrapping,
+                remaining,
             )
         }
         StoredNominal::Enum(declaration, arguments) => declared_selector(
@@ -223,6 +259,7 @@ fn nominal_selector(
             StoredDeclaration::enumeration(declaration),
             arguments,
             unwrapping,
+            remaining,
         ),
         _ => Err(StoredTypeUnavailable::Unsupported),
     }
@@ -382,12 +419,16 @@ fn declared_selector(
     declaration: StoredDeclaration<'_>,
     arguments: &[IncanType],
     unwrapping: &[String],
+    remaining: &mut usize,
 ) -> Result<String, StoredTypeUnavailable> {
     let identity = declaration.identity()?;
     let selector = format!("{}@{}", declaration.kind, hex::encode(identity));
-    let names = selectors(module, constructors, arguments, unwrapping)?;
-    if names.is_empty() {
+    charge_selector(remaining, selector.len())?;
+    if arguments.is_empty() {
         return Ok(selector);
     }
+    charge_selector(remaining, 2)?;
+    charge_selector(remaining, arguments.len().saturating_sub(1))?;
+    let names = selectors(module, constructors, arguments, unwrapping, remaining)?;
     Ok(format!("{selector}<{}>", names.join(",")))
 }

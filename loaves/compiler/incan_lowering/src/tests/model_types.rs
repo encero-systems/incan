@@ -581,3 +581,163 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
         },
     },
 ];
+
+/// A repeated-child DAG keeps its declaration graph after exponential text is omitted, with small text unchanged.
+#[test]
+fn stored_shapes_bound_repeated_expansion_without_losing_declarations() -> Result<(), String> {
+    use crate::stored_shapes::stored_shape;
+    use incan_semantics_core::body_ir::FieldMetadata;
+    use incan_semantics_core::record_identity::{RecordPackageIdentity, record_member_identity};
+
+    let mut module = BodyIrModule::declarations_only("app".into());
+    for level in 0..=30 {
+        let name = format!("Node{level}");
+        let owner = identity(&name);
+        let mut declaration = nominal(owner.clone(), &name, &[(&carrier_key(&owner)?, &owner)]);
+        declaration.record_package_identity = Some(RecordPackageIdentity {
+            registry_id: "sha256:test".into(),
+            scoped_name: "test/shapes".into(),
+        });
+        let ty = if level == 30 {
+            IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int)
+        } else {
+            IncanType::Named(carrier_key(&identity(&format!("Node{}", level + 1)))?)
+        };
+        let mut fields = Vec::new();
+        for (position, name) in ["left", "right"].into_iter().enumerate() {
+            declaration.fields.push(name.into());
+            declaration.field_types.push(ty.clone());
+            fields.push(FieldMetadata {
+                name: name.into(),
+                record_identity: record_member_identity(name).to_vec(),
+                record_canonical: true,
+                renamed_from: Vec::new(),
+                renamed_from_lifecycle: None,
+                position,
+                default_is_empty: false,
+                alias: None,
+                description: None,
+                type_name: ty.to_string(),
+                has_default: false,
+            });
+        }
+        declaration.reflection_metadata = Some(fields);
+        module.nominal_declarations.push(declaration);
+    }
+    let constructors = constructor_index(&module.nominal_declarations);
+    let shape = stored_shape(
+        &module,
+        &constructors,
+        &IncanType::Named(carrier_key(&identity("Node0"))?),
+    )?;
+    assert!(shape.root.spelling.is_none());
+    assert_eq!(shape.declarations.len(), 30);
+    assert_eq!(shape.root.fields.len(), 2);
+    assert!(
+        shape
+            .declarations
+            .iter()
+            .all(|declaration| declaration.fields.len() == 2)
+    );
+    let leaf = shape
+        .declarations
+        .iter()
+        .find(|declaration| declaration.name == "Node30")
+        .ok_or("leaf shape missing")?;
+    let mut identities = [record_member_identity("left"), record_member_identity("right")];
+    identities.sort_unstable();
+    let expected = format!(
+        "record<{}:true:required:i64,{}:true:required:i64>",
+        hex::encode(identities[0]),
+        hex::encode(identities[1])
+    );
+    assert_eq!(leaf.spelling.as_deref(), Some(expected.as_str()));
+
+    // Close a generic recursive declaration independently of the already exhausted root.
+    let leaf = module
+        .nominal_declarations
+        .get_mut(30)
+        .ok_or("leaf declaration missing")?;
+    leaf.type_parameters = vec!["T".into()];
+    leaf.type_parameter_count = 1;
+    let parameter = IncanType::TypeVar("T".into());
+    let recursive = generic(carrier_key(&identity("Node30"))?, vec![parameter.clone()]);
+    leaf.field_types = vec![parameter, generic("Option".into(), vec![recursive])];
+    let constructors = constructor_index(&module.nominal_declarations);
+    let closed = generic(
+        carrier_key(&identity("Node30"))?,
+        vec![IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int)],
+    );
+    let shape = stored_shape(&module, &constructors, &closed)?;
+    let mut fields = [
+        (record_member_identity("left"), "required:i64"),
+        (record_member_identity("right"), "none:option<backref<1>>"),
+    ];
+    fields.sort_unstable_by_key(|(identity, _)| *identity);
+    let expected = format!(
+        "record<{}:true:{},{}:true:{}>",
+        hex::encode(fields[0].0),
+        fields[0].1,
+        hex::encode(fields[1].0),
+        fields[1].1
+    );
+    assert_eq!(shape.root.spelling.as_deref(), Some(expected.as_str()));
+    assert!(shape.declarations.is_empty());
+    bounded_reference_selector()?;
+    Ok(())
+}
+
+/// Reference spellings share their bound with transparent newtypes, whose repeated tuples can also expand.
+fn bounded_reference_selector() -> Result<(), String> {
+    use crate::stored_types::stored_type_with_budget;
+    use incan_lang::lang::stdlib::{self, stored_value as slots};
+    let mut module = BodyIrModule::declarations_only("app".into());
+    for level in 0..=30 {
+        let name = format!("Inner{level}");
+        let mut owner = identity(&name);
+        owner.kind = SemanticSourceTargetKind::Newtype;
+        let mut declaration = nominal(owner.clone(), &name, &[(&carrier_key(&owner)?, &owner)]);
+        let child = if level == 30 {
+            IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int)
+        } else {
+            let mut next = identity(&format!("Inner{}", level + 1));
+            next.kind = SemanticSourceTargetKind::Newtype;
+            IncanType::Named(carrier_key(&next)?)
+        };
+        declaration.field_types = vec![IncanType::Tuple(vec![child.clone(), child])];
+        module.nominal_declarations.push(declaration);
+    }
+    let package = stdlib::find_namespace(stdlib::STDLIB_DB)
+        .and_then(|namespace| namespace.package)
+        .ok_or("standard database package missing")?;
+    let owner = CanonicalSymbolId {
+        origin: SymbolOrigin::Package {
+            library: package.into(),
+            module_path: slots::DB_REFERENCE_MODULE.iter().map(|part| (*part).into()).collect(),
+        },
+        ..identity(slots::RETAINING_REVISION)
+    };
+    let reference_key = carrier_key(&owner)?;
+    let mut reference = nominal(owner.clone(), slots::RETAINING_REVISION, &[(&reference_key, &owner)]);
+    reference.type_parameters = vec!["T".into()];
+    reference.type_parameter_count = 1;
+    module.nominal_declarations.push(reference);
+    let constructors = constructor_index(&module.nominal_declarations);
+    let mut inner = identity("Inner0");
+    inner.kind = SemanticSourceTargetKind::Newtype;
+    let target = generic(reference_key.clone(), vec![IncanType::Named(carrier_key(&inner)?)]);
+    let mut remaining = 64;
+    assert!(stored_type_with_budget(&module, &constructors, &target, &mut remaining).is_err());
+    let scalar = generic(
+        reference_key,
+        vec![IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int)],
+    );
+    let mut remaining = 8;
+    assert_eq!(
+        stored_type_with_budget(&module, &constructors, &scalar, &mut remaining)
+            .map_err(|_| "small reference missing")?,
+        "ref<i64>"
+    );
+    assert_eq!(remaining, 0);
+    Ok(())
+}
