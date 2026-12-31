@@ -42,6 +42,7 @@ from overlay_location import OverlayLocation
 from workspace_version import ResolvedVersion, VersionDocument, VersionLookup, resolve_version, resolve_version_with
 from pub::incan_platform.path_components import path_within
 from pub::incan_platform.path_places import folded_path
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model LocalProject:

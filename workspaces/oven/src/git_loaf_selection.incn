@@ -8,11 +8,12 @@ from std.fs.glob import matches
 from source_file_names import SourceFileNames
 from git_sources import GitRequest
 from manifest_errors import IntakeError
-from workspace_version import VersionDocument, VersionLookup, read_document, resolve_version_with, shared_version
+from workspace_version import ResolvedVersion, VersionDocument, VersionLookup, read_document, resolve_version_with, shared_version
 from semver_req import parse_requirement, parse_version, requirement_matches
 from error_text import intake_result, toml_result
 from pub::incan_platform.path_components import path_within
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.semver_req import Version, VersionReq
 
 const GLOB_CHARACTERS: str = "*?["
 

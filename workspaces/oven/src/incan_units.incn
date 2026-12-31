@@ -57,7 +57,7 @@ from bakery import (
     has_files_under,
 )
 from generated_members import reusable_members
-from bakery_records import Fact
+from bakery_records import FactFile, Fact
 from bakery_registration import Registration, lease_unit
 from native_body_reads import body_base, body_reads_match, certify_body_reads
 from unit_registration import registration_label
@@ -75,7 +75,7 @@ from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
 from compiler_signature_documentation import (
-    SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
+    SignatureReads, SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
 )
 from observation import file_digest, trace, trace_launch
 from unit_rust import SEALED_MEANWHILE
@@ -87,7 +87,7 @@ from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
 from verification_execution_layout import execution_file, require_short_test_path, verification_execution_root
 from toolchain import Toolchain
-from unit import UnitDescription
+from unit import UnitLoaf, UnitDescription
 from unit_compiler import (
     CheckedBodyCounts,
     checked_body_counts,
@@ -125,6 +125,7 @@ from program_authority import ProgramPolicy, catalog_path, launch_receipt_pipe, 
 from pub::incan_platform.children import (
     bind_receipt_pipe, check_program_grants, reporting_receipts, spawn_unmasked, standalone_receipts,
 )
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model CheckedUnit:

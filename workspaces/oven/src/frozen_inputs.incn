@@ -5,6 +5,7 @@ from std.fs import Path
 from std.json import JsonValue
 from jec import begin, record
 from payload_types import InstalledPayload, PayloadAdmission
+from pub::incan_platform.trace.schema import Clock
 
 pub const REGISTRY_COMPLETION: str = "registry-completion/2"
 

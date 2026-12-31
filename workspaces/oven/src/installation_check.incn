@@ -7,6 +7,7 @@ from std.fs import Path
 from files import write
 from rust_target import decoded
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 const GREETING: str = "incan installation verified"
 const TEST_SOURCE: str = "test_installation.incn"

@@ -26,6 +26,7 @@ from pub::incan_platform.error_text import io_result
 
 pub from pub::incan_registry_contract import ClosureCompiler as ClosureToolchain
 from pub::incan_registry_contract.oven_closure import ClosureCompiler
+from std.json import JsonValue
 
 const COMPANION_CODE: str = "OVEN-CLOSURE-COMPANION"
 

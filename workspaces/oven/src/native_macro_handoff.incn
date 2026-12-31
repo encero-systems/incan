@@ -32,7 +32,7 @@ from jec import begin, record
 from pub::internal_models.native_handoff_records import (
     AdmittedCarriers, CarrierRequest, CarrierSelection, decode_native_macro_reach, decode_native_checked_stage,
 )
-from macro_policy import MacroMode, macro_authority
+from macro_policy import MacroAuthority, MacroMode, macro_authority
 from macro_grant_receipt import MacroGrantPaths
 from native_carriers import admit_carriers, driver_identity_reads, native_sdk
 from native_link_admission import link_object_mirror, publish_link_objects, stage_link_objects, withdraw_link_objects
@@ -57,6 +57,7 @@ from rust_macro_files import macro_receipt_name
 from target_selection import build_host, cross_target, host_program, targets_apple
 from toolchain import Toolchain
 from unit_freshness import compiler_fingerprint, fingerprint
+from pub::incan_platform.trace.schema import Clock
 
 const ENGINE_TRACE: str = "INCAN_ENGINE_TRACE"
 const NATIVE_TIMING: str = "INCAN_NATIVE_TIMING"

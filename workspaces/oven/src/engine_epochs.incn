@@ -35,13 +35,15 @@ from observation import ReachRead, SourceReading, children, observe, trace
 from request_environment import environment_value
 from toolchain_types import Toolchain
 from rust_freshness import environment_observation, refresh_environment
-from unit import describe, discovered_project
+from unit import UnitDescription, describe, discovered_project
 from unit_freshness import collected_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_program_reach, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.path_components import names_current_directory, path_below
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model CapturedRequest:

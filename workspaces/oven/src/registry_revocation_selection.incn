@@ -14,6 +14,7 @@ from registry_freshness import require_within_bounds
 from registry_observation import observed_registries
 from registry_revocation import RevocationKind, VerifiedRevocation
 from registry_units import RegistryUnit, RegistryUnits
+from std.fs.path import Path
 
 # The spellings of a unit whose producer recorded no registry id: its registry is the installation's default.
 pub const UNNAMED_REGISTRIES: FrozenList[str] = ["", "loaves.pub"]

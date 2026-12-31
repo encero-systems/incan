@@ -32,6 +32,8 @@ from target_source_lock import TargetSources, lock_target_sources
 from toolchain import load_toolchain, rust_compiler
 from version_offers import BuildSelection, PackageOffers, decline_changed_offers, package_offers
 from withdrawn_pins import EVERY_REGISTRY_LOAF, refuse_withdrawn_pins, registry_key
+from pub::incan_registry_contract.semver_req import Version
+from toolchain_types import Toolchain
 
 
 pub class RegistryRoute:

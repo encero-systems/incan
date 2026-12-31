@@ -31,6 +31,7 @@ from registry_feed import (
 from registry_index_reader import IndexRow
 from registry_observation import observe_audit, observed_length
 from scratch import scratch_directory
+from registry_trust import Root
 
 # The registry an installation pins by itself, and its public address. Its key is never taken from this address alone:
 # the served key must have the digest the installation pins.

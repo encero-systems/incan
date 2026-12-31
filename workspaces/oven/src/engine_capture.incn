@@ -48,7 +48,7 @@ from git_pins import GitPins
 from git_store import GitStore
 from git_sources import GitRequest, GitRevisionKind
 from lock_format import read_lock_text
-from closure_sources import locked_source
+from closure_sources import LockedSource, locked_source
 from registry_source_store import held_registry_source
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
@@ -64,6 +64,7 @@ from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from error_text import intake_result
 from rust_freshness import refresh_environment
+from pub::incan_platform.trace.schema import Clock
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"

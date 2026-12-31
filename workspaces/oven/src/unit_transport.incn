@@ -17,6 +17,7 @@ from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def descriptor_path(directory: Path, stem: str) -> Path:

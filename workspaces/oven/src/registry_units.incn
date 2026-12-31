@@ -12,6 +12,7 @@ from pub::incan_registry_contract.registry_offers import RegistryOffers
 pub from registry_demand import RegistryDemand
 from registry_runtime_demand import RuntimeRegistryDemand, restrict_demands
 from registry_profile_selection import ProfileClosure, producer_request, source_only
+from pub::incan_registry_contract.semver_req import Version
 
 # The two routes a crate the registry does not publish has, appended to its refusal.
 const UNPUBLISHED_HINT: str = "  = hint: declare it as a local Rust facet, `ALIAS = { loaf = \"NAME\", path = \"DIR\" }`, or publish it to the registry"

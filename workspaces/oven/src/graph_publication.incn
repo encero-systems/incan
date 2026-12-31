@@ -21,6 +21,7 @@ from graph_view_moves import holding_evaluations, settle_on_moved_view
 from jec import begin, record
 from observation import reasoning_traced, trace
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model GraphAttempts:

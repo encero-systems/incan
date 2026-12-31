@@ -28,6 +28,7 @@ from unit import UnitDescription
 from unit_freshness import fingerprint, graph_imports, unit_key
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def standalone_crates(

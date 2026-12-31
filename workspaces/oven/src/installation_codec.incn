@@ -12,6 +12,7 @@ from installation_capability import driver_profiles
 from installation_runtime import installed_runtime
 from page_values import read_value, write_value
 from payload_types import InstalledPayload, PayloadAdmission
+from std.json import JsonValue
 
 pub const PROFILE: str = "incan.installation-page/37"
 

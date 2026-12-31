@@ -13,7 +13,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.native_source_evidence import fingerprint
-from pub::incan_platform.store import begin_compared, commit_strict, snapshot
+from pub::incan_platform.store import Snapshot, Transaction, begin_compared, commit_strict, snapshot
 from pub::incan_platform.store.executable_lifetime import (
     ExecutablePayload, ExecutableRelease, executable_payload, executable_revision, executable_view, retire_executable,
     stage_executable,

@@ -19,6 +19,7 @@ from pub::incan_platform.trace import Operation
 from compiler_source_projection import raw_source_key
 from jec import begin, record
 from observation import SourceReading
+from pub::incan_platform.trace.schema import Clock
 
 const SOURCE_REFERENCE: bytes = b"srcref\x00"
 

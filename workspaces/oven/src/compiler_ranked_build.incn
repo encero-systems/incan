@@ -2,7 +2,7 @@
 
 from compiler_stored_receipts import stored_receipt, snapshot_record, RECEIPT_PREFIX, REQUEST_PREFIX
 from compiler_receipt_projections import authenticated_receipt
-from pub::incan_platform.trace import enter_producer, finish_producer
+from pub::incan_platform.trace import ProducerAttempt, enter_producer, finish_producer
 from std.encoding.hex import hexlify
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
@@ -40,12 +40,14 @@ from compiler_plan_reads import PlanReads
 from compiler_plan_values import select_plan_inventory_except
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
-from home_paths import bakery_location, home as compiler_home
+from home_paths import BakeryLocation, bakery_location, home as compiler_home
 from store_path_conversion import snapshot
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.trace.schema import Clock
+from std.primitives.views import MappedView
 
 
 const COMPLETION_FAMILY: str = "incan.compiler.completed-checking"

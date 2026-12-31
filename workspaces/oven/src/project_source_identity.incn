@@ -15,6 +15,7 @@ from source_identity_inputs import ARCHIVE_RULE, REGISTRY_RULE, SourceReads, ide
 from toolchain import load_toolchain
 from toolchain_source_identity import toolchain_sources
 from unit_options import Options
+from toolchain_types import Toolchain
 
 pub const PROJECT_SOURCE_RULE: str = "incan.project.sources/1"
 

@@ -19,12 +19,13 @@ from compiler_graph_records import (
     DirectReader, InputReaders, decode_record_key, evaluation_keys, evaluation_record_key, namespace_order_key,
     is_retired_profile_key, output_index_key, stale_readers, supersede_outputs, witness_request, witnesses_validate,
 )
-from compiler_graph_rows import read_evaluation, read_pointer
+from compiler_graph_rows import Evaluation, read_evaluation, read_pointer
 from compiler_receipt_projections import authenticated_receipt, validate_receipt_authority
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import position_only_frame_read
 from pub::incan_platform.error_text import store_result
+from std.primitives.views import MappedView
 
 
 pub model FreshEvaluation:

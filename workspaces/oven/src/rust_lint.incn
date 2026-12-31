@@ -16,7 +16,7 @@ from rust_macro_compiler import capture_rust_compiler
 from std.fs import Path
 from intake import read_project
 from loaf_local_graph import LocalDemand, LocalFacet
-from rust_activation import DependencyDomain
+from rust_activation import TargetConfiguration, DependencyDomain
 from rust_build import BuiltUnit, RustBuild, prepared_build, rust_output, selected_build_registry
 from rust_caller_plan import plan_callers
 from rust_manifest import RustFacet, package_environment, rust_facet

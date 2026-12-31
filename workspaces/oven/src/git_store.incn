@@ -43,6 +43,7 @@ from pub::incan_platform.path_places import joined_place, place_parts
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.path_components import place_below
+from pub::incan_platform.trace.schema import Clock
 
 # One bare mirror per repository, one extracted tree per complete source selection, and private stages.
 pub const GIT_STORE: str = "git"

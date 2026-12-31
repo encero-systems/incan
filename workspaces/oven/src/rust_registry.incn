@@ -53,6 +53,9 @@ from target_selection import build_host, selected_target
 from pub::incan_registry_contract import ClosureResult, ClosureUnit, InstalledUnit, unit_revision
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
+from pub::incan_platform.trace.schema import Clock
+from registry_codec import Catalog
+from toolchain_types import Toolchain
 
 
 pub def read_registry_units(

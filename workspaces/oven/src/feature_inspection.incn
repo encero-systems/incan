@@ -8,9 +8,11 @@ from std.fs import Path
 from std.json import JsonValue
 from cli_help import refused_option, render
 from features import FeatureRequest, registry_intake_edges, resolve_features, select_facets
-from intake import ManifestReader, LocalProject, intake
+from intake import LocalIntake, RegistryIntakeEdge, ManifestReader, LocalProject, intake
+from toolchain import Toolchain
 from unit import project_root_of
 from error_text import intake_result, json_result
+from loaf_local_graph import LocalFacet
 
 pub const FEATURES_USAGE: str = "oven inspect features [PATH] [--format text|json] [--features A,B] [--no-default-features] [--all-features]"
 
@@ -65,7 +67,8 @@ pub def inspect_features(selected: FeatureInspection) -> Result[i32, str]:
     reader = ManifestReader.for_inspection()
     toolchain, facets = select_facets(canonical.0, selected.request, reader)?
     graph = intake_result(intake(canonical, reader, registry_edges=registry_intake_edges(facets, reader)?))?
-    active = resolve_features(graph, canonical.0, selected.request, reader, Some(toolchain), facets)?
+    selected_toolchain: Option[Toolchain] = Some(toolchain)
+    active = resolve_features(graph, canonical.0, selected.request, reader, selected_toolchain, facets)?
     mut packages: list[JsonValue] = []
     mut lines: list[str] = []
     for project in graph.projects:

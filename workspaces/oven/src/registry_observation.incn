@@ -1,7 +1,7 @@
 """Home-owned monotonic observation of authenticated segmented RFC 125 registry feeds."""
 
 from std.fs import Path
-from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, get, put
+from pub::incan_platform.store import Transaction, PublicationOrder, Snapshot, SnapshotAdmission, begin, get, put
 from home_paths import bakery, installation_catalog, written_installation_catalog
 from registry_feed import FeedObservation, FeedReader, VerifiedAudit
 from registry_observation_record import ObservationRecord
@@ -11,6 +11,7 @@ from registry_trust import Key, KeyKind, Root, pin
 from revoked_unit_eviction import evict, revoked_artifacts, without_revoked_units
 from store_path_conversion import claim, snapshot, store_path
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.path import StorePath
 
 # An observation stored under an earlier key is never used: the first read under this key walks the feed again. Only
 # the length an earlier one proves is kept, so that first read cannot accept a shorter feed.

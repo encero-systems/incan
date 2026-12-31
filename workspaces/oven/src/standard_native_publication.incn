@@ -2,7 +2,7 @@
 
 from std.environ import get_or
 from std.fs import Path
-from pub::internal_models.native_compile_requests import NativeLibraryReuseRequest
+from pub::internal_models.native_compile_requests import AuthoredInputReference, NativeLibraryReuseRequest
 from authored_source_receipt import publish_authored_inputs
 from codegen import SOURCE_PREFIX, compiled_arguments
 from compiler_worker import macro_handoff_status
@@ -12,11 +12,13 @@ from graph_incan import inspect_prepared, publish_prepared_graph
 from native_macro_handoff import retire_native_macro_worker
 from publication import publish, publish_binary
 from toolchain import load_toolchain
-from unit import dependency_source_roots
-from unit_freshness import published_artifact_files, record, record_standard_graph, unit_key
+from unit import UnitDescription, dependency_source_roots
+from unit_freshness import Key, published_artifact_files, record, record_standard_graph, unit_key
 from unit_reading import read_unit
 from unit_transport import read_unit_document
 from vocabulary import published_workers
+from rust::internal_models_native import UnitRecord
+from toolchain_types import Toolchain
 
 # Operands after the seed helper or candidate Oven selects prepared native publication.
 const MODE_ARGUMENT: int = 0

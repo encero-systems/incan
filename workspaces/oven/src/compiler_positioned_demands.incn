@@ -8,6 +8,7 @@ from compiler_body_keys import body_key
 from compiler_graph_records import evaluation_authority, prepare_evaluation
 from compiler_plan_values import LOWERING_PROFILE, lowering_demand_digest
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+from compiler_graph_rows import Evaluation
 
 
 pub def refresh_positioned_demand(

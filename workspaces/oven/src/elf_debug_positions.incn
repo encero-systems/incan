@@ -10,6 +10,7 @@ from loaf.elf_debug_indexes import authored_debug_index
 from loaf.elf_debug_relocations import ElfDebugRelocations
 from loaf.elf_dwarf_attributes import ElfAttributes, authored_elf_attributes
 from loaf.dwarf_line_program import LineAnchor, relocate_line_table
+from dwarf_debug_units import LineReference
 
 const ELF_HEADER: int = 64
 const SECTION_HEADER: int = 64

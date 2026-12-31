@@ -16,7 +16,7 @@ from home_paths import release_directory, toolchain_directory
 from json_fields import field, required_text
 from loaf_local_graph import LocalFacet
 from native_closure_input import native_bindings
-from native_references import closure_reference, native_anchors, rust_native_document
+from native_references import NativeAnchors, closure_reference, native_anchors, rust_native_document
 from publication import publish, publish_binary
 from pub::incan_platform.error_text import io_result
 from registry_units import is_dynamic_library

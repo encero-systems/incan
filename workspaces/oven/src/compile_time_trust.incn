@@ -14,6 +14,7 @@ from trust_policy import TrustPolicy, coverage, load
 from toolchain import installation, toolchain_directory
 from registry_units import RegistryUnit, RegistryUnits
 from error_text import intake_result
+from installation_codec import Installation
 
 
 pub const MISSING_TRUST_CODE: str = "INCAN-T0134"

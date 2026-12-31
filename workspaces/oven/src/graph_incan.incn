@@ -24,7 +24,7 @@ from rust_library_items import append_linked_record_sets, registry_crates
 from rust_manifest import rust_facet
 from compiler_rust_records import supports_rust_records
 from unit_freshness import (
-    published_artifact_files,
+    Key, published_artifact_files,
     compiler_fingerprint,
     description_digest,
     fingerprint,
@@ -50,6 +50,7 @@ from loaf_local_graph import LocalFacet
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.path_components import path_within, place_below
 from pub::incan_platform.path_places import is_absolute_path
+from pub::incan_platform.trace.schema import Clock
 
 # The version of the key an export is cached under; changing it discards every cached export.
 const EXPORT_DOMAIN: str = "incan.codegraph.incan/7"

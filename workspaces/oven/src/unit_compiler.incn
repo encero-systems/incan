@@ -1,8 +1,8 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
 from rust::incan_semantics_core::generated_names import component
-from rust::std::process import Stdio
-from rust::std::fs import remove_dir_all
+from rust::std::process import Command, Stdio
+from rust::std::fs import File, remove_dir_all
 from rust::std::mem import take
 from pub::incan_mir_plan import (
     INTERFACE_REPORT,
@@ -81,6 +81,8 @@ from target_selection import compile_only
 from target_link import cross_link, planned_link
 from local_link_plan import write_local_link_plan
 from target_link_plan import write_link_plan
+from pub::incan_platform.target_support import TargetSupportRecord
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model PlanRecordCounts:

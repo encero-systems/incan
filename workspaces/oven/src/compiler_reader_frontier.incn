@@ -1,6 +1,6 @@
 """Select ordinary direct readers from exact prior checking receipts and compare completed compiler values."""
 
-from pub::incan_platform.trace import enter_producer, finish_producer
+from pub::incan_platform.trace import ProducerAttempt, enter_producer, finish_producer
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, get

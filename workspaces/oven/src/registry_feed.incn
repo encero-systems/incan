@@ -13,7 +13,7 @@ from registry_feed_lines import FeedEnvelope, transition_seed
 from registry_feed_state import FeedState, event_digest, event_file, event_subject, signature
 from registry_advisory import VerifiedAdvisory
 from registry_revocation import VerifiedRevocation
-from registry_trust import Root, StatementKind, VerifiedStatement, verify_digest
+from registry_trust import Signature, StatementSubject, Root, StatementKind, VerifiedStatement, verify_digest
 from files import read_bytes
 from pub::incan_platform.error_text import io_result
 

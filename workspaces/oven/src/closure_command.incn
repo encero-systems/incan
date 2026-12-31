@@ -6,7 +6,7 @@ from std.tempfile import TemporaryDirectory
 from closure_compile import ClosureInputs, ClosureOptions, ClosureProducer, NativeClosureContext, verify_closure_paths
 from pub::incan_registry_contract.oven_closure import ClosureCompiler
 from closure_output import publish_closure_result
-from closure_sources import SourceIndex, lock_inputs, locked_sources, stage_sources
+from closure_sources import ClosureLock, LockedSource, StagedSource, SourceIndex, lock_inputs, locked_sources, stage_sources
 from files import make_directory
 from registry_units import RegistryUnits, ReusedRegistryUnit
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse

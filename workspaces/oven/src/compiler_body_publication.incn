@@ -118,6 +118,12 @@ from unit import UnitDescription, dependency_source_roots
 from unit_compiler import CompletedPlanEvents, take_completed_plan_events
 from files import read_bytes
 from pub::incan_platform.error_text import io_result, store_result
+from compiler_graph_records import ReusableEvaluation
+from compiler_rust_witnesses import RustWitnessValues
+from compiler_source_projection import SourceProjectionRecord
+from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.trace.schema import Clock
+from rust::internal_models_native import PreparedWireReader
 
 
 pub model PublishedCompiledBodies:
@@ -1029,8 +1035,8 @@ def lowering_witnesses(
             Some(value) => value
 
         mut signatures: list[RecordKey] = []
-        for ordinal, witness in enumerate(local.receipt.as_ref().witnesses):
-            match witness:
+        for ordinal in range(len(local.receipt.as_ref().witnesses)):
+            match local.receipt.as_ref().witnesses[ordinal]:
                 ReadWitness.Found(found, _) =>
                     input = found.request.key
                     if input.family == SourceFamily.ProviderCallShape.value():

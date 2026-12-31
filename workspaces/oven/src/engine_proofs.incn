@@ -24,6 +24,9 @@ from pub::incan_platform.error_text import store_result
 from files import json_text
 from engine_worker_reasons import WorkerReasons
 from trace_adapter import worker_retirements, worker_waits
+from pub::incan_platform.store.history_policy import HistoryPolicy
+from pub::incan_platform.store.path import StorePath
+from std.primitives.crumb.descriptions import Description
 
 
 pub const PROOF_VIEW: str = "engine-proof-history"

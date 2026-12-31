@@ -39,6 +39,8 @@ from pub::incan_platform.path_components import names_current_directory
 from jec import begin, record
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
+from intake import RegistryIntakeEdge
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model UnitLoaf:
@@ -710,7 +712,8 @@ def project_loaves(
         None => standard_packages(reader)?
     ambient = set([package.name for package in packages])
     facets = {
-        facet.key(): index for index, facet in enumerate(active.facets) if facet.domain == DependencyDomain.Target
+        active.facets[index].key(): index for index in range(len(active.facets))
+        if active.facets[index].domain == DependencyDomain.Target
     }
     root = LocalDemand(
         project=own.root, domain=DependencyDomain.Target, features=[], defaults=false,

@@ -14,6 +14,7 @@ from pub::incan_platform.store.record_rows import StoreRow
 from pub::incan_platform.native_source_evidence import fingerprint
 from home_paths import bakery
 from store_path_conversion import store_path
+from pub::incan_platform.store.path import StorePath
 
 # Bump this identity whenever the scanner's rules or their interpretation change.
 const RULES: str = "incan.native-source-scan/2"

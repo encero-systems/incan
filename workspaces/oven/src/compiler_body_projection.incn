@@ -29,6 +29,7 @@ from compiler_projection_cache import (
 )
 from unit import UnitDescription, dependency_source_roots
 from pub::incan_platform.error_text import store_result
+from rust::internal_models_native import PreparedWireReader
 
 
 pub enum OwnerRecordFault(str):

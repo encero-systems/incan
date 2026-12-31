@@ -26,6 +26,7 @@ from rust_source_literals import rust_inputs, selected_literals
 from pub::incan_platform.path_places import folded_path
 from workspace_inheritance import WorkspaceMembers
 from pub::incan_platform.path_components import path_below, place_below, same_place
+from rust_source_literals import RustInputs
 
 
 pub enum SourceArchiveKind(str):
@@ -381,11 +382,14 @@ pub def order_source_entries(mut entries: list[TarEntry]) -> Result[None, str]:
     if ordered:
         return Ok(None)
     mut positions: Dict[str, int] = {}
-    for index, entry in enumerate(entries):
+    for index in range(len(entries)):
+        let entry: Borrowed[TarEntry] = entries[index]
         if entry.path in positions:
             return Err(f"{entry.path}: two source entries have one path")
         positions[entry.path] = index
-    for wanted, path in enumerate(sorted(list(positions.keys()))):
+    ordered_paths = sorted(list(positions.keys()))
+    for wanted in range(len(ordered_paths)):
+        let path: Borrowed[str] = ordered_paths[wanted]
         current = positions[path].clone()
         if wanted != current:
             # This path snapshot survives the swap; file contents remain in their original allocations.

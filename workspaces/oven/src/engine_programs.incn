@@ -1,5 +1,4 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
-
 from pub::incan_platform.store import stage_delete, stage_put
 from pub::incan_platform.entropy import fresh_identity
 from std.encoding.hex import hexlify
@@ -43,7 +42,7 @@ from selection_owners import OWNER_KEY, encode_owner, stored_owner
 from engine_view_names import PROJECT_PREFIX
 from home import StandardPackage, configured_stdlib
 from link_reuse import admit_previous_link
-from pub::incan_platform.ipc import process_owner
+from pub::incan_platform.ipc import Owner, process_owner
 from incan_units import (
     Made, check_prepared, check_report_options, executable_view, obtain_executable, place_executable,
     prepare_project_library, program_binary,
@@ -97,6 +96,8 @@ from engine_program_staging import (
     select_program_records,
     stage_program_bodies,
 )
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model CheckOutcome:

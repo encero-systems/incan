@@ -8,7 +8,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.compiler_export import CompilerExportMember, decode_compiler_export
-from pub::incan_platform.store import begin, commit, stage_put
+from pub::incan_platform.store import Snapshot, Transaction, begin, commit, stage_put
 from files import read_bytes
 from compiler_record_sources import shipped_manifests
 from json_fields import required_text, string_value

@@ -14,6 +14,7 @@ from files import read_bytes
 from compiler_source_projection import (
     SourceFamily, SourceProjectionRecord, project_source_file, reflected_documentation_key,
 )
+from rust::internal_models_native import RecordKey
 
 
 pub model SourceDocRead:

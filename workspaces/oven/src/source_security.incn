@@ -3,10 +3,11 @@
 from rust::std::str import from_utf8 as borrowed_text
 from std.fs import Path
 from files import read
-from observation import ObservationClock, PassReads, hash_file_bytes, observed_metadata, skipped_directory
+from observation import FileMetadata, ObservationClock, PassReads, hash_file_bytes, observed_metadata, skipped_directory
 from native_source_admissions import NativeAdmissionSelection, NativeSourceAdmission
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 
 pub class NativeSourceScanner:

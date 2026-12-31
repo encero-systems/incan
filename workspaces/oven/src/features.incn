@@ -4,7 +4,7 @@ from clove_units import CloveCompileSelection
 from std.fs import Path
 from intake import DependencyEdge, LocalIntake, ManifestReader, RegistryIntakeEdge, library_source, registry_source_of
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets
-from rust_activation import ActivationPurpose, DependencyDomain
+from rust_activation import TargetConfiguration, ActivationPurpose, DependencyDomain
 from rust_target import target_configuration
 from toolchain import Toolchain, load_toolchain, rust_compiler
 

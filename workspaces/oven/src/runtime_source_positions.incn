@@ -29,6 +29,7 @@ from loaf.toolchain import Toolchain
 from loaf.unit import UnitDescription
 from loaf.unit_publication import record_payload, verified_payload
 from loaf.verification_execution_layout import execution_file
+from dwarf_line_program import LineAnchor
 
 
 pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Borrowed[Toolchain]) -> list[str]:

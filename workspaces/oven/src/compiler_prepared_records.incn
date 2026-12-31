@@ -39,7 +39,7 @@ from compiler_body_keys import body_key, namespace_key
 from compiler_rust_witnesses import RustWitnessValues, prior_rust_absence, rust_evidence_key
 from compiler_source_projection import SourceFamily
 from compiler_body_fallbacks import member_event, member_namespace
-from compiler_graph_records import EditCutoff, evaluation_authority, prepare_evaluation, prepare_staged_evaluation
+from compiler_graph_records import ReusableEvaluation, EditCutoff, evaluation_authority, prepare_evaluation, prepare_staged_evaluation
 from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 pub from compiler_product_requests import prepared_product_request
 from compiler_lowering_order import LoweringOrder, LoweringOrders

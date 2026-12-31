@@ -39,6 +39,7 @@ from unit_compiler_reads import test_compiler_files
 from unit_freshness import Key, fingerprint
 from unit_publication import published_facts
 from unit_registration import registration_label
+from bakery_records import Fact
 
 const DOMAIN: str = "incan.oven.test-namespaces/1"
 const KIND: str = "test-namespaces"

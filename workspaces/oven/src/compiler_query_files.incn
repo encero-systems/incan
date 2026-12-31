@@ -4,6 +4,7 @@ from std.fs import Path
 from files import read_bytes
 from jec import begin, record
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def read_query_bytes(path: Path) -> Result[bytes, str]:

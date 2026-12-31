@@ -16,6 +16,8 @@ from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
 from pub::incan_registry_contract import DEFAULT_FEATURE, requests_default_feature
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
+from pub::incan_registry_contract.semver_req import Version, VersionReq
 
 
 @derive(Eq)

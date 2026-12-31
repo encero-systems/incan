@@ -23,6 +23,9 @@ from pub::incan_platform.trace import Operation
 
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_documentation, encode_source_text
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import Transaction
+from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.trace.schema import Clock
 
 
 # The nominal declarations whose signature drops their members' bodies.
@@ -325,7 +328,8 @@ class SourceProjector:
         mut conditional = false
         mut member_indent = -1
         mut continuing = false
-        for index, line in enumerate(self.lines):
+        for index in range(len(self.lines)):
+            let line: Borrowed[str] = self.lines[index]
             starts_statement = not continuing
             continuing = self.logical.after_line(line)
             if not starts_statement:

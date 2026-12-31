@@ -30,6 +30,7 @@ from rust_caller_receipt import StandardCaller
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from error_text import intake_result
+from pub::incan_platform.trace.schema import Clock
 
 
 @derive(Eq)

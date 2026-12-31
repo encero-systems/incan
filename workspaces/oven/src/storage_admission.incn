@@ -32,6 +32,7 @@ from home_paths import home, storage_policy
 from pub::incan_platform.capacity import available_bytes
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
+from pub::incan_platform.trace.schema import Clock
 
 const RESERVATION_ROW: bytes = b"resrv1\x00"
 # Crumb returns fields in identity order; domain projection names each selected fact.

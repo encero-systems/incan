@@ -14,7 +14,7 @@ from publication_units import PublishedUnits, UnitArchive
 from publish_verification import verified_representation
 from registry_mirror import Mirror, PreparedPublication, PublicationKind, content_digest, hosted_handoff
 from semver_req import parse_version
-from source_archive_codec import checked_paths, write_archive
+from source_archive_codec import TarEntry, checked_paths, write_archive
 from source_file_names import SourceFileNames
 from source_loaf import SelectedArchive, select_source_loaf
 

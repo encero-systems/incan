@@ -1,6 +1,6 @@
 """Fold a module's plan functions into one module-level plan record, and read which modules a compile restored."""
 
-from pub::incan_platform.trace import Operation, enter_producer, finish_producer
+from pub::incan_platform.trace import ProducerAttempt, Operation, enter_producer, finish_producer
 from rust::std::mem import take
 from rust::std::collections import HashMap, VecDeque
 from std.fs import Path
@@ -26,7 +26,7 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, decode_record_key, evaluation_record_key, family_outputs, matching_plan_evaluation,
+    PreparedEvaluation, EditCutoff, OutputSlots, decode_record_key, evaluation_record_key, family_outputs, matching_plan_evaluation,
     prepare_staged_evaluation, retire_output,
 )
 from compiler_plan_frames import canonical_digest, positioned_admission_at
@@ -39,6 +39,7 @@ from jec import begin as begin_work, record_staged
 from error_text import encoding_result
 from files import read_bytes
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace.schema import Clock
 
 pub model StagedPlan:
     """One plan function a request staged: where its module's record is kept, and what the record says of it."""

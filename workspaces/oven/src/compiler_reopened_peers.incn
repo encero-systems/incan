@@ -9,11 +9,12 @@ pub from pub::internal_models.executable_snapshot import REOPEN_SELECTION
 from pub::incan_mir_plan import PLAN_MODULE_FAMILY, PLAN_MODULE_PAGE, POSITIONED_MODULE_PAGE, REPOSITION_MODULE_PAGE, decode_plan_module
 from pub::internal_models.records import ReadWitness, encode_record_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
-from compiler_body_values import SelectedBodyPage, encode_body_inventory, select_body_inventory_of
+from compiler_body_values import SelectedBodyRecord, SelectedBodyPage, encode_body_inventory, select_body_inventory_of
 from compiler_graph_records import reusable_owner_records
 from compiler_plan_values import LOWERING_PROFILE
 from publication import publish_binary
 from files import read_bytes
+from rust::internal_models_native import RecordKey
 
 # Where each operand of a reopened-peer supply sits: the bakery, the request directory, the private output directory and
 # the module, followed by the changed readers.

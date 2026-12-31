@@ -50,7 +50,8 @@ pub def body_reads_match(
             return Ok(false)
         providers[loaf.name] = manifest
     mut grouped: Dict[str, list[int]] = {}
-    for index, read in enumerate(proof.reads):
+    for index in range(len(proof.reads)):
+        let read: Borrowed[NativeBodyRead] = proof.reads[index]
         if read.library not in grouped:
             grouped[read.library] = []
         grouped[read.library].append(index)

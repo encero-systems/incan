@@ -23,7 +23,10 @@ from rust_target import compiler_version, target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
 from unix_source_mode import set_unix_source_mode
-from target_source_lock import lock_target_sources, target_sources
+from target_source_lock import TargetSources, lock_target_sources, target_sources
+from closure_sources import SourceIndex
+from registry_units import RegistryUnits
+from toolchain_types import Toolchain
 
 
 pub def lock_project(command: LockCommand) -> Result[LockResult, str]:

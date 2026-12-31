@@ -10,7 +10,7 @@ from std.fs import Path
 from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.entropy import EntropySource, open_entropy, read_identity
 from pub::incan_platform.ipc import AcceptError, Listener, is_socket, listen, stale, wait_for_reads
-from pub::incan_platform.probes import memory_pressure
+from pub::incan_platform.probes import MemoryPressure, memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
 from decimal_text import digits_only
 from engine_channel import Channel, EngineFrame
@@ -51,7 +51,7 @@ from engine_wire import Refusal, RefusalKind, zero_id
 from files import discard_file
 from intake import read_project
 from observation import trace
-from request_environment import begin_environment, end_environment
+from request_environment import EnvironmentEntry, begin_environment, end_environment
 from unit import project_root_of
 from error_text import intake_result
 

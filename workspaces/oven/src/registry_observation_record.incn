@@ -10,6 +10,7 @@ from pub::internal_models.graph_crumb_fields import (
 )
 from pub::incan_registry_contract.audit_feed import FeedHead, FeedSegment
 from registry_feed import FeedObservation, PackagePosition
+from std.primitives.crumb.budget import Budget
 
 const OBSERVATION: bytes = b"regaud\x00"
 const RECORD: str = "incan.oven.registry-audit-observation/3"

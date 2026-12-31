@@ -49,12 +49,12 @@ from pub::internal_models.overload_members import MethodLookup
 from std.primitives.locking import LockGuard
 from unit_registration import registration_label
 from compiler_signature_documentation import (
-    SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
+    SignatureReads, SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
 )
 from features import FeatureRequest
 from json_fields import array, strings
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose, unique
-from rust_activation import DependencyDomain
+from rust_activation import ActivationPurpose, TargetConfiguration, DependencyDomain
 from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts, support_producers
 from rust_caller_demand import CallerActivation, caller_open_mode, retain_caller_items
@@ -75,7 +75,7 @@ from observation import reasoning_traced, trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
 from installed_revocations import RevokedEntries
-from native_references import closure_reference, native_anchors
+from native_references import NativeAnchors, closure_reference, native_anchors
 from native_library_request import NATIVE_LIBRARY_INPUTS, native_library_request
 from loaf.unit_compiler import (
     PreparedUnitCompletion, UnitCompileOptions, compile_prepared_unit_completion,
@@ -99,7 +99,11 @@ from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
-from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
+from compile_time_trust import TrustDecision, MissingTrust, combine as combine_trust, decide, decide_registry
+from bakery_views import ViewSelection
+from pub::incan_platform.trace.schema import Clock
+from std.primitives.fs.locking import FileLock
+from unit_compiler import NativeLibraryReuse
 
 
 # Follows a reuse report when the Fact was sealed after this command first looked for it.

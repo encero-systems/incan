@@ -60,6 +60,7 @@ from sealed_set_types import (
     VerifiedSet,
 )
 from sealed_local_records import local_envelope, local_envelope_objects, local_receipt, read_local_receipt
+from pub::incan_platform.store.path import StorePath
 
 const FORMAT: str = "incan.sealed-set/2"
 const SET_PREFIX: str = "sealed/set/"

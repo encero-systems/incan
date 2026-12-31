@@ -4,7 +4,8 @@ from rust::std::mem import take
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission
-from pub::incan_platform.store import claim as platform_claim, compact as platform_compact
+from pub::incan_platform.store import claim as platform_claim
+from pub::incan_platform.store.compaction import compact as platform_compact
 from pub::incan_platform.store import snapshot as platform_snapshot
 from pub::incan_platform.store.collection import Reclaimed
 from pub::incan_platform.store.collection import (
