@@ -5,6 +5,8 @@
 - **Author(s):** Danny Meijer (@dannymeijer)
 - **Related:**
     - RFC 017 (validated newtypes with implicit coercion)
+    - RFC 040 (scoped DSL surface forms)
+    - RFC 044 (open-ended trait methods)
     - RFC 048 (checked contract metadata, Incan emit, and interrogation tooling)
     - RFC 076 (project mutation policy)
     - RFC 078 (tool execution and typed workflow actions)
@@ -18,6 +20,7 @@
     - RFC 122 (construction-safe callables and model checks)
     - RFC 124 (unit identity)
     - RFC 128 (callable types and `__signature__`)
+    - RFC 130 (implicit None return annotations)
 - **Issue:** #787
 - **RFC PR:** —
 - **Written against:** v0.4
@@ -25,7 +28,7 @@
 
 ## Summary
 
-This RFC defines proof-aware contracts for Incan: a source-level contract surface for refined values, preconditions, postconditions, invariants, expectations, and verification outcomes that lets humans state domain intent while agents implement ordinary Incan code against compiler-checkable obligations. The compiler classifies each generated obligation as proved, violated, unknown, unsupported, or runtime-enforced, exposes counterexamples and assumptions where available, and publishes structured verification facts through RFC 106 so agentic tooling can repair implementations against human-authored specifications instead of relying on prose-only feedback.
+Incan contracts let developers state what callers must supply and what an operation promises in return. A complete set of direct, pure equations can also supply the implementation of a bodyless function. For both derived and handwritten implementations, the compiler reports the scope and outcome of each check, including assumptions, counterexamples and runtime enforcement. RFC 106 gives agents the same facts so they can locate a failing change and distinguish a repair to the implementation from a change to the rule.
 
 ## Core model
 
@@ -40,6 +43,7 @@ This RFC defines proof-aware contracts for Incan: a source-level contract surfac
 9. **Proof is bounded:** Incan proves a clearly defined subset and records assumptions; it must not claim full program correctness beyond the authored contracts and supported reasoning fragment.
 10. **Trust is inspectable:** every proof result must record enough provenance for tools to distinguish compiler-local checks, solver-backed checks, runtime checks, cached results, unsupported fragments, and degraded work-in-progress output.
 11. **Contract authority and proof scope are explicit:** source presence, a passing verification result, and a project approval are distinct facts. A proof establishes only the named formal obligation under recorded assumptions; it does not establish business correctness, operational suitability, or human approval.
+12. **Direct equations can supply a body.** An eligible function may end at its contract. The compiler orders the calculations by dependency without asking a proof provider to choose an answer.
 
 ## Motivation
 
@@ -53,6 +57,7 @@ This also keeps Incan honest about correctness. A spec can be wrong, incomplete,
 
 ## Goals
 
+- Let one set of direct equations describe and compute a pure transformation while retaining independent checks at the model, operation and caller boundaries.
 - Define a source-level contract model for refined values, preconditions, postconditions, invariants, loop invariants, and termination hints where they are needed.
 - Keep explicit function contracts and loop invariants opt-in for ordinary code, while allowing project policy or CI profiles to require them for selected packages or modules.
 - Extend the meaning of existing type-shaped constraints from RFC 085 and RFC 091 into proof-aware obligations without replacing validated newtype construction.
@@ -69,6 +74,7 @@ This also keeps Incan honest about correctness. A spec can be wrong, incomplete,
 
 ## Non-Goals
 
+- This RFC does not synthesize arbitrary algorithms, solve constraints to choose return values or generate effects from postconditions.
 - This RFC does not make Incan a dependent type language.
 - This RFC does not require users to write interactive proof scripts.
 - This RFC does not require every function, loop, module, or package to carry contracts by default.
@@ -98,21 +104,92 @@ def average(a: Percentage, b: Percentage) -> Percentage:
 
 The compiler already knows the input values satisfy `0 <= value <= 100`. A proof-aware checker can generate an obligation for the `Percentage(...)` construction: prove that `(a.value + b.value) // 2` is also between `0` and `100`. If the obligation is proved, the compiler can record a proof result and avoid generating a redundant runtime check at that construction site when skipped checks are enabled. This is sometimes called "elision": skipping generated code because proof showed it is unnecessary. If the obligation cannot be proved, generated code must still validate the `Percentage` construction unless strict verification mode rejects the program.
 
-The same model is not limited to numbers. String-shaped domain values can also carry contracts, but the supported proof fragment is different. An email address type may prove local string facts such as length and the presence of an `@` separator, while real-world deliverability remains a runtime or external-system concern:
+### What must a caller get back?
+
+A contract sits in the signature, after the return type and before any written body. Under `requires:`, the author states what a caller must supply. Under `ensures:`, the author states what the function promises on return. Start with the fact the caller needs.
+
+#### Read a member with a leading dot
+
+Imagine moving a delivery to a later day. A valid delivery can still belong to the wrong order. The model can check its own fields, but the operation has to preserve a relationship with its input.
+
+```incan
+model Delivery:
+    order: int
+    day: int
+
+def reschedule(delivery: Delivery, earliest: int) -> Delivery {
+    ensures:
+        .order == delivery.order
+        .day >= earliest
+}:
+    if delivery.day >= earliest:
+        return delivery
+    return Delivery(order=delivery.order, day=earliest)
+```
+
+Read `.order` as “the order on the delivery we return.” Incan knows where to look because the signature says `-> Delivery`. Both promises apply to both returns. Accidentally using `earliest` as the order can produce a perfectly valid `Delivery`. The first promise catches that mistake whenever the identifiers differ.
+
+A leading dot also works on the right of an operator. In `inventory.available == old(inventory.available) - .shipped`, `inventory` names the object being changed and `.shipped` belongs to the allocation the function returns. The allocation model can compute the shipped quantity itself. The contract checks whether the operation deducted it exactly once.
+
+#### Name the whole value with `as`
+
+Imagine extracting the part of an address before the first `@`. To ask whether the string contains a character, the condition needs the string itself.
 
 ```incan
 type EmailAddress = newtype str[pattern="^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", max_length=254]
 
-def local_part(email: EmailAddress) -> str {
+def local_part(email: EmailAddress) -> str as part {
     ensures:
-        part: "@" not in part
+        "@" not in part
 }:
     return email.value.split("@")[0]
 ```
 
-A contract sits in a `{ }` block on the return, so it is part of the function's signature rather than its body. `requires:` is what a caller must guarantee, and `ensures:` is what the function promises. Each `ensures:` line is a pattern matched against whatever the function returns, a colon, and a condition, so `part` above is just a name for the returned string, using the patterns Incan already has. The contract does not claim that the mailbox exists, that the domain accepts mail, or that a confirmation link was clicked. It claims a source-checkable string shape. A verifier may prove the postcondition when the string operations and pattern fragment are supported, keep the existing runtime validation when they are not, or report `unsupported` if the pattern is outside the supported regular-language fragment.
+The author chose the name `part`. Its type is `str`. It exists only in this function’s postconditions. The body returns an ordinary string. The promise covers the absence of `@` in that string and says nothing about whether the mailbox exists.
 
-Function contracts make intent explicit when the result property is not just the target type. A withdrawal either returns an updated account or an insufficient-funds error. A pattern such as `Ok(updated)` says the promise applies only to successful returns:
+#### When the contract supplies the body
+
+Imagine a warehouse with four units on the shelf. An order asks for seven. The rule is to fill as much of the order as possible. The plan grants four and leaves zero. Swap the numbers and the grant stays four, but three units remain. A model can check that each count is valid. The operation knows which count came from the shelf.
+
+```incan
+model Allocation:
+    granted: int
+    remaining: int
+
+def allocate(requested: int, available: int) -> Allocation {
+    requires:
+        requested >= 0
+        available >= 0
+    ensures:
+        .granted == min(requested, available)
+        .remaining == available - .granted
+}
+```
+
+This example assumes the proposed variadic form of `min`. On a toolchain accepting one collection, spell it `min([requested, available])`. Both calculate the smaller integer.
+
+The function ends at `}`. Each equality gives the compiler an expression it can evaluate for one field. It computes the grant once, uses that value to compute the balance and constructs an ordinary `Allocation`. The two lines can trade places. The balance still depends on the grant. Calling this function does not change stock.
+
+Now change the subtraction to `requested - .granted`. That computes the unfilled part of the order. The calculation still works and both counts remain nonnegative. A separate promise, `.granted + .remaining == available`, catches the mistake. It checks the completed plan because its left side is a sum. It supplies neither field.
+
+A whole return works the same way. Imagine that `PageSize` admits integers from 1 through 100.
+
+```incan
+type PageSize = newtype int[ge=1, le=100]
+
+def has_room(size: PageSize) -> bool as allowed {
+    ensures:
+        allowed == (size.value < 100)
+}
+```
+
+At 100 the expression gives `false`. A caller inside `if has_room(size):` can use the promise to justify adding one. A change to `<=` would change the guard and its promise together. Checking the caller against the upper bound still exposes 101. That independent check is why deriving a body is useful even though comparing the guard to itself would tell us nothing.
+
+**When should I keep a body?** The delivery above promises a day no earlier than the requested day. It leaves the choice of day to the implementation. Keep `}:` and write that choice. Even a complete calculation can have a handwritten body when a team wants to check a different algorithm against it. An explicit `return allowed` still has no variable to read in the body.
+
+#### Match the outcome when the promises differ
+
+A withdrawal either returns an updated account or an insufficient-funds error. A pattern such as `Ok(updated)` says the promise applies only to successful returns:
 
 ```incan
 type Cents = newtype int[ge=0]
@@ -241,7 +318,7 @@ def build_divider() -> Callable[(a: int, b: int) -> int]:
     } => a // b
 ```
 
-The written-out form only appears where a callable crosses a signature. A plain `Callable` asks only about the shape, so any function of that shape fits it, and the contract is checked when the function starts, because the caller cannot see it:
+The written-out form only appears where a callable crosses a signature. A plain `Callable` asks only about the shape, so any function of that shape fits it, and the function checks its preconditions on entry and its postconditions on return because the caller cannot see them:
 
 ```incan
 def apply(op: Callable[(int, int) -> int], a: int, b: int) -> int:
@@ -315,7 +392,7 @@ It fails on anything not proved, unless policy allows it. The toolchain pins a s
 solver = "cvc5"
 ```
 
-Through RFC 106, both the proved obligation and the failed obligation become graph context. An agent can ask for the task context for a verification result and receive the contract declaration, the function body, the type invariants, nearby tests, related diagnostics, and the graph edges explaining which branch fact proved the property or which expression produced the violating value.
+Through RFC 106, both the proved obligation and the failed obligation become graph context. An agent can ask for the task context for a verification result and receive the contract declaration, the function body or its defining equations, the type invariants, nearby tests, related diagnostics, and the graph edges explaining which branch fact proved the property or which expression produced the violating value.
 
 ## Reference-level explanation
 
@@ -337,22 +414,107 @@ This RFC defines these contract families:
 
 ### The contract block
 
-1. A `def`, `async def` or closure may carry a block after its return type, or after its parameters when it has none, and before the `:` or `=>` that starts its body. A declaration with no body, such as an abstract trait method, may carry one too.
-2. A block must contain the sections `requires:`, `ensures:`, `decreases:` and `expects:`, each at most once and in that order. `requires`, `ensures`, `invariant`, `decreases` and `expects` must be contextual, and stay usable as ordinary names elsewhere.
+1. A `def`, `async def` or closure may carry a block after its return type, or after its parameters when it has none, and before the `:` or `=>` that starts its body. A declaration without an implementation, such as an abstract trait method, may carry one too. A free function can end at its block under the derivation rules below.
+2. A block must contain at least one of the sections `requires:`, `ensures:`, `decreases:` and `expects:`, each at most once and in that order. `requires`, `ensures`, `invariant`, `decreases` and `expects` must be contextual, and stay usable as ordinary names elsewhere.
 3. Each `requires:`, `decreases:` or `expects:` line must be a condition. A section with one condition may sit on one line, as in `{ requires: b != 0 }`.
 4. Each `ensures:` line must be a condition, or `<pattern>: <condition>`, or a pattern followed by an indented list of conditions. A pattern must be an ordinary match pattern, matched against the returned value, and may have a guard.
-5. Every arm whose pattern matches must apply, unlike `match`, and arms need not cover every case. There is no special result name, because a binding pattern names the result.
+5. Every arm whose pattern matches must apply, unlike `match`, and arms need not cover every case. A binding pattern names the matched value only in that arm, including its guard. There is no reserved result name.
 6. `a and b` at the top of a condition must be checked as two separate obligations, so a counterexample names the part that failed.
-7. A condition must be construction-safe under RFC 122, inferred through what it calls. It may refer to parameters, `self`, type parameters and visible immutable facts, and must not refer to the body's local variables. `old(expr)` must be accepted only in `ensures:`, and means the value of `expr` at entry.
+7. A condition must be construction-safe under RFC 122, inferred through what it calls. It may refer to parameters, `self`, type parameters and visible immutable facts. Postconditions may also use the return value as described below. Body locals must remain out of scope. `old(expr)` must be accepted only in `ensures:`, and means the value of `expr` at entry.
 8. The `requires:` of a `pub` function must mention only what its callers can see, because otherwise they could not satisfy it.
 
 An `assert` statement is not a contract declaration under this RFC. It retains RFC 018's always-on runtime assertion semantics: it checks an implementation fact at a specific program point, may produce a local verification obligation, and may become a fact available to later obligations only after that assertion is itself checked, proved, or runtime-protected. An implementation-local `assert` must not be exported as a caller-visible precondition or postcondition unless the source also declares `requires:` or `ensures:`.
 
+### Referring to the return value
+
+The following forms share one read-only view of the value the caller would receive. Prefer `.member` for member access, `as name` for the whole value, and a pattern for a promise specific to an outcome. They may coexist.
+
+- **Member access.** In an `ensures:` condition or arm guard, where an expression can start, `.member` must resolve against the callable's return type. Apply ordinary member lookup, visibility, typing and construction safety, including for a chain such as `.address.city` or a call such as `.is_ok()`. A bare name keeps its lexical meaning. `self` keeps its method receiver. A dot alone cannot denote the whole value.
+- **Whole value.** The optional `as name` must follow an explicit return type and immediately precede a contract block containing `ensures:`. For a callback parameter, write `op: Callable[(x: int) -> int] as value { ensures: value >= x }`. Here `value` names the callback's output. In a function signature ending in `-> Callable[...] as op { ... }:`, the alias and final block belong to the factory, so `op` names the returned callable. The name binds the entire returned value in all conditions and guards of that block's `ensures:` section only. It adds no parameter, cast, local in the body or caller-visible variable. It must not hide a parameter, `self` or another visible value binding. A pattern must not rebind the alias. Ordinary names such as `result` remain available.
+- **Outcomes.** An arm must match against the whole value. In `Ok(receipt):`, use `receipt.amount` for the payload. A leading dot still refers to the outer `Result`. The alias, if present, still names that same `Result`. A condition outside any pattern arm applies to every return even when an arm also matches. Existing binding patterns such as `answer: answer >= 0` remain valid.
+- **Scope.** These rules apply to functions, methods, closures, trait signatures and `Callable` contracts. For `async def` the value is the completed output. For an inferred return, member access needs an independently resolved output type. Report an unresolved receiver if that type cannot be determined. Do not infer a type from a field spelling. A nested callable starts a new return scope. A registered DSL expression keeps its own receiver under RFC 040. Other sections and the implementation gain no implicit receiver or alias.
+- **Time.** Evaluate each return expression once. Apply postconditions to that same value on every normal exit, including early returns and propagated errors. Check `Err` like any other returned variant. An implicit return of `None` also counts as a normal exit. A diverging or aborting path produces no postcondition check. `old(expr)` takes an entry snapshot and must reject any reference to the output, including through an alias, a leading dot or a pattern binding. `.day >= old(delivery.day)` is valid.
+- **Parsing.** At the start of a new condition at the same indentation, a leading dot begins a new expression. Two successive lines starting with `.order` and `.day` in the example above must remain separate. After a receiver expression, an ordinary postfix dot, including a more deeply indented continuation, keeps its existing meaning. Only a dot followed by a member name introduces this shorthand. Numeric literals and range tokens keep their existing grammar. Formatting must preserve these boundaries. Field lookup failure must point at the member on the return type, without retrying lookup on an input or a matched payload.
+- **Identity.** Resolve the receiver and its members before comparing contracts. An alias rename with all uses updated, or replacing `.day` with `updated.day` where `updated` names the return, must preserve the obligation's meaning. Preserve the authored names and spans for diagnostics, signature display and source identity. Semantic equivalence alone must never transfer approval or waive receipt validation.
+
+#### Test drives for the signature
+
+Each row describes a separate change and the expected behavior. A name or type error must be reported before a proof provider runs.
+
+| Change | Expected behavior |
+| --- | --- |
+| Give `reschedule` an input called `day` and write `.day >= day`. | The left side reads the output. The right side reads the input. |
+| Return the original delivery for order 7 on day 2 when the earliest day is 3. | The order promise holds. The day promise fails. |
+| Use `-> Delivery as moved` and compare `moved.order` with `.order`. | Both select the same field of the same value. The comparison cannot establish preservation of the input order. |
+| Use `-> list[int] as rows` and require `len(rows) == len(ids)` on return. | Check length on the whole returned list, including an empty list. |
+| Name a boolean return `allowed` and write `allowed == (size.value < 100)`. | Returning `size.value <= 100` violates the promise at 100. |
+| Use `Ok(receipt): .amount == amount` on `Result[Receipt, Error]`. | Reject the missing member of `Result`. Use `receipt.amount`. |
+| Give an `Err(_)` arm a promise about a mutable input and also write an unconditional promise. | Check both on error, including an error propagated by `?`. |
+| Put `.day` in `requires:` or write `old(.day)`. | Reject access to a value that does not exist at entry. |
+| Reuse an input name after `as` or bind that alias again in `Ok(...)`. | Reject the collision at the second binding. |
+| Use the alias in the body, or a body's local in `ensures:`. | Neither binding crosses that boundary. |
+| In a method, compare `.count` with `old(self.count)`. | Read the output at exit and the method receiver at entry, even if they have the same type. |
+| Put `as saved` on a signature without `ensures:`, or omit the return type before `as`. | Reject the incomplete declaration. |
+| Use `-> bool as allowed` and write `old(allowed)`. | Reject the snapshot of an output. |
+| Use `Ok(receipt):` and mention `receipt` in a sibling `Err(_)` arm without another binding. | Reject the out-of-scope name. |
+| Rename a return alias consistently. | Preserve the obligation, refresh source spans and recheck approval identity. |
+| Wrap a member chain over two lines, then add a second condition starting with a dot. | Parse one chain and two conditions before and after formatting. |
+
+### Deriving a body from postconditions
+
+A bodyless definition asks the compiler to compute a value from a fixed set of expressions. Derivation is a decision about how to execute a definition. Establishing what that execution guarantees is a separate question.
+
+#### Which declarations request derivation?
+
+- A synchronous, module-level free `def` with an explicit non-`None` return type and a contract containing `ensures:` requests derivation when the declaration ends at the closing `}`. It must have read-only inputs. Visibility such as `pub` does not change the rule. A following body delimiter commits to an explicit body. An indented suite without that delimiter is a syntax error. An empty suite, a placeholder or an invalid body must never fall back to derivation.
+- An omitted annotation still means `None` under RFC 130. Existing declarations without implementations, including abstract trait methods under RFC 044, foreign declarations and `Callable` signatures, retain their own meanings even with complete equations. Methods, closures, generators and asynchronous functions gain no new bodyless form. A formatter must preserve the distinction between `}` and `}:`.
+- A syntax or derivation error must identify the declaration and offending source spans before provider work, in every build mode. Suggest the missing definition or an explicit body. When part of the declaration is still being edited, tools must distinguish incomplete syntax from a checked definition.
+
+#### What supplies a value?
+
+1. Resolve and typecheck the signature, conditions and return references first. Only an **unconditional, standalone equality** of the form `target == expression` in `ensures:` defines a value. The target must be the whole return alias or one immediate stored field spelled `.field` or `alias.field`. Strip grouping parentheses. Recognize definitions before splitting conjunctions into obligations. An equality under a connective or in a pattern arm or guard supplies no definition. Only a direct target on the left can define a value. Other well-typed conditions remain checks. Preconditions, expectations, defaults and inferred facts never supply one.
+2. Choose exactly one form. Either define the whole return once, or define every stored field of a nonempty model exactly once, including fields with defaults. The field form requires an accessible ordinary named constructor for those fields. A property, method, nested path or pattern payload cannot be a target. Resolve targets by identity. Reject duplicates even if their text agrees, mixed whole and field definitions, inaccessible construction and missing targets. Point to both sites of a conflict. With an explicit body, all equalities remain ordinary checks and these restrictions on definitions do not apply.
+3. A defining equality must use built-in value equality for which assigning the right side to the target preserves equality. The expression must typecheck as a value for that target under ordinary construction rules. No inversion, overload-based equality, non-reflexive floating-point equality, implicit extraction from a fallible result or solver search may supply a value. Reject an ineligible defining equality. The compiler must not pick a different interpretation to make it work. In the field form this restriction applies to each field equality. The outer model need not support equality.
+4. Right sides must be executable, deterministic, construction-safe under RFC 122 and free of recursion through the derived computation. They may use inputs, immutable facts, pure operations and dependencies on other defined fields. They must respect ordinary visibility, ownership, arithmetic, bounds and callee requirements. Reject mutation, external effects, suspension, opaque calls without the required safety facts and dependence on an unconstructed whole value. Keep ordinary safety obligations even for pure operations. A proof-only expression cannot compute a return.
+5. For each field definition, record every output field read on its right side, including reads through the alias and in conditional branches. A further projection from an already computed field reads that field. Reject self-dependencies and cycles, even across a dead branch. Report a path such as `.granted -> .remaining -> .granted`. In the whole form any output read on the right is a cycle. Only defining expressions participate in this ordering. Other promises may read the completed return.
+6. Apply entry checks first. Compute each target once, after its dependencies, breaking ties between ready fields by model declaration order. Use the computed values for subsequent reads. Construct the return once through the ordinary construction path. Never expose a partial model, bypass validation, silently clone a consumed value or invent a return on failure. In the field form a constructor that may rewrite the supplied fields is ineligible. A fallible construction must respect its declared return type and normal error handling.
+7. Every condition remains an obligation on the actual return. Additional bounds, matching patterns, expectations and constructor checks retain their ordinary meaning. A contradictory extra condition cannot select a different output. Verification must use the computed value and ordinary construction facts, never assume the postcondition being checked. Retain the evaluated right sides for any necessary runtime comparison without repeating their calls. Verification and skipped-check rules below apply unchanged. A missing definition is an error even if a runtime check could recognize a valid answer.
+
+#### What can callers and tools rely on?
+
+A derived function has the same calling convention, public contract and callable compatibility as an explicitly implemented one with that signature. Callers may rely on the same established or enforced promises. They must never have to derive the implementation themselves. Tools must distinguish a derived body from an abstract declaration, an authored body and a proof result. Derivation alone confers neither a proof outcome nor approval.
+
+The compiler must record the implementation form, source equations, dependencies and construction site in checked metadata and RFC 106 context. An edit to a defining equation changes the contract and may change executable behavior. Invalidate affected computations, caller proofs and review receipts under their respective identity rules. Changing only the implementation form preserves the public promises but requires checking the new implementation. An agent must surface a change to the rule itself for review even when the new computation satisfies that rule.
+
+#### Test drives for bodyless functions
+
+| Change | Expected behavior |
+| --- | --- |
+| Call `allocate(7, 4)`, `allocate(4, 7)` and `allocate(0, 7)`. | Return `(granted, remaining)` of `(4, 0)`, `(4, 3)` and `(0, 7)`. |
+| Call with negative stock or a negative request. | The precondition fails before the minimum is evaluated. |
+| Put the balance first and use `as plan` with `plan.granted` on its right. | Resolve one dependency. Evaluate the minimum once before computing the balance. |
+| Add a stored field with a default, leaving its equation out. | Name the missing field. An ordinary explicit constructor may still use the default. |
+| Add `plan.granted == requested` alongside the original grant equation. | Reject two definitions for the same field and show both. |
+| Define the whole allocation as well as its fields. | Reject mixed definitions. |
+| Write only `.remaining >= 0` for the balance. | Report a missing definition. A bound cannot produce the balance. |
+| Constrain an integer alias by `n >= 4` and `n <= 4`. | Reject even this unique solution. Write `n == 4` to compute it. |
+| Put the only equation under `Ok(x):`, reverse it or embed it in `and`. | No defining line. Preserve all those forms as checks with an explicit body. |
+| Compute the grant from the balance and the balance from the grant. | Reject with both field names in the cycle. |
+| Add `.granted <= requested` to a complete transformation. | Check it independently. It supplies no field. |
+| Add `.remaining > 0` to the original example. | A stock of four and request of seven violate the new obligation. Do not adjust the grant. |
+| Change the subtraction to `requested - .granted`. | Still computable. A separate stock conservation check fails for `(7, 4)`. |
+| Use a random draw, a recursive dependency or a mutable parameter. | Reject derivation before any solver runs. |
+| Add a registered model check that rejects the constructed value. | Preserve the check and handle failure as with ordinary construction. |
+| Change the guard to `<= 100`. | At 100 the new function returns true. A caller relying on room for one more item fails its own bound. |
+| Accept two requests of three against four units. Pass the original stock to both calls. | Both plans meet their contracts. A caller promising to grant at most four fails because it grants six. |
+| Restore `}:` and return a different calculation. | Check the authored body against the promises. Never replace it with a derived one. |
+| Move a complete contract to an abstract trait method. | It stays abstract. No default implementation appears. |
+
 ### Contracts and types
 
-9. A callable's contract must be part of its type. RFC 128's `__signature__()`, generated documentation, editor hover and `incan inspect` must report it, in the notation `Callable[(a: int, b: int) -> int] { ... }`. Parameter names used by a contract must appear in that notation.
+9. A callable's contract must be part of its type. RFC 128's `__signature__()`, generated documentation, editor hover and `incan inspect` must report it, in the notation `Callable[(a: int, b: int) -> int] { ... }`. Parameter names and return aliases used by a contract must appear in that notation.
 10. The type checker must consider only a callable's shape. Contracts are the verifier's concern, and overload resolution must ignore them.
-11. A callable fits a plain `Callable` of its shape, and its contract must then be checked at runtime when it starts, reported as `runtime_enforced`.
+11. A callable fits a plain `Callable` of its shape, and runtime enforcement must check preconditions on entry and postconditions on return, reported as `runtime_enforced`.
 12. A callable fits a type with a contract when it asks for no more and promises no less. Whether it fits is an ordinary obligation, with the ordinary outcomes.
 13. A method adopting a trait method must inherit its contract, and may ask for less and promise more under the same rule.
 14. Changing a public function's contract is an API change, and must be distinguishable from a change to its body in checked metadata and tooling.
@@ -376,7 +538,7 @@ A verification obligation is a compiler-generated question derived from checked 
 - values constructed for refined or constrained types;
 - assignments and returns into refined or constrained target types;
 - calls where caller code must establish callee preconditions;
-- function bodies where implementations must establish postconditions;
+- handwritten and derived bodies where implementations must establish postconditions, including the safety and construction obligations of each derived expression;
 - loop entries where invariants must initially hold;
 - loop bodies where invariants must be preserved;
 - loop termination hints where the checker must establish progress under the supported fragment.
@@ -440,10 +602,12 @@ The agent context graph must support these node kinds:
 - `runtime_check`: a generated or preserved runtime enforcement site.
 - `verification_receipt`: a cacheable proof or verification-result identity that records provider, configuration, assumptions, source identity, and checked fragment.
 - `verification_assumption`: a fact used by one or more verification results.
+- `derived_body`: an executable definition with source anchors for the ordered equations and construction site.
 - `contract_provenance`: an optional project-supplied origin, review, or approval record attached to an exact contract identity without changing proof semantics.
 
 The graph must support these edge kinds:
 
+- `computed_from`: from a derived body to the contract declarations that provide its computation.
 - `generates_obligation`: from a contract declaration or checked type to an obligation.
 - `checks_site`: from an obligation to the expression, statement, call, return, loop, or construction site it checks.
 - `has_result`: from an obligation to a verification result.
@@ -474,7 +638,7 @@ The block is in the signature rather than the body because a contract is a promi
 
 The proof-aware fragment is small enough to be useful and predictable, and its list is versioned. It must include:
 
-- integer comparisons and bounded integer arithmetic;
+- integer comparisons and bounded integer arithmetic, including the minimum of a nonempty integer list literal with built-in ordering and its equivalent positional form when available;
 - string length, prefix, suffix, containment, split, and pattern facts for a deliberately restricted regular-language fragment;
 - boolean connectives over supported predicates;
 - refined type bounds and validated newtype invariants;
@@ -494,6 +658,8 @@ An SMT solver works by being asked the opposite of what is wanted: "is there any
 Provider output must normalize into the Incan verification outcome vocabulary. Provider-specific details may be preserved in metadata, but user-facing diagnostics and graph facts should remain stable across provider changes where possible. Every result must record the provider and its version.
 
 ### Performance model
+
+Derivation itself must require no provider call, search or runtime constraint solving. Reuse typed expressions and their dependency order while the inputs to those decisions remain valid. In particular, changing a caller must not require deriving the callee again. Separate the cost of ordering expressions from the cost of proving obligations when measuring edit latency.
 
 Proof work primarily affects compile-time, check-time, editor, and CI latency. Parsing and typechecking contract expressions is ordinary compiler work, while provider-backed verification may add solver or analyzer cost. Implementations should therefore support deterministic budgets, incremental caching, and mode controls so ordinary development can choose between fast feedback and stricter proof.
 
@@ -567,6 +733,14 @@ Rejected. SMT-LIB, Z3 models, prover traces, or provider-specific proof objects 
 
 Rejected. "Contract syntax" compares the body positions. A decorator such as `@ensures(...)` takes an ordinary value, and a condition is not a value, so decorators would need special handling.
 
+### Reserve `result` or import all output fields
+
+A reserved name could capture existing code. Importing every field would make `day == day` ambiguous when the caller supplied a day. The dot makes ownership visible. A named alias gives a whole value a domain name at the point where its type is visible. A separate `returns:` section would duplicate equality on that name.
+
+### Require `return allowed` or solve the postconditions
+
+Spelling out `return allowed` would put an output name in scope before any return exists. When an equation already supplies the value, ending at the brace conveys the same decision. Searching for an answer to arbitrary conditions would put solver behavior and cost on the path to executable code. A developer who needs a search algorithm can write one and keep the contract to check it.
+
 ### Make the contract block ordinary type identity
 
 Rejected. If a contract changed what fits a plain `Callable`, a function with a contract could not be passed to `map`, `.then(...)` or a decorator, and every library would have to spell out contracts in its callback types.
@@ -576,6 +750,9 @@ Rejected. If a contract changed what fits a plain `Callable`, a function with a 
 Rejected. A built-in checker alone leaves arithmetic relations `unknown`, and an optional solver makes the same contract `proved` on one setup and `unknown` on another. The measured cost of pinning one is small next to the toolchain.
 
 ## Drawbacks
+
+A bodyless declaration makes the exact calculation a public promise when the function is exported. A different warehouse policy may then break callers. Keep a body and state only the guarantees callers need when the algorithm should remain private. A team must also test its equations against independent requirements. A plausible equation can compute exactly the wrong quantity.
+A dot saves a name but leaves readers to find the return type. This is easiest on short signatures. On long conditions, a domain name introduced with `as` can be clearer. Editors should show the receiver type on hover and offer only its visible members at the dot.
 
 This feature adds a new mental model: users must distinguish typechecking, runtime validation, proof, unknown proof results, unsupported fragments, and runtime fallback. Poor diagnostics would make that distinction frustrating.
 
@@ -603,10 +780,10 @@ This section is non-normative. The recommended architecture is to introduce a ve
 
 ## Layers affected
 
-- **Parser / AST**: contract blocks on functions, methods, closures and `Callable` types, and loop `invariant` and `decreases`, with source spans and formatting-preserving representation.
+- **Parser / AST**: contract blocks, optional return aliases and scoped leading-dot expressions on functions, methods, closures and `Callable` types, and loop `invariant` and `decreases`, with source spans and formatting-preserving representation.
 - **Typechecker / Symbol resolution**: contract expressions must be resolved, typed, checked for purity and supported names, connected to refined type facts, and rejected when they refer to unavailable values, invalid uses of `old(...)`, or local variables of the body.
 - **Semantic verification layer**: checked contracts, assumptions, branch facts, loop facts, type invariants, function summaries, and generated obligations must be represented independently of backend emission.
-- **IR Lowering**: lowering must preserve enough source and semantic identity for runtime checks, skipped checks, generated artifacts, and graph records to link back to obligations.
+- **IR Lowering**: derived definitions need ordered, single-evaluation computations and ordinary construction. Lowering must preserve enough source and semantic identity for runtime checks, skipped checks, generated artifacts, and graph records to link back to obligations.
 - **Emission**: generated Rust must preserve runtime validation by default, emit runtime checks for runtime-enforced obligations where sound, and skip checks only when a proved result covers the same property under recorded assumptions.
 - **Stdlib / Runtime (`loaves/stdlib/`)**: validation helpers, result/option predicates, assertion behavior, and domain constructors may need stable contract summaries that verification can trust.
 - **Formatter**: contract blocks and loop invariants should be formatted predictably and kept visually attached to what they constrain.
@@ -619,8 +796,9 @@ This section is non-normative. The recommended architecture is to introduce a ve
 ## Design Decisions
 
 - **Contracts are part of the signature.** A `{ }` block on the return, with `requires:`, `ensures:`, `decreases:` and `expects:` sections, on functions, methods and closures. Loop `invariant` and `decreases` stay at the start of the loop body, because a loop is not a declaration.
-- **`ensures:` uses patterns.** `Pattern: condition`, or a pattern with indented conditions, using ordinary match patterns. All matching arms apply, and no special result name exists.
-- **A contract is part of the callable's type.** It is read by asking the callable, and nobody writes a separate type. A plain `Callable` accepts any function of the right shape, with the contract checked at runtime on entry, and a function that depends on a callback's promises writes the contract inline. The type checker considers only shape, so Incan does not become a dependent-type language.
+- **Postconditions share one return value.** Prefer `.member` for its members, `-> T as name` to name the whole value and ordinary patterns for specific outcomes. All matching arms apply. A pattern never changes the implicit receiver.
+- **A contract is part of the callable's type.** It is read by asking the callable, and nobody writes a separate type. A plain `Callable` accepts any function of the right shape, with runtime checks at entry and return, and a function that depends on a callback's promises writes the contract inline. The type checker considers only shape, so Incan does not become a dependent-type language.
+- **A complete calculation can stand alone.** A bodyless free function needs a direct equation for the whole value or every stored field. A written body always wins. Derivation has no solver dependency and carries no independent verification claim.
 - **One fit rule.** Asking for no more and promising no less, for callbacks and for trait methods alike.
 - **What can be proved.** The versioned list in "Supported predicate fragment". Anything outside it reports `unsupported`.
 - **A contract that cannot be proved.** The build continues and checks it at runtime with a visible note. It is an error if it cannot be checked at runtime either. A violated contract is always a compile error.
