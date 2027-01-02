@@ -16,8 +16,10 @@ Run `incan run scripts/check_oven_test_list.incn [-- --root ROOT]`; it exits 1 a
 """
 
 from rust::std::env import args
+from rust::std::env::consts import OS
 from rust::std::process import exit
 from std.fs import Path
+from oven_test_ids import ONLY_ON_LIST, expected_on_host
 from oven_test_sources import listed_tests, loaf_tests
 from oven_test_literals import closing_quote, test_name
 from oven_test_imports import TestImports
@@ -83,7 +85,12 @@ pub def check(root: Path) -> Result[list[str], str]:
             defined.add(id)
             if root.joinpath(path).0 in scheduled_paths:
                 scheduled.add(id)
-    listed = set([line for line in source_lines(read(root.joinpath(LIST))?)? if line != ""])
+    roster = read(root.joinpath(LIST))?
+    # Validate every restriction before the installed gate. Compare definitions with the full, unfiltered list.
+    restrictions = read(root.joinpath(ONLY_ON_LIST))?
+    if let Err(message) = expected_on_host(roster, restrictions, str(OS)):
+        import_findings.append(message)
+    listed = set([line for line in source_lines(roster)? if line != ""])
     return Ok(differences(defined, listed, scheduled) + import_findings)
 
 
