@@ -150,7 +150,7 @@ def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -
         verify_product_publication(file, unit.unit)?
     relative = root + library
     record = unit_record(unit, profile, target, relative)
-    write_verified_record(artifacts.parent().joinpath("artifact.comic"), RecordCodec.comic([record])?)
+    write_verified_record(artifacts.parent().joinpath("artifact.comic"), RecordCodec.comic([record])?)?
     return Ok(PackedUnit(artifact=relative, record=record))
 
 
