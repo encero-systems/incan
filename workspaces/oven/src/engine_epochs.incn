@@ -32,15 +32,19 @@ from pub::incan_platform.store import (
 from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
 from observation import ReachRead, SourceReading, children, observe, trace
-from request_environment import environment_value
+from request_environment import environment_value, get_or
+from target_selection import compile_only, toolchain_host
+from link_scope import native_environment_selection
 from rust_freshness import environment_observation, refresh_environment
-from unit import describe, discovered_project
+from unit import UnitDescription, describe, discovered_project
 from unit_freshness import collected_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_program_reach, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.path_components import names_current_directory, path_below
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model CapturedRequest:
@@ -228,18 +232,24 @@ pub def observe_submit(
     project_library = submit.command != "check" and not is_editor_view(submit.view)
     # The selection beyond the profile (a diagnosis, debug information) names its own head as well as its epoch, so a
     # request never finds the head another selection settled. The ordinary selection adds nothing.
-    selection = InputSelection(
+    mut selection = InputSelection(
         command="run", profile=submit.input_selection, features=diagnostic_features()? + debug_info_selection(),
     )
-    # Earlier heads cached manifest declarations without Rust facet edges. Reobserve those inputs once on upgrade.
+    # Earlier heads cached identities without admitted inputs. Reobserve once rather than retain an incomplete hash.
     inputs = [
-        "settled-source-observation/5",
+        "settled-source-observation/6",
         str(project_library),
         project_view_source(submit.view),
         source.0,
         submit.input_selection,
         admitted.pin,
     ] + selection.features
+    # Both product choices are explicit, so an earlier marker-less capture cannot vouch for a linked program.
+    # Product mode shares its source observations across either direction.
+    selection.features.append(f"compile-only:{compile_only()}")
+    selection.features.extend(native_preparation_selection()?)
+    # Stored features are sorted; retain exact equality so an unchanged epoch needs no encoding.
+    selection.features = sorted(selection.features)
     head = f"incan.engine.capture-head\t{fingerprint(inputs)?}"
     before = store_result(admission.open(submit.view))?
     prior_revision, prior_identity, previous = previous_epoch(before, head)?
@@ -366,6 +376,22 @@ def diagnostic_features() -> Result[list[str], str]:
     match environment_value("OVEN_BODY_REFUSALS")?:
         Some(mode) => return Ok(["incan.body-refusal-list/1", "body-refusals:" + mode])
         None => return Ok([])
+
+
+def native_preparation_selection() -> Result[list[str], str]:
+    """
+    Bind policy and tool selections before either native shortcut, while sharing the source metadata head. The
+    vocabulary policy is an inline value, not a path; its exact content selects admission. Host-domain preparation
+    and C ABI checks can change a native result. Linker environment dimensions follow the full native key's rule.
+    """
+    mut selected = [
+        "vocabulary-policy:" + get_or("INCAN_VOCAB_POLICY", "locked-dependencies"),
+        "toolchain-host:" + toolchain_host(),
+        "c-abi-clang:" + get_or("INCAN_C_ABI_CLANG", ""),
+    ]
+    if let Some(environment) = native_environment_selection()?:
+        selected.extend(["native-environment:" + value for value in environment])
+    return Ok(selected)
 
 
 pub def after_projection(
@@ -530,8 +556,8 @@ def capture_selected_reach(captured: CapturedRequest, entry_only: bool) -> Resul
 
 def publication_sources(captured: Borrowed[CapturedRequest]) -> CapturedSources:
     """Keep source snapshots only with a compiler generation that consumes them for checks and builds alike."""
-    toolchain = captured.selected.toolchain
-    if toolchain.captured_source_inputs and toolchain.captured_source_checks:
+    let selected: Borrowed[SelectedHome] = captured.selected
+    if selected.supports_captured_sources():
         return CapturedSources(held=captured.readings)
     return CapturedSources()
 

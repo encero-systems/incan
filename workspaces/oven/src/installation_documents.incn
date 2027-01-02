@@ -10,6 +10,7 @@ from observation import file_digest, observe
 from toolchain_types import Toolchain
 from payload_types import InstalledPayload, PayloadAdmission
 from unit_publication import PUBLICATION_SCHEMA, recorded_facts, recorded_refusal, source_provenance, verified_payload
+from std.json import JsonValue
 
 
 pub model Captured:

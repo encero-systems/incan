@@ -10,9 +10,9 @@ from std.fs import Path
 from std.primitives.locking import LockGuard
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.path_components import is_portable_relative_path
-from pub::incan_platform.store import Snapshot, commit_pinned
+from pub::incan_platform.store import Transaction, Snapshot, commit_pinned
 from bakery import bakery, claim, fact_member, find, payload_current, prepare_seal, seal, staging
-from bakery_records import Fact
+from bakery_records import FactFile, Fact
 from files import make_directory, read_bytes, write
 from graph_bindings import BOUND, graph_directory
 from graph_store import (

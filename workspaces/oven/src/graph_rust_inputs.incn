@@ -15,6 +15,7 @@ from rust_freshness import dependency_arguments, dependency_inputs, library_key,
 from toolchain import Toolchain, rust_compiler
 from unit_freshness import Key, fingerprint
 from pub::incan_platform.path_components import path_below, place_below
+from bakery_records import Fact
 
 
 pub def prior_export(

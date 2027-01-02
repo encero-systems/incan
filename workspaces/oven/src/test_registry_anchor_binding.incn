@@ -1,6 +1,11 @@
-"""A request for a crate the unit's selection already pinned in its slot takes that entry."""
+"""Registry selection honors exact anchors and preferences while failed graphs do bounded work."""
 
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
+from registry_runtime_demand import RuntimeRegistryDemand
+from registry_profile_selection import ProfileClosure
+from registry_selection_search import RegistrySearch
+from rust::std::rc import Rc
+from std.tempfile import TemporaryDirectory
 
 
 def both_modes() -> list[str]:
@@ -92,7 +97,8 @@ pub def test_a_host_request_takes_the_host_build_a_root_before_it_pinned() -> Re
 pub def test_a_failed_selection_names_the_deepest_root_that_stopped_it() -> Result[None, str]:
     """
     One release producer of the first root conflicts with the installed pin and another passes; the root after it
-    has no compiled build. The refusal names the later root, not the earlier producer conflict.
+    has no compiled build. The refusal names the later root, not the earlier producer conflict. Counted failures,
+    transactional rollback, ambiguity and source phases preserve the same selection contract.
     """
     mut pinned = debug_unit("crates-io/xxx", "1.0.0", "xxx-pinned", "target", [], both_modes())
     mut other = debug_unit("crates-io/xxx", "1.0.0", "xxx-other", "target", [], both_modes())
@@ -116,4 +122,188 @@ pub def test_a_failed_selection_names_the_deepest_root_that_stopped_it() -> Resu
         Err(reason) =>
             assert "crates-io/zzz is not published" in reason, reason
             assert "conflicting with selected" not in reason, reason
+    repeated_preferences_controls()?
+    independent_choices_controls()?
+    rollback_controls()?
+    ambiguity_controls()?
+    source_phase_controls()?
+    return Ok(None)
+
+
+def release_entry(loaf: str, entry: str, dependencies: list[str] = []) -> RegistryUnit:
+    """One exact release producer whose closure realizes both version modes."""
+    return RegistryUnit(
+        loaf=loaf, version="1.0.0", domain="target", directory=entry, entry=entry,
+        dependencies=dependencies, profile="release", resolved_modes=Some(both_modes()),
+    )
+
+
+def target_request(loaf: str) -> RegistryDemand:
+    """A target-domain request for the fixture's first major version."""
+    return RegistryDemand(selection=RegistrySelection(loaf=loaf, requirement="1", features=[]), domain="target")
+
+
+def selection_search(
+    units: list[RegistryUnit], demands: list[RegistryDemand], installation: list[Tuple[str, str]],
+    allow_source: bool = false,
+) -> RegistrySearch:
+    """Build the same canonical root order and immutable catalog as public registry selection, exposing work counts."""
+    requests = {demand.key(): demand for demand in demands}
+    roots = [RuntimeRegistryDemand(demand=requests[key], versions=None) for key in sorted(requests.keys())]
+    chosen = ProfileClosure(
+        entries=Rc.new({unit.identity(): unit for unit in units}), chosen={}, profile="release",
+        allow_source=allow_source,
+    )
+    return RegistrySearch.create(roots, chosen, {}, [], installation, "release", "")
+
+
+def repeated_preferences_controls() -> Result[None, str]:
+    """Twenty-four singleton roots with repeated preference groups reach one late conflict with linear work."""
+    count = 24
+    mut units: list[RegistryUnit] = []
+    mut demands: list[RegistryDemand] = []
+    mut installed: list[Tuple[str, str]] = []
+    for index in range(count):
+        entry = f"root-{index}"
+        loaf = f"fixture/root-{index}"
+        units.append(release_entry(loaf, entry))
+        demands.append(target_request(loaf))
+        installed.append(("target", entry))
+    mut other_root = release_entry("fixture/root-0", "other-root")
+    other_root.resolved_modes = Some([])
+    units.append(other_root)
+    units.append(release_entry("fixture/zzz", "late", ["other-root"]))
+    demands.append(target_request("fixture/zzz"))
+    # The linked alternative realizes no root version mode; only the first singleton can satisfy its own request.
+    mut search = selection_search(units, demands, installed)
+    match search.resolve(0):
+        Ok(_) => return Err("a late root replaced an earlier exact producer")
+        Err(refusal) =>
+            assert refusal.depth == count, f"{refusal.depth}: {refusal.reason}"
+            assert "fixture/root-0" in refusal.reason and "conflicting with selected" in refusal.reason, refusal.reason
+    println(f"registry selection: {count} singleton roots, {search.attempts} candidate attempts")
+    assert search.attempts <= 8 * count, f"singleton preference attempts: {search.attempts}"
+    return Ok(None)
+
+
+def independent_choices_controls() -> Result[None, str]:
+    """Failed suffixes ignore earlier independent choices and are not searched once per producer combination."""
+    count = 12
+    mut units: list[RegistryUnit] = []
+    mut demands: list[RegistryDemand] = []
+    for index in range(count):
+        loaf = f"fixture/choice-{index}"
+        units.append(release_entry(loaf, f"first-{index}"))
+        units.append(release_entry(loaf, f"second-{index}"))
+        demands.append(target_request(loaf))
+    demands.append(target_request("fixture/zzz-missing"))
+    mut search = selection_search(units, demands, [])
+    match search.resolve(0):
+        Ok(_) => return Err("an absent final root was selected")
+        Err(refusal) =>
+            assert refusal.depth == count, f"{refusal.depth}: {refusal.reason}"
+            assert "fixture/zzz-missing is not published" in refusal.reason, refusal.reason
+    println(f"registry selection: {count} independent roots, {search.attempts} candidate attempts")
+    assert search.attempts <= 8 * count, f"independent alternative attempts: {search.attempts}"
+    assert search.cache_hits > 0, "independent alternatives did not reuse a failed suffix"
+    return Ok(None)
+
+
+def rollback_controls() -> Result[None, str]:
+    """A failed preferred branch releases its partial pins, visits and source state before another producer is tried."""
+    for failure in ["cycle", "refusal", "profile", "missing"]:
+        mut child = release_entry("fixture/child", "bad-child")
+        if failure == "cycle":
+            child.dependencies = ["bad-root"]
+        elif failure == "refusal":
+            child.refusal = "the fixture child was withdrawn"
+        elif failure == "profile":
+            child.profile = "debug"
+        else:
+            child.dependencies = ["absent-child"]
+        failed = release_entry("fixture/root", "bad-root", [child.entry])
+        accepted = release_entry("fixture/root", "good-root", ["good-child"])
+        good_child = release_entry("fixture/child", "good-child")
+        registry = RegistryUnits(
+            units=[failed, accepted, child, good_child], search=[], installation_bindings=[("target", failed.entry)],
+        )
+        request = target_request("fixture/root")
+        selected = registry.select([request], "release")?
+        assert selected.bindings[request.key()] == accepted.entry, f"{failure}: {selected.bindings}"
+        assert sorted([unit.entry for unit in selected.units]) == ["good-child", "good-root"], failure
+    return Ok(None)
+
+
+def ambiguity_controls() -> Result[None, str]:
+    """Distinct coherent answers remain ambiguous, while a repeated preference for one answer does not create a tie."""
+    first = release_entry("fixture/root", "first")
+    second = release_entry("fixture/root", "second")
+    request = target_request("fixture/root")
+    mut search = selection_search([first, second], [request], [])
+    solutions = search.resolve(0).map_err((refusal) => refusal.reason)?
+    assert len(solutions) == 2, f"distinct solutions: {len(solutions)}"
+    assert solutions[0].1[request.key()] != solutions[1].1[request.key()], "one answer was counted twice"
+    registry = RegistryUnits(units=[first, second], search=[])
+    match registry.select([request], "release"):
+        Ok(_) => return Err("two coherent producers were selected without an exact binding")
+        Err(reason) => assert "ambiguous compiled registry closure" in reason, reason
+    preferred = RegistryUnits(units=[first, second], search=[], installation_bindings=[("target", first.entry)])
+    assert preferred.select([request], "release")?.bindings[request.key()] == first.entry
+
+    # Exact bindings retain their full closure footprint even when synthetic callers bind another loaf's entry.
+    left = release_entry("fixture/x", "left")
+    right = release_entry("fixture/x", "right")
+    alpha = target_request("fixture/alpha")
+    zeta = target_request("fixture/zeta")
+    cross = RegistryUnits(
+        units=[release_entry(alpha.selection.loaf, "alpha-left", [left.entry]),
+               release_entry(alpha.selection.loaf, "alpha-right", [right.entry]), left, right],
+        search=[], bindings={zeta.key(): right.entry}, installation_bindings=[("target", "alpha-left")],
+    ).select([alpha, zeta], "release")?
+    assert cross.bindings[alpha.key()] == "alpha-right"
+    # A bound root previously skipped malformed unselected catalog rows; preparing choices must still defer them.
+    mut malformed = first.clone()
+    malformed.entry = "malformed"
+    malformed.version = "not-a-version"
+    anchored = RegistryUnits(units=[first, malformed], search=[], anchors=[("target", first.entry)])
+    assert anchored.select([request], "release")?.bindings[request.key()] == first.entry
+    return Ok(None)
+
+
+def source_phase_controls() -> Result[None, str]:
+    """Source retries retain compiled choices, plan artifact-free work, and refuse revoked or unavailable archives."""
+    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    archive = temporary.path().joinpath("source.loaf")
+    archive.write_text(
+        "selection checks availability; a producer verifies the admitted archive bytes", "utf-8", "strict", None,
+    ).map_err((error) => error.message())?
+    mut source = release_entry("fixture/root", "source")
+    source.profile = ""
+    source.directory = ""
+    source.source_archive = archive.0
+    source.source_digest = "admitted-source-digest"
+    source.refusal = "no earlier compiled producer"
+    compiled = release_entry("fixture/root", "compiled")
+    root = target_request("fixture/root")
+    available = RegistryUnits(
+        units=[source, compiled], search=[], installation_bindings=[("target", source.entry)],
+    )
+    assert available.select([root], "debug")?.bindings[root.key()] == compiled.entry
+    mut other = source.clone()
+    other.loaf = "fixture/zzz-source"
+    other.entry = "other-source"
+    later = target_request(other.loaf)
+    mixed = RegistryUnits(
+        units=[source, compiled, other], search=[], installation_bindings=[("target", source.entry)],
+    ).select([root, later], "release")?
+    assert mixed.bindings[root.key()] == compiled.entry, "a later source miss displaced a compiled root"
+    assert mixed.bindings[later.key()] == other.entry
+    planned = [unit for unit in mixed.units if unit.entry == other.entry]
+    assert len(planned) == 1 and planned[0].profile == "" and planned[0].artifact == ""
+    mut unavailable = other.clone()
+    unavailable.source_archive = archive.0 + ".absent"
+    assert RegistryUnits(units=[unavailable], search=[]).select([later], "release").is_err()
+    mut revoked = other.clone()
+    revoked.revoked = true
+    assert RegistryUnits(units=[revoked], search=[]).select([later], "release").is_err()
     return Ok(None)

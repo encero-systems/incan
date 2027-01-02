@@ -4,7 +4,8 @@ from rust::std::process import id
 from rust::std::rc import Rc
 from loaf.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
 from loaf.store import sync_pages
-from loaf.store.index import Entry, IndexCursor, Location, insert
+from loaf.store.frame_location import Location
+from loaf.store.index import Entry, IndexCursor, insert
 from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.index import installed_reference, page_directory
 from loaf.store.files import (
@@ -13,7 +14,7 @@ from loaf.store.files import (
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
 from loaf.store.page_request import begin_page_request, end_page_request
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.releases import recover_releases
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 
@@ -46,8 +47,8 @@ model PendingFrame:
 class CompactionWriter:
     """A bounded batch of admitted frames and the already installed roots for each output view."""
 
-    pub root: Path
-    pub staged: Path
+    pub root: StorePath
+    pub staged: StorePath
     pub ceiling: int
     pub frame_limit: int
     pub io_buffer: int
@@ -169,12 +170,12 @@ class CompactionWriter:
             Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "an index frame disappeared"))
 
 
-pub def compact(root: Path) -> Result[Snapshot, StoreError]:
+pub def compact(root: StorePath) -> Result[Snapshot, StoreError]:
     """Rewrite each view without changing any record or tombstone and return the new physical selection."""
     return compact_bounded(root, COMPACTION_BYTES).map((report) => report.snapshot)
 
 
-pub def compact_bounded(root: Path, working_bytes: int) -> Result[RewriteReport, StoreError]:
+pub def compact_bounded(root: StorePath, working_bytes: int) -> Result[RewriteReport, StoreError]:
     """Traverse view roots in order and publish all replacements after their bounded writes are durable."""
     if working_bytes <= 0:
         return Err(failure(

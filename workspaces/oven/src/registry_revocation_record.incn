@@ -12,7 +12,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import Transaction, put, revisions_with_prefix
+from pub::incan_platform.store import Snapshot, Transaction, put, revisions_with_prefix
 from home_paths import installation_catalog
 from registry_revocation import VerifiedRevocation
 from store_path_conversion import snapshot

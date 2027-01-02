@@ -33,7 +33,7 @@ from rust_activation import ActivationPurpose, DependencyDomain
 from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
 from link_policy import RECORDED_LINKER_ARGUMENT
 from target_selection import compile_only
-from target_link import ShippedHostUnit, PLAN_ARGUMENT, cross_link, shipped_host_units, target_code_options
+from target_link import CrossLink, ShippedHostUnit, PLAN_ARGUMENT, cross_link, shipped_host_units, target_code_options
 from target_selection import (
     cross_target, host_program, output_profile, rustc_target_arguments, selected_target, toolchain_host,
     toolchain_linker,
@@ -55,6 +55,7 @@ from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
 from rust_scheduler import RustWorkerProgram
 from rust_registry import registry_selection, selected_source_registry
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.registry_request import RegistryRequest
 
 
 pub model BuiltUnit:
@@ -162,8 +163,9 @@ pub model RustBuild:
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
     pub preparation: Option[PreparationEvidence] = None
-    # The toolchain's own search directories. An Incan provider's native closure leaves them to the search index, so a
-    # Rust facet, which rustc links directly, searches them beside the registry's.
+    # The directories of the toolchain's search index (`indexed_directories`). An Incan provider's native closure
+    # leaves them to the search index, so a Rust facet, which rustc links directly, searches them beside the
+    # registry's.
     pub toolchain_search: list[str] = []
     # One installed generation is selected for the whole build, including Incan providers.
     pub toolchain: Option[Toolchain] = None
@@ -386,7 +388,7 @@ def select_platform_link(
     Frame the effective platform link, including the SDK and tools chosen by the Apple system driver, or the target's
     platform files and link tools in a cross build.
     """
-    mut selected = None
+    mut selected: Option[CrossLink] = None
     if not host_domain and cross_target() != "":
         selected = cross_link()?
     if let Some(cross) = selected:

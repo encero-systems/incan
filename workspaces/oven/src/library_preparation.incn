@@ -15,6 +15,7 @@ from toolchain import Toolchain
 from unit import UnitDescription
 from loaf.unit_freshness import unit_key
 from unit_rust import keyed_library_is_sealed, prepare_native, with_callable_products
+from unit_freshness import Key
 
 
 pub model LinkingUnit:

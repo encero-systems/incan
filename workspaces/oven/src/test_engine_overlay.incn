@@ -14,9 +14,12 @@ from engine_overlay import (
     report_document,
 )
 from files import json_text, parse_json
+from generation_folders import generation_folder
+from overlay_location import bakery_places, editor_directory
 from overlay_request import OverlayDocuments, parse_document_changes, parse_serve, parse_served
 from scratch import scratch_directory, wait_past_ticks
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import FORMAT_GENERATION
 
 
 pub def test_editor_views_are_named_per_project_view() -> Result[None, str]:
@@ -83,6 +86,47 @@ pub def test_the_overlay_root_mirrors_the_program_and_places_the_buffer() -> Res
     println(f"editor mirror repair: n={len(ordered)}, median={ordered[15]} ns, worst={ordered[30]} ns")
     assert mirror_into(mirror, program, overlay, "main.incn", edited_buffer)? == 0
     assert mirror.read_files == 0 and mirror.read_bytes == 0, "an unchanged mirror reread the repaired source"
+    return Ok(None)
+
+
+pub def test_a_project_that_holds_its_bakery_mirrors_none_of_it() -> Result[None, str]:
+    """
+    A Bakery inside the project, with the editor trees beside its store, is no source of the project: mirroring it
+    would copy each mirror into the next one. An earlier copy of it leaves the mirror.
+    """
+    scratch = scratch_directory()?
+    program = io_result(scratch.path().resolve())?.joinpath("program")
+    location = program.joinpath("caches/bakery")
+    store = generation_folder(location, FORMAT_GENERATION)
+    overlay = editor_directory(store).joinpath("editor-view")
+    for folder in [store, program.joinpath("caches/notes")]:
+        io_result(folder.mkdir(true, true))?
+    write(program.joinpath("main.incn"), "from helper import value\n")?
+    write(program.joinpath("caches/notes/kept.incn"), "kept\n")?
+    write(store.joinpath("payload.incn"), "stored\n")?
+    excluded = bakery_places(store, program)?
+    assert "caches/bakery" in excluded.places and "caches" not in excluded.places
+    io_result(program.joinpath("alias").symlink_to(location))?
+    io_result(program.joinpath("through").symlink_to(program.joinpath("caches")))?
+    mut mirror = OverlayMirror()
+    earlier = overlay.joinpath("caches/bakery/editor")
+    io_result(earlier.mkdir(true, true))?
+    io_result(program.joinpath("active").symlink_to(overlay))?
+    io_result(overlay.joinpath("alias").mkdir(true, true))?
+    write(overlay.joinpath("alias/stale.incn"), "earlier copy\n")?
+    siblings = {"caches/bakery/editor/open.incn": "excluded buffer\n", "notes/open.incn": "ordinary buffer\n"}
+    for _repeat in range(3):
+        _ = mirror_into(mirror, program, overlay, "main.incn", "# unsaved\n", siblings, excluded)?
+        assert read(overlay.joinpath("caches/notes/kept.incn"))? == "kept\n"
+        assert read(overlay.joinpath("through/notes/kept.incn"))? == "kept\n"
+        assert read(overlay.joinpath("notes/open.incn"))? == "ordinary buffer\n"
+        for omitted in ["caches/bakery", "alias", "active", "through/bakery"]:
+            assert not overlay.joinpath(omitted).exists(), omitted
+    assert mirror_into(mirror, program, overlay, "caches/bakery/editor/open.incn", "buffer", {}, excluded).is_err()
+    assert read(store.joinpath("payload.incn"))? == "stored\n"
+    # A Bakery elsewhere leaves every project folder a source.
+    elsewhere = generation_folder(scratch.path().joinpath("elsewhere"), FORMAT_GENERATION)
+    assert len(bakery_places(elsewhere, program)?.places) == 0
     return Ok(None)
 
 

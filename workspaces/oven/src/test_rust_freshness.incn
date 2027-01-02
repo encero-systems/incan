@@ -10,6 +10,7 @@ from codegen import native_arguments, remap_arguments, rust_arguments, unit_meta
 from std.environ import get_or
 from std.fs import Path
 from files import read, read_bytes, read_json, remove
+from generation_folders import generation_folder
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
 from home_paths import TOOLCHAIN, installed_native_state
@@ -59,6 +60,7 @@ from unit_freshness import Key, artifact_identity, record, fingerprint
 from freshness_fixtures import Pass, counted_rust_compilers, fixture, make_executable, write
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import FORMAT_GENERATION
 
 
 pub def test_a_rust_producer_keeps_its_first_portable_observations() -> Result[None, str]:
@@ -300,7 +302,7 @@ def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, st
     """An ordinary build reuses an independent companion, refreshes its selected producer, and preserves it on refusal."""
     root = io_result(scratch.resolve())?
     project = root.joinpath("two-native-binaries")
-    store = root.joinpath("two-native-binaries-bakery")
+    store = generation_folder(root.joinpath("two-native-binaries-bakery"), FORMAT_GENERATION)
     driver = "split-driver"
     companion = "split-companion"
     mut manifest = "[project]\nname='split-native-binaries'\nversion='0.1.0'\n"

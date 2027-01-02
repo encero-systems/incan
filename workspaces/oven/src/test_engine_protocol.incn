@@ -9,6 +9,7 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from files import write, json_text, parse_json
+from generation_folders import generation_folder
 from bakery import find
 from bakery_roots import Collected, collect, leased_units
 from bakery_selection_roots import native_selection_roots
@@ -31,7 +32,9 @@ from engine_client import service_generation, service_identity
 from engine_environment import encode_entries
 from request_environment import begin_environment, end_environment
 from compiler_worker import relay_console
-from pub::incan_platform.store import SnapshotAdmission, Transaction, durable_commits, begin, get, put, commit, commit_group
+from pub::incan_platform.store import (
+    FORMAT_GENERATION, SnapshotAdmission, Transaction, durable_commits, begin, get, put, commit, commit_group,
+)
 from store_path_conversion import compact, snapshot, store_path
 from engine_proofs import report
 from std.json import JsonValue, parse
@@ -901,7 +904,7 @@ def check_collection_during_execution() -> Result[None, str]:
     # 1. The barrier's marker paths are written into the program as literals.
     source = write_barrier_program(root.joinpath("project"), barrier)?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    store = root.joinpath("store")
+    store = generation_folder(root.joinpath("store"), FORMAT_GENERATION)
     # 2. The program is alive at the barrier when collection runs; it must still finish once released.
     for _turn in range(2):
         mut child = run_to_barrier(binary, source, store, barrier)?

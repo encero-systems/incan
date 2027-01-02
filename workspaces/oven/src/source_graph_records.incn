@@ -6,7 +6,7 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
-from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, read_page_lanes
+from record_pages import PageEnvelope, PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, read_page_lanes
 
 const SOURCES: bytes = b"srcgrp\x00"
 const IMPORTS: bytes = b"srcimp\x00"

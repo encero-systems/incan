@@ -12,6 +12,7 @@ from pub::incan_platform.process_lease import ProcessLease, held, hold, hold_for
 from files import make_directory, read
 from observation import query_status
 from unit_freshness import fingerprint
+from pub::incan_platform.store.path import StorePath
 
 const SEQUENCE: str = "sequence="
 

@@ -10,7 +10,7 @@ use super::{
     RustItemKind, RustItemMetadata, RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind,
     RustModuleInfo, RustParam, RustPayloadCarrier, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo,
     RustTypeMetadataCompleteness, RustTypeShape, RustVariantInfo, RustVisibility, Ty, TyCtxt, TypeFoldable, TypeFolder,
-    display, macro_forms, resolve, sym, ty, visible_path,
+    display, macro_forms, printed, resolve, sym, ty, visible_path,
 };
 use incan_lang::interop::metadata::{
     RustImplPredicateEvidence, RustImplTemplate, RustNativePredicate, RustNativePredicateRequirement, RustSizeEvidence,
@@ -763,7 +763,8 @@ fn impl_predicate_evidence(tcx: TyCtxt<'_>, implementation: DefId) -> RustImplPr
         .instantiate_identity()
         .skip_normalization();
     let complete = projected_type_arguments(reference.args) && !reference.self_ty().has_aliases();
-    let native_reference = (!complete).then(|| ty::print::with_no_trimmed_paths!(reference.to_string()));
+    let native_reference =
+        (!complete).then(|| printed(tcx, || ty::print::with_no_trimmed_paths!(reference.to_string())));
     let self_regions = if !complete && projected_type_arguments(&reference.args[1..]) {
         self_regions(tcx, reference.self_ty())
     } else {
@@ -784,7 +785,7 @@ fn impl_predicate_evidence(tcx: TyCtxt<'_>, implementation: DefId) -> RustImplPr
             }
         }
         native_predicates.push(RustNativePredicate {
-            clause: ty::print::with_no_trimmed_paths!(clause.to_string()),
+            clause: printed(tcx, || ty::print::with_no_trimmed_paths!(clause.to_string())),
             satisfied: closed_native_predicate(tcx, clause),
             requirement: native_predicate_requirement(tcx, clause.kind()),
         });

@@ -4,7 +4,7 @@ from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.fs import Path
 from pub::incan_registry_contract import FileStatement, RecordCodec, Event, EventFile
-from pub::incan_registry_contract.statement import StatementKind as FileKind
+import pub::incan_registry_contract.statement
 from pub::incan_registry_contract.audit_feed import (
     Checkpoint as FeedCheckpoint, Envelope, FeedHead, FeedSegment, SEGMENT_SIZE, SegmentSummary, Statement, Transition,
 )
@@ -13,7 +13,7 @@ from registry_feed_lines import FeedEnvelope, transition_seed
 from registry_feed_state import FeedState, event_digest, event_file, event_subject, signature
 from registry_advisory import VerifiedAdvisory
 from registry_revocation import VerifiedRevocation
-from registry_trust import Root, StatementKind, VerifiedStatement, verify_digest
+from registry_trust import Signature, StatementSubject, Root, StatementKind, VerifiedStatement, verify_digest
 from files import read_bytes
 from pub::incan_platform.error_text import io_result
 
@@ -169,7 +169,7 @@ pub class FeedReader:
             revocations=state.revocations, observation=saved, authority=state))
 
     pub def file_statement(
-        self, audit: VerifiedAudit, data: bytes, payload: bytes, kind: FileKind, path: str,
+        self, audit: VerifiedAudit, data: bytes, payload: bytes, kind: statement.StatementKind, path: str,
     ) -> Result[VerifiedStatement, str]:
         """
         Verify one fetched file by the statement served beside it.
@@ -196,13 +196,13 @@ pub class FeedReader:
                 + "fetch the file again once the registry has signed it with a key in force")
         signer = audit.authority.signer_at(value.key, value.sequence)?
         selected = match kind:
-            FileKind.Index => StatementKind.Index
-            FileKind.Manifest => StatementKind.Manifest
-            FileKind.Policy => StatementKind.Policy
+            statement.StatementKind.Index => StatementKind.Index
+            statement.StatementKind.Manifest => StatementKind.Manifest
+            statement.StatementKind.Policy => StatementKind.Policy
         verified = verify_digest(signer, selected, value.sequence, actual, signature(value.signature)?, path=Some(path))
             .map_err((reason) => f"{path}: {reason}")?
         # 3. Index statements are signed again whenever an event changes their package.
-        if kind == FileKind.Index:
+        if kind == statement.StatementKind.Index:
             if not path.startswith("index/"):
                 return Err(f"{path}: an index statement must name a file below index/")
             package = path[6:]

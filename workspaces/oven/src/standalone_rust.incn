@@ -16,7 +16,7 @@ from build_state import decoded_build_state
 from rust_registry import read_registry_units
 from registry_profile_bakes import realize_profiles
 from provider_body_work import ProviderBodyWork
-from registry_units import RegistrySelection
+from pub::incan_registry_contract.registry_request import RegistryRequest
 from rust_target import decoded
 from registry_units import RegistryDemand, RegistryUnits
 from registry_binding import PublishedRegistryBindings, RegistryBindings
@@ -28,6 +28,7 @@ from unit import UnitDescription
 from unit_freshness import fingerprint, graph_imports, unit_key
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def standalone_crates(
@@ -112,10 +113,8 @@ pub def bind_published(
                 for entry in entries:
                     if ("target", entry) not in bound.anchors:
                         bound.anchors.append(("target", entry))
-            PublishedRegistryBindings.Stale(receipt) =>
-                notice = (
-                    f"Setting aside stale native closure {closure.0}: registry store receipt is missing: {receipt}\n"
-                )
+            PublishedRegistryBindings.Stale(reason) =>
+                notice = f"Setting aside stale native closure {closure.0}: {reason}\n"
                 show_compiler_warnings(notice.encode("utf-8"), toolchain.request_console.unwrap_or(toolchain.console))?
     for closure, paths in published_bindings(unit, toolchain, roots, true)?:
         match bindings.bound_entries(bound.units, paths)?:
@@ -123,8 +122,7 @@ pub def bind_published(
                 for entry in entries:
                     if ("target", entry) not in bound.installation_bindings:
                         bound.installation_bindings.append(("target", entry))
-            PublishedRegistryBindings.Stale(receipt) =>
-                return Err(f"{closure.0}: registry store receipt is missing: {receipt}")
+            PublishedRegistryBindings.Stale(reason) => return Err(f"{closure.0}: {reason}")
     return Ok(bound)
 
 
@@ -152,8 +150,7 @@ pub def bind_linked_support(
                 for entry in entries:
                     if ("target", entry) not in bound.anchors:
                         bound.anchors.append(("target", entry))
-            PublishedRegistryBindings.Stale(receipt) =>
-                return Err(f"{closure.0}: registry store receipt is missing: {receipt}")
+            PublishedRegistryBindings.Stale(reason) => return Err(f"{closure.0}: {reason}")
     return Ok(bound)
 
 
@@ -277,7 +274,7 @@ def retain_imports(path: Path, identity: str, records: list[RustImportRequest]) 
 
 def merged_requests(
     requests: list[RustImportRequest], installed: list[NativeCrate],
-) -> Result[dict[str, RegistrySelection], str]:
+) -> Result[dict[str, RegistryRequest], str]:
     """Merge registry requests. A version or feature request can select a registry binding over an installed alias."""
     mut versions: dict[str, str] = {}
     mut features: dict[str, list[str]] = {}
@@ -296,10 +293,10 @@ def merged_requests(
         if name in versions and versions[name] != requirement:
             return Err(f"Rust crate `{name}` has conflicting inline versions: {versions[name]} and {requirement}")
         versions[name] = requirement
-    mut selections: dict[str, RegistrySelection] = {}
+    mut selections: dict[str, RegistryRequest] = {}
     for name in sorted([name for name in features.keys()]):
         if name in versions:
-            selections[name] = RegistrySelection(
+            selections[name] = RegistryRequest(
                 loaf=f"crates-io/{name}",
                 requirement=versions[name],
                 features=features[name],
@@ -315,13 +312,13 @@ def merged_requests(
     return Ok(selections)
 
 
-def known_registry_request(name: str) -> Result[Option[RegistrySelection], str]:
+def known_registry_request(name: str) -> Result[Option[RegistryRequest], str]:
     """Read the default registry request from the standard packages' authored dependency declarations."""
     for intent in standard_intents()?:
         for request in intent.rust_inputs:
             if request.alias == name and request.loaf == Some(f"crates-io/{name}") and request.version != "":
                 return Ok(Some(
-                    RegistrySelection(
+                    RegistryRequest(
                         loaf=f"crates-io/{name}", requirement=request.version, features=request.features,
                         default_features=request.default_features,
                     ),

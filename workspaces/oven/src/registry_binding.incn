@@ -12,15 +12,26 @@ from unit_publication import registry_entry_location
 
 
 enum RegistryBinding:
-    """The selected entry for a reference, or the reason it carries no binding."""
+    """The selected entry for a reference, or why the selected registry cannot supply the one it names."""
 
     Local
     Missing(str)
     Selected(int)
 
 
+enum RegistryPayload:
+    """What a registry's record says of one entry's payload."""
+
+    NoRecord
+    NoEntry
+    Attested(str)
+
+
 pub enum PublishedRegistryBindings:
-    """The selected entry identities of a native closure or the missing receipt that stales it."""
+    """
+    The selected entry identities of a native closure, or why it is out of date: it was made with a registry whose
+    record is gone or whose entry the selected one does not hold, as after an upgrade. Its owner builds it again.
+    """
 
     Current(list[str])
     Stale(str)
@@ -51,19 +62,19 @@ pub model RegistryBindings:
         """
         match self.binding(units, recorded)?:
             RegistryBinding.Local => return Ok(None)
-            RegistryBinding.Missing(closure) => return Err(f"registry store receipt is missing: {closure}")
+            RegistryBinding.Missing(reason) => return Err(reason)
             RegistryBinding.Selected(slot) => return Ok(Some(slot))
 
     pub def bound_entries(
         mut self, units: Borrowed[list[RegistryUnit]], paths: list[str],
     ) -> Result[PublishedRegistryBindings, str]:
-        """Return the entries of one current record or identify its missing store."""
+        """Return the entries of one current record or say why the record is out of date."""
         mut result: list[str] = []
         for path in paths:
             match self.binding(units, Path(path)).map_err((reason) => f"{path}: {reason}")?:
                 RegistryBinding.Local => pass
-                RegistryBinding.Missing(receipt) =>
-                    return Ok(PublishedRegistryBindings.Stale(receipt))
+                RegistryBinding.Missing(reason) =>
+                    return Ok(PublishedRegistryBindings.Stale(reason))
                 RegistryBinding.Selected(slot) =>
                     entry = units[slot].entry
                     if entry not in result:
@@ -71,38 +82,53 @@ pub model RegistryBindings:
         return Ok(PublishedRegistryBindings.Current(result))
 
     def binding(mut self, units: Borrowed[list[RegistryUnit]], recorded: Path) -> Result[RegistryBinding, str]:
-        """Require the selected catalog to attest the recorded entry's exact payload."""
+        """
+        Require the selected catalog to attest the recorded entry's exact payload.
+
+        1. An entry its own record or the selected catalog does not hold is absent, never another entry's stand-in.
+        2. An entry both hold must have one payload. A catalog that its own record contradicts is refused.
+        """
         if let Some((store, entry)) = registry_entry_location(recorded):
             receipt = store.parent().joinpath(INSTALLED_REGISTRY)
+            # 1. A reference that follows the toolchain names an earlier toolchain's entry inside the selected store.
             expected = match self.payload(receipt, entry)?:
-                Some(digest) => digest
-                None => return Ok(RegistryBinding.Missing(receipt.0))
+                RegistryPayload.Attested(digest) => digest
+                RegistryPayload.NoRecord =>
+                    return Ok(RegistryBinding.Missing(f"registry store receipt is missing: {receipt.0}"))
+                RegistryPayload.NoEntry =>
+                    return Ok(RegistryBinding.Missing(f"{receipt.0} has no registry entry {entry}"))
             if entry not in self.entries:
-                return Err(f"recorded registry entry {entry} with payload {expected} is absent from the catalog")
+                return Ok(RegistryBinding.Missing(
+                    f"recorded registry entry {entry} with payload {expected} is absent from the catalog",
+                ))
+            # 2. Both records name this entry, so they must name the same bytes.
             slot = self.entries[entry].clone()
             selected_receipt = Path(units[slot].directory).parent().parent().parent().joinpath(INSTALLED_REGISTRY)
             selected = match self.payload(selected_receipt, entry)?:
-                Some(digest) => digest
-                None => return Err(f"selected registry store receipt is missing: {selected_receipt.0}")
+                RegistryPayload.Attested(digest) => digest
+                RegistryPayload.NoRecord =>
+                    return Err(f"selected registry store receipt is missing: {selected_receipt.0}")
+                RegistryPayload.NoEntry =>
+                    return Err(f"{selected_receipt.0}: no registry payload for selected entry {entry}")
             if selected != expected:
                 return Err(f"registry entry {entry} records payload {expected}, catalog has {selected}")
             return Ok(RegistryBinding.Selected(slot))
         return Ok(RegistryBinding.Local)
 
-    def payload(mut self, closure: Path, entry: str) -> Result[Option[str], str]:
+    def payload(mut self, closure: Path, entry: str) -> Result[RegistryPayload, str]:
         """Read only one linking projection per owning catalog and require a portable payload identity."""
         if closure.0 not in self.externs:
             if closure.0 in self.missing:
-                return Ok(None)
+                return Ok(RegistryPayload.NoRecord)
             match self.readings.registry_if_present(closure)?:
                 Some(receipt) => self.externs[closure.0] = json_result(receipt.require("externs"))?
                 None =>
                     self.missing.add(closure.0)
-                    return Ok(None)
-        external = json_result(self.externs[closure.0].require(entry)).map_err(
-            (reason) => f"{closure.0}: no registry payload for entry {entry}: {reason}",
-        )?
+                    return Ok(RegistryPayload.NoRecord)
+        external = match self.externs[closure.0].get(entry):
+            Some(found) => found
+            None => return Ok(RegistryPayload.NoEntry)
         digest = "sha256:" + required_text(external, "payload_digest")?
         if not fact_digest(digest):
             return Err(f"{closure.0}: invalid payload identity {digest} for registry entry {entry}")
-        return Ok(Some(digest))
+        return Ok(RegistryPayload.Attested(digest))

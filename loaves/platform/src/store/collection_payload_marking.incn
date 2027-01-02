@@ -4,7 +4,7 @@ from rust::std::sync import Arc
 from loaf.store.codec import frame_identity
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure
-from loaf.store.index import Location
+from loaf.store.frame_location import Location
 from loaf.store.work_budget import COLLECTION_WORK_BYTES, inventory_bytes
 
 

@@ -31,17 +31,17 @@ from home import dependency_artifact_dir
 from intake import admission_lines, read_project, source_root_of, entry_selection, entry_source
 from files import json_text, read
 from manifest_tolerance import tolerated_warnings
-from unit import command_project, describe, project_root_of, retired_refusal, with_c_abi_target
+from unit import UnitDescription, command_project, describe, project_root_of, retired_refusal, with_c_abi_target
 from project_files import LOCK_NAME, MANIFEST_NAME, discover_project_file, start_project_file_checks
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
-from incan_units import ProgramLaunch, make_unit, program_binary, report_dependencies
+from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
 from rust_caller_standard import install_standard_caller
 from standard_native_publication import publish_prepared as publish_standard_native
 from toolchain_native import describe_standard
 from rust_unit_receipts import inspect_caller_plan
-from rust_worker_reply import publish_worker_reply
+from rust_worker_reply import RustWorkerReply, publish_worker_reply
 from rust_lint import lint_rust
 from rust_build import RustBuild
 from rust_registry import read_registry_units
@@ -112,6 +112,10 @@ from pub::incan_platform.children import adopt_receipt_run, finish_receipt_run
 from trace_adapter import finish as finish_trace, keeps_work_records, notice_former_compiler_variables
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.trace.schema import Clock
+from rust_binaries import BuiltBinary
+from search_index import indexed_directories
+from toolchain_types import Toolchain
 
 # The commands that begin an installation command record before they read the installation.
 const INSTALLATION_COMMANDS: FrozenList[str] = [
@@ -458,7 +462,7 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
     if command == "fetch":
         match parse_fetch(rest):
             Err(reason) => argument_error(command, reason)
-            Ok(request) => finish(command, fetch_project(request).map((_) => 0))
+            Ok(request) => finish(command, fetch_project(request).map((_) => 0i32))
         return true
     if command == "audit":
         match parse_audit(rest):
@@ -1232,7 +1236,7 @@ def rust_request(options: Options) -> Result[RustBuild, str]:
         rust_facet_dependencies=true,
         schedule_rust_units=true,
         incan_compiler=Some(compile_incan_library),
-        toolchain_search=toolchain.search,
+        toolchain_search=indexed_directories(toolchain)?,
         toolchain=Some(toolchain),
         manifests=options.manifests,
     )

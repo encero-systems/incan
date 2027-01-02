@@ -2,6 +2,7 @@
 
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
+from rust::incan_std_primitives::errors import raise_value_error
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure
 
@@ -87,6 +88,19 @@ pub def page_backing_bytes(working_bytes: int) -> int:
 pub def inventory_bytes(name: str) -> int:
     """Charge one indexed name with space for its hash entry, reference and ordering scratch."""
     return 256 + len(name) * 8
+
+
+pub def sum_counts(values: list[int]) -> int:
+    """Sum already evaluated counts in order, preserving the builtin's integer overflow refusal."""
+    # Keep the checked sum in source: the seed's builtin names a runtime entry newer providers no longer export.
+    mut total = 0
+    for value in values:
+        if value > 0 and total > 9223372036854775807 - value:
+            return raise_value_error("integer overflow in builtin `sum`")
+        if value < 0 and total < (-9223372036854775807 - 1) - value:
+            return raise_value_error("integer overflow in builtin `sum`")
+        total += value
+    return total
 
 
 pub def reserve_decode(work: WorkBudget, length: int, object: str) -> Result[int, StoreError]:

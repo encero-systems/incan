@@ -6,7 +6,7 @@ touches only its own, and only the home's default location loses an older genera
 
 from rust::std::mem import drop
 from std.fs import Path
-from bakery_generations import retire_orphaned_generations
+from bakery_generations import generation_lines, own_store_bytes, retire_orphaned_generations
 from bakery_records import record_key as unit_record_key
 from bakery_roots import collect
 from files import make_directory, write
@@ -68,6 +68,26 @@ def listing(directory: Path, prefix: str = "") -> Result[list[str], str]:
         else:
             found.append(f"{name} {len(entry.read_bytes().map_err((error) => f"cannot {error.message()}")?)}")
     return Ok(sorted(found))
+
+
+pub def test_a_store_folder_selects_its_own_store() -> Result[None, str]:
+    """
+    An engine and a stop are given the folder of the store they serve. Selecting it names that store, never a second
+    store inside it; another generation's folder is an ordinary location.
+    """
+    scratch = scratch_directory()?
+    location = scratch.path().joinpath("bakery")
+    selected = select_bakery(location.0, Ok(scratch.path()))?
+    again = select_bakery(selected.path.0, Ok(scratch.path()))?
+    assert selected.path.name() == f"g{FORMAT_GENERATION}", selected.path.0
+    assert again.path == selected.path, again.path.0
+    store_record(selected.path, "one", "record")?
+    assert own_store_bytes(again)? == own_store_bytes(selected)? and own_store_bytes(again)? > 0
+    lines = generation_lines(again)?
+    assert len(lines) == 1 and lines[0].contains(f"generation {FORMAT_GENERATION}:"), str(lines)
+    later = select_bakery(selected.path.0, Ok(scratch.path()), FORMAT_GENERATION + 1)?
+    assert later.path == selected.path.joinpath(f"g{FORMAT_GENERATION + 1}"), later.path.0
+    return Ok(None)
 
 
 pub def test_two_store_generations_in_one_location_are_used_in_turn_without_a_manual_step() -> Result[None, str]:

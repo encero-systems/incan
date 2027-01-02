@@ -5,7 +5,8 @@ from rust::std::rc import Rc
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.entropy import fresh_identity
-from loaf.store import PreparedPayload, Snapshot, Transaction, snapshot
+from loaf.store.payload_owner import PreparedPayload
+from loaf.store import Snapshot, Transaction, snapshot
 from loaf.store.codec import (
     EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write, encoded_frames, fingerprint, frame_digest, frame_digest_key, frame_prefix,
     leaf_entries, matches_value_frame,
@@ -15,12 +16,12 @@ from loaf.store.files import (
     sync_directory, sync_file,
 )
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.index import Location
+from loaf.store.frame_location import Location
 from loaf.store.installed_extent import InstalledExtent
 from loaf.store.relocated_frames import open_frame
 from std.primitives.views import MappedView
 from loaf.store.view_layers import binding_location
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.payloads import payload_path, record_payload_io
 from loaf.store.publication_payloads import PublicationPayloads
 from loaf.store.segment_data import DeferredValue, PENDING_PAYLOAD_CODE, SegmentData, SegmentFrame
@@ -142,7 +143,7 @@ def reuse_installed(compared: Snapshot, write: Borrowed[Write]) -> Result[None, 
     return Ok(None)
 
 
-def read_installed_extent(root: Path, location: Location, length: int) -> Result[MappedView, str]:
+def read_installed_extent(root: StorePath, location: Location, length: int) -> Result[MappedView, str]:
     """Open an existing or evacuated frame through the store's single relocation route, without retaining its mapping."""
     path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
     mapped, offset = open_frame(root, path, location).map_err(
@@ -196,7 +197,7 @@ def stage_group(mut transaction: Transaction, group: list[Rc[Write]]) -> Result[
 
 
 def encode_group(
-    root: Path, private: Path, capture: PreparedPayload, lease: PublicationPayloads, group: list[Rc[Write]],
+    root: StorePath, private: StorePath, capture: PreparedPayload, lease: PublicationPayloads, group: list[Rc[Write]],
 ) -> Result[int, StoreError]:
     """Install the exact encoded segment as an immutable leased payload before changing any shared owner."""
     if len(group) == 1 and group[0].as_ref().shared:
@@ -244,14 +245,15 @@ def pending_order(group: Borrowed[list[Rc[Write]]]) -> Result[list[tuple[str, st
 
 
 def encode_shared(
-    root: Path, private: Path, capture: PreparedPayload, lease: PublicationPayloads, write: Rc[Write],
+    root: StorePath, private: StorePath, capture: PreparedPayload, lease: PublicationPayloads, write: Rc[Write],
 ) -> Result[int, StoreError]:
     """Keep raw shared-value placement intact while releasing its encoded owner through the same lease protocol."""
     value = write.as_ref()
     if value.kind != KIND_VALUE:
         return Err(failure(StoreFailure.Format, value.key, "only values can share a payload"))
+    # Keep the borrowed write owned through prepare; the temporary frame shares only its Rc handle.
     data = SegmentData(
-        directory=b"", frames=[SegmentFrame(prefix=b"", payload=Some(write))], length=value.payload_length(),
+        directory=b"", frames=[SegmentFrame(prefix=b"", payload=Some(write.clone()))], length=value.payload_length(),
     )
     digest = write_pending(private, data)?
     drop(data)
@@ -263,7 +265,7 @@ def encode_shared(
 
 
 def checked_pending(
-    private: Path, capture: PreparedPayload, lease: PublicationPayloads, digest: str,
+    private: StorePath, capture: PreparedPayload, lease: PublicationPayloads, digest: str,
 ) -> Result[PreparedPayload, StoreError]:
     """Sync the private stream, then append its nonce and future segment name to the publication lease."""
     sync_file(private)?
@@ -274,7 +276,9 @@ def checked_pending(
     return Ok(pin)
 
 
-def deferred_value(root: Path, pin: PreparedPayload, location: Location, length: int, digest: bytes) -> DeferredValue:
+def deferred_value(
+    root: StorePath, pin: PreparedPayload, location: Location, length: int, digest: bytes,
+) -> DeferredValue:
     """Capture the existing preparation lease in the extent reader, independently of transaction lifetime."""
     path = match pin.source:
         Some(private) => private
@@ -287,7 +291,9 @@ def deferred_value(root: Path, pin: PreparedPayload, location: Location, length:
     )
 
 
-pub def promote_pending(root: Path, _staged: Path, digest: str, owner: PreparedPayload) -> Result[None, StoreError]:
+pub def promote_pending(
+    root: StorePath, _staged: StorePath, digest: str, owner: PreparedPayload,
+) -> Result[None, StoreError]:
     """Retain an installed extent or move checked private bytes; a refused move admits only a verified equal target."""
     if owner.digest != digest:
         return Err(pending_failure(StoreFailure.Integrity, digest, "prepared owner names another segment"))
@@ -320,7 +326,7 @@ pub def promote_pending(root: Path, _staged: Path, digest: str, owner: PreparedP
     return Ok(None)
 
 
-pub def accept_pending_target(target: Path, owner: PreparedPayload) -> Result[bool, StoreError]:
+pub def accept_pending_target(target: StorePath, owner: PreparedPayload) -> Result[bool, StoreError]:
     """
     Finish a refused replacement while the caller holds publication order and this owner's preparation lease.
 
@@ -359,7 +365,7 @@ pub def accept_pending_target(target: Path, owner: PreparedPayload) -> Result[bo
     return Ok(true)
 
 
-def write_pending(private: Path, data: SegmentData) -> Result[str, StoreError]:
+def write_pending(private: StorePath, data: SegmentData) -> Result[str, StoreError]:
     """Account the actual completed private segment write before its leased content capture begins."""
     writing = begin_work()
     digest = write_segment(private, data, create_new=true).map_err(

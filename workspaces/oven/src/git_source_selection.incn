@@ -22,14 +22,15 @@ from manifest_fields import refusal
 from source_archive_codec import TarEntry, checked_paths
 from source_file_names import SourceFileNames, SourceName
 from c_source_literals import CSourceClosure
-from rust_source_closure import RustSourceClosure
-from rust_source_literals import rust_inputs, selected_literals
+from rust_source_closure import RustCrateRoots, RustSourceClosure
+from rust_source_literals import RustInputs, rust_inputs, selected_literals
 from workspace_version import VersionDocument, VersionLookup
 from workspace_inheritance import workspace_members
 from error_text import intake_result, toml_result
 from pub::incan_platform.path_places import folded_path
 from pub::incan_platform.path_components import path_within, place_below
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model GitMember:

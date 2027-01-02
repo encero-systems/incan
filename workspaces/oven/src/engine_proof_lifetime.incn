@@ -7,6 +7,7 @@ from pub::incan_platform.store.history_state import default_policy, history_cloc
 from pub::incan_platform.store.pending import stage_remove_binding
 from pub::incan_platform.store.record_rows import StoreRow
 from pub::incan_platform.store.view_layers import first_visible_key
+from std.primitives.crumb.values import Value
 
 
 const PROOF_PAGE_PREFIX: str = "incan.engine.proof-page/1\t"

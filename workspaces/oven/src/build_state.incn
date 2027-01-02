@@ -3,6 +3,7 @@
 from std.fs import Path
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def read_build_state[T](

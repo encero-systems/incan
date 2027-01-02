@@ -11,7 +11,7 @@ after the command has ended. Without `--report` no pipe is made and no program r
 
 from rust::std::env import current_exe
 from rust::std::io import stderr
-from rust::std::process import Stdio
+from rust::std::process import Command, Stdio
 from std.fs import Path
 from rust::incan_authority::run_report import RunReport
 from pub::incan_platform.children import run_reported

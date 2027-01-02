@@ -5,7 +5,7 @@ from rust::incan_loaf_names import artifact_stem
 from pub::incan_platform.archive_entries import ArchiveNames
 from pub::incan_platform.path_places import folded_path, relative_place
 from pub::incan_registry_contract import InstalledRegistry
-from rust_graph_paths import artifact_graph, declaration_set
+from rust_graph_paths import artifact_graph, declaration_set, graph_fact_set_file
 from compiler_facts import SIGNATURE_CELLS
 from files import make_directory
 from installed_registry_record import read_installed_registry
@@ -73,6 +73,16 @@ pub class CompilerRecordSources:
         self.names.admit(relative, false)?
         return Ok(view.joinpath(relative))
 
+    pub def exports(self, entry: Path) -> bool:
+        """
+        Whether the record set holds this companion's records: a Loaf's do, a registry crate's Rust facts do not.
+
+        The declaration set beside a crate's graph ships with its entry, and its readers open it there under its own
+        receipt. A second copy of every crate's declarations would outgrow the standard library's own records.
+        """
+        registry = self.stage.joinpath("registry").0 + "/"
+        return not (entry.0.startswith(registry) and graph_fact_set_file(entry.0))
+
 
 def admit_profile(profile: str, companion: Path) -> Result[None, str]:
     """Require one portable component before a registry claim can select the export namespace."""
@@ -95,7 +105,8 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
 
     1. Retain the shared signature atlas when present.
     2. Index the typed registry's companion claims.
-    3. Materialize only selected library companions, leaving independently admitted Rust facts separate.
+    3. Materialize only selected library companions, leaving independently admitted Rust facts separate: the standard
+       crates' under the toolchain's selection, and each registry crate's beside its graph.
 
     The compiler exports the records of each manifest below one directory and follows no link. The packing home may
     hold Loaves the archive leaves behind, such as a runtime an earlier compiler built, so the sealed set is exported
@@ -131,7 +142,8 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
                 or entry.name().endswith(".incnrecords")
             ):
                 copy = sources.destination(entry, view)?
-                copy_companion(entry, copy)?
+                if sources.exports(entry):
+                    copy_companion(entry, copy)?
     return Ok(None)
 
 

@@ -4,7 +4,7 @@ from rust::std::mem import take
 from rust::std::collections import VecDeque
 from pub::incan_mir_plan import LoweringDemands, LoweringEvent, decode_plan_function_record
 from pub::incan_platform.store import Snapshot, Transaction
-from pub::incan_platform.trace import enter_producer, finish_producer
+from pub::incan_platform.trace import ProducerAttempt, enter_producer, finish_producer
 from pub::internal_models import CompiledBodyFallback, ProducerRank, ProducerStage
 from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
 from compiler_body_keys import body_key
@@ -19,6 +19,7 @@ from compiler_plan_reads import PlanReads
 from compiler_plan_values import carried_lowering_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from unit import UnitDescription
+from rust::internal_models_native import RecordRequest
 
 
 pub model StagedScalarLowering:

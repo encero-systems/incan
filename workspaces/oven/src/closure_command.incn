@@ -4,8 +4,9 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from closure_compile import ClosureInputs, ClosureOptions, ClosureProducer, NativeClosureContext, verify_closure_paths
-from closure_output import ClosureToolchain, publish_closure_result
-from closure_sources import SourceIndex, lock_inputs, locked_sources, stage_sources
+from pub::incan_registry_contract.oven_closure import ClosureCompiler
+from closure_output import publish_closure_result
+from closure_sources import ClosureLock, LockedSource, StagedSource, SourceIndex, lock_inputs, locked_sources, stage_sources
 from files import make_directory
 from registry_units import RegistryUnits, ReusedRegistryUnit
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
@@ -24,7 +25,7 @@ pub model ClosureSourceAdmission:
 
 
 pub def compile_closure_command(
-    options: ClosureOptions, admission: ClosureSourceAdmission, producer: ClosureProducer, toolchain: ClosureToolchain,
+    options: ClosureOptions, admission: ClosureSourceAdmission, producer: ClosureProducer, toolchain: ClosureCompiler,
     selected: Toolchain, configuration: TargetConfiguration,
 ) -> Result[i32, str]:
     """Plan, stage and verify the declared lock bindings through the same ordinary command and result wire."""

@@ -18,11 +18,12 @@ from compiler_namespace_products import ExecutableCallInputs
 from compiler_owner_records import encode_body_frame
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from compiler_selected_body_roots import BodyRootSelection
-from compiler_source_projection import SourceProjection, compiled_owner_source, scope_member, signature_scope_key
+from compiler_source_projection import SourceProjectionRecord, SourceProjection, compiled_owner_source, scope_member, signature_scope_key
 from compiler_source_staging import stage_source_record
 from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_provider_keys
 from stale_retention import StaleRetention
 from unit import UnitDescription
+from rust::internal_models_native import RecordRequest
 
 
 pub def stage_compiled_body_values(

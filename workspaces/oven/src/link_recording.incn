@@ -96,7 +96,7 @@ class Recording:
             index += 1
             if argument.upper() == "/DLL":
                 self.library = true
-            if argument in [PLAN_ARGUMENT, TARGET_HOST_LINK_ARGUMENT]:
+            if argument == PLAN_ARGUMENT or argument == TARGET_HOST_LINK_ARGUMENT:
                 continue
             if argument.startswith(PLAN_OUTPUT_ARGUMENT):
                 continue

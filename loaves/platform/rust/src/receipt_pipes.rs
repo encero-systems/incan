@@ -313,6 +313,7 @@ pub(crate) fn keep_descriptor(command: &mut Command, pipe: File) {
     }
 }
 
+/// Release the unused pipe on hosts without Unix descriptor inheritance.
 #[cfg(not(unix))]
 pub(crate) fn keep_descriptor(_command: &mut Command, _pipe: File) {}
 

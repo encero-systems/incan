@@ -17,7 +17,7 @@ from pub::incan_registry_contract import (
     IndexVersion, PackageIndex, ROOT_FILE, RecordCodec, RecordTypeReader, RegistryRoot,
 )
 from pub::incan_registry_contract.audit_feed import FeedHead, SEGMENT_SIZE
-from pub::incan_registry_contract.statement import StatementKind as FileKind
+from pub::incan_registry_contract.statement import StatementKind
 from closure_sources import INDEX_PAGE_BYTES, IndexTrust, MANIFEST_BYTES, SourceIndex, archive_digest, safe_component
 from files import make_directory
 from loaf_identity import validate_loaf_identity
@@ -31,6 +31,7 @@ from registry_feed import (
 from registry_index_reader import IndexRow
 from registry_observation import observe_audit, observed_length
 from scratch import scratch_directory
+from registry_trust import Root
 
 # The registry an installation pins by itself, and its public address. Its key is never taken from this address alone:
 # the served key must have the digest the installation pins.
@@ -122,7 +123,7 @@ pub class RegistryClient:
         for loaf in wanted:
             if loaf in self.absent:
                 continue
-            page = self.index.verified(["index"] + loaf.split("/"), FileKind.Index, INDEX_PAGE_BYTES)?
+            page = self.index.verified(["index"] + loaf.split("/"), StatementKind.Index, INDEX_PAGE_BYTES)?
             self.pages[loaf] = PackageIndex.from_records(reader.read[IndexVersion](page)?, Some(loaf))?
         return Ok(None)
 

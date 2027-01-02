@@ -1,10 +1,13 @@
 """A consumer builds exactly the published source its root registry lock names, including transitive dependencies."""
 
 from rust::incan_std_testing import TestEnv
+from rust::std::process import Output
 from std.fs import Path
+from std.json import JsonValue
+from closure_sources import LockedSource
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.audit_feed import RevocationKind
-from files import read, read_bytes, write
+from files import make_directory, read, read_bytes, write
 from lock_format import lock_path, read_lock
 from lowering_record_fixtures import command_proof, proof_count
 from registry_mirror import content_digest
@@ -130,11 +133,12 @@ pub def test_a_source_build_refuses_changed_bytes_wrong_manifest_identity_and_re
     """
     1. A changed archive is refused against the lock's digest before any manifest from those bytes is used.
     2. A correctly hashed archive with another manifest name is refused with the locked Loaf's name.
-    3. A publisher or archive revoked after locking is refused, including after the source has been fetched.
+    3. Reuse each unchanged native program locally and through the engine before recording its revocation.
+    4. Every unchanged offline build and run refuses the revoked version without fetching or unpacking source.
     """
     scratch = scratch_directory()?
-    mut fixture = SourceRegistry.create(scratch.path())?
-    source = fixture.publish(BASE)?
+    mut fixture: SourceRegistry = SourceRegistry.create(scratch.path())?
+    source: LockedSource = fixture.publish(BASE)?
     consumer = fixture.consumer("changed-consumer", BASE, 21)?
     _ = succeeded(fixture.invoke(consumer, ["lock", consumer.0])?)?
     original = read_bytes(fixture.archive(source.checksum))?
@@ -151,11 +155,11 @@ pub def test_a_source_build_refuses_changed_bytes_wrong_manifest_identity_and_re
     other = fixture.consumer("wrong-manifest-consumer", BASE, 21)?
     _ = succeeded(fixture.invoke(other, ["lock", other.0])?)?
     refused(fixture.invoke(other, ["build", other.0])?, [BASE, VERSION, "manifest"])?
-    # 3. The source remains in the store, but the verified feed withdraws authority to use it.
+    # 3. Both previously fetched programs prove native reuse before their own revocations are recorded.
     fixture.registry.publish_line(authored_record(BASE, VERSION, source.checksum, ["incan"], PUBLISHER))?
     fixture.server.serve(fixture.registry.root, [f"index/{BASE}", f"index/{BASE}.statement"])?
     _ = succeeded(fixture.invoke(consumer, ["fetch", consumer.0])?)?
-    publisher_source = fixture.publish(MIDDLE)?
+    publisher_source: LockedSource = fixture.publish(MIDDLE)?
     publisher_consumer = fixture.consumer("publisher-consumer", MIDDLE, 21)?
     _ = succeeded(fixture.invoke(publisher_consumer, ["lock", publisher_consumer.0])?)?
     _ = succeeded(fixture.invoke(publisher_consumer, ["fetch", publisher_consumer.0])?)?
@@ -163,12 +167,108 @@ pub def test_a_source_build_refuses_changed_bytes_wrong_manifest_identity_and_re
         (RevocationKind.Artifact, source.checksum, consumer, BASE),
         (RevocationKind.Publisher, PUBLISHER, publisher_consumer, publisher_source.loaf),
     ]:
+        program: WarmRegistryProgram = WarmRegistryProgram.capture(
+            project, fixture.root.joinpath(project.name() + "-revocation-evidence"),
+        )?
+        program.prove_reuse(fixture)?
+        # 4. Audit records the signed revocation; neither unchanged reuse path may return the earlier program.
         fixture.revoke(kind, target, [BASE, MIDDLE])?
-        audited = fixture.invoke(project, ["audit", "--project", project.0])?
-        assert audited.status.code() == Some(1), output_text(audited.stderr)?
+        audited: Output = fixture.invoke(project, ["audit", "--project", project.0])?
+        assert audited.status.code() == Some(1i32), output_text(audited.stderr)?
         assert f"{name} {VERSION}: revoked" in output_text(audited.stdout)?
-        refused(fixture.invoke(project, ["build", project.0, "--offline"])?, [name, VERSION, "revoked"])?
+        program.require_revoked(fixture, name)?
     return Ok(None)
+
+
+model WarmRegistryProgram:
+    """One unchanged consumer and its byte snapshots, with separate evidence for local and engine reuse."""
+
+    project: Path
+    evidence: Path
+    source: bytes
+    manifest: bytes
+    lock: bytes
+
+    @staticmethod
+    def capture(project: Path, evidence: Path) -> Result[WarmRegistryProgram, str]:
+        """Keep the authored inputs and exact lock before native compilation or verified revocation admission."""
+        make_directory(evidence)?
+        return Ok(WarmRegistryProgram(
+            project=project, evidence=evidence,
+            source=read_bytes(project.joinpath("src/main.incn"))?,
+            manifest=read_bytes(project.joinpath("loaf.toml"))?, lock=read_bytes(lock_path(project))?,
+        ))
+
+    def prove_reuse(self, fixture: SourceRegistry) -> Result[None, str]:
+        """Build real native code, then prove unchanged caller-local and separately reported engine reuse."""
+        cold: Output = self.invoke(fixture, "build", "cold", true)?
+        _ = succeeded(cold)?
+        cold_proof: JsonValue = command_proof(cold.stdout)?
+        assert proof_count(cold_proof, "native_bakes")? > 0, "the consumer never produced native code"
+        for action in ["build", "run"]:
+            # Three ordinary requests allow the existing publication tick to settle before the local assertion.
+            for phase in ["built", "settled", "local"]:
+                label = action + "-" + phase
+                result: Output = self.invoke(fixture, action, label)?
+                output = succeeded(result)?
+                if action == "run":
+                    assert output == "21\n", output
+                self.require_no_source_work(label)?
+            local = read(self.evidence.joinpath(action + "-local.trace"))?
+            assert "engine local: encodings=0 publications=0 reads=0 hashes=0" in local, local
+            # Requesting a proof bypasses the caller-local shortcut and observes the engine separately.
+            label = action + "-engine"
+            reused: Output = self.invoke(fixture, action, label, true)?
+            output = succeeded(reused)?
+            if action == "run":
+                assert output.endswith("\n21\n"), output
+            report: JsonValue = command_proof(reused.stdout)?
+            for counter in ["unit_evaluations", "whole_unit_compiles", "native_bakes"]:
+                assert proof_count(report, counter)? == 0, f"{action}: engine reuse changed {counter}"
+            self.require_no_source_work(label)?
+            self.require_unchanged()?
+        return Ok(None)
+
+    def require_revoked(self, fixture: SourceRegistry, name: str) -> Result[None, str]:
+        """Require both unchanged offline CLI selections to reject the recorded locked version before native reuse."""
+        for action in ["build", "run"]:
+            for proofs in [false, true]:
+                label = f"revoked-{action}-{proofs}"
+                result: Output = self.invoke(fixture, action, label, proofs)?
+                refused(result, [f"{name} {VERSION}", "revoked"])?
+                self.require_no_source_work(label)?
+                trace = self.evidence.joinpath(label + ".trace")
+                if trace.is_file():
+                    observed = read(trace)?
+                    assert "engine local:" not in observed, "a revoked program was handed out locally: " + observed
+                self.require_unchanged()?
+        return Ok(None)
+
+    def invoke(
+        self, fixture: SourceRegistry, action: str, phase: str, proofs: bool = false,
+    ) -> Result[Output, str]:
+        """Keep source, home, Bakery and command fixed while selecting one fresh trace and optional engine report."""
+        mut arguments = [action, "src/main.incn", "--offline"]
+        if proofs:
+            arguments.append("--engine-report")
+        return fixture.invoke(
+            self.project, arguments, trace=Some(self.evidence.joinpath(phase)),
+            settings={"OVEN_TRACE": self.evidence.joinpath(phase + ".trace").0},
+        )
+
+    def require_no_source_work(self, phase: str) -> Result[None, str]:
+        """Check only existing source-transfer and unpack trace events, without claiming every lookup or file read."""
+        directory = self.evidence.joinpath(phase)
+        assert source_work(directory, "registry source fetched ")? == 0, phase + ": source archive fetched"
+        assert source_work(directory, "archive_unpack")? == 0, phase + ": source archive unpacked"
+        return Ok(None)
+
+    def require_unchanged(self) -> Result[None, str]:
+        """Revocation and reuse must preserve exact authored source, manifest and root lock bytes."""
+        assert read_bytes(self.project.joinpath("src/main.incn"))? == self.source, "consumer source changed"
+        assert read_bytes(self.project.joinpath("loaf.toml"))? == self.manifest, "consumer manifest changed"
+        assert read_bytes(lock_path(self.project))? == self.lock, "consumer lock changed"
+        return Ok(None)
 
 
 def verify_registry_and_path_environment(fixture: SourceRegistry) -> Result[None, str]:

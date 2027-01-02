@@ -5,7 +5,7 @@ from intake import registry_source_graph, registry_source_of
 from pub::incan_platform.path_places import relative_place
 from project_files import admitted_lock_file
 from std.json import JsonValue
-from c_interop import parse_c_targets
+from c_interop import CInteropTarget, parse_c_targets
 from cli_help import refused_option
 from features import FeatureRequest
 from git_pins import GitSource
@@ -69,6 +69,9 @@ from unit import command_project
 from unit_freshness import compiler_fingerprint
 from withdrawn_pins import pin_key, released_pins, withdrawn_entries
 from error_text import intake_result
+from closure_sources import LockedSource
+from pub::incan_registry_contract.registry_request import RegistryRequest
+from pub::incan_registry_contract.semver_req import VersionReq
 
 # The selection under which a root lock's last no-change reconciliation is retained beside the lock.
 const SETTLED_LOCK: str = "incan.oven.settled-lock/3"

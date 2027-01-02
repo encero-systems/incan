@@ -5,7 +5,7 @@ from rust::std::vec import Vec
 from loaf.store.files import StoreError, begin_work, failure, index_failure, io_failure, record_work
 from loaf.store.index import FANOUT, Entry, IndexCursor, cursor_page_bytes, sorted_entries
 from loaf.store.packed_index import OrderedIndex, ordered_frontier_bytes
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.work_budget import WorkBudget, inventory_bytes
 from loaf.trace.schema import Operation
@@ -14,7 +14,7 @@ from loaf.trace.schema import Operation
 pub model FrameRun:
     """One temporary ordered index; its immutable pages use the ordinary codec and no store manifest."""
 
-    pub root: Path
+    pub root: StorePath
     pub index: str
     pub height: int
     pub pack_bytes: int
@@ -39,7 +39,7 @@ pub model FrameRun:
 pub class FrameOrder:
     """Own bounded input rows, run descriptors and sequential merge work until their consumer takes the final run."""
 
-    root: Path
+    root: StorePath
     limit: int
     work: WorkBudget
     rows: list[Entry] = []
@@ -53,7 +53,7 @@ pub class FrameOrder:
     previous_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, limit: int, work: WorkBudget, ordered: bool = false) -> Self:
+    pub def open(root: StorePath, limit: int, work: WorkBudget, ordered: bool = false) -> Self:
         """Bound unsorted cohorts or validate publication order; ordered rows transfer without merge rewrites."""
         return FrameOrder(root=root, limit=limit, work=work, ordered=ordered)
 
@@ -98,7 +98,7 @@ pub class FrameOrder:
             return self.fold()
         return Ok(None)
 
-    def destination(mut self, kind: str = "run") -> Path:
+    def destination(mut self, kind: str = "run") -> StorePath:
         """Allocate one scratch directory name without registering or publishing a store view."""
         self.serial += 1
         return self.root.joinpath(f"{kind}-{self.serial}")

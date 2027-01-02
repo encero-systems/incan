@@ -9,13 +9,16 @@ selected-child binding or its retained inactive reason before the semantic input
 # Explicit payload import until foreign None type qualification is fixed (#2010).
 from std.toml import TomlLocation
 from cfg_predicate import parse_selector, evaluate_cfg, Selector
-from semver_req import parse_version, parse_requirement, requirement_matches
+from semver_req import parse_requirement
+pub from registry_version_match import version_matches
 from std.collections import Deque, OrderedSet
 from rust_source import RustDependencyCatalog, RustDependencyDeclaration
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
 from pub::incan_registry_contract import DEFAULT_FEATURE, requests_default_feature
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
+from pub::incan_registry_contract.semver_req import Version, VersionReq
 
 
 @derive(Eq)
@@ -426,15 +429,7 @@ pub def activate_unit(
     return Ok(RustActivation(effective_features=closure.names, slots=slots))
 
 
-pub def version_matches(requirement: str, selected_version: str, manifest: str) -> Result[bool, IntakeError]:
-    """Check a supplied selected version with Incan SemVer policy; this performs no source selection."""
-    wanted = parse_requirement(requirement).map_err(
-        (error) => refusal(manifest, ["version"], IntakeErrorKind.Invalid, str(error)),
-    )?
-    selected = parse_version(selected_version).map_err(
-        (error) => refusal(manifest, ["selected-version"], IntakeErrorKind.Invalid, str(error)),
-    )?
-    return Ok(requirement_matches(wanted, selected))
+
 
 
 pub def validate_feature_declarations(catalog: RustDependencyCatalog, manifest: str) -> Result[None, IntakeError]:

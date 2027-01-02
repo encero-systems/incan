@@ -195,8 +195,8 @@ def named_fallbacks(fallbacks: list[CompiledBodyFallback], identity: str) -> str
     reasons = fallback_reasons(fallbacks)
     mut own: list[str] = []
     mut others: list[str] = []
-    for index, fallback in enumerate(fallbacks):
-        if names_declaration(fallback, identity, name):
+    for index in range(len(fallbacks)):
+        if names_declaration(fallbacks[index], identity, name):
             own.append(reasons[index])
         else:
             others.append(reasons[index])

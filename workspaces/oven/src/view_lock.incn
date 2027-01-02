@@ -6,6 +6,7 @@ from files import make_directory
 from jec import begin, record
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def write_view_lock(directory: Path) -> Result[FileLock, str]:

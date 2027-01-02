@@ -1,0 +1,182 @@
+"""Choose a coherent maximum-reuse carrier from already admitted producer identities and exact child pins."""
+
+from rust::std::rc import Rc
+
+
+pub model ReuseChoice:
+    """One admitted producer, its existing preference rank, and every exact child-binding/entry requirement."""
+
+    pub entry: str
+    pub preference: str
+    pub pins: list[tuple[str, str]]
+
+
+pub def choose_reuse(
+    roots: list[str], dependencies: Dict[str, list[str]], candidates: Dict[str, list[ReuseChoice]],
+) -> Result[Dict[str, str], str]:
+    """
+    Select the most reused reachable binding slots without changing any reused parent's exact child entry.
+
+    1. Validate reachable source metadata and rank admitted candidate control facts once.
+    2. Search transactional assignments, allowing source production only where no reused parent pins an entry.
+    3. Return only reused entries; absent bindings remain ordinary source work for the caller.
+
+    Equal-size solutions follow sorted binding keys and the caller's profile/installation/entry preference. Admission,
+    authentication and native payloads belong to the caller. Search is exponential in the worst case; a suffix reuse
+    upper bound prunes branches, and a coherent first solution attaining that bound ends the search. Only small entry
+    vectors are snapshotted when the best count improves; immutable candidate facts are shared, never cloned per branch.
+    """
+    # 1. Source dependencies determine reachability even for bindings without a reusable producer.
+    keys = reachable_keys(roots, dependencies, candidates)?
+    graph = choice_graph(keys, dependencies, candidates)?
+    # 2. One mutable owner keeps branch state; the shared handle owns only immutable control facts.
+    mut search = ReuseSearch.create(graph, len(keys))
+    # 3. The source alternative is deliberately absent from the returned reuse map.
+    return Ok(search.solve(keys))
+
+
+model SlotChoice:
+    """An admitted entry's exact requirements, indexed once into the reachable binding slots."""
+
+    entry: str
+    pins: list[tuple[int, str]]
+
+
+model ChoiceGraph:
+    """Ranked control facts and suffix reuse bounds, shared unchanged for the duration of one carrier search."""
+
+    choices: list[list[SlotChoice]]
+    upper: list[int]
+
+
+class ReuseSearch:
+    """Own one assignment prefix, exact child constraints, their undo trail and the best complete assignment."""
+
+    graph: Rc[ChoiceGraph]
+    assigned: list[str]
+    required: list[str]
+    trail: list[int] = []
+    best: list[str] = []
+    best_count: int = -1
+
+    @staticmethod
+    pub def create(graph: ChoiceGraph, count: int) -> ReuseSearch:
+        """Keep construction of private assignment and constraint storage inside its owning class."""
+        return ReuseSearch(
+            graph=Rc.new(graph), assigned=["" for position in range(count)], required=["" for position in range(count)],
+        )
+
+    pub def solve(mut self, keys: list[str]) -> Dict[str, str]:
+        """Complete the carrier search and expose only selected reused entries, keeping source choices private."""
+        self.visit(0, 0)
+        return {keys[position]: self.best[position] for position in range(len(keys)) if self.best[position] != ""}
+
+    def visit(mut self, slot: int, reused: int) -> None:
+        """Visit ranked choices before source, pruning when even the remaining maximum cannot improve reuse."""
+        # A shared handle keeps candidate storage independent of the mutable assignment owner during recursion.
+        shared = self.graph.clone()
+        graph = shared.as_ref()
+        if reused + graph.upper[slot] <= self.best_count:
+            return
+        if slot == len(graph.choices):
+            # One O(binding count) control-vector copy per improved solution; no native row or payload is retained.
+            self.best = self.assigned.clone()
+            self.best_count = reused
+            return
+        for choice in range(len(graph.choices[slot])):
+            checkpoint = len(self.trail)
+            if self.assign(slot, choice):
+                self.visit(slot + 1, reused + 1)
+            self.undo(slot, checkpoint)
+            if reused + graph.upper[slot] <= self.best_count:
+                return
+        if self.required[slot] == "":
+            # Source has no compiled child pins, but every source-reachable child still has its own search slot.
+            self.assigned[slot] = ""
+            self.visit(slot + 1, reused)
+
+    def assign(mut self, slot: int, choice: int) -> bool:
+        """Apply a candidate's pins transactionally; a conflict leaves rollback to the caller's checkpoint."""
+        shared = self.graph.clone()
+        candidate = shared.as_ref().choices[slot][choice]
+        if self.required[slot] != "" and self.required[slot] != candidate.entry:
+            return false
+        self.assigned[slot] = candidate.entry
+        for child, entry in candidate.pins:
+            if self.required[child] != "" and self.required[child] != entry:
+                return false
+            # Slots up to this one are assigned, including explicit source choices represented by an empty entry.
+            if child <= slot and self.assigned[child] != entry:
+                return false
+            if self.required[child] == "":
+                self.required[child] = entry
+                self.trail.append(child)
+        return true
+
+    def undo(mut self, slot: int, checkpoint: int) -> None:
+        """Remove exactly the constraints introduced by one attempted candidate and clear its assignment."""
+        while len(self.trail) > checkpoint:
+            child = self.trail.pop()
+            self.required[child] = ""
+        self.assigned[slot] = ""
+
+
+def reachable_keys(
+    roots: list[str], dependencies: Dict[str, list[str]], candidates: Dict[str, list[ReuseChoice]],
+) -> Result[list[str], str]:
+    """Visit the source graph once, refusing absent metadata rather than treating a missing binding as source work."""
+    mut seen: set[str] = set()
+    # Copy only the caller's root keys, so traversal owns its worklist without changing caller order.
+    mut pending = roots.clone()
+    while len(pending) > 0:
+        key = pending.pop()
+        if key in seen:
+            continue
+        if key not in dependencies or key not in candidates:
+            return Err(plan_error(key, "source dependencies or admitted candidate metadata is absent"))
+        seen.add(key)
+        pending.extend(dependencies[key])
+    return Ok(sorted(list(seen)))
+
+
+def choice_graph(
+    keys: list[str], dependencies: Dict[str, list[str]], candidates: Dict[str, list[ReuseChoice]],
+) -> Result[ChoiceGraph, str]:
+    """Validate producer pin coverage and project every reachable candidate once into ranked compact control facts."""
+    positions = {keys[position]: position for position in range(len(keys))}
+    mut choices: list[list[SlotChoice]] = []
+    for key in keys:
+        ranked = sorted([
+            (candidates[key][position].preference, candidates[key][position].entry, position)
+            for position in range(len(candidates[key]))
+        ])
+        mut entries: set[str] = set()
+        mut available: list[SlotChoice] = []
+        for preference, entry, position in ranked:
+            if entry == "" or entry in entries:
+                return Err(plan_error(key, "producer entry is empty or repeated"))
+            entries.add(entry)
+            candidate = candidates[key][position]
+            mut pinned: set[str] = set()
+            mut pins: list[tuple[int, str]] = []
+            for child, exact in candidate.pins:
+                if child not in dependencies[key] or exact == "":
+                    return Err(plan_error(key, "producer pin names a non-child binding or empty entry"))
+                pinned.add(child)
+                pins.append((positions[child], exact))
+            if len([child for child in dependencies[key] if child not in pinned]) > 0:
+                return Err(plan_error(key, "producer lacks an exact pin for a source dependency"))
+            available.append(SlotChoice(entry=entry, pins=pins))
+        choices.append(available)
+    mut upper = [0 for position in range(len(keys) + 1)]
+    for offset in range(len(keys)):
+        slot = len(keys) - offset - 1
+        upper[slot] = upper[slot + 1]
+        if len(choices[slot]) > 0:
+            upper[slot] += 1
+    return Ok(ChoiceGraph(choices=choices, upper=upper))
+
+
+def plan_error(key: str, reason: str) -> str:
+    """Keep malformed internal control facts distinct from an ordinary incompatible reuse branch."""
+    return f"INCAN-REGISTRY-PLAN: reuse binding {key}: {reason}; rebuild the admitted source-lock choices"

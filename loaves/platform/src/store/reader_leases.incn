@@ -16,7 +16,7 @@ from rust::std::sync import Arc
 from rust::incan_std_primitives::file_status import FileStatus
 from rust::incan_std_primitives::locking import LockGuard as NativeLockGuard
 from std.primitives.locking import LockGuard
-from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.path import StoreIoError, StorePath
 
 
 @derive(Clone)
@@ -73,17 +73,17 @@ pub class DiskReader with Drop:
 pub class MemoryReader with Drop:
     """One independent shared holder of a lease in a single-threaded memory placement."""
 
-    path: Path
+    path: StorePath
     guard: Option[LockGuard]
-    retire_with: Option[Path] = None
+    retire_with: Option[StorePath] = None
 
     @staticmethod
-    pub def open(path: Path) -> Result[MemoryReader, StoreIoError]:
+    pub def open(path: StorePath) -> Result[MemoryReader, StoreIoError]:
         """Keep an ordinary placement anchor without an associated record."""
         return MemoryReader.open_with_record(path, None)
 
     @staticmethod
-    pub def open_with_record(path: Path, retire_with: Option[Path]) -> Result[MemoryReader, StoreIoError]:
+    pub def open_with_record(path: StorePath, retire_with: Option[StorePath]) -> Result[MemoryReader, StoreIoError]:
         """Keep the placement's anchor with the name needed for its retirement."""
         guard = path.store_lock_shared()?
         return Ok(MemoryReader(path=path, guard=Some(guard), retire_with=retire_with))
@@ -106,17 +106,21 @@ pub enum ReaderStatus:
     Ended(LockGuard)
 
 
-pub def acquire_reader(path: Path, gate: Path) -> Result[ReaderLease, StoreIoError]:
+pub def acquire_reader(path: StorePath, gate: StorePath) -> Result[ReaderLease, StoreIoError]:
     """Take a lease while the caller owns its registration gate; release that gate before dropping the lease."""
     return acquire_owned_reader(path, gate, None)
 
 
-pub def acquire_reader_with_record(path: Path, gate: Path, record: Path) -> Result[ReaderLease, StoreIoError]:
+pub def acquire_reader_with_record(
+    path: StorePath, gate: StorePath, record: StorePath,
+) -> Result[ReaderLease, StoreIoError]:
     """Retain an immutable registration record until this named lease's last independent owner departs."""
     return acquire_owned_reader(path, gate, Some(record))
 
 
-def acquire_owned_reader(path: Path, gate: Path, retire_with: Option[Path]) -> Result[ReaderLease, StoreIoError]:
+def acquire_owned_reader(
+    path: StorePath, gate: StorePath, retire_with: Option[StorePath],
+) -> Result[ReaderLease, StoreIoError]:
     """Enroll under the caller's gate; the last owner retires an optional immutable record with its lease."""
     if path.placement != "disk":
         return Ok(ReaderLease.Memory(Rc.new(MemoryReader.open_with_record(path, retire_with)?)))
@@ -128,7 +132,7 @@ def acquire_owned_reader(path: Path, gate: Path, retire_with: Option[Path]) -> R
     return Ok(ReaderLease.Disk(Arc.new(DiskReader.open_with_record(entry.value, lifecycle.value, record)?)))
 
 
-pub def probe_reader(path: Path) -> Result[ReaderStatus, StoreIoError]:
+pub def probe_reader(path: StorePath) -> Result[ReaderStatus, StoreIoError]:
     """Observe an existing snapshot lease without recreating a name retired by another reader."""
     entry = lock_entry(path)
     if path.placement == "disk":
@@ -141,12 +145,12 @@ pub def probe_reader(path: Path) -> Result[ReaderStatus, StoreIoError]:
         None => return Ok(ReaderStatus.Live)
 
 
-pub def lock_entry(path: Path) -> Path:
+pub def lock_entry(path: StorePath) -> StorePath:
     """Identify the sibling used for this logical lock by both placements."""
     return path.parent().joinpath(f".{path.name()}.incan.lock")
 
 
-def absolute_entry(path: Path) -> Result[Path, StoreIoError]:
+def absolute_entry(path: StorePath) -> Result[StorePath, StoreIoError]:
     """Keep cleanup independent of any working-directory change after registration."""
     if RustPath.new(path.value).is_absolute():
         return Ok(path)
@@ -175,7 +179,7 @@ def still_named(file: Borrowed[File], entry: str) -> Result[bool, str]:
             return Err(str(error))
 
 
-def disk_probe(entry: Path) -> Result[ReaderStatus, str]:
+def disk_probe(entry: StorePath) -> Result[ReaderStatus, str]:
     """Try an exclusive lock on the named inode, distinguishing disappearance from contention."""
     mut options = OpenOptions.new()
     options.read(true).write(true)

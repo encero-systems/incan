@@ -7,7 +7,9 @@ from rust::std::process import id as process_id
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.names import folder_name
-from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with_prefix, lookup, owned, put
+from pub::incan_platform.store import (
+    FORMAT_GENERATION, Lookup, Snapshot, begin, commit, keys_with_prefix, lookup, owned, put,
+)
 from engine_capture import BuildEpoch
 from engine_channel import Channel
 from engine_client import project_view_name, service_generation, service_identity
@@ -19,6 +21,7 @@ from engine_protocol_fixtures import await_exit, await_service, detail, json_tex
 from engine_replies import refusal_code, send
 from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
+from generation_folders import generation_folder
 from git_fixtures import GitFixture, route
 from home import home, standard_library_dir
 from lowering_record_fixtures import stop_example_engine
@@ -51,7 +54,7 @@ pub def test_standalone_projection_preserves_the_first_capture() -> Result[None,
     source = project.joinpath("hello.incn")
     message = f"standalone capture {process_id()}"
     write(source, f'def main() -> None:\n    println("{message}")\n')?
-    store = root.joinpath("bakery")
+    store = generation_folder(root.joinpath("bakery"), FORMAT_GENERATION)
     make_directory(store)?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
@@ -85,7 +88,7 @@ pub def test_standalone_repeat_after_reusing_an_executable_writes_no_segment() -
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    store = root.joinpath("bakery")
+    store = generation_folder(root.joinpath("bakery"), FORMAT_GENERATION)
     trace = root.joinpath("trace")
     make_directory(trace)?
     first = root.joinpath("first")
@@ -172,7 +175,7 @@ def verify_selected_checkout_builds(root: Path, binary: str) -> Result[None, str
     ))?
     control = f"independent standard {process_id()}"
     write(independent.joinpath("hello.incn"), f'def main() -> None:\n    println("{control}")\n')?
-    store = root.joinpath("selected-bakery")
+    store = generation_folder(root.joinpath("selected-bakery"), FORMAT_GENERATION)
     trace = root.joinpath("selected-trace")
     make_directory(trace)?
 
@@ -238,7 +241,7 @@ pub def test_first_named_project_capture_uses_the_baked_program_reach() -> Resul
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     project = root.joinpath("project")
     source = write_project(project)?
-    store = root.joinpath("bakery")
+    store = generation_folder(root.joinpath("bakery"), FORMAT_GENERATION)
     trace = root.joinpath("trace")
     make_directory(store)?
     make_directory(trace)?
@@ -280,7 +283,7 @@ def verify_rust_program(binary: str, root: Path, dependency: bool) -> Result[Non
         make_directory(library.parent())?
         write(app.joinpath("loaf.toml"), project + script + facet + "[rust.source]\nroot = \"rust\"\n")?
     write(source, "from rust::capture_native import value\n\ndef main() -> None:\n    println(value())\n")?
-    store = root.joinpath("bakery")
+    store = generation_folder(root.joinpath("bakery"), FORMAT_GENERATION)
     make_directory(store)?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
@@ -485,7 +488,7 @@ def edit_with_restored_mtime(path: Path, source: str) -> Result[None, str]:
 def check_fault(binary: str, root: Path) -> Result[None, str]:
     """A fault before pin publication leaves the prior manifest and no partial selected result."""
     source = write_project(root.joinpath("interrupted"))?
-    store = root.joinpath("interrupted-bakery")
+    store = generation_folder(root.joinpath("interrupted-bakery"), FORMAT_GENERATION)
     initial = store_result(snapshot(store))?
     _ = store_result(commit(put(begin(initial), "capture-fault-anchor", b"anchor")))?
     before = store_result(snapshot(store, VIEW))?
@@ -551,7 +554,7 @@ pub def test_a_git_dependency_runs_and_reruns_through_the_engine(mut env: TestEn
     source = project.joinpath("src/main.incn")
     write(source, "from pub::helper import greeting\n\ndef main() -> None:\n    println(greeting())\n")?
     # The ordinary caller prepares the pinned tree in the same store before sending a capture request.
-    store = root.joinpath("bakery")
+    store = generation_folder(root.joinpath("bakery"), FORMAT_GENERATION)
     env.set("INCAN_BAKERY", store.0)
     _ = lock_project(LockCommand(path=project.0))?
     locked = read(project.joinpath("oven.lock"))?

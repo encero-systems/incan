@@ -33,7 +33,7 @@ from loaf.store.collection_debt import deferred_frame_bytes
 from loaf.store.files import StoreError, begin_work, failure, io_failure, place_barriered, read_text, record_work
 from loaf.store.failure_kind import StoreFailure
 from loaf.trace.schema import Operation
-from loaf.store.path import StorePath as Path, directory_entry_bytes
+from loaf.store.path import StorePath, directory_entry_bytes
 from loaf.store.record_rows import StoreRow
 from loaf.store.work_budget import WorkBudget, inventory_bytes, reserve_decode
 
@@ -72,7 +72,7 @@ pub model RecordedMark:
     charge: int
 
     @staticmethod
-    pub def open(root: Path, latest: Snapshot, work: WorkBudget) -> Result[Option[RecordedMark], StoreError]:
+    pub def open(root: StorePath, latest: Snapshot, work: WorkBudget) -> Result[Option[RecordedMark], StoreError]:
         """
         The recorded mark when it names `latest` and the `RETAINED` on disk; none when it is absent, unreadable, of
         another profile, generation, manifest or boundary, or too large for half the remaining allowance.
@@ -102,7 +102,7 @@ pub model RecordedMark:
 
     @staticmethod
     def decoded(
-        root: Path, latest: Snapshot, path: Path, retained: Path, work: WorkBudget,
+        root: StorePath, latest: Snapshot, path: StorePath, retained: StorePath, work: WorkBudget,
     ) -> Result[Option[RecordedMark], StoreError]:
         """Decode the record and `RETAINED` and keep them only when both name `latest` and each other."""
         data = match path.store_read_bytes():
@@ -151,7 +151,7 @@ pub model RecordedMark:
             payloads=payloads, files=files, live=live, charge=charge,
         )))
 
-    pub def unchanged(self, root: Path, work: WorkBudget) -> Result[Option[SteadyLayouts], StoreError]:
+    pub def unchanged(self, root: StorePath, work: WorkBudget) -> Result[Option[SteadyLayouts], StoreError]:
         """
         List the swept directories once: the kept files with their segments' bytes when every recorded file is there
         with its stamp and no other layout file is; none otherwise.
@@ -177,7 +177,7 @@ pub model RecordedMark:
             return Ok(None)
         return Ok(Some(result))
 
-    def kept(self, path: Path, name: str, mut result: SteadyLayouts) -> Result[Option[bool], StoreError]:
+    def kept(self, path: StorePath, name: str, mut result: SteadyLayouts) -> Result[Option[bool], StoreError]:
         """
         Whether a listed file is a kept file with its recorded stamp (counting a segment's bytes), a file no collection
         removes, or neither: a layout file outside the mark, or a kept file whose stamp moved, which is none.
@@ -207,7 +207,7 @@ pub model RecordedMark:
                 return Ok(None)
         return Ok(Some(false))
 
-    pub def payload_names(self, directory: Path, work: WorkBudget) -> Result[CollectionNames, StoreError]:
+    pub def payload_names(self, directory: StorePath, work: WorkBudget) -> Result[CollectionNames, StoreError]:
         """
         The recorded payloads as a collection's marked names in `directory`, which a payload sweep protects further
         with the live groups and preparation guards, as after full marking.
@@ -221,7 +221,7 @@ pub model RecordedMark:
         """Give back the allowance the decoded mark holds."""
         return work.release(self.charge)
 
-    pub def mark_census_clean(self, root: Path, latest: Snapshot) -> Result[None, StoreError]:
+    pub def mark_census_clean(self, root: StorePath, latest: Snapshot) -> Result[None, StoreError]:
         """Record that the census of this generation chose nothing, keeping the rest of the mark as it is."""
         retained = root.joinpath("RETAINED").store_read_bytes().map_err(
             (error) => io_failure(root.joinpath("RETAINED"), error),
@@ -242,7 +242,7 @@ pub def payload_identity(profile: str, prefixes: Borrowed[list[str]]) -> str:
 
 
 pub def record_mark(
-    root: Path,
+    root: StorePath,
     latest: Snapshot,
     mut kept: CollectionNames,
     live: CollectionNames,
@@ -269,7 +269,7 @@ pub def record_mark(
 
 
 def record_mark_scoped(
-    root: Path,
+    root: StorePath,
     latest: Snapshot,
     mut kept: CollectionNames,
     live: CollectionNames,
@@ -344,7 +344,7 @@ def trace_mark_budget(bytes: int) -> None:
     record_work(Operation.Reason, "collection mark exceeds working allowance", begin_work(), bytes=bytes)
 
 
-pub def forget_mark(root: Path) -> Result[None, StoreError]:
+pub def forget_mark(root: StorePath) -> Result[None, StoreError]:
     """Remove the recorded mark before a collection that may replace `RETAINED` without recording a new one."""
     path = root.joinpath(MARK_RECORD)
     if not path.exists():
@@ -353,7 +353,7 @@ pub def forget_mark(root: Path) -> Result[None, StoreError]:
 
 
 def write_mark(
-    root: Path,
+    root: StorePath,
     latest: Snapshot,
     retained: str,
     census_clean: bool,

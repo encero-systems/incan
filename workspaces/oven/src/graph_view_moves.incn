@@ -7,24 +7,29 @@ conflict. The engine publishes the evaluations that still hold and the captured 
 request on the new view.
 """
 
+from rust::std::mem import take
 from rust::std::rc import Rc
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, locate_value, lookup
 from pub::incan_platform.store.codec import KIND_VALUE, Write, matches_value_frame
-from compiler_stored_receipts import stored_receipt, snapshot_record, RECEIPT_PREFIX, REQUEST_PREFIX
+from compiler_stored_receipts import (
+    ReceiptRequestKeys, StoredRequests, stored_receipt, snapshot_record, RECEIPT_PREFIX, REQUEST_PREFIX,
+)
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.namespace_order import checking_basis_key
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, RecordRequest, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from compiler_graph_records import (
-    DirectReader, InputReaders, decode_record_key, evaluation_keys, evaluation_record_key, namespace_order_key,
-    is_retired_profile_key, output_index_key, stale_readers, supersede_outputs, witness_request, witnesses_validate,
+    DirectReader, InputReaders, decode_record_key, evaluation_reader_keys, evaluation_record_key, evaluation_record_keys,
+    is_retired_profile_key, namespace_order_key, output_index_key, stale_readers, supersede_outputs, witness_request,
+    witnesses_validate,
 )
-from compiler_graph_rows import read_evaluation, read_pointer
+from compiler_graph_rows import Evaluation, read_evaluation, read_pointer
 from compiler_receipt_projections import authenticated_receipt, validate_receipt_authority
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import position_only_frame_read
 from pub::incan_platform.error_text import store_result
+from std.primitives.views import MappedView
 
 
 pub model FreshEvaluation:
@@ -47,6 +52,9 @@ pub model MovedView:
     # The readers the current view held of the records this request changes, retired there.
     pub retired: int = 0
     pub profile_moved: bool = false
+    # Work in the staged receipt pass; each distinct complete request is read, decoded and hashed once.
+    pub request_reads: int = 0
+    pub witnesses: int = 0
 
 
 model SourceComparison:
@@ -60,7 +68,7 @@ model SourceComparison:
 pub def settle_on_moved_view(
     base: Snapshot, current: Snapshot, mut transaction: Transaction, changed: Borrowed[list[RecordKey]],
     kept: Borrowed[set[str]],
-    carried: list[RecordKey] = [],
+    carried: list[RecordKey] = [], mut requests: StoredRequests = StoredRequests(),
 ) -> Result[MovedView, str]:
     """
     Validate `transaction`, staged against `base`, against the locked `current` view. When every read holds, retire its
@@ -79,16 +87,18 @@ pub def settle_on_moved_view(
         if transaction.writes[index].as_ref().key.startswith(REQUEST_PREFIX)
     }
     # Full publication already has the index writes. Inspect each receipt once and release it before the next.
+    mut validation_only = ReceiptRequestKeys()
     for staged in transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        if let Some(receipt) = staged_receipt(write, transaction, positions)?:
+        if let Some(receipt) = staged_receipt(write, transaction, positions, requests, validation_only)?:
             key = encode_record_key(receipt.preparation.output)?
             root = write.key[len(RECEIPT_PREFIX):]
             if not holds(current, root, receipt, written)?:
                 stale.append(key)
             validated += 1
     if len(stale) > 0:
-        return Ok(MovedView(validated=validated, stale=stale))
+        return Ok(MovedView(validated=validated, stale=stale,
+            request_reads=requests.reads, witnesses=requests.witnesses))
     mut effective: list[RecordKey] = []
     for key in changed:
         if encode_record_key(key)? not in sources.already_current:
@@ -98,7 +108,8 @@ pub def settle_on_moved_view(
     unkept: set[str] = set()
     retired = retire_stale_readers(current, transaction, unseen, unkept, sources.already_current)?
     transaction.compared = Some(current.index)
-    return Ok(MovedView(validated=validated, retired=retired))
+    return Ok(MovedView(validated=validated, retired=retired,
+        request_reads=requests.reads, witnesses=requests.witnesses))
 
 
 def carried_evaluation_changes(
@@ -109,6 +120,8 @@ def carried_evaluation_changes(
     if len(carried) == 0:
         return Ok([])
     mut keys: list[str] = []
+    mut prior_requests = StoredRequests()
+    mut current_requests = StoredRequests()
     mut validation = CarriedReadValidation.open(current, transaction.writes, already_current)
     for key in carried:
         encoded = encode_record_key(key)?
@@ -137,9 +150,13 @@ def carried_evaluation_changes(
             return Err("a carried evaluation has mismatched authority")
         if old.value_digest != new.value_digest or old.namespace != new.namespace:
             return Ok([key])
-        prior = stored_receipt(authenticated_receipt(base, old.receipt_root)?, (key) => snapshot_record(base, key))?
+        prior = stored_receipt(
+            authenticated_receipt(base, old.receipt_root)?, (key) => snapshot_record(base, key), prior_requests,
+        )?
         current_receipt = authenticated_receipt(current, new.receipt_root)?
-        receipt = stored_receipt(current_receipt, (key) => snapshot_record(current, key))?
+        receipt = stored_receipt(
+            current_receipt, (key) => snapshot_record(current, key), current_requests,
+        )?
         validate_receipt_authority(prior.scope.profile, encode_record_key(prior.preparation.output)?, old)?
         validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, new)?
         if prior.preparation.rank_certificate != receipt.preparation.rank_certificate:
@@ -208,9 +225,12 @@ class CarriedReadValidation:
         return Ok(equal)
 
 
-pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction]) -> Result[Option[Transaction], str]:
+pub def holding_evaluations(
+    current: Snapshot, transaction: Borrowed[Transaction], mut requests: StoredRequests = StoredRequests(),
+) -> Result[Option[Transaction], str]:
     """
     Stage the evaluations that still hold and the captured inputs they read.
+    Share authenticated requests with settlement only while the same staged writes are selected.
 
     1. Find captured inputs with no current binding.
     2. Keep evaluations whose reads hold in `current`, come from another retained evaluation, or use those inputs.
@@ -220,7 +240,7 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
     """
     # 1. Resolve exact staged keys without copying their payloads.
     positions = {transaction.writes[index].as_ref().key: index for index in range(len(transaction.writes))}
-    evaluations = fresh_evaluations(transaction, positions)?
+    evaluations = fresh_evaluations(transaction, positions, requests)?
     captured = missing_captured_inputs(current, transaction.writes, positions, evaluations)?
 
     # 2. A discarded output can invalidate another owner.
@@ -355,6 +375,7 @@ def holding_keys(evaluation: Borrowed[FreshEvaluation], captured: Borrowed[set[s
 
 def staged_receipt(
     write: Borrowed[Write], transaction: Borrowed[Transaction], positions: Borrowed[Dict[str, int]],
+    mut requests: StoredRequests, mut restored: ReceiptRequestKeys,
 ) -> Result[Option[ReadReceipt], str]:
     """Decode only newly staged receipts, which already own their complete publication writes."""
     if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
@@ -362,24 +383,29 @@ def staged_receipt(
     view = match write.payload_view()?:
         Some(value) => value
         None => return Err("Crumb row envelope has no complete view")
-    return Ok(Some(stored_receipt(view, (key) => staged_request(transaction, positions, key))?))
+    return Ok(Some(stored_receipt(view, (key) => staged_request(transaction, positions, key), requests, restored)?))
 
 
 def fresh_evaluations(
-    transaction: Borrowed[Transaction], positions: Borrowed[Dict[str, int]],
+    transaction: Borrowed[Transaction], positions: Borrowed[Dict[str, int]], mut requests: StoredRequests,
 ) -> Result[list[FreshEvaluation], str]:
     """Read each staged receipt through the holding operation's existing write-position inventory."""
     mut fresh: list[FreshEvaluation] = []
+    mut restored = ReceiptRequestKeys(collect=true)
     for staged in transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        if let Some(receipt) = staged_receipt(write, transaction, positions)?:
+        if let Some(receipt) = staged_receipt(write, transaction, positions, requests, restored)?:
             output = receipt.preparation.output
             value_key = encode_record_key(output)?
             # An owner's outputs follow from one check; any other evaluation stands alone.
             mut owner = value_key.clone()
             if output.family in OWNER_FAMILIES:
                 owner = f"{output.origin}\t{output.identity}"
-            keys = evaluation_keys(write.key, receipt)?
+            # Restore the original order without hashing a second copy of each already verified request.
+            mut keys = evaluation_record_keys(write.key, value_key, receipt)?
+            request_keys = take(restored.keys)
+            keys.extend(request_keys)
+            keys.extend(evaluation_reader_keys(value_key, receipt)?)
             fresh.append(
                 FreshEvaluation(
                     receipt=receipt, root=write.key[len(RECEIPT_PREFIX):], value_key=value_key, owner=owner, keys=keys,

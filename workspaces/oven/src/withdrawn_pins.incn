@@ -11,6 +11,7 @@ from observation import now_seconds
 from registry_revocation_selection import without_revoked
 from registry_units import RegistryUnit, RegistryUnits, recorded_refusal
 from semver_req import parse_requirement, parse_version, requirement_matches
+from pub::incan_registry_contract.semver_req import Version, VersionReq
 
 # The name `oven update` without a NAME moves, so that every withdrawn registry version is selected again.
 pub const EVERY_REGISTRY_LOAF: str = "*"

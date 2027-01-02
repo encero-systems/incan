@@ -28,6 +28,7 @@ from observation import file_digest, observe
 from target_selection import TARGET_SUPPORT
 from toolchain_types import InstalledCompiler, InstalledRuntime
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace.schema import Clock
 
 
 const LOCAL_CACHE: str = "cache/installed-rust"

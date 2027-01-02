@@ -25,6 +25,7 @@ from unit_freshness import fingerprint
 from unit_publication import record_payload, record_path
 from view_directory import view_test_dependencies
 from pub::incan_platform.process_lease import ProcessLease
+from bakery_records import FactFile
 
 
 pub def stored_library(unit: BuiltUnit) -> Result[Option[BuiltUnit], str]:
@@ -77,7 +78,7 @@ pub def view_prior_evidence(
     match executable:
         Some(binary) =>
             program = match fact_member(fact, binary):
-                Some(file) => file.program
+                Some(file) => file.is_final_output()
                 None => false
             scan_name = f"{binary}.d"
             scan = match fact_member(fact, scan_name):

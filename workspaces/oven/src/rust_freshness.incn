@@ -2,7 +2,7 @@
 
 from rust::std::mem import take
 from rust::std::str import from_utf8
-from rust_macro_inputs import macro_artifacts, macro_source_reach
+from rust_macro_inputs import MacroArtifacts, macro_artifacts, macro_source_reach
 pub from rust_macro_inputs import extern_paths
 from macro_policy import MacroMode
 pub from macro_policy import RELAXED_MACRO_REFUSAL

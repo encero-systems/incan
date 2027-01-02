@@ -3,7 +3,7 @@
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, get
 from pub::incan_platform.error_text import io_result, store_result
-from bakery_views import read_view
+from bakery_views import ViewSelection, read_view
 from bakery import fact_file, find, find_executable_payload, find_launch_executable_payload
 from bakery_records import Fact
 from compiler_refusals import replay_checked_warnings
@@ -146,8 +146,8 @@ def loader_witness(store: Path, fact: Fact, unit: NativeUnit) -> Option[Path]:
 
 
 pub def executable_payload(fact: Fact, name: str) -> Result[str, str]:
-    """The payload identity of the descriptor's executable, excluding sidecars and debug files."""
+    """The payload identity of the descriptor's executable or link plan, excluding sidecars and debug files."""
     for file in fact.files:
-        if file.path == name and file.program:
+        if file.path == name and file.is_final_output():
             return Ok(file.digest)
     return Err("unit record does not contain the selected executable")

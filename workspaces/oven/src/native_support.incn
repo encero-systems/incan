@@ -8,13 +8,13 @@ from std.json import JsonValue
 from std.environ import get_or
 from features import FeatureRequest
 from files import json_text, read_json
-from home import home, standard_artifact_dir, standard_packages
+from home import StandardPackage, home, standard_artifact_dir, standard_packages
 from home_paths import native_support_directory, written_home
 from compile_memory_prior import COMPILE_MEMORY_MEMBER, export_compile_memory
 from intake import ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
 from publication import publish
-from rust_activation import DependencyDomain
+from rust_activation import TargetConfiguration, DependencyDomain
 from rust_units import compile_library
 from rust_build import (
     BuiltUnit,
@@ -32,7 +32,7 @@ from rust_registry import (
     read_registry_units,
     selected_registry,
 )
-from rust_manifest import rust_facet
+from rust_manifest import RustFacet, rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from source_security import validate_native_sources
@@ -254,7 +254,7 @@ def prepared_source_unit(
     unit.loaves = [loaf for loaf in unit.loaves if loaf.standard or loaf.key.replace("-", "_") not in native_edges]
     # 3. Only the selected and admitted providers join the closure; the libraries its graph links answer forwards.
     unit.linked_crates = linked_crates(built, registry)?
-    return prepare_linked(unit, toolchain, registry=Some(registry))
+    return prepare_linked(unit, toolchain)
 
 
 def stage_standard_worker(unit: UnitDescription) -> Result[None, str]:

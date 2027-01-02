@@ -25,6 +25,8 @@ from pub::incan_platform.error_text import io_result
 
 
 pub from pub::incan_registry_contract import ClosureCompiler as ClosureToolchain
+from pub::incan_registry_contract.oven_closure import ClosureCompiler
+from std.json import JsonValue
 
 const COMPANION_CODE: str = "OVEN-CLOSURE-COMPANION"
 
@@ -45,7 +47,7 @@ model FactRefusal:
 
 
 pub def publish_closure_result(
-    inputs: ClosureInputs, staged: Dict[str, StagedSource], producer: ClosureProducer, toolchain: ClosureToolchain,
+    inputs: ClosureInputs, staged: Dict[str, StagedSource], producer: ClosureProducer, toolchain: ClosureCompiler,
     native: NativeClosureContext,
 ) -> Result[str, str]:
     """Validate all graph and policy results, then atomically place a verified build beside its private staging parent."""
@@ -86,7 +88,7 @@ def require_absent(path: Path) -> Result[None, str]:
 
 
 def write_result(
-    directory: Path, profile: str, toolchain: ClosureToolchain, result: CompletedClosure, refused: list[ClosureRefusal],
+    directory: Path, profile: str, toolchain: ClosureCompiler, result: CompletedClosure, refused: list[ClosureRefusal],
     profiles: Dict[str, str],
 ) -> Result[None, str]:
     """Write typed closure and entry records beside the verified portable artifacts."""

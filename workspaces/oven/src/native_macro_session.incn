@@ -20,6 +20,7 @@ from observation import query_status, trace
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.trace import Operation
 from unit_freshness import fingerprint
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model MacroSession:

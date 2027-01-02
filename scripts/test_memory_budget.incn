@@ -28,7 +28,7 @@ from memory_budget import (
     command_processes,
     shipped_native_inputs,
 )
-from release_residents import ReleaseResidents
+from release_residents import ReleaseResidents, bakery_stores
 from release_support import Step, described_executable, require_step
 from release_trace import RELEASE_PROGRESS, RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace
 
@@ -319,11 +319,15 @@ def check_candidate_engine(residents: ReleaseResidents, scratch: Path) -> Result
 
 
 def candidate_engines(residents: ReleaseResidents) -> Result[list[str], str]:
-    """List only the coordinators serving the fixture's Bakery."""
-    return Ok([
-        row.pid for row in process_rows()?
-        if row.command.contains(ENGINE_ROLE) and engine_store(row.command) == Some(residents.bakery)
-    ])
+    """List only the coordinators serving a store of the fixture's Bakery."""
+    stores = bakery_stores(Path(residents.bakery))?
+    mut engines: list[str] = []
+    for row in process_rows()?:
+        if row.command.contains(ENGINE_ROLE):
+            if let Some(store) = engine_store(row.command):
+                if store in stores:
+                    engines.append(row.pid)
+    return Ok(engines)
 
 
 def run_sampler_command(residents: ReleaseResidents, root: Path, arguments: list[str]) -> Result[None, str]:

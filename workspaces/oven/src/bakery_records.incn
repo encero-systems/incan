@@ -9,6 +9,7 @@ from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, field_value, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as integer_field, items, number, text, tuple_items
 from files import json_text
+from link_policy import PLAN_SUFFIX
 from pub::incan_platform.store.files import StoreError
 from rust_macro_files import is_earlier_macro_receipt, macro_receipt_name
 from pub::internal_models.native_link_records import earlier_link_member
@@ -37,6 +38,13 @@ pub model FactFile:
     pub digest: str
     pub size: int
     pub program: bool
+
+    pub def is_final_output(self) -> bool:
+        """
+        Whether this is what the unit was built to give: the program it starts, or the link plan a compile-only build
+        gives in its place. A plan is a command record, so no host marks it as a program.
+        """
+        return "/" not in self.path and (self.program or self.path.endswith(PLAN_SUFFIX))
 
 
 pub model Fact:
@@ -193,10 +201,10 @@ pub def is_earlier_link_form(fact: Borrowed[Fact]) -> bool:
 
 
 pub def executable_member(fact: Fact) -> Option[FactFile]:
-    """Identify a standalone executable only when its primary staged file is unique."""
+    """Identify a standalone executable or link plan only when its primary staged file is unique."""
     mut found: Option[FactFile] = None
     for file in fact.files:
-        if file.program and "/" not in file.path:
+        if file.is_final_output():
             if found is not None:
                 return None
             found = Some(file)

@@ -7,7 +7,7 @@ from loaf.trace.schema import Clock, Operation, WorkObserver
 from loaf.store import sync_graph
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import IndexError, unreadable_kind
-from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.path import StoreIoError, StorePath
 from loaf.store.segment_data import SegmentData
 from loaf.store.segment_io import write_segment
 
@@ -61,7 +61,7 @@ pub def failure(kind: StoreFailure, object: str, detail: str) -> StoreError:
     return StoreError(kind=kind, object=object, detail=detail)
 
 
-pub def io_failure(object: Path, error: StoreIoError) -> StoreError:
+pub def io_failure(object: StorePath, error: StoreIoError) -> StoreError:
     """An I/O error on one path."""
     return failure(StoreFailure.Io, object.value, error.message())
 
@@ -71,12 +71,12 @@ pub def index_failure(error: IndexError) -> StoreError:
     return failure(error.kind, error.object, error.detail)
 
 
-pub def unreadable_failure(object: Path, error: StoreIoError) -> StoreError:
+pub def unreadable_failure(object: StorePath, error: StoreIoError) -> StoreError:
     """A file the store names that could not be opened, mapped or read, with the kind `unreadable_kind` gives it."""
     return failure(unreadable_kind(object), object.value, error.message())
 
 
-pub def stat_failure(object: Path, error: StoreIoError) -> StoreError:
+pub def stat_failure(object: StorePath, error: StoreIoError) -> StoreError:
     """
     A file the store names whose metadata could not be read: damage, `integrity`, when the read itself found the file
     gone, and `io` for any other cause, such as a link that loops, whatever a second existence probe would say.
@@ -86,7 +86,7 @@ pub def stat_failure(object: Path, error: StoreIoError) -> StoreError:
     return io_failure(object, error)
 
 
-pub def read_text(path: Path) -> Result[str, StoreError]:
+pub def read_text(path: StorePath) -> Result[str, StoreError]:
     """
     One store descriptor's text, such as `CURRENT` or `FORMAT`: an I/O failure when it cannot be read, and a format
     failure when its bytes are not UTF-8.
@@ -117,24 +117,24 @@ pub def natural(text: str) -> Option[int]:
     return Some(int(text))
 
 
-pub def publication_staging(root: Path) -> Path:
+pub def publication_staging(root: StorePath) -> StorePath:
     """The scratch namespace used only while holding this store's publication lock."""
     return root.joinpath("publication-staging")
 
 
-pub def remove_tree(path: Path) -> None:
+pub def remove_tree(path: StorePath) -> None:
     """Remove a staging directory; a failure leaves it for recovery and never fails a commit."""
     match path.store_remove_tree():
         Ok(_) => pass
         Err(_) => pass
 
 
-pub def ensure_directory(path: Path) -> Result[None, StoreError]:
+pub def ensure_directory(path: StorePath) -> Result[None, StoreError]:
     """Create `path` and its parents when absent."""
     return path.store_mkdir(true, true).map_err((error) => io_failure(path, error))
 
 
-pub def sync_file(path: Path) -> Result[None, StoreError]:
+pub def sync_file(path: StorePath) -> Result[None, StoreError]:
     """Order one staged object's contents through its placement."""
     clock = begin_work()
     location = path.value
@@ -143,12 +143,12 @@ pub def sync_file(path: Path) -> Result[None, StoreError]:
     return result
 
 
-pub def place_synced(target: Path, data: bytes) -> Result[None, StoreError]:
+pub def place_synced(target: StorePath, data: bytes) -> Result[None, StoreError]:
     """Write a complete object beside its destination, synchronize it, then atomically publish its name."""
     return place_ordered(target, data, FileOrder.Contents)
 
 
-pub def place_barriered(target: Path, data: bytes) -> Result[None, StoreError]:
+pub def place_barriered(target: StorePath, data: bytes) -> Result[None, StoreError]:
     """Order mutable metadata's bytes on the device before replacing a name readers can select."""
     return place_ordered(target, data, FileOrder.Device)
 
@@ -159,7 +159,7 @@ enum FileOrder:
     Device
     Selection
 
-    def synchronize(self, path: Path) -> Result[None, StoreError]:
+    def synchronize(self, path: StorePath) -> Result[None, StoreError]:
         """Submit object contents, fence mutable metadata, or fence the full selected graph."""
         match self:
             FileOrder.Contents => return sync_file(path)
@@ -167,7 +167,7 @@ enum FileOrder:
             FileOrder.Selection => return order_selection(path)
 
 
-def place_ordered(target: Path, data: bytes, order: FileOrder) -> Result[None, StoreError]:
+def place_ordered(target: StorePath, data: bytes, order: FileOrder) -> Result[None, StoreError]:
     """Submit a complete staged object through its publication barrier before renaming it."""
     ensure_directory(target.parent())?
     temporary = target.at(f"{target.value}.{id()}.tmp")
@@ -177,7 +177,7 @@ def place_ordered(target: Path, data: bytes, order: FileOrder) -> Result[None, S
     return replace_synced(temporary, target, order)
 
 
-pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError]:
+pub def place_segment(target: StorePath, data: SegmentData) -> Result[str, StoreError]:
     """Write and hash a segment beside its staging name before synchronizing and publishing that name."""
     ensure_directory(target.parent())?
     temporary = target.at(f"{target.value}.{id()}.tmp")
@@ -188,7 +188,7 @@ pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError
     return Ok(name)
 
 
-def replace_synced(temporary: Path, target: Path, order: FileOrder) -> Result[None, StoreError]:
+def replace_synced(temporary: StorePath, target: StorePath, order: FileOrder) -> Result[None, StoreError]:
     """Order the complete object and preserve its publication boundaries before installing its staging name."""
     boundary = publication_kind(target)
     publication_boundary(f"{boundary}-written")
@@ -202,7 +202,7 @@ def replace_synced(temporary: Path, target: Path, order: FileOrder) -> Result[No
 
 
 pub def place_selection(
-    root: Path, first: bool, marker: tuple[bool, bytes], selection: bytes,
+    root: StorePath, first: bool, marker: tuple[bool, bytes], selection: bytes,
 ) -> Result[None, StoreError]:
     """
     Place `root`'s `CURRENT`, then order the root's entries. When `marker` says `FORMAT` names another format, place
@@ -240,14 +240,14 @@ pub def place_selection(
     return sync_directory(root)
 
 
-def order_selection(staged: Path) -> Result[None, StoreError]:
+def order_selection(staged: StorePath) -> Result[None, StoreError]:
     """Fence both the graph and the staged pointer before the pointer's visibility can reach the device."""
     sync_graph(staged)?
     publication_boundary("objects-ordered")
     return Ok(None)
 
 
-def publication_kind(target: Path) -> str:
+def publication_kind(target: StorePath) -> str:
     """Name the durability phase used by the process-exit proof without exposing format details to callers."""
     if target.name() == "CURRENT":
         return "current"
@@ -269,7 +269,7 @@ pub def publication_boundary(name: str) -> None:
         process_exit(86)
 
 
-pub def sync_directory(path: Path) -> Result[None, StoreError]:
+pub def sync_directory(path: StorePath) -> Result[None, StoreError]:
     """Order directory entries through the placement, separately from record encoding and locks."""
     clock = begin_work()
     location = path.value
@@ -278,6 +278,6 @@ pub def sync_directory(path: Path) -> Result[None, StoreError]:
     return result
 
 
-pub def file_digest(path: Path, algorithm: str) -> Result[bytes, StoreIoError]:
+pub def file_digest(path: StorePath, algorithm: str) -> Result[bytes, StoreIoError]:
     """Hash an object through its placement; disk keeps bounded reads and memory hashes its anchored view."""
     return path.store_digest(algorithm)

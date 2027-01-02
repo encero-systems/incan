@@ -1,7 +1,7 @@
 """Read dependency Loaf graphs and export only the selected project's own Rust units."""
 
 from rust::incan_semantics_core::generated_names import component
-from rust::std::process import id
+from rust::std::process import Command, id
 from rust::std::time import Instant
 from std.fs import Path
 from bakery import bakery, claim, fact_file, fact_member, find
@@ -38,13 +38,13 @@ from rust_library_items import graph_publication, publish_rust_graph, selected_l
 from rust_library_item_paths import declaration_set_files, mixed_rust_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
-from rust_build import library_arguments, linking, selected_toolchain, source_scope_arguments
+from rust_build import ToolchainLibraries, library_arguments, linking, selected_toolchain, source_scope_arguments
 from rust_manifest import RustBinary, RustFacet, package_environment, rust_facet
 from rust_target import decoded
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, describe
 from unit_compiler import crate_name, write_unit
-from unit_freshness import compiler_fingerprint, fingerprint, unit_key
+from unit_freshness import Key, compiler_fingerprint, fingerprint, unit_key
 from unit_rust import prepare_native
 from unit_transport import captured_source_arguments
 

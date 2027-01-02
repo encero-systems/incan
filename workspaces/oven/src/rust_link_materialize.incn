@@ -13,13 +13,14 @@ from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal
 from rust_fact_out import PreparedOut
 from rust_fact_selection import RecordedRustFact
 from rust_link_execution import compile_link_object
-from rust_link_owner import select_link_owner
+from rust_link_owner import VerifiedLinkOwner, select_link_owner
 from rust_link_plan import LinkInvocation, prepare_link_invocation
 from rust_link_records import LinkRecord
 from rust_publisher_inputs import PublisherArchive
 from unit_freshness import fingerprint
 from unit_publication import publication
 from error_text import intake_result
+from bakery_records import Fact
 
 
 model PlannedArchive:

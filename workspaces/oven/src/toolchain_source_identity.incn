@@ -16,6 +16,7 @@ from source_identity_inputs import ARCHIVE_RULE, LIBRARY_SOURCES, REGISTRY_RULE,
 from toolchain import Toolchain, rust_compiler, toolchain_file
 from toolchain_support_plan import support_facets, support_runtime
 from error_text import json_result
+from pub::incan_registry_contract.registry_request import RegistryRequest
 
 
 pub model LibrarySources:

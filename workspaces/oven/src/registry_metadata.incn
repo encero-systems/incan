@@ -13,6 +13,8 @@ from rust_target import decoded
 from toolchain import load_toolchain, rust_compiler
 from jec import begin, record
 from frozen_inputs import REGISTRY_COMPLETION
+from pub::incan_platform.trace.schema import Clock
+from toolchain_types import Toolchain
 
 # Where the crate and its hash sit in a dependency line of `-Zls=root`: `NUMBER CRATE hash HASH host_hash ...`.
 const DEPENDENCY_CRATE_WORD: int = 1

@@ -209,6 +209,14 @@ enum DocumentationForm:
                 )
 
 
+def unchanged_library_build(root: Path, store: Path) -> Result[Ran, str]:
+    """Build the library once, stop its engine and return the report of the next unchanged build."""
+    first = run(binary(), ["build", ".", "--engine-report"], root, store)?
+    assert proof_count(command_proof(first.printed.encode("utf-8"))?, "native_bakes")? == 1
+    stop_example_engine(binary(), store)?
+    return run(binary(), ["build", ".", "--engine-report"], root, store)
+
+
 def check_library_source_documentation_replay() -> Result[None, str]:
     """A library's settled own-callable witness authorizes the next unchanged native Fact lookup."""
     scratch = scratch_directory()?
@@ -220,13 +228,7 @@ def check_library_source_documentation_replay() -> Result[None, str]:
         'pub def a() -> int:\n    """The selected callable."""\n    return 3\n\n'
         + 'pub def reflected() -> bool:\n    return a.__signature__().doc.is_some()\n',
     )?
-    total = run(binary(), ["build", ".", "--engine-report"], root, store)
-    warm = match total:
-        Ok(first) =>
-            assert proof_count(command_proof(first.printed.encode("utf-8"))?, "native_bakes")? == 1
-            stop_example_engine(binary(), store)?
-            run(binary(), ["build", ".", "--engine-report"], root, store)
-        Err(reason) => Err(reason)
+    warm = unchanged_library_build(root, store)
     stopped = stop_example_engine(binary(), store)
     report = warm?
     stopped?

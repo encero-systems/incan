@@ -19,7 +19,8 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
     1. Stage a standard Loaf, one of two runtimes and an independently admitted Rust crate record set.
     2. Add a registry entry and read its companions under its entry namespace, preserving all library bytes.
        The independently admitted crate set stays in its own archive directory.
-    3. Keep co-located Loaves under their entry namespaces in either closure order.
+    3. Keep co-located Loaves under their entry namespaces in either closure order. The Rust facts beside each
+       entry's graph stay with the entry.
     4. Keep repeated versions, feature sets and host/target units under their own entry namespaces.
     5. Refuse unclaimed companions, conflicting profiles, escaping profiles or a missing typed registry.
     """
@@ -79,15 +80,13 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
         plain_graph = stage.joinpath("registry").joinpath(entry + "/fixture.incngraph")
         mixed_graph = mixed_rust_graph(stage.joinpath("registry").joinpath(entry + "/libother.rlib"))
         write(mixed_graph, "graph naming marker")?
-        mut graph_members: list[str] = []
         for graph, profile in [(plain_graph, "release"), (mixed_graph, "debug")]:
             for member in declaration_set_files(graph):
                 write(member, "graph records " + member.name())?
-                graph_members.append("registry/" + entry + "/" + member.name())
         _ = write_registry(stage.joinpath("registry"), fixture_closure(units, []))?
         colocated = scratch.path().joinpath("colocated-" + str(index))
         shipped_manifests(stage, colocated)?
-        assert manifests(colocated, colocated)? == sorted(expected + graph_members + [
+        assert manifests(colocated, colocated)? == sorted(expected + [
             "registry/" + entry + "/other." + suffix
             for suffix in ["incnlib", "incnbody", "incnfacts", "incnrecords"]
         ])

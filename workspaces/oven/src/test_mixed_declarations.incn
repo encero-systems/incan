@@ -40,6 +40,27 @@ pub def through_rust() -> int:
     return from_rust()
 """
 
+const SPLIT_INCAN: str = """
+from rust::round_trip_native import from_rust
+from helper import unchanged
+
+
+pub def through_rust() -> int:
+    \"\"\"Call the Rust declaration, which calls a function of the second module.\"\"\"
+    return unchanged(from_rust())
+"""
+
+const HELPER: str = """
+pub def from_incan() -> int:
+    \"\"\"Return the contribution from a second Incan module.\"\"\"
+    return 17
+
+
+pub def unchanged(total: int) -> int:
+    \"\"\"Return the total, so that the entry module calls this module too.\"\"\"
+    return total
+"""
+
 const RUST: str = """
 pub fn from_rust() -> i64 {
     crate::from_incan() + 2
@@ -192,7 +213,7 @@ pub fn measure<T: Score>(value: T) -> i64 {
 
 
 pub def test_a_mixed_executable_tracks_body_edits() -> Result[None, str]:
-    """Run the edited program and preserve the other language's declaration evidence."""
+    """Run the edited program, preserve the other language's declaration evidence, then split it into two modules."""
     scratch = scratch_directory()?
     project = io_result(scratch.path().resolve())?
     fixture(project, INCAN + MAIN, "main.incn", RUST)?
@@ -341,7 +362,10 @@ def body_edits(project: Path, store: Path) -> Result[None, str]:
     assert declaration_witness(project, store, "from_rust", "rust")? == native
     expected(project, store, ["run", "."], "24\n")?
     write(project.joinpath("src/main.incn"), edited + "# Recheck native imports after a comment edit.\n")?
-    return expected(project, store, ["run", "."], "24\n")
+    expected(project, store, ["run", "."], "24\n")?
+    write(project.joinpath("src/helper.incn"), HELPER)?
+    write(project.joinpath("src/main.incn"), SPLIT_INCAN + MAIN)?
+    return expected(project, store, ["run", "."], "21\n")
 
 
 def declaration_witness(project: Path, store: Path, name: str, language: str) -> Result[str, str]:
@@ -462,7 +486,7 @@ def main() -> None:
     println(from_rust())
 """)?
     store = root.joinpath("bakery")
-    result = invoke(library, store, ["build", "."]).and_then(
+    result = invoke(library, store, ["check", "."]).and_then((_) => invoke(library, store, ["build", "."])).and_then(
         (_) => expected(consumer, store, ["run", "."], "19\n19\n"),
     )
     return finish(result, store)
@@ -470,7 +494,7 @@ def main() -> None:
 
 def workspace_library_outputs() -> Result[None, str]:
     """
-    Prove consumer ownership for a mixed workspace dependency without prebuilding the provider.
+    Prove consumer ownership for a mixed workspace dependency of two modules without prebuilding the provider.
 
     1. Capture the sibling provider's complete inventory before any consumer command.
     2. Build, test, and check with either writable or read-only provider sources.
@@ -482,7 +506,8 @@ def workspace_library_outputs() -> Result[None, str]:
         # 1. Workspace membership selects editable sources rather than an admitted Bakery copy.
         tree = root.joinpath(str(readonly))
         library = tree.joinpath("library")
-        fixture(library, INCAN, "lib.incn", RUST)?
+        fixture(library, SPLIT_INCAN, "lib.incn", RUST)?
+        write(library.joinpath("src/helper.incn"), HELPER)?
         consumer = tree.joinpath("consumer")
         main = "from pub::round_trip import through_rust\n\ndef main() -> None:\n    println(through_rust())\n"
         consumer_fixture(consumer, main)?

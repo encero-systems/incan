@@ -25,7 +25,7 @@ from loaf.store.collection_names import CollectionNames
 from loaf.store.files import StoreError, index_failure, place_barriered, stat_failure
 from loaf.store.index import Page, page_directory, page_file, page_stamp, page_working_bytes, read_collection_page
 from loaf.store.manifest import manifest_path
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow
 from loaf.store.retained_registry import RetainedRegistry
 from loaf.store.work_budget import WorkBudget, inventory_bytes, reserve_decode
@@ -69,7 +69,7 @@ pub model VerifiedPages:
     held: Rc[RefCell[Boundary]] = Rc.new(RefCell.new(Boundary()))
 
     @staticmethod
-    pub def open(root: Path, latest: Snapshot, work: WorkBudget) -> Result[VerifiedPages, StoreError]:
+    pub def open(root: StorePath, latest: Snapshot, work: WorkBudget) -> Result[VerifiedPages, StoreError]:
         """
         Read the boundary the previous collection recorded, the view roots of the manifest it collected at and the
         pack stamps it recorded, once per collection; `latest` serves when nothing was published since. A store never
@@ -132,7 +132,7 @@ pub model VerifiedPages:
             return PageVisit(reference=reference, counterpart=counterpart.clone())
         return PageVisit(reference=reference)
 
-    pub def read(self, root: Path, reference: str, trusted: str, work: WorkBudget) -> Result[Page, StoreError]:
+    pub def read(self, root: StorePath, reference: str, trusted: str, work: WorkBudget) -> Result[Page, StoreError]:
         """
         Read one page, hashed unless its file still has the `trusted` stamp, and remember, for the collection that
         opened this value, the stamp of the pack it lies in. A pack seen with two stamps in one collection is
@@ -147,7 +147,7 @@ pub model VerifiedPages:
                 observe(held.deref_mut(), name, stamp, owner)?
         return Ok(page)
 
-    pub def recorded(self, root: Path, reference: str) -> Result[str, StoreError]:
+    pub def recorded(self, root: StorePath, reference: str) -> Result[str, StoreError]:
         """The stamp the previous collection recorded for the file a page lies in; empty when none."""
         name = page_file(root, reference).map_err(index_failure)?.name()
         held = self.held.as_ref().borrow()
@@ -155,7 +155,7 @@ pub model VerifiedPages:
             return Ok(stamp.clone())
         return Ok("")
 
-    pub def observed_stamp(self, root: Path, reference: str) -> Result[str, StoreError]:
+    pub def observed_stamp(self, root: StorePath, reference: str) -> Result[str, StoreError]:
         """The stamp this collection saw when it read the file a page lies in; empty when none."""
         name = page_file(root, reference).map_err(index_failure)?.name()
         held = self.held.as_ref().borrow()
@@ -163,7 +163,7 @@ pub model VerifiedPages:
             return Ok(stamp.clone())
         return Ok("")
 
-    pub def record(self, root: Path, generation: int, kept: CollectionNames) -> Result[None, StoreError]:
+    pub def record(self, root: StorePath, generation: int, kept: CollectionNames) -> Result[None, StoreError]:
         """
         Record, for the boundary `generation`, the stamp of each index pack this collection read pages from and keeps.
         Called after `RETAINED` names the same generation; a record of another generation is never trusted.
@@ -214,7 +214,9 @@ def observe(mut held: BorrowedMut[Boundary], name: str, stamp: str, owner: WorkB
     return Ok(None)
 
 
-def recorded_stamps(root: Path, generation: int, work: WorkBudget, mut boundary: Boundary) -> Result[None, StoreError]:
+def recorded_stamps(
+    root: StorePath, generation: int, work: WorkBudget, mut boundary: Boundary,
+) -> Result[None, StoreError]:
     """
     Hold in `boundary` the pack stamps the previous collection recorded for `generation`; none when the record is
     absent, unreadable or of another generation, so every page is then hashed.
@@ -251,7 +253,7 @@ def stamps_shape() -> StoreRow:
 
 
 pub def open_visit(
-    root: Path, visit: PageVisit, work: WorkBudget, pages: VerifiedPages,
+    root: StorePath, visit: PageVisit, work: WorkBudget, pages: VerifiedPages,
 ) -> Result[tuple[Page, list[PageVisit]], StoreError]:
     """
     Open one page, hashed unless the previous collection checked it and its file still has the recorded stamp, and
@@ -285,7 +287,7 @@ pub def open_visit(
     return Ok((page, children))
 
 
-def unchanged(root: Path, reference: str, pages: VerifiedPages) -> Result[bool, StoreError]:
+def unchanged(root: StorePath, reference: str, pages: VerifiedPages) -> Result[bool, StoreError]:
     """
     Whether a previous page may be read for matching: its file still has the recorded stamp. A previous file that
     changed is not read at all, so damage in a page no view reaches any more never stops a collection.

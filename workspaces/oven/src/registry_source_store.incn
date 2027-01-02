@@ -5,7 +5,7 @@ from closure_sources import LockedSource, archive_digest, coordinates
 from error_text import intake_result
 from git_store import GitStore
 from loaf_source_manifest import selection_of
-from loaf_sources import SourceArchiveKind, loaf_archive_entries, loaf_sources
+from loaf_sources import LoafSelection, SourceArchiveKind, loaf_archive_entries, loaf_sources
 from manifest_intent import decoded_manifest
 from manifest_models import ManifestSnapshot
 from observation import ObservationClock, trace

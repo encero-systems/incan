@@ -6,6 +6,7 @@ from std.fs import Path
 from std.toml import TomlValue
 from closure_fixture import archived
 from closure_compile import ProductFile
+from registry_reuse_choices import ReuseChoice, choose_reuse
 from closure_output import copy_published_product
 from closure_operator_index import selected_operator_index
 from rust_registry import read_registry_units
@@ -280,6 +281,8 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
 
     The fixture's home configuration preserves the Bakery path's backslashes and quotes on every host.
     """
+    # Compatible exact producers are chosen across all roots before source publication.
+    check_reuse_choices()?
     scratch = scratch_directory()?
     root = scratch.path()
     sources = root.joinpath("sources")
@@ -397,3 +400,78 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
         assert read_bytes(metadata)? == artifact_metadata[entry]
     return Ok(None)
 
+
+
+def reuse_choice(entry: str, child: str = "") -> ReuseChoice:
+    """A ranked control-only producer, optionally pinning the fixture's shared child binding."""
+    pins: list[tuple[str, str]] = match child:
+        "" => []
+        _ => [("c", child)]
+    return ReuseChoice(entry=entry, preference=entry, pins=pins)
+
+
+def reuse_choice_fixture(alternative: bool, reverse: bool) -> Dict[str, list[ReuseChoice]]:
+    """A prefers c1, B and D require c2, and U is independent; optionally offer A's compatible alternative."""
+    mut a = [reuse_choice("a1", "c1")]
+    if alternative:
+        a.append(reuse_choice("a2", "c2"))
+    if reverse:
+        if alternative:
+            a = [reuse_choice("a2", "c2"), reuse_choice("a1", "c1")]
+        return {
+            "u": [reuse_choice("u")], "d": [reuse_choice("d", "c2")],
+            "c": [reuse_choice("c2"), reuse_choice("c1")], "b": [reuse_choice("b", "c2")], "a": a,
+        }
+    return {
+        "a": a, "b": [reuse_choice("b", "c2")], "c": [reuse_choice("c1"), reuse_choice("c2")],
+        "d": [reuse_choice("d", "c2")], "u": [reuse_choice("u")],
+    }
+
+
+def check_reuse_choices() -> Result[None, str]:
+    """
+    1. Backtrack preferred parents across all roots, independently of root and catalog iteration order.
+    2. Without a complete carrier, retain the most reused bindings and leave only unpinned bindings to source work.
+    3. Equal-size solutions preserve profile/installation preference before entry or catalog order.
+    4. Reject conflicting or unavailable exact pins without substituting a source child beneath a reused parent.
+    5. Empty candidates produce source work; missing structural inputs remain errors.
+    """
+    dependencies: Dict[str, list[str]] = {"a": ["c"], "b": ["c"], "c": [], "d": ["c"], "u": []}
+    # 1. A's installed/profile-preferred a1 cannot be linked beside B and D; a2 is the exact compatible producer.
+    for roots in [["a", "b", "d", "u"], ["u", "d", "b", "a"]]:
+        for reverse in [false, true]:
+            complete = choose_reuse(roots, dependencies, reuse_choice_fixture(true, reverse))?
+            assert complete == {"a": "a2", "b": "b", "c": "c2", "d": "d", "u": "u"}
+            # 2. Keeping a1/c1 would rebuild two other parents; compiling A retains B, D, C and unrelated U.
+            retained = choose_reuse(roots, dependencies, reuse_choice_fixture(false, reverse))?
+            assert retained == {"b": "b", "c": "c2", "d": "d", "u": "u"}
+    # 3. A matching profile outranks an installed other profile; within one profile the installed producer wins.
+    independent: Dict[str, list[str]] = {"c": [], "u": []}
+    profile = ReuseChoice(entry="z-profile", preference="01z-profile", pins=[])
+    installed = ReuseChoice(entry="a-installed", preference="10a-installed", pins=[])
+    ordinary = ReuseChoice(entry="a-ordinary", preference="01a-ordinary", pins=[])
+    same_profile = ReuseChoice(entry="z-installed", preference="00z-installed", pins=[])
+    forward: Dict[str, list[ReuseChoice]] = {"c": [ordinary, same_profile], "u": [installed, profile]}
+    reversed_catalog: Dict[str, list[ReuseChoice]] = {"u": [profile, installed], "c": [same_profile, ordinary]}
+    for roots in [["c", "u"], ["u", "c"]]:
+        for choices in [forward, reversed_catalog]:
+            assert choose_reuse(roots, independent, choices)? == {"c": "z-installed", "u": "z-profile"}
+    # 4. Two aliases to one child cannot silently overwrite conflicting exact pins.
+    mut conflicting = reuse_choice_fixture(false, false)
+    conflicting["a"] = [ReuseChoice(entry="bad-a", preference="00", pins=[("c", "c1"), ("c", "c2")])]
+    assert choose_reuse(["a", "b", "d", "u"], dependencies, conflicting)? == {
+        "b": "b", "c": "c2", "d": "d", "u": "u",
+    }
+    pin_graph: Dict[str, list[str]] = {"b": ["c"], "c": [], "u": []}
+    pinned: Dict[str, list[ReuseChoice]] = {"b": [reuse_choice("b", "c2")], "c": [], "u": [reuse_choice("u")]}
+    assert choose_reuse(["b", "u"], pin_graph, pinned)? == {"u": "u"}
+    # 5. No compiled products is an ordinary source plan, not an optimization failure.
+    no_choices: list[ReuseChoice] = []
+    no_reuse: Dict[str, str] = {}
+    empty: Dict[str, list[ReuseChoice]] = {key: no_choices for key in dependencies.keys()}
+    assert choose_reuse(["a", "b", "d", "u"], dependencies, empty)? == no_reuse
+    assert choose_reuse([], dependencies, reuse_choice_fixture(true, false))? == no_reuse
+    match choose_reuse(["absent"], dependencies, reuse_choice_fixture(true, false)):
+        Ok(_) => return Err("a reuse plan accepted a binding without source metadata")
+        Err(reason) => assert "INCAN-REGISTRY-PLAN" in reason and "absent" in reason, reason
+    return Ok(None)

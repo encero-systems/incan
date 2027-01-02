@@ -7,6 +7,7 @@ from rust_activation import version_matches
 from rust_source import RustDependencyDeclaration
 from semver_req import compare_version_order, parse_version
 from error_text import intake_result
+from pub::incan_registry_contract.semver_req import Version
 
 
 pub def source_for(

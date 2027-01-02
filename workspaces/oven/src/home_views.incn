@@ -13,11 +13,12 @@ from home_paths import BAKERY_OVERRIDE, BakeryLocation, bakery_location, home
 from publication import publish_binary
 from store_selection_records import encode_binding
 from pub::incan_platform.entropy import fresh_identity
-from pub::incan_platform.store import begin, commit, put, read_store_identity, snapshot as placed_snapshot
+from pub::incan_platform.store import Snapshot, Transaction, begin, commit, put, read_store_identity, snapshot as placed_snapshot
 from pub::incan_platform.store import FORMAT_GENERATION, store_identity, view_descriptor
 from pub::incan_worker_host.record_snapshot import StoreView, encode_store_binding, portable_store_view, select_store_view
 from store_path_conversion import claim, store_path
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.path import StorePath
 
 # A home's view key: this prefix and 128 bits of OS entropy, drawn once when the home first binds a bakery.
 const HOME_VIEW_PREFIX: str = "home-"

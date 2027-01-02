@@ -9,7 +9,7 @@ from std.fs import Path
 from std.json import JsonValue
 from intake import ManifestReader
 from native_closure_input import native_binding_pairs
-from native_references import closure_reference, closure_search, native_anchors
+from native_references import NativeAnchors, closure_reference, closure_search, native_anchors
 from registry_revocation_record import recorded_revocations
 from registry_revocation_selection import another_version
 from rust_registry import read_registry_units

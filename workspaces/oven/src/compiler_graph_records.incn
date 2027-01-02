@@ -1214,18 +1214,29 @@ pub def output_index_key(profile: str, output: str) -> Result[str, str]:
 
 
 pub def evaluation_keys(receipt_key: str, receipt: ReadReceipt) -> Result[list[str], str]:
-    """Every key `prepare_evaluation` writes for the evaluation whose receipt is staged under `receipt_key`."""
-    profile = receipt.scope.profile
+    """Derive every key from a caller's typed receipt, authenticating its complete requests here."""
     value_key = encode_record_key(receipt.preparation.output)?
+    mut written = evaluation_record_keys(receipt_key, value_key, receipt)?
+    for witness in receipt.witnesses:
+        written.append(REQUEST_PREFIX + hexlify(request_identity(witness_request(witness))?))
+    written.extend(evaluation_reader_keys(value_key, receipt)?)
+    return Ok(written)
+
+
+pub def evaluation_record_keys(receipt_key: str, value_key: str, receipt: ReadReceipt) -> Result[list[str], str]:
+    """The output and index rows preceding the request references in a staged publication."""
+    profile = receipt.scope.profile
     mut written = [value_key, receipt_key, evaluation_record_key(profile, value_key)]
     written.extend(receipt_reference_keys(receipt_key))
     written.append(output_index_key(profile, value_key)?)
     if len(receipt.witnesses) > 0:
         written.append(READER_IDENTITY_PREFIX + digest(encode_reader_identity(record_slot(value_key)?, profile)?))
-    for witness in receipt.witnesses:
-        written.append(REQUEST_PREFIX + hexlify(request_identity(witness_request(witness))?))
-    written.extend(incoming_keys(forward_reads(value_key, profile, normalized_edges(receipt.witnesses)?))?)
     return Ok(written)
+
+
+pub def evaluation_reader_keys(value_key: str, receipt: ReadReceipt) -> Result[list[str], str]:
+    """The incoming reader rows following the request references in a staged publication."""
+    return incoming_keys(forward_reads(value_key, receipt.scope.profile, normalized_edges(receipt.witnesses)?))
 
 
 def normalized_edges(witnesses: list[ReadWitness]) -> Result[list[EdgeFact], str]:

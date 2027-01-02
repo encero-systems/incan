@@ -24,6 +24,8 @@ from compiler_executable_metadata import (
 from compiler_prepared_records import PreparedBodyRecordSource
 from files import read_bytes
 from pub::incan_platform.error_text import io_result, store_result
+from rust::internal_models_native import PreparedWireReader
+from std.primitives.views import MappedView
 
 const MAX_SCOPE_BYTES: int = 67108864
 

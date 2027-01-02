@@ -49,9 +49,19 @@ pub def generation_stores(location: Path) -> Result[list[GenerationStore], str]:
     return Ok(stores)
 
 
+def selected_stores(location: BakeryLocation) -> Result[list[GenerationStore], str]:
+    """Every store in the location `location` selects, or its own alone when a store's folder was selected."""
+    root = location.resolved()
+    if location.generation != UNSUFFIXED_GENERATION and location.path == root:
+        if not root.is_dir():
+            return Ok([])
+        return Ok([GenerationStore(generation=location.generation, folder=root, bytes=tree_bytes(root))])
+    return generation_stores(root)
+
+
 pub def own_store_bytes(location: BakeryLocation) -> Result[int, str]:
     """The logical bytes of the store `location` selects, without the other generations' stores beside it."""
-    for store in generation_stores(location.resolved())?:
+    for store in selected_stores(location)?:
         if store.generation == location.generation:
             return Ok(store.bytes)
     return Ok(0)
@@ -60,7 +70,7 @@ pub def own_store_bytes(location: BakeryLocation) -> Result[int, str]:
 pub def generation_lines(location: BakeryLocation) -> Result[list[str], str]:
     """The readable status of each generation's store in the location `location` resolved."""
     mut lines: list[str] = []
-    for store in generation_stores(location.resolved())?:
+    for store in selected_stores(location)?:
         mut state = "this toolchain's"
         if store.generation != location.generation:
             if location.source == DEFAULT_SOURCE and store.generation < location.generation:

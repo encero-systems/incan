@@ -5,7 +5,7 @@ from std.fs import Path
 from loaf_local_graph import LocalFacet
 from rust_build import RustBuild, extern_artifacts, invoke_rustc, materialized_arguments, source_scope_arguments
 from rust_freshness import compilation_observations, graph_arguments, inputs_unchanged
-from rust_library_identity import recorded_symbols, rust_library_graph_key, rust_library_producer_key
+from rust_library_identity import RustLibrarySymbols, recorded_symbols, rust_library_graph_key, rust_library_producer_key
 from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
 from rust_manifest import RustFacet
 from toolchain import Toolchain

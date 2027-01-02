@@ -3,7 +3,7 @@
 from loaf.store.frame_location import Location
 from loaf.store.payload_owner import PreparedPayload
 from loaf.store.payload_work import record_payload_io
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 pub from loaf.store.frame_location import COORDINATE_BYTES
 from rust::std::cell import RefCell
 from rust::std::mem import drop
@@ -67,12 +67,12 @@ model PayloadBytes:
 pub model DeferredValue:
     """An admitted immutable extent pinned by its preparation or compared snapshot lease, without a mapping."""
 
-    pub path: Path
+    pub path: StorePath
     pub pin: PreparedPayload
     pub offset: int
     pub length: int
     pub digest: bytes
-    pub published: Option[Path] = None
+    pub published: Option[StorePath] = None
 
     pub def read(self) -> Result[MappedView, str]:
         """Authenticate the admitted extent; only the returned view keeps its short-lived mapping open."""

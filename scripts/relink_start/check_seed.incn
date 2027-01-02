@@ -2,16 +2,19 @@
 Check with the selected seed every program the seed compiles before this checkout has a compiler of its own.
 
 `incan run scripts/relink_start/check_seed.incn` runs from the checkout root on the seed `INCAN_HOME` selects and
-prints one line per check. It exits 1 when the seed refuses one, with that check's own diagnostics below its line. The
-driver, Oven and their Loaves are not checked here: the seed compiles those against providers a relink first builds.
+prints one line per check. It exits 1 when the seed refuses one, with that check's own diagnostics below its line. It
+also checks the selected bootstrap, including its helper bindings against the installed Platform. The later driver
+and Oven source view needs the native providers a relink first builds; `check_seed_registry.incn --sources` checks it.
 """
 
 from host_programs import program_name
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from std.fs import Path
-from bootstrap_io import io_result, read, write_stderr
-from options import relink_location
+from bootstrap_io import io_result, make_directory, read, write_stderr
+from bootstrap_selection import select_bootstrap
+from options import RelinkLocation, relink_location
+from projection import prepare_bootstrap
 from relink_tree_standard import require_tree_standard
 from seed_scripts import installed, seed_script_entries
 
@@ -73,6 +76,13 @@ def main() -> None:
             exit(1)
 
 
+pub def bootstrap_check(location: RelinkLocation) -> Result[SeedCheck, str]:
+    """Check the same helper sources and installed Platform the relink will select, without building the helper."""
+    selection = select_bootstrap(location)?
+    project = prepare_bootstrap(location, selection.platform, selection.seed, check_only=true)?
+    return Ok(SeedCheck(name="relink bootstrap", arguments=["check", project.joinpath("src/main.incn").0]))
+
+
 def check_checkout() -> Result[int, str]:
     """Check the checkout the command runs in with the home it selects."""
     location = relink_location()?
@@ -82,4 +92,9 @@ def check_checkout() -> Result[int, str]:
         Err(reason) =>
             refused += 1
             println(f"refused   the standard Loaves a bootstrap takes from this tree\n{reason}")
+    # The ordinary relink owns this projection under the same lock, through its helper build.
+    make_directory(location.lane)?
+    held = io_result(location.lane.joinpath("stock-relink").lock_exclusive())?
+    refused += refused_checks(location.repo, location.helper_home, [bootstrap_check(location)?])?
+    _ = held
     return Ok(refused)

@@ -10,9 +10,9 @@ from std.encoding.hex import hexlify
 from std.hash import sha256
 from pub::internal_models.caller_metadata import StandardCallerSurface, standard_caller_shape
 from pub::internal_models.caller_receipt_models import CallerReceipt, StandardCallerReceipt, CallerCallee
-from home import standard_packages
+from home import StandardPackage, standard_packages
 from native_closure_input import native_bindings
-from native_references import closure_reference, native_anchors, native_search, rust_native_document
+from native_references import NativeAnchors, closure_reference, native_anchors, native_search, rust_native_document
 from pub::incan_platform.error_text import io_result
 from publication import publish, publish_binary
 from registry_units import is_dynamic_library
@@ -24,9 +24,11 @@ from rust_caller_receipt import (
     CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, STANDARD_CALLER_CRATE, STANDARD_CALLER_LOAF,
 )
 from rust_target import target_configuration
+from search_index import indexed_directories
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler, toolchain_directory
 from unit_freshness import fingerprint
 from unit_publication import publication
+from std.json import JsonValue
 
 
 const STANDARD_NATIVE_BINDING_FORMAT: str = "incan.std-caller.native/2"
@@ -80,7 +82,8 @@ def standard_inputs(directory: Path, profile: str, toolchain: Toolchain) -> Resu
     packages = sorted([package.name for package in standard_packages()?])
     mut manifests: list[str] = []
     mut bindings = [native for native in toolchain.externs if not is_dynamic_library(native.path)]
-    mut search = set(toolchain.search)
+    # Each package's closure leaves the toolchain's and the installed registry's directories to the search index.
+    mut search = set(indexed_directories(toolchain)?)
     mut identities: list[str] = []
     mut units: Dict[str, CallerCallee] = {}
     anchors = native_anchors()?

@@ -24,6 +24,7 @@ from compiler_namespace_layouts import read_compiled_layouts
 from jec import begin as begin_work, record as record_work
 from unit import UnitDescription
 from trace_adapter import reason
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model AuthenticatedCompiledBodies:

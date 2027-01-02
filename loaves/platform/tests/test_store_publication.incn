@@ -5,9 +5,11 @@ from rust::std::rc import Rc
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
-    EXPECT_ABSENT, PreparedPayload, PublicationOrder, Snapshot, SnapshotAdmission, begin, begin_compared, commit,
+    EXPECT_ABSENT, PreparedPayload, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
+    commit,
     commit_group,
     commit_pinned,
+    delete,
     get, put, snapshot, stage_put,
 )
 from loaf.store.collection import collect_layouts, collect_records
@@ -519,6 +521,107 @@ pub def test_group_checks_every_same_view_comparison() -> Result[None, str]:
     together = store_result(commit_group([put(begin_compared(latest), "one", b"1"), fresh]))?
     assert store_result(get(together, "one"))? == Some(b"1")
     assert store_result(get(together, "fresh"))? == Some(b"staged")
+    return Ok(None)
+
+
+pub def test_collection_leaves_an_open_comparison_in_place() -> Result[None, str]:
+    """
+    A collection that runs while a compared transaction is open does not refuse it; another writer's change does.
+
+    1. Without an open transaction the collection rewrites the view's index, so the same store really is repacked.
+    2. With one open, the view keeps its index, the transaction commits and a later collection rewrites it.
+    3. A change, an addition or a removal by another writer conflicts, with and without a collection between.
+    4. Of two writers on one key the second conflicts.
+    """
+    layered = store_result(layered_view("editor", "home"))?
+    for view in ["home", layered]:
+        # 1. The control: nothing holds the view, so its mostly dead index moves.
+        control = repackable_store(view)?
+        before = store_result(snapshot(control, view))?.index
+        _ = store_result(collect_layouts(control))?
+        assert store_result(snapshot(control, view))?.index != before, f"{view}: the fixture needs no repack"
+
+        # 2. The open transaction is the only thing that holds the view.
+        store = repackable_store(view)?
+        opened = store_result(snapshot(store, view))?
+        compared = opened.index.clone()
+        transaction = put(begin_compared(opened), "captured", b"request")
+        drop(opened)
+        _ = store_result(collect_layouts(store))?
+        assert store_result(snapshot(store, view))?.index == compared, f"{view}: an open comparison was moved"
+        committed = store_result(commit(transaction))?
+        assert store_result(get(committed, "captured"))? == Some(b"request")
+        assert store_result(get(committed, "live"))? == Some(b"kept")
+        drop(committed)
+        settled = store_result(snapshot(store, view))?.index
+        _ = store_result(collect_layouts(store))?
+        after = store_result(snapshot(store, view))?
+        assert after.index != settled, f"{view}: an ended comparison still holds its files"
+        assert store_result(get(after, "captured"))? == Some(b"request")
+        drop(after)
+
+        # 3. The comparison itself is as strict as before.
+        for change in ["changed", "added", "removed"]:
+            for collected in [false, true]:
+                other_writer_conflicts(view, change, collected)?
+
+        # 4. Both read the same index, and the first to publish moves it.
+        rivals = repackable_store(view)?
+        read = store_result(snapshot(rivals, view))?
+        first = put(begin_compared(read), "live", b"first")
+        second = put(begin_compared(read), "live", b"second")
+        drop(read)
+        _ = store_result(collect_layouts(rivals))?
+        _ = store_result(commit(first))?
+        refused_as_moved(second, f"{view}: two writers on one key")?
+        assert store_result(get(store_result(snapshot(rivals, view))?, "live"))? == Some(b"first")
+    return Ok(None)
+
+
+def repackable_store(view: str) -> Result[StorePath, str]:
+    """A store in memory whose `view` holds one live record among replaced ones, so a collection repacks its index."""
+    store = root()
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "parent", b"home")))?
+    if view != "home":
+        store_result(register_layer(store, view))?
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    mut writing = put(begin(store_result(snapshot(store, view))?), "live", b"kept")
+    for number in range(8):
+        writing = put(writing, f"replaced-{number}", large)
+    _ = store_result(commit(writing))?
+    mut removing = begin(store_result(snapshot(store, view))?)
+    for number in range(8):
+        removing = delete(removing, f"replaced-{number}")
+    _ = store_result(commit(removing))?
+    return Ok(store)
+
+
+def other_writer_conflicts(view: str, change: str, collected: bool) -> Result[None, str]:
+    """Publish one real change under an open transaction and require its commit to be refused."""
+    store = repackable_store(view)?
+    opened = store_result(snapshot(store, view))?
+    transaction = put(begin_compared(opened), "captured", b"request")
+    mut other = begin(opened)
+    drop(opened)
+    if change == "changed":
+        other = put(other, "live", b"other")
+    elif change == "added":
+        other = put(other, "another", b"other")
+    else:
+        other = delete(other, "live")
+    _ = store_result(commit(other))?
+    if collected:
+        _ = store_result(collect_layouts(store))?
+    refused_as_moved(transaction, f"{view}: {change}, collected={collected}")?
+    assert store_result(get(store_result(snapshot(store, view))?, "captured"))? is None
+    return Ok(None)
+
+
+def refused_as_moved(transaction: Transaction, situation: str) -> Result[None, str]:
+    """Require the conflict of a compared transaction whose view another writer moved."""
+    match commit(transaction):
+        Ok(_) => return Err(f"{situation}: a stale comparison was published")
+        Err(error) => assert error.kind == StoreFailure.Conflict, error.message()
     return Ok(None)
 
 

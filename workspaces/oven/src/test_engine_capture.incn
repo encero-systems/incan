@@ -33,9 +33,11 @@ from engine_capture import (
 )
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from captured_source_fixtures import prove_source_reuse
-from engine_epochs import CapturedRequest, capture_submit, prepare_submit, after_projection
-from pub::incan_platform.store import FrameRead, begin, commit, fork, get, keys_with_prefix, put
-from store_path_conversion import snapshot
+from native_selection_fixtures import prove_environment_selections
+from engine_epochs import CapturedRequest, capture_submit, prepare_submit, after_projection, probe_submit
+from target_selection import COMPILE_ONLY_SELECTION
+from pub::incan_platform.store import FrameRead, SnapshotAdmission, begin, commit, fork, get, keys_with_prefix, put
+from store_path_conversion import snapshot, store_path
 from graph_read_demands import GraphDemand
 from engine_lowering_evidence import BodyRootAuthority, LoweredFunction, LoweringDisposition, LoweringKind, LoweringWork, ProofSelection, SelectedBodyRoot
 from engine_messages import Submit
@@ -160,8 +162,9 @@ def touched(epoch: BuildEpoch, path: Path) -> bool:
     return epoch.input(path.0) is not None or path.0 in [item.path for item in epoch.absent]
 
 
-pub def test_capture_reuses_only_available_source_custody() -> Result[None, str]:
+pub def test_capture_reuses_only_available_source_custody(mut env: TestEnv) -> Result[None, str]:
     """A capture reuses retained bytes; an epoch-only publication readmits modules without rewriting the epoch."""
+    env.unset(COMPILE_ONLY_SELECTION)
     scratch = scratch_directory()?
     admitted = installed_home(scratch.path())?
     app = project(scratch.path().joinpath("app"))?
@@ -205,6 +208,7 @@ pub def test_capture_reuses_only_available_source_custody() -> Result[None, str]
     assert repeated.identity_encodings == 0
     assert repeated.revision == persisted.revision and repeated.epoch == persisted.epoch
     prove_retired_captures(store, submit, persisted)?
+    prove_link_selection(store, submit, env)?
     # The submission boundary resolves a symlinked spelling once, so capture and later source identities share one root.
     alias = scratch.path().joinpath("linked-app")
     folder_name(app.0, alias.0)?
@@ -235,6 +239,35 @@ pub def test_capture_reuses_only_available_source_custody() -> Result[None, str]
     assert first_rerun.identity_encodings == 0
     workspace_version_capture(scratch.path(), admitted)?
     return prove_source_reuse(scratch.path().joinpath("source-reuse"), admitted)
+
+
+def prove_link_selection(store: Path, submit: Submit, mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """Switch products and native selections on one capture head, preserving source custody and unchanged reuse."""
+    linked = capture_submit(store, submit)?
+    linked_repeat = capture_submit(store, submit)?
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    env.set(COMPILE_ONLY_SELECTION, "1")
+    assert probe_submit(admission, submit)?.is_none(), "the local shortcut retained the linked product"
+    plan = capture_submit(store, submit)?
+    assert plan.head == linked.head, "a product switch discarded the source capture"
+    assert plan.identity != linked.identity, "compile-only reused an executable capture"
+    assert plan.counters.in_reach.reads == linked_repeat.counters.in_reach.reads
+    plan_repeat = capture_submit(store, submit)?
+    assert plan_repeat.identity == plan.identity and plan_repeat.identity_encodings == 0
+    assert plan_repeat.encodings == 0 and plan_repeat.commits == 0
+    local: CapturedRequest = match probe_submit(admission, submit)?:
+        Some(current) => current
+        None => return Err("an unchanged compile-only capture missed local reuse")
+    assert local.identity == plan.identity and local.counters.in_reach.reads == 0
+    env.unset(COMPILE_ONLY_SELECTION)
+    assert probe_submit(admission, submit)?.is_none(), "the local shortcut retained the compile-only product"
+    executable = capture_submit(store, submit)?
+    assert executable.head == plan.head and executable.identity == linked.identity
+    assert executable.counters.in_reach.reads == plan_repeat.counters.in_reach.reads
+    executable_repeat = capture_submit(store, submit)?
+    assert executable_repeat.identity == linked.identity and executable_repeat.identity_encodings == 0
+    assert executable_repeat.encodings == 0 and executable_repeat.commits == 0
+    return prove_environment_selections(store, submit, env)
 
 
 def hold_projection_tick(directory: Path) -> Result[None, str]:
@@ -1234,6 +1267,20 @@ def prove_retired_captures(store: Path, submit: Submit, current: CapturedRequest
     selected = store_result(snapshot(store, submit.view))?
     _ = store_result(commit(put(begin(selected), current.head, current.revision.encode("utf-8"))))?
     assert capture_submit(store, submit)?.first
+    # A current-form epoch from before product selection may describe a plan or an executable indistinguishably.
+    mut earlier = current.epoch.clone()
+    earlier.selection.features = [
+        feature for feature in earlier.selection.features if not feature.startswith("compile-only:")
+    ]
+    encoded = encode_epoch(earlier)?
+    revision = hexlify(sha256.digest(encoded))
+    mut transaction = begin(store_result(snapshot(store, submit.view))?)
+    transaction = put(transaction, "incan.engine.build-epoch\t" + revision, encoded)
+    transaction = put(transaction, current.head, encode_head(revision, earlier.identity()?)?)
+    _ = store_result(commit(transaction))?
+    upgraded = capture_submit(store, submit)?
+    assert upgraded.identity == current.identity and upgraded.encodings == 1
+    assert capture_submit(store, submit)?.identity_encodings == 0
     return Ok(None)
 
 

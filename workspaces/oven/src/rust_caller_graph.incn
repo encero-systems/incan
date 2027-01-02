@@ -9,7 +9,7 @@ from caller_readings import recalled_references, retain_references
 from intake import ManifestReader, library_source, read_project
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result
-from retained_readings import file_reading
+from retained_readings import FileReading, file_reading
 from retained_reading_records import ReadingKind
 from rust_macro_inputs import rust_source_files
 from rust_caller_receipt import STANDARD_CALLER_CRATE, StandardCaller, standard_caller

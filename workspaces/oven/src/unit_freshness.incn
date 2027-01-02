@@ -26,7 +26,7 @@ from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
-from std.vocab._registration import decode_prepared_registration, registration_semantic_bytes
+from std.vocab._registration import PreparedVocabularyRegistration, decode_prepared_registration, registration_semantic_bytes
 from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
 from observation import Ledger, ReachRead, load_ledger, observe, trace
 from rust_macro_inputs import declared_macro_inputs
@@ -59,9 +59,10 @@ from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
-from target_link import platform_identity, planned_link
-from link_scope import local_link_scope
+from target_link import platform_identity
+from link_scope import local_link_paths, native_environment_selection
 from target_selection import compile_only, output_profile, targets_apple
+from pub::incan_platform.trace.schema import Clock
 
 const UNIT_DOMAIN: str = "incan.oven.unit/4"
 const INVOKE: bytes = b"invoke\x00"
@@ -764,8 +765,8 @@ pub def unit_key_with(
     # A plan and an executable publish different products but compile the same symbols and checked bodies.
     if executable and compile_only() and not unit.vocabulary:
         mut scope: list[str] = []
-        if planned_link()? is None:
-            scope = local_link_scope()?
+        if let Some(environment) = native_environment_selection()?:
+            scope = local_link_paths()? + environment
         key.digest = "sha256:" + fingerprint([key.digest, "compile-only-link-plan/1"] + scope)?
         key.parts.append("compile-only-link-plan/1")
     mut descriptor = descriptor_digest(unit)?

@@ -2,11 +2,11 @@
 
 from loaf.store.disk import write_segment as write_disk_segment
 from loaf.store.memory import write_segment as write_memory_segment
-from loaf.store.path import SegmentPlacement, StoreIoError, StorePath as Path
+from loaf.store.path import SegmentPlacement, StoreIoError, StorePath
 from loaf.store.segment_data import SegmentData
 
 
-pub def write_segment(path: Path, data: SegmentData, create_new: bool = false) -> Result[str, StoreIoError]:
+pub def write_segment(path: StorePath, data: SegmentData, create_new: bool = false) -> Result[str, StoreIoError]:
     """Write through the placement and notify completion; exclusive creation refuses every occupied private name."""
     sink = path.segment_sink()
     written = match sink.placement:

@@ -1,7 +1,7 @@
 """Enforce registry producer profiles at the same boundary that pins their exact dependency entries."""
 
 from std.fs import Path
-from rust::std::collections import HashSet
+from rust::std::collections import HashMap, HashSet
 from rust::std::rc import Rc
 from registry_units import RegistryUnit
 
@@ -79,6 +79,7 @@ pub class ProfileClosure:
     pub allow_source: bool
     needs_source: Dict[str, bool] = {}
     visiting: set[str] = set()
+    trail: list[str] = []
 
     pub def planned_units(self) -> list[RegistryUnit]:
         """Expose compiled entries or artifact-free source work, never an old artifact under a new profile request."""
@@ -96,11 +97,30 @@ pub class ProfileClosure:
         return units
 
     pub def fork(self, allow_source: bool) -> ProfileClosure:
-        """Copy only a branch's bindings and source requirements; every branch borrows the same catalog."""
+        """Copy a phase baseline or completed solution; candidates share the catalog and mutate one pin map."""
         return ProfileClosure(
             entries=self.entries.clone(), chosen=self.chosen.clone(), profile=self.profile,
             allow_source=allow_source, needs_source=self.needs_source.clone(),
         )
+
+    pub def checkpoint(self) -> int:
+        """Mark the current pin prefix without copying catalog rows or branch state."""
+        return len(self.trail)
+
+    pub def restore(mut self, checkpoint: int) -> None:
+        """Undo every new slot after a mark, including partial pins and cycle markers left by a refusal."""
+        while len(self.trail) > checkpoint:
+            key = self.trail.pop()
+            _ = HashMap.remove(self.chosen, key)
+            _ = HashMap.remove(self.needs_source, key)
+            _ = HashSet.remove(self.visiting, key)
+
+    pub def state(self, key: str) -> str:
+        """Frame one suffix-relevant pin and its source-work flag for an invocation-local failure key."""
+        if key not in self.chosen:
+            return "0:"
+        entry = self.chosen[key]
+        return f"{len(entry)}:{entry}:{self.needs_source[key]}"
 
     pub def pin(mut self, entry: str, domain: str, root: str) -> Result[bool, str]:
         """Pin once per entry/use-domain, propagating changed child identities to the producer that linked them."""
@@ -127,6 +147,7 @@ pub class ProfileClosure:
             return Err(unit.refusal)
         if not unit.recorded:
             return Err(f"registry producer {unit.loaf} {entry} has no recorded dependency identities")
+        self.trail.append(key)
         self.visiting.add(key)
         self.chosen[key] = entry
         mut changed = not matches_profile(unit, role, self.profile)

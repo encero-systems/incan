@@ -27,7 +27,7 @@ from graph_cache import (
 )
 from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves, unit_rust_root
 from graph_exports import portable_artifact
-from observation import Ledger, trace, watch_inputs, watched_inputs
+from observation import WatchedInputs, Ledger, trace, watch_inputs, watched_inputs
 from graph_pages import GraphPage, publish_page, request_key, warm_page
 from graph_incan import inspect_incan, inspect_incan_with_unit
 from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
@@ -65,10 +65,11 @@ from json_fields import array_value, required_items, required_text
 from publication import publish
 from rust_manifest import rust_facet
 from toolchain import Toolchain, load_toolchain
-from unit import project_root_of
+from unit import UnitDescription, UnitLoaf, project_root_of
 from unit_freshness import artifact_identity, fingerprint
 from cli_help import refused_option, render as render_help
 from error_text import json_result
+from toolchain_types import NativeCrate
 
 const QUERY_KINDS: FrozenList[str] = ["defs", "refs", "callers", "callees", "imports"]
 pub const USAGE: str = "incan inspect codegraph PATH [GRAPH OPTIONS]"

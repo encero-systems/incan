@@ -30,6 +30,7 @@ from store_path_conversion import store_path, snapshot
 from driver_command import driver_command
 from toolchain import Toolchain
 from unit_freshness import fingerprint
+from pub::incan_platform.store.path import StorePath
 
 pub const ROWS_ENTRY: str = "unit.incnrows"
 const COLLECTION: str = "incan.codegraph/1"

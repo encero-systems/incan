@@ -8,6 +8,7 @@ from pub::incan_platform.error_text import io_result
 from pub::incan_platform.trace import Operation
 from error_text import json_result
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 
 pub def read_library_header(path: Path, fields: list[str]) -> Result[JsonValue, str]:

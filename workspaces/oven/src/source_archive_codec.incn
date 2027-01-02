@@ -123,7 +123,8 @@ pub def encoded_archive_digest(archive: bytes) -> str:
 def archive_members(entries: list[TarEntry]) -> Result[Dict[str, int], str]:
     """Index member positions without copying payloads; writing and digesting share duplicate-path refusal."""
     mut by_path: Dict[str, int] = {}
-    for index, entry in enumerate(entries):
+    for index in range(len(entries)):
+        let entry: Borrowed[TarEntry] = entries[index]
         if entry.path in by_path:
             return Err(f"{entry.path}: two entries with one path")
         by_path[entry.path] = index

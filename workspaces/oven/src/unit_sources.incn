@@ -33,6 +33,7 @@ from unit_transport import captured_source_arguments, descriptor_path, publish_u
 from unit import UnitDescription, manifest_candidates
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from pub::incan_platform.trace.schema import Clock
 
 const SOURCE_PROGRAM: str = "source-program"
 # The scopes one record keeps: a unit is asked for under its description before and after preparation.

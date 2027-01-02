@@ -8,6 +8,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import parse_json, read, read_bytes, write
+from generation_folders import generation_folder
 from observation import file_digest
 from engine_protocol_fixtures import json_text_is
 from dwarf_line_program import LineAnchor
@@ -18,6 +19,7 @@ from std.testing import fixture as test_fixture
 from error_text import json_result
 from json_fields import required_text, string_value
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import FORMAT_GENERATION
 from bakery_registration import canonical_digest
 from shared_link import library_witness
 from pub::internal_models.native_link_records import NativeLoaderLibrary, decode_native_loader_witness
@@ -63,8 +65,8 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
     root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     outcome = exercise_development_link(root, binary)
-    if root.joinpath("bakery/CURRENT").is_file():
-        stop_example_engine(binary, root.joinpath("bakery"))?
+    if bakery_store(root).joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery_store(root))?
     outcome?
     exercise_query_edits(root, binary)?
     exercise_library_positions(root, binary)?
@@ -158,13 +160,18 @@ def exercise_development_link(root: Path, binary: str) -> Result[None, str]:
     return Ok(None)
 
 
+def bakery_store(root: Path) -> Path:
+    """The store the commands of the fixture at `root` use, by its own folder."""
+    return generation_folder(root.joinpath("bakery"), FORMAT_GENERATION)
+
+
 def link_edit(root: Path, binary: str, greeting: str, seen: list[str]) -> Result[EditLink, str]:
     """Run the same projectless Debug request at the same path, then read its current native evidence."""
     source = root.joinpath("main.incn")
     write(source, f"def greeting() -> str:\n    return \"{greeting}\"\n\n\ndef main() -> None:\n    println(greeting())\n")?
     plan = root.joinpath("native.plan")
     trace = root.joinpath("trace")
-    bakery = root.joinpath("bakery")
+    bakery = bakery_store(root)
     child = Command.new(binary)
         .args(["run", source.0, "--profile", "debug", "--engine-report"])
         .current_dir(root.0)
@@ -345,7 +352,7 @@ def exercise_query_edits(root: Path, binary: str) -> Result[None, str]:
     """Observe three edits against one seeded rustc graph and compare each revision with a fresh build."""
     queries = root.joinpath("queries")
     io_result(queries.mkdir(true, false))?
-    bakery = queries.joinpath("bakery")
+    bakery = bakery_store(queries)
     outcome = verify_query_edits(queries, binary)
     if bakery.joinpath("CURRENT").is_file():
         stop_example_engine(binary, bakery)?
@@ -377,7 +384,7 @@ def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
 def exercise_library_positions(root: Path, binary: str) -> Result[None, str]:
     """A debug test's frame in its project library names the authored line, as a program's frame does."""
     project = root.joinpath("positions")
-    bakery = project.joinpath("bakery")
+    bakery = bakery_store(project)
     outcome = verify_library_positions(project, bakery, binary)
     if bakery.joinpath("CURRENT").is_file():
         stop_example_engine(binary, bakery)?
@@ -502,8 +509,8 @@ def exercise_moved_bakery(root: Path, binary: str) -> Result[None, str]:
     path: an edit taken back and a cold build in a Bakery elsewhere both give the first build's bytes.
     """
     project = root.joinpath("moved")
-    bakery = project.joinpath("bakery")
-    other = project.joinpath("other-bakery")
+    bakery = bakery_store(project)
+    other = generation_folder(project.joinpath("other-bakery"), FORMAT_GENERATION)
     outcome = verify_moved_bakery(project, bakery, other, binary)
     for used in [bakery, other]:
         if used.joinpath("CURRENT").is_file():
@@ -587,7 +594,7 @@ def verify_fresh_edit(
     """Compare a fresh target and registry at the same path as the sampled warm revision."""
     executable = root.joinpath("target/incan/debug/bin/main")
     target = root.joinpath("target")
-    bakery = root.joinpath("bakery")
+    bakery = bakery_store(root)
     warm_target = root.joinpath(f"{phase}-warm-target")
     warm_bakery = root.joinpath(f"{phase}-warm-bakery")
     stop_example_engine(binary, bakery)?
@@ -635,7 +642,7 @@ def query_edit(
     child = Command.new(binary)
         .args(["run", source.0, "--profile", "debug", "--engine-report"])
         .current_dir(root.0)
-        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .env("INCAN_BAKERY", bakery_store(root).0)
         .env("INCAN_NATIVE_PLAN_REPORT", root.joinpath("native.plan").0)
         .env("INCAN_NATIVE_FINGERPRINT_REPORT", fingerprints.0)
         .env("INCAN_NATIVE_TIMING", "incremental")
@@ -811,7 +818,7 @@ def regular_link_operand(root: Path, path: Path) -> bool:
         and len(owner_and_exchange) == 2
         and canonical_digest(owner_and_exchange[0])
         and owner_and_exchange[1].startswith("native-compiler-")
-        and exchange.parent().0 == root.joinpath("bakery/staging").0
+        and exchange.parent().0 == bakery_store(root).joinpath("staging").0
     )
 
 

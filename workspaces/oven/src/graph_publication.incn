@@ -14,6 +14,7 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.trace import Operation
 from compiler_owner_retirement import retire_stale_readers
+from compiler_stored_receipts import StoredRequests
 from engine_capture import CaptureCounters
 from engine_program_records import ProgramOutcome
 from engine_proofs import prepare_report
@@ -21,6 +22,7 @@ from graph_view_moves import holding_evaluations, settle_on_moved_view
 from jec import begin, record
 from observation import reasoning_traced, trace
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model GraphAttempts:
@@ -154,9 +156,16 @@ def reconciled_graph(
         )?
         return Ok(GraphReconciliation(transaction=Some(transaction)))
     validating = begin()
+    # On a conflict, settlement leaves these writes untouched. A retry selects a fresh table.
+    mut requests = StoredRequests()
     moved = settle_on_moved_view(
-        base, current, transaction, produced.changed_records, kept, produced.carried_evaluations,
+        base, current, transaction, produced.changed_records, kept, produced.carried_evaluations, requests,
     )?
+    if reasoning_traced():
+        trace(
+            f"moved-view settlement: receipts={moved.validated} witnesses={moved.witnesses} "
+            + f"requests={moved.request_reads}",
+        )
     validation = "publication-moved-view-validation"
     record(Operation.EngineGraphStaging, validation, validating, records=moved.validated)
     attempts.moves += 1
@@ -168,7 +177,7 @@ def reconciled_graph(
         mut held: Option[Transaction] = None
         if not moved.profile_moved:
             holding = begin()
-            held = holding_evaluations(current, transaction)?
+            held = holding_evaluations(current, transaction, requests)?
             record(Operation.EngineGraphStaging, "publication-held-evaluations", holding)
         return Ok(GraphReconciliation(held=held))
     produced.graph_view_moves = attempts.moves

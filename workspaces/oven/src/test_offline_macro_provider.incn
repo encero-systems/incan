@@ -5,7 +5,9 @@ from std.environ import get_or
 from std.fs import Path
 from std.testing import platform, skipif
 from files import make_directory, write
+from generation_folders import generation_folder
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import FORMAT_GENERATION
 from rust_target import decoded
 from scratch import scratch_directory
 
@@ -40,7 +42,7 @@ pub def test_rust_facet_core_offline_and_inert_script() -> Result[None, str]:
     # 1. The source and pinned compiler are the only authored and toolchain inputs.
     scratch = scratch_directory()?
     project = io_result(scratch.path().resolve())?
-    store = project.joinpath("bakery")
+    store = generation_folder(project.joinpath("bakery"), FORMAT_GENERATION)
     make_directory(project.joinpath("src"))?
     write(project.joinpath("loaf.toml"), PROVIDER)?
     write(project.joinpath("src/lib.rs"), SOURCE)?

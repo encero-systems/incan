@@ -29,7 +29,7 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.path import StoreIoError, StorePath
 from loaf.store.page_request import PageRequest, page_request, private_page_request
 from loaf.store.page_proofs import PageProof, RequestPages, Span
 from loaf.store.index_packs import PageWriter, install_pack
@@ -100,7 +100,7 @@ model Layout:
 model PageLocation:
     """Where a page reference points: a whole page file, or a byte range of an installed pack."""
 
-    file: Path
+    file: StorePath
     pack: str
     offset: int
     length: int
@@ -217,27 +217,27 @@ pub def pages_written() -> int:
     return pages_read.get("written", 0)
 
 
-pub def page_directory(root: Path) -> Path:
+pub def page_directory(root: StorePath) -> StorePath:
     """The directory every installed index pack and page file lives in."""
     return root.joinpath("indexes")
 
 
-pub def page_path(root: Path, name: str) -> Path:
+pub def page_path(root: StorePath, name: str) -> StorePath:
     """Where one page file of a store written before packs lives."""
     return page_directory(root).joinpath(f"{name}.page")
 
 
-pub def pack_path(root: Path, name: str) -> Path:
+pub def pack_path(root: StorePath, name: str) -> StorePath:
     """Where one installed pack lives."""
     return page_directory(root).joinpath(f"{name}.pack")
 
 
-pub def page_file(root: Path, reference: str) -> Result[Path, IndexError]:
+pub def page_file(root: StorePath, reference: str) -> Result[StorePath, IndexError]:
     """The file a page reference reads: its pack, or a store's page file from before packs."""
     return Ok(located_page(root, reference)?.file)
 
 
-def located_page(root: Path, reference: str) -> Result[PageLocation, IndexError]:
+def located_page(root: StorePath, reference: str) -> Result[PageLocation, IndexError]:
     """Where `reference` points: a whole page file named by its digest, or one range of an installed pack."""
     if ":" not in reference:
         return Ok(PageLocation(file=page_path(root, reference), pack="", offset=0, length=-1, digest=reference))
@@ -284,7 +284,7 @@ pub def installed_reference(reference: str, pack: str) -> str:
 # ---- Reads ----
 
 
-pub def find(root: Path, top: str, key: str) -> Result[Option[Location], IndexError]:
+pub def find(root: StorePath, top: str, key: str) -> Result[Option[Location], IndexError]:
     """
     The location `key` has under the index rooted at `top`; an empty root is an empty index.
 
@@ -304,7 +304,7 @@ model LookupPage:
 
 
 pub def find_many(
-    root: Path, top: str, keys: Borrowed[list[str]], page_allowance: Option[int] = None,
+    root: StorePath, top: str, keys: Borrowed[list[str]], page_allowance: Option[int] = None,
 ) -> Result[dict[str, Location], IndexError]:
     """Return present locations through one union of search paths; missing keys are omitted and repeats coalesce."""
     mut request = page_request()
@@ -312,7 +312,7 @@ pub def find_many(
 
 
 pub def find_many_in(
-    mut request: BorrowedMut[PageRequest], root: Path, top: str, keys: Borrowed[list[str]],
+    mut request: BorrowedMut[PageRequest], root: StorePath, top: str, keys: Borrowed[list[str]],
     page_allowance: Option[int] = None,
 ) -> Result[dict[str, Location], IndexError]:
     """
@@ -332,7 +332,7 @@ pub def find_many_in(
 
 
 def lookup_page(
-    mut request: BorrowedMut[PageRequest], root: Path, job: LookupPage, keys: Borrowed[list[str]],
+    mut request: BorrowedMut[PageRequest], root: StorePath, job: LookupPage, keys: Borrowed[list[str]],
     mut pending: BorrowedMut[list[LookupPage]], mut found: BorrowedMut[dict[str, Location]], allowance: Option[int],
 ) -> Result[None, IndexError]:
     """Read one page, resolve its leaf requests or queue disjoint child ranges, then release its layout on return."""
@@ -372,14 +372,16 @@ def lookup_page(
     return Ok(None)
 
 
-pub def search(root: Path, top: str, key: str) -> Result[SearchResult, IndexError]:
+pub def search(root: StorePath, top: str, key: str) -> Result[SearchResult, IndexError]:
     """Find one location and bind the answer to every authenticated page examined on its search path."""
     mut pages: list[str] = []
     found = find_location(root, top, key, true, pages)?
     return Ok(SearchResult(location=found, path_digest=search_digest(pages, key)))
 
 
-def find_location(root: Path, top: str, key: str, record_path: bool, mut pages: list[str]) -> Result[Option[Location], IndexError]:
+def find_location(
+    root: StorePath, top: str, key: str, record_path: bool, mut pages: list[str],
+) -> Result[Option[Location], IndexError]:
     """Share the point lookup, retaining root-to-leaf evidence only for a caller that consumes it."""
     if top == "":
         return Ok(None)
@@ -434,13 +436,13 @@ def seek_position(page: Borrowed[Layout], wanted: str) -> Result[tuple[int, bool
 
 
 
-pub def entries(root: Path, top: str) -> Result[list[Entry], IndexError]:
+pub def entries(root: StorePath, top: str) -> Result[list[Entry], IndexError]:
     """Every leaf entry of the index, sorted by key; a maintenance read over every page."""
     mut request = page_request()
     return all_entries(request, root, top)
 
 
-def all_entries(mut request: BorrowedMut[PageRequest], root: Path, top: str) -> Result[list[Entry], IndexError]:
+def all_entries(mut request: BorrowedMut[PageRequest], root: StorePath, top: str) -> Result[list[Entry], IndexError]:
     """Walk every index entry using one admission for each backing pack."""
     mut result: list[Entry] = []
     if top == "":
@@ -465,7 +467,7 @@ model CursorPage:
 pub class IndexCursor:
     """An ordered prefix walk with one authenticated page per index level."""
 
-    root: Path
+    root: StorePath
     prefix: str
     lower: str
     top: str
@@ -477,17 +479,17 @@ pub class IndexCursor:
     pub peak_working_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, top: str, prefix: str = "", allowance: Option[int] = None) -> Self:
+    pub def open(root: StorePath, top: str, prefix: str = "", allowance: Option[int] = None) -> Self:
         """Describe a cursor without opening pages until its first advancement."""
         return IndexCursor(root=root, prefix=prefix, lower=prefix, top=top, request=page_request(), allowance=allowance)
 
     @staticmethod
-    pub def seek(root: Path, top: str, prefix: str, lower: str) -> Self:
+    pub def seek(root: StorePath, top: str, prefix: str, lower: str) -> Self:
         """Start the prefix walk at a checked inclusive lower key in that prefix."""
         return IndexCursor(root=root, prefix=prefix, lower=lower, top=top, request=page_request())
 
     @staticmethod
-    pub def open_private(root: Path, top: str, allowance: int, prefix: str = "") -> Self:
+    pub def open_private(root: StorePath, top: str, allowance: int, prefix: str = "") -> Self:
         """Read private pages into bounded owned extents, releasing each pack before its descendants open."""
         return IndexCursor(
             root=root, prefix=prefix, lower=prefix, top=top, request=private_page_request(), allowance=Some(allowance),
@@ -563,14 +565,14 @@ pub class IndexCursor:
         return Ok(None)
 
 
-pub def first_stored_key(root: Path, top: str, lower: str) -> Result[Option[str], IndexError]:
+pub def first_stored_key(root: StorePath, top: str, lower: str) -> Result[Option[str], IndexError]:
     """Seek the first physical key at or above a lower bound, including keys whose current value is deleted."""
     mut request = page_request()
     return first_key_below(request, root, top, lower)
 
 
 def first_key_below(
-    mut request: BorrowedMut[PageRequest], root: Path, top: str, lower: str,
+    mut request: BorrowedMut[PageRequest], root: StorePath, top: str, lower: str,
 ) -> Result[Option[str], IndexError]:
     """Seek the earliest matching descendant without admitting the same pack twice."""
     if top == "":
@@ -593,12 +595,12 @@ def first_key_below(
     return Ok(None)
 
 
-pub def entries_with_prefix(root: Path, top: str, prefix: str) -> Result[list[Entry], IndexError]:
+pub def entries_with_prefix(root: StorePath, top: str, prefix: str) -> Result[list[Entry], IndexError]:
     """Collect the complete prefix range, retaining the existing three-argument store interface."""
     return limited_entries_with_prefix(root, top, prefix, 0)
 
 
-pub def entries_with_prefixes(root: Path, top: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
+pub def entries_with_prefixes(root: StorePath, top: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
     """Select the union of key prefixes in index order, authenticating each reached page once."""
     mut ranges: list[str] = []
     for prefix in sorted(prefixes):
@@ -613,7 +615,7 @@ pub def entries_with_prefixes(root: Path, top: str, prefixes: list[str]) -> Resu
 
 
 def prefix_entries_below(
-    mut request: BorrowedMut[PageRequest], root: Path, reference: str, prefixes: list[str],
+    mut request: BorrowedMut[PageRequest], root: StorePath, reference: str, prefixes: list[str],
 ) -> Result[list[Entry], IndexError]:
     """Group the requested prefix intersections by child before following any child reference."""
     page = mapped_page(request, root, reference)?
@@ -643,14 +645,16 @@ def prefix_entries_below(
     return Ok(entries)
 
 
-pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: int) -> Result[list[Entry], IndexError]:
+pub def limited_entries_with_prefix(
+    root: StorePath, top: str, prefix: str, limit: int,
+) -> Result[list[Entry], IndexError]:
     """Walk the matching key range in place. Copy only selected leaf entries and traversed child references."""
     mut request = page_request()
     return limited_entries_below(request, root, top, prefix, limit)
 
 
 def limited_entries_below(
-    mut request: BorrowedMut[PageRequest], root: Path, top: str, prefix: str, limit: int,
+    mut request: BorrowedMut[PageRequest], root: StorePath, top: str, prefix: str, limit: int,
 ) -> Result[list[Entry], IndexError]:
     """Walk the selected key range with one backing admission per pack."""
     mut result: list[Entry] = []
@@ -692,7 +696,7 @@ def has_key_prefix(view: MappedView, span: Span, prefix: str) -> Result[bool, st
     return Ok(text.startswith(prefix))
 
 
-pub def entries_for_keys(root: Path, top: str, keys: list[str]) -> Result[list[Entry], IndexError]:
+pub def entries_for_keys(root: StorePath, top: str, keys: list[str]) -> Result[list[Entry], IndexError]:
     """
     The leaf entries the index rooted at `top` holds for `keys`, sorted by key; each page on the keys' paths is read
     once, however many of the keys lie below it.
@@ -704,7 +708,7 @@ pub def entries_for_keys(root: Path, top: str, keys: list[str]) -> Result[list[E
 
 
 def entries_below(
-    mut request: BorrowedMut[PageRequest], root: Path, reference: str, keys: list[str],
+    mut request: BorrowedMut[PageRequest], root: StorePath, reference: str, keys: list[str],
 ) -> Result[list[Entry], IndexError]:
     """The entries for these sorted keys, after validating this page including its unrequested neighbors."""
     mapped = mapped_page(request, root, reference)?
@@ -744,20 +748,20 @@ def selected_leaf_entries(page: Borrowed[Layout], keys: list[str]) -> Result[lis
     return Ok(result)
 
 
-pub def read_page(root: Path, reference: str) -> Result[Page, IndexError]:
+pub def read_page(root: StorePath, reference: str) -> Result[Page, IndexError]:
     """One page, checked against its content digest and decoded into owned entries, children named absolutely."""
     mut request = page_request()
     return decoded_page(mapped_page(request, root, reference)?, reference)
 
 
 pub def read_publication_page(
-    mut request: BorrowedMut[PageRequest], root: Path, reference: str,
+    mut request: BorrowedMut[PageRequest], root: StorePath, reference: str,
 ) -> Result[Page, IndexError]:
     """Decode one changed page using the publication's bounded admission rather than a global backing inventory."""
     return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
 
 
-pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError]:
+pub def page_working_bytes(root: StorePath, reference: str) -> Result[int, IndexError]:
     """Reserve decode space from the checked locator before opening an owned page."""
     location = located_page(root, reference)?
     mut length = location.length.clone()
@@ -771,7 +775,7 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
     return Ok(4096 + length * 16)
 
 
-pub def read_collection_page(root: Path, reference: str, trusted: str) -> Result[tuple[Page, str], IndexError]:
+pub def read_collection_page(root: StorePath, reference: str, trusted: str) -> Result[tuple[Page, str], IndexError]:
     """
     Decode one collection page within the caller's bounded request, outside the persistent page cache, with the
     identity stamp of the file it was read from. The page is not hashed only when `trusted`, the stamp an earlier
@@ -783,7 +787,7 @@ pub def read_collection_page(root: Path, reference: str, trusted: str) -> Result
     return Ok((decoded_page(page, reference)?, stamp))
 
 
-pub def page_stamp(root: Path, reference: str) -> Result[str, IndexError]:
+pub def page_stamp(root: StorePath, reference: str) -> Result[str, IndexError]:
     """
     The identity stamp of the file a page reference reads, as this request admits it, without mapping or reading it;
     empty when the placement gives none.
@@ -807,7 +811,7 @@ def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
 
 
 def mapped_page(
-    mut request: BorrowedMut[PageRequest], root: Path, reference: str, keep: bool = true,
+    mut request: BorrowedMut[PageRequest], root: StorePath, reference: str, keep: bool = true,
 ) -> Result[Layout, IndexError]:
     """Check one referenced page within the request's exact backing admission."""
     return mapped_page_at(request, located_page(root, reference)?, keep)
@@ -899,7 +903,7 @@ pub def cursor_page_bytes(length: int, count: int) -> int:
     return length + count * 48 + 256
 
 
-def admit_cursor_page(path: Path, length: int, count: int, available: Option[int]) -> Result[None, IndexError]:
+def admit_cursor_page(path: StorePath, length: int, count: int, available: Option[int]) -> Result[None, IndexError]:
     """Refuse the span allocation when the mapped extent and its layout would exceed the live cursor budget."""
     if let Some(ceiling) = available:
         if length > ceiling or count > (ceiling - length - 256) // 48 or ceiling - length < 256:
@@ -910,7 +914,7 @@ def admit_cursor_page(path: Path, length: int, count: int, available: Option[int
     return Ok(None)
 
 
-def checked_copy(path: Path, view: MappedView) -> Result[MappedView, IndexError]:
+def checked_copy(path: StorePath, view: MappedView) -> Result[MappedView, IndexError]:
     """A whole view of this process's own copy of a page's checked bytes, which the kept layout reads."""
     copy = MappedFile.owned(view.to_bytes()).map_err((detail) => malformed(path, detail))?
     match copy.view(0, copy.len()):
@@ -1057,7 +1061,7 @@ def scalar(view: MappedView, offset: int) -> Result[int, str]:
         Some(value) => return Ok(int(value))
 
 
-def malformed(path: Path, detail: str) -> IndexError:
+def malformed(path: StorePath, detail: str) -> IndexError:
     """A page whose contents do not decode, named by its file."""
     return damaged(path.value, f"malformed index page: {detail}")
 
@@ -1072,12 +1076,12 @@ def damaged(object: str, detail: str) -> IndexError:
     return IndexError(kind=StoreFailure.Integrity, object=object, detail=detail)
 
 
-def unreadable(path: Path, error: StoreIoError) -> IndexError:
+def unreadable(path: StorePath, error: StoreIoError) -> IndexError:
     """A pack or page file a page reference names that could not be mapped, with the kind `unreadable_kind` gives."""
     return IndexError(kind=unreadable_kind(path), object=path.value, detail=error.message())
 
 
-def unmeasured(path: Path, error: StoreIoError) -> IndexError:
+def unmeasured(path: StorePath, error: StoreIoError) -> IndexError:
     """A pack whose metadata could not be read: damage when the read found it gone, an I/O failure otherwise."""
     kind = match error.missing:
         true => StoreFailure.Integrity
@@ -1085,7 +1089,7 @@ def unmeasured(path: Path, error: StoreIoError) -> IndexError:
     return IndexError(kind=kind, object=path.value, detail=error.message())
 
 
-pub def unreadable_kind(path: Path) -> StoreFailure:
+pub def unreadable_kind(path: StorePath) -> StoreFailure:
     """
     The kind of a failure to open, map or read a file the store names: a segment, an index pack or page file, or a
     manifest. One whose metadata read finds it gone is damage, `integrity`, which its owner repairs. One that is there
@@ -1104,7 +1108,7 @@ pub def unreadable_kind(path: Path) -> StoreFailure:
 # ---- Writes ----
 
 
-pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry]) -> Result[str, IndexError]:
+pub def insert(root: StorePath, top: str, writer: PageWriter, additions: list[Entry]) -> Result[str, IndexError]:
     """
     The root of the index that holds `top`'s entries with `additions` replacing or adding entries by key.
 
@@ -1133,7 +1137,7 @@ pub def insert(root: Path, top: str, writer: PageWriter, additions: list[Entry])
 
 
 def merged_into(
-    mut request: BorrowedMut[PageRequest], root: Path, page: Page, additions: list[Entry], writer: PageWriter,
+    mut request: BorrowedMut[PageRequest], root: StorePath, page: Page, additions: list[Entry], writer: PageWriter,
 ) -> Result[list[Entry], IndexError]:
     """The pages that replace `page` once sorted `additions` are merged below it, as inner entries."""
     if page.level == 0:
@@ -1225,7 +1229,7 @@ pub def build(writer: PageWriter, leaves: list[Entry]) -> Result[str, IndexError
         level += 1
 
 
-pub def write_index(root: Path, staged: Path, leaves: list[Entry]) -> Result[str, IndexError]:
+pub def write_index(root: StorePath, staged: StorePath, leaves: list[Entry]) -> Result[str, IndexError]:
     """A canonical index over sorted, distinct leaf entries, installed as one pack; returns its root reference."""
     writer = PageWriter()
     top = build(writer, leaves)?
@@ -1249,7 +1253,7 @@ def write_page(writer: PageWriter, page: Page) -> Result[str, IndexError]:
     return writer.place(data)
 
 
-pub def packed_page(root: Path, reference: str) -> Result[tuple[str, int], IndexError]:
+pub def packed_page(root: StorePath, reference: str) -> Result[tuple[str, int], IndexError]:
     """Return the physical pack and length from the same locator used to read the page."""
     location = located_page(root, reference)?
     return Ok((location.pack, location.length))

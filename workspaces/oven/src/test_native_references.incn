@@ -44,11 +44,22 @@ def resident_scratch() -> None:
 
 pub def test_a_native_closure_whose_registry_store_is_gone_is_rebuilt() -> Result[None, str]:
     """
-    A source dependency's native closure keeps a valid producer entry from a removed registry generation.
-    The build sets the closure aside once and publishes the dependency with the selected registry.
+    A source dependency's native closure names a registry entry the selected toolchain cannot supply: its store went
+    with a removed toolchain, or the reference follows the toolchain and the selected one's store has other entries, as
+    after an upgrade. The build sets the closure aside once and publishes the dependency with the selected registry.
     """
     scratch = scratch_directory()?
-    root = scratch.path()
+    artifact = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/artifacts/libserde.rlib"
+    removed = scratch.path().joinpath("toolchains/.generation-removed/registry")
+    gone = f"absolute:{removed.joinpath("entries").joinpath(artifact).0}"
+    check_a_stale_closure_is_rebuilt(scratch.path().joinpath("removed"), gone, removed.joinpath(INSTALLED_REGISTRY).0)?
+    upgraded = f"toolchain:registry/entries/{artifact}"
+    entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    return check_a_stale_closure_is_rebuilt(scratch.path().joinpath("upgraded"), upgraded, entry)
+
+
+def check_a_stale_closure_is_rebuilt(root: Path, reference: str, named: str) -> Result[None, str]:
+    """Run an application whose dependency's stored closure holds `reference`; its one notice must name `named`."""
     library = root.joinpath("library")
     app = root.joinpath("app")
     dependency = "serde = { loaf = \"crates-io/serde\", version = \"1\", features = [\"derive\"] }\n"
@@ -69,12 +80,9 @@ rebuild_dep = { path = "../library" }
     source = app.joinpath("src/main.incn")
     write(source, "from pub::rebuild_dep import answer\n\ndef main() -> None:\n    println(answer())\n")?
     closure = app.joinpath(f"target/incan/loaves/{component("rebuild_dep")}/release/rebuild_dep.native.json")
-    removed = root.joinpath("toolchains/.generation-removed/registry")
-    entry = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    artifact = removed.joinpath(f"entries/{entry}/artifacts/libserde.rlib")
     write(
         closure,
-        f"{{\"schema\":\"{NATIVE_CLOSURE_SCHEMA}\",\"externs\":[[\"serde\",\"absolute:{artifact.0}\"]],\"search\":[]}}",
+        f"{{\"schema\":\"{NATIVE_CLOSURE_SCHEMA}\",\"externs\":[[\"serde\",\"{reference}\"]],\"search\":[]}}",
     )?
 
     home = Path(get_or("INCAN_HOME", ""))
@@ -89,7 +97,7 @@ rebuild_dep = { path = "../library" }
     assert result.status.success(), diagnostics
     notices = [line for line in diagnostics.split("\n") if "Setting aside stale native closure" in line]
     assert len(notices) == 1, diagnostics
-    assert closure.0 in notices[0] and removed.joinpath(INSTALLED_REGISTRY).0 in notices[0], notices[0]
+    assert closure.0 in notices[0] and named in notices[0], notices[0]
     assert str(from_utf8(result.stdout).map_err((error) => str(error))?) == "17\n"
     rebuilt = native_bindings(closure, NativeClosureInput())?
     serde = [path for name, path in rebuilt if name == "serde"]

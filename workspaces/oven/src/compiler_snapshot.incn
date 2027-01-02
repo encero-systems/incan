@@ -9,7 +9,7 @@ from std.primitives.hash import sha256
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
 from resident_endpoints import prepare_directory
 from home_views import home_view
-from pub::incan_platform.store import Snapshot, begin, commit, lease_token, put, snapshot as placed_snapshot
+from pub::incan_platform.store import Transaction, Snapshot, begin, commit, lease_token, put, snapshot as placed_snapshot
 from pub::incan_platform.store import store_identity
 from pub::incan_worker_host.record_snapshot import (
     SnapshotHandle,
@@ -19,6 +19,7 @@ from pub::incan_worker_host.record_snapshot import (
 )
 from store_path_conversion import store_path
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store.path import StorePath
 
 
 pub class StagedSnapshot:

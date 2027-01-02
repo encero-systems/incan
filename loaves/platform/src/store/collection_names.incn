@@ -12,7 +12,7 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, io_failure
-from loaf.store.path import StoreDirectory, StorePath
+from loaf.store.path import StoreDirectory, StorePath, directory_entry_bytes
 from loaf.store.record_rows import StoreRow
 from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes, reserve_decode
 
@@ -330,6 +330,31 @@ pub class CollectionNames:
         cells = self.shape.decode(path.value, data)?
         self.work.release(charge)?
         return Ok(cells)
+
+
+pub class CollectionDirectory:
+    """Charge the current child against the collection allowance until the caller advances."""
+
+    pub work: WorkBudget
+    pub cursor: StoreDirectory
+    charge: int = 0
+
+    @staticmethod
+    pub def open(directory: StorePath, work: WorkBudget) -> Result[CollectionDirectory, StoreError]:
+        """Start a directory scan with no retained inventory."""
+        cursor = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+        return Ok(CollectionDirectory(work=work, cursor=cursor))
+
+    pub def next(mut self) -> Result[Option[StorePath], StoreError]:
+        """Replace one admitted entry and give back its reservation at the end of the scan."""
+        self.work.release(self.charge)?
+        self.charge = 0
+        if let Some(path) = self.cursor.next().map_err((error) => io_failure(self.cursor.directory, error))?:
+            bytes = directory_entry_bytes(path.value)
+            self.work.reserve(bytes, path.value)?
+            self.charge = bytes
+            return Ok(Some(path))
+        return Ok(None)
 
 
 pub class CollectionNameCursor:

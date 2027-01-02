@@ -23,11 +23,12 @@ from loaf.store.files import (
     StoreError, begin_work, failure, index_failure, record_work, stat_failure, work_observed,
 )
 from loaf.store.frame_proofs import read_frame
-from loaf.store.index import Entry, FANOUT, Location, NAME_BYTES, Page, cursor_page_bytes, find_many_in
+from loaf.store.frame_location import Location
+from loaf.store.index import Entry, FANOUT, NAME_BYTES, Page, cursor_page_bytes, find_many_in
 from loaf.store.packed_index import OrderedIndex
 from loaf.store.work_budget import WorkBudget
 from loaf.trace.schema import Operation
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.page_request import PageRequest, private_page_request
 from loaf.store.relocated_frames import segment_path
 from loaf.store.relocation_selections import selection_key
@@ -64,8 +65,8 @@ pub class SegmentRelocation:
     Only the payload batch being written is held in memory, within `limit` bytes, before its segment is installed.
     """
 
-    root: Path
-    staged: Path
+    root: StorePath
+    staged: StorePath
     limit: int
     work: WorkBudget
     prior: str = ""
@@ -88,7 +89,8 @@ pub class SegmentRelocation:
 
     @staticmethod
     pub def open(
-        root: Path, staged: Path, limit: int, work: WorkBudget, usage: CollectionNames, moved: CollectionNames,
+        root: StorePath, staged: StorePath, limit: int, work: WorkBudget, usage: CollectionNames,
+        moved: CollectionNames,
         protected: Option[CollectionNames] = None,
     ) -> Self:
         """Relocate within `limit` bytes per batch, preserving files the caller's old-root mark protects."""

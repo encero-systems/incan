@@ -19,15 +19,14 @@ from publication import publish_binary
 from retained_reading_records import ReadingKind
 from retained_readings import file_reading
 from rust_registry import read_registry_units
-from registry_units import RegistryUnits
 from toolchain import Toolchain, toolchain_file
 from frozen_inputs import observation as frozen_observation
 
 
-pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = None) -> Result[str, str]:
+pub def search_index(toolchain: Toolchain) -> Result[str, str]:
     """
     The path of the toolchain generation's search index, published when the generation has none yet.
-    A caller that already read the registry supplies it, so first publication does not repeat that reading.
+    Every unit of the generation shares it, so it always covers the whole installed registry, never one unit's selection.
 
     1. Observe the toolchain description and the registry closure the index is derived from.
     2. A path retained for exactly those identities answers while its index exists.
@@ -38,7 +37,8 @@ pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = Non
     # Staged and synthetic toolchains have no admission page yet.
     if frozen_observation(description) is None and len(toolchain.compiler_facts) == len(toolchain.rust_abi) + 1:
         return Err("search index requires the admitted toolchain generation")
-    selection = f"search-index/2 {registry_identity(toolchain)}"
+    # The name states what the index covers, so a path retained for one unit's narrower selection never answers.
+    selection = f"search-index/2 every-unit {registry_identity(toolchain)}"
     # 2. An index never changes once published, so a retained path is used while the file is there.
     mut receipt = file_reading(description, selection, ReadingKind.SearchPath)?
     if let Some(value) = receipt.recalled():
@@ -47,7 +47,7 @@ pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = Non
                 return Ok(path)
     # 3. The same directories always publish the same bytes, and so the same path.
     receipt.before_read()
-    path = published_index(toolchain, registry)?
+    path = published_index(toolchain)?
     receipt.retain(JsonValue.string(path))
     return Ok(path)
 
@@ -61,20 +61,12 @@ def registry_identity(toolchain: Toolchain) -> str:
     return "no registry closure"
 
 
-def published_index(toolchain: Toolchain, available: Option[RegistryUnits]) -> Result[str, str]:
+def published_index(toolchain: Toolchain) -> Result[str, str]:
     """
     Publish the sorted, distinct directories of the toolchain's crates and of its registry units in one document named
     by its SHA-256, unless that document already exists.
     """
-    mut directories = toolchain.search.clone()
-    registry = Path(toolchain.registry_units)
-    if toolchain.registry_units != "" and registry.is_file():
-        known = match available:
-            Some(known) => known
-            None => read_registry_units(registry)?
-        directories = directories + known.search
-    paths = unique(directories)
-    encoded = encode_search_paths(paths)?
+    encoded = encode_search_paths(indexed_directories(toolchain)?)?
     digest = hexlify(sha256.digest(encoded))
     path = home()?.joinpath("cache").joinpath("search-indexes").joinpath(digest + ".crumb")
     if not path.is_file():
@@ -82,3 +74,16 @@ def published_index(toolchain: Toolchain, available: Option[RegistryUnits]) -> R
         path.parent().mkdir(true, true).map_err((error) => f"{path.parent().0}: {error.message()}")?
         publish_binary(path, encoded)?
     return Ok(path.0)
+
+
+pub def indexed_directories(toolchain: Toolchain) -> Result[list[str], str]:
+    """
+    The sorted, distinct directories of the toolchain's crates and of every registry unit it has installed.
+
+    A published native closure leaves these out, so a compilation that does not read the index adds them itself.
+    """
+    mut directories = toolchain.search.clone()
+    registry = Path(toolchain.registry_units)
+    if toolchain.registry_units != "" and registry.is_file():
+        directories = directories + read_registry_units(registry)?.search
+    return Ok(unique(directories))

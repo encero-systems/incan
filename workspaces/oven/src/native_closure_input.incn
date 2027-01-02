@@ -7,7 +7,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import read_json
 from installed_registry_record import registry_links
-from observation import Observation, ObservationClock, file_metadata
+from observation import FileMetadata, Observation, ObservationClock, file_metadata
 from frozen_inputs import observation as frozen_observation
 from json_fields import array_value, string_value
 

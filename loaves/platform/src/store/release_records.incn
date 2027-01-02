@@ -9,7 +9,7 @@ from loaf.store.bytes import append_bytes
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, decode_text, failure, io_failure
 from loaf.store.index import view_digest
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
 
 pub const LEGACY_RELEASE_SCHEMA: str = "incan.store.releases/1"
@@ -89,11 +89,11 @@ pub model ReleaseRedo:
 pub model ReleaseImage:
     """A verified payload and the file whose checksum admitted it."""
 
-    pub path: Path
+    pub path: StorePath
     pub payload: MappedView
 
     @staticmethod
-    pub def read(path: Path) -> Result[ReleaseImage, StoreError]:
+    pub def read(path: StorePath) -> Result[ReleaseImage, StoreError]:
         """Map once and check the exact payload before interpreting its wire format."""
         mapped = path.store_map_read().map_err((error) => io_failure(path, error))?
         if mapped.len() < 65:
@@ -147,22 +147,22 @@ pub model ReleaseImage:
         return redo_from_cells(self.path, fields, prior, queue)
 
 
-pub def reference_bytes(path: Path, value: ReleaseReference) -> Result[bytes, StoreError]:
+pub def reference_bytes(path: StorePath, value: ReleaseReference) -> Result[bytes, StoreError]:
     """Encode the named reference record written by a redo."""
     return Ok(checked_release_bytes(reference_shape().encode(path.value, reference_cells(value))?))
 
 
-pub def range_bytes(path: Path, range: QueueRange) -> Result[bytes, StoreError]:
+pub def range_bytes(path: StorePath, range: QueueRange) -> Result[bytes, StoreError]:
     """Encode the live range independently of the queue entries it selects."""
     return Ok(checked_release_bytes(range_shape().encode(path.value, [integer(range.head), integer(range.tail)])?))
 
 
-pub def queue_bytes(path: Path, entry: ReleaseQueueEntry) -> Result[bytes, StoreError]:
+pub def queue_bytes(path: StorePath, entry: ReleaseQueueEntry) -> Result[bytes, StoreError]:
     """Encode one queue entry with its stable position."""
     return Ok(checked_release_bytes(queue_shape().encode(path.value, queue_cells(entry))?))
 
 
-pub def redo_bytes(path: Path, redo: ReleaseRedo) -> Result[bytes, StoreError]:
+pub def redo_bytes(path: StorePath, redo: ReleaseRedo) -> Result[bytes, StoreError]:
     """Encode the selected reference replacements, queue operations and exact unlinks."""
     key = path.value
     reference = reference_shape()
@@ -181,7 +181,7 @@ pub def redo_bytes(path: Path, redo: ReleaseRedo) -> Result[bytes, StoreError]:
 
 
 def redo_from_cells(
-    path: Path, fields: list[Value], reference: Borrowed[StoreRow], queue: Borrowed[StoreRow],
+    path: StorePath, fields: list[Value], reference: Borrowed[StoreRow], queue: Borrowed[StoreRow],
 ) -> Result[ReleaseRedo, StoreError]:
     """Reconstruct a mutation whose root and nested schemas are already authenticated."""
     coordinate = ReleaseCoordinate(generation=read_int(path, fields[0])?, digest=read_text(path, fields[1])?)
@@ -207,7 +207,7 @@ def reference_cells(row: Borrowed[ReleaseReference]) -> list[Value]:
     return [Value.Text(row.key), Value.NoneValue, Value.List([]), Value.NoneValue, Value.NoneValue]
 
 
-def reference_from_cells(path: Path, cells: list[Value]) -> Result[ReleaseReference, StoreError]:
+def reference_from_cells(path: StorePath, cells: list[Value]) -> Result[ReleaseReference, StoreError]:
     """Reconstruct a reference replacement or an empty deletion."""
     name = read_text(path, cells[0])?
     edges = read_text_list(path, cells[2])?
@@ -231,7 +231,7 @@ def queue_cells(row: Borrowed[ReleaseQueueEntry]) -> list[Value]:
     return [integer(row.position), optional_text_cell(row.key)]
 
 
-def queue_from_cells(path: Path, cells: list[Value]) -> Result[ReleaseQueueEntry, StoreError]:
+def queue_from_cells(path: StorePath, cells: list[Value]) -> Result[ReleaseQueueEntry, StoreError]:
     """Reconstruct a FIFO entry or deletion from a checked wire record."""
     return Ok(ReleaseQueueEntry(position=read_int(path, cells[0])?, key=optional_text(path.value, cells[1])?))
 
@@ -241,7 +241,7 @@ def integer(value: int) -> Value:
     return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
 
 
-def read_int(path: Path, value: Value) -> Result[int, StoreError]:
+def read_int(path: StorePath, value: Value) -> Result[int, StoreError]:
     """Require one checked integer in the store's supported range."""
     if let Value.Integer(IntegerValue.Signed(number)) = value:
         if let Some(host) = number.try_resize[int]():
@@ -249,7 +249,7 @@ def read_int(path: Path, value: Value) -> Result[int, StoreError]:
     return Err(damaged_release(path))
 
 
-def read_text(path: Path, value: Value) -> Result[str, StoreError]:
+def read_text(path: StorePath, value: Value) -> Result[str, StoreError]:
     """Open one required text field."""
     if let Value.Text(found) = value:
         return Ok(found)
@@ -261,7 +261,7 @@ def text_list(items: Borrowed[list[str]]) -> Value:
     return Value.List([Value.Text(item) for item in items])
 
 
-def read_text_list(path: Path, value: Value) -> Result[list[str], StoreError]:
+def read_text_list(path: StorePath, value: Value) -> Result[list[str], StoreError]:
     """Read each member of a typed text list exactly once."""
     if let Value.List(items) = value:
         return Ok([read_text(path, item)? for item in items])
@@ -323,12 +323,12 @@ pub def checked_release_bytes(payload: bytes) -> bytes:
     return envelope
 
 
-pub def damaged_release(path: Path) -> StoreError:
+pub def damaged_release(path: StorePath) -> StoreError:
     """Refuse deletion when the release evidence is damaged or inconsistent."""
     return failure(StoreFailure.Integrity, path.value, "invalid managed release state")
 
 
-def release_extent(path: Path, extent: Option[MappedView]) -> Result[MappedView, StoreError]:
+def release_extent(path: StorePath, extent: Option[MappedView]) -> Result[MappedView, StoreError]:
     """Require the requested checked release range to fit within its file."""
     match extent:
         Some(view) => return Ok(view)
@@ -342,7 +342,7 @@ def reader_cells(readers: Option[Rc[ReaderGroups]]) -> tuple[Value, Value]:
     return (Value.NoneValue, Value.NoneValue)
 
 
-def reader_groups(path: Path, views: Value, groups: Value) -> Result[Option[Rc[ReaderGroups]], StoreError]:
+def reader_groups(path: StorePath, views: Value, groups: Value) -> Result[Option[Rc[ReaderGroups]], StoreError]:
     """Admit paired, uniquely named view facts before they can authorize manifest retirement."""
     if let Value.NoneValue = views:
         if let Value.NoneValue = groups:

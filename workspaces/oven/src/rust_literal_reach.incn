@@ -74,7 +74,8 @@ def literal_places(owner: Path, selection: str, files: list[str]) -> Result[list
     # 2. A file rustc may never open, or that is not Rust text, names no input. rustc reports it when it compiles it.
     mut places: list[str] = []
     mut seen: set[str] = set()
-    for index, file in enumerate(files):
+    for index in range(len(files)):
+        let file: Borrowed[str] = files[index]
         proved = observed[index].retained(clock) != "" and proved
         data = Path(file).read_bytes().map_err((error) => f"{file}: {error.message()}")?
         if not observed[index].current(Path(file))?:
