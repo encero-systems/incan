@@ -46,7 +46,7 @@ function writePathCommand(dir: string, command: string): string {
 test('findHomeBinary finds the compiler in the installed home and nothing in an empty one', () => {
     const home = tempRoot();
     withHome(home, () => assert.equal(findHomeBinary('incan'), undefined));
-    const installed = path.join(home, 'bin', 'incan');
+    const installed = path.join(home, 'bin', process.platform === 'win32' ? 'incan.exe' : 'incan');
     writeExecutable(installed);
     withHome(home, () => assert.equal(findHomeBinary('incan'), installed));
 });
@@ -54,7 +54,7 @@ test('findHomeBinary finds the compiler in the installed home and nothing in an 
 test('resolveBinary uses the configured path, then the installed home, then PATH', () => {
     const root = tempRoot();
     const home = path.join(root, 'home');
-    const homeBinary = path.join(home, 'bin', 'incan');
+    const homeBinary = path.join(home, 'bin', process.platform === 'win32' ? 'incan.exe' : 'incan');
     const configuredBinary = path.join(root, 'configured', 'incan');
     const pathDir = path.join(root, 'path-bin');
     writeExecutable(homeBinary);

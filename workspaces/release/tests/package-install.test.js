@@ -218,7 +218,7 @@ test("on Windows the npm and pip commands refuse by name before they start bash"
   fs.mkdirSync(tools);
   fs.writeFileSync(path.join(tools, "bash"), `#!/bin/sh\ntouch "${marker}"\n`, { mode: 0o755 });
   const env = { ...process.env, PATH: `${tools}${path.delimiter}${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" };
-  const asWindows = "Object.defineProperty(process, 'platform', { value: 'win32' });";
+  const asWindows = process.platform === "win32" ? "" : "Object.defineProperty(process, 'platform', { value: 'win32' });";
   const command = "powershell -NoProfile -ExecutionPolicy Bypass -File install\\.ps1";
   const refusal = new RegExp(`^install-incan: .*on Windows, run the release's installer with ${command},`);
   for (const name of ["incan", "incan-lsp", "install-incan"]) {
@@ -228,7 +228,9 @@ test("on Windows the npm and pip commands refuse by name before they start bash"
     assert.equal(npm.status, 1, npm.stderr);
     assert.match(npm.stderr, refusal);
   }
-  const pip = spawnSync("python3", ["-c", "import os; os.name = 'nt'; from incan_toolchain import cli; cli.incan()"], {
+  const python = process.platform === "win32" ? "python" : "python3";
+  const osOverride = process.platform === "win32" ? "" : "import os; os.name = 'nt'; ";
+  const pip = spawnSync(python, ["-c", `${osOverride}from incan_toolchain import cli; cli.incan()`], {
     env: { ...env, PYTHONPATH: path.join(releaseRoot, "pip", "src") },
     encoding: "utf8",
   });

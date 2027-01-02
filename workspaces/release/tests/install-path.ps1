@@ -1,8 +1,8 @@
-# Tests how install-incan.ps1 changes the user's PATH, on a registry key of its own.
+# Tests host selection and PATH handling of install-incan.ps1, on registry keys of its own.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File workspaces/release/tests/install-path.ps1
 #
-# It runs the installer's own PATH functions, taken from the script, with the user's and the machine's
+# It runs the installer's own host and PATH functions, taken from the script, with the user's and the machine's
 # environment keys replaced by scratch keys and the announcement to running programs replaced by a counter. It installs
 # nothing, and refuses to run when the functions still name a real key.
 
@@ -12,6 +12,7 @@ Set-StrictMode -Version 3.0
 $Key = "HKCU:\Software\IncanInstallPathTest-$PID"
 $MachineKey = "$Key-machine"
 $Names = @(
+    "Get-LocalTarget", "Get-ReleasePins",
     "Get-PathKey", "Get-PathWithFirst", "Assert-PathHome", "Publish-Commands", "Get-EarlierIncan", "Write-EarlierIncan"
 )
 $Installer = Join-Path (Split-Path -Parent $PSScriptRoot) "install-incan.ps1"
@@ -44,6 +45,22 @@ function Check([string]$Name, [bool]$Passed, [string]$Found) {
         $script:Failures += 1
         "FAIL  $Name`n      found $Found"
     }
+}
+
+# Inspect only the native target and pin lookup. A template with no matching row must refuse this machine.
+function Test-HostPins {
+    $target = Get-LocalTarget
+    Check "the native Windows target" ($target -ceq "x86_64-pc-windows-msvc") $target
+    $HostPins = "@release_hosts@"
+    $refusal = ""
+    try { $null = Get-ReleasePins $target } catch { $refusal = $_.Exception.Message }
+    Check "an absent native pin is refused" ($refusal -ceq "no qualified Incan bundle for $target") $refusal
+
+    # These are labels for the eight fields, with no files to install.
+    $row = "$target manifest archive archiveHash compiler compilerHash server serverHash"
+    $HostPins = "other manifest archive archiveHash compiler compilerHash server serverHash`r`n$row"
+    $selected = (Get-ReleasePins $target) -join " "
+    Check "choose the native pin by target" ($selected -ceq $row) $selected
 }
 
 # Publish `Bin` on a stored value and compare the value, its registry kind, and whether programs were told.
@@ -97,6 +114,11 @@ $sharp = "C:\stra$([char]0xDF)e\bin"
 $hyphen = "C:\in$([char]0xAD)can\bin"
 $long = "C:\folder\number;" * 400 + "C:\last"
 $terminal = $env:Path
+$previous = $env:INCAN_INSTALL_PATH_TEST
+foreach ($item in $Key, $MachineKey, $folders) {
+    if (Test-Path -LiteralPath $item) { throw "scratch location already exists: $item" }
+}
+Test-HostPins
 try {
     Test-Publish "a user without a PATH" $null "String" $bin $bin "ExpandString"
     Test-Publish "an empty PATH" "" "ExpandString" $bin $bin "ExpandString"
@@ -138,7 +160,7 @@ try {
     Check "no key to read" ($null -eq (Get-EarlierIncan $own)) "an incan or an error"
 } finally {
     $env:Path = $terminal
-    $env:INCAN_INSTALL_PATH_TEST = $null
+    $env:INCAN_INSTALL_PATH_TEST = $previous
     foreach ($made in $Key, $MachineKey, $folders) {
         if (Test-Path -LiteralPath $made) { Remove-Item -LiteralPath $made -Recurse }
     }

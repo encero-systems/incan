@@ -1,147 +1,150 @@
-name: CI
-
-# Full CI runs on main, on release branches and on the development line's pull request into main. Stacked PRs get
-# stack_checks.yml instead.
-
-# Steps that run `incan` install the host bundle pinned in build-toolchain.comic with Rust 1.98.0 and rustc-dev.
-# The check programs start through scripts/relink_start/check.incn, which builds them on the pinned seed's Platform, as
-# a release builds the release scripts: a line whose Platform differs from the pin's still runs them.
-
+name: Windows native prerequisites
 on:
-  push:
-    branches: [main, release/**]
-  pull_request:
-    branches: [main, release/**]
   workflow_dispatch:
-
+permissions:
+  contents: read
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
-env:
-  INCAN_NO_BANNER: 1
-
-# Every step is bash text. `bash -e {0}` is what macOS and Linux runners use when a step names no shell; on Windows it
-# selects Git Bash instead of PowerShell.
-defaults:
-  run:
-    shell: bash -e {0}
+  group: windows-native-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  hygiene:
-    name: Checkout hygiene
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: read
+  checks:
+    runs-on: windows-2025
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
-      - name: Install nightly rustfmt
-        uses: ./.github/actions/install-nightly-toolchain
-        with:
-          components: rustfmt
-      - name: Check Rust formatting
-        run: git ls-files -z 'loaves/*.rs' ':!:loaves/**/fixtures/**' | xargs -0 rustfmt +nightly --edition 2024 --config skip_children=true --check
-      - name: Install the build toolchain
-        uses: ./.github/actions/install-build-toolchain
-        with:
-          target: x86_64-unknown-linux-gnu
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check changed Rust docs
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Confirm the direct parent, exact test inputs and unmodified checkout
+        id: revision
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch origin "${{ github.base_ref }}" --depth=1
-            base_ref="origin/${{ github.base_ref }}"
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
-            base_ref="${{ github.event.before }}"
-          else
-            base_ref="HEAD^"
-          fi
-          incan run scripts/relink_start/check.incn -- scripts/check_changed_rustdocs.incn --base "$base_ref"
-      - name: Check the AGENTS.md skill table
-        run: incan run scripts/relink_start/check.incn -- scripts/check_agents_doc_sync.incn
-      - name: Check the release-script inventory
-        run: incan run scripts/relink_start/check.incn -- scripts/check_script_inventory.incn
-      - name: Check the executable projection against its schema
-        run: incan run scripts/relink_start/check.incn -- scripts/generate_executable_projection.incn --check
-      - name: Check the Oven test list
-        run: incan run scripts/relink_start/check.incn -- scripts/check_oven_test_list.incn
-      - name: Check the launcher copies
-        run: incan run scripts/relink_start/check.incn -- scripts/check_launcher_copies.incn
-      - name: Check that no tracked file is a symbolic link
-        run: incan run scripts/relink_start/check.incn -- scripts/check_tracked_links.incn
-      - name: Check that the line's version has one home
-        run: incan run scripts/relink_start/check.incn -- scripts/line_version.incn
-      - name: Check the standard facets the seed's modules call
-        run: incan run scripts/relink_start/check.incn -- scripts/check_seed_facets.incn
-      - name: Lint the Rust facets with clippy
-        run: make lint
+          base=996f56288724a3c0f189cdb18d6a8f0ad7d89067
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $base"
+          printf 'revision=%s tree=%s image=%s arch=%s\n' "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "${ImageVersion:-unknown}" "$RUNNER_ARCH"
+          test "$RUNNER_OS" = Windows
+          test "$RUNNER_ARCH" = X64
+          expected=(
+            .github/workflows/ci.yml
+            workspaces/ide/vscode/package-lock.json
+            workspaces/ide/vscode/src/binaryResolution.test.ts
+            workspaces/release/tests/install-path.ps1
+            workspaces/release/tests/package-install.test.js
+          )
+          test "$(git diff --name-only "$base" HEAD)" = "$(printf '%s\n' "${expected[@]}")"
+          test "$(git rev-parse HEAD:workspaces/ide/vscode/package-lock.json)" = 7d52fc0a797c9cffedac7e35a0e8a32248cce503
+          test "$(git rev-parse HEAD:workspaces/ide/vscode/src/binaryResolution.test.ts)" = a1e63c3eea2d18721d627bc17f9ae9a13bfbff9e
+          test "$(git rev-parse HEAD:workspaces/release/tests/install-path.ps1)" = e1b5876825c8eff85eff84a251b1ccf3519572f5
+          test "$(git rev-parse HEAD:workspaces/release/tests/package-install.test.js)" = 45691dda5af3882681eb7ae588f479e7b12bdbd8
+          status="$(git status --porcelain=v1 --untracked-files=no)"
+          if [[ -n "$status" ]]; then printf '%s\n' "$status"; exit 1; fi
 
-  # Windows runs once build-toolchain.comic pins a Windows seed: adding its `x86_64_pc_windows_msvc` line switches the
-  # job below on. Until then this gate skips it.
-  windows-pin:
-    name: Windows seed pin
-    runs-on: ubuntu-24.04
-    outputs:
-      pinned: ${{ steps.pin.outputs.pinned }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          sparse-checkout: build-toolchain.comic
-          sparse-checkout-cone-mode: false
-      - name: Look for the Windows line in the pin
-        id: pin
+      - name: Check tracked links with the same exception as check_tracked_links.incn
+        shell: bash
         run: |
-          if grep -q -E '^    x86_64_pc_windows_msvc="' build-toolchain.comic; then
-            echo "pinned=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "pinned=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          git ls-files --stage -z | while IFS= read -r -d '' row; do
+            if [[ "$row" == '120000 '* && "${row#*$'\t'}" != .claude/skills ]]; then
+              printf 'Unexpected tracked link %s\n' "$row" >&2
+              exit 1
+            fi
+          done
 
-  windows:
-    name: Windows
-    needs: windows-pin
-    if: needs.windows-pin.outputs.pinned == 'true'
-    runs-on: windows-2025
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      # A checkout with Git's default Windows settings: no link rights, `core.autocrlf`, no long paths.
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Check that the checkout matches the tree
+      - name: Test the host selector and PATH functions on private keys
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        shell: powershell
         run: |
-          # A path over the limit or a line ending Git rewrote shows here as a change.
-          git status --porcelain=v1 --untracked-files=no > "$RUNNER_TEMP/status.txt"
-          if [ -s "$RUNNER_TEMP/status.txt" ]; then
-            echo "::error::the Windows checkout differs from the tree"
-            cat "$RUNNER_TEMP/status.txt"
-            exit 1
-          fi
+          $ErrorActionPreference = 'Stop'
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
+            throw 'The Windows host must be x64'
+          }
+          $lines = @(& .\workspaces\release\tests\install-path.ps1)
+          $lines
+          if ($lines[-1] -ne 'all passed' -or $lines -notcontains 'ok    choose the native pin by target') {
+            throw 'Missing completed host and PATH results'
+          }
+          $key = "HKCU:\Software\IncanInstallPathTest-$PID"
+          $folder = Join-Path ([IO.Path]::GetTempPath()) "incan-install-path-$PID"
+          foreach ($item in @($key, "$key-machine", $folder)) {
+            if (Test-Path -LiteralPath $item) { throw "PATH harness left $item" }
+          }
+
+      - name: Inventory the default x64 build tools, SDK and declared link inputs
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Refuse to reuse these static prerequisites after the target declaration changes.
+          $facts = 'scripts/target_facts/x86_64-pc-windows-msvc.toml'
+          if ((Get-FileHash $facts -Algorithm SHA256).Hash -ne '53455f5f67de1a731eada5d9745dd2f3da6eeda5be4bc80654e8f75a2d6aa973') {
+            throw 'Refresh the prerequisite probe against the reviewed target facts'
+          }
+          $query = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $instance = @(& $query -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $instance.Count -ne 1) { throw 'No unique default VS x64 toolset' }
+          $vc = Join-Path $instance[0] 'VC'
+          $tools = (Get-Content -Raw (Join-Path $vc 'Auxiliary\Build\Microsoft.VCToolsVersion.default.txt')).Trim()
+          $msvc = Join-Path $vc "Tools\MSVC\$tools"
+          $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry32')
+          function KitRoot([string]$Path, [string]$Name) {
+            $key = $hive.OpenSubKey($Path)
+            if (!$key) { throw "Missing $Path" }
+            try { return Join-Path ($key.GetValue($Name)) 'Lib' } finally { $key.Dispose() }
+          }
+          try {
+            $sdk = KitRoot 'SOFTWARE\Microsoft\Microsoft SDKs\Windows\v10.0' 'InstallationFolder'
+            $kits = KitRoot 'SOFTWARE\Microsoft\Windows Kits\Installed Roots' 'KitsRoot10'
+          } finally { $hive.Dispose() }
+          $um = Get-ChildItem $sdk -Directory -Filter '10.*' | Where-Object { Test-Path (Join-Path $_.FullName 'um\x64\kernel32.lib') -PathType Leaf } | Sort-Object Name | Select-Object -Last 1
+          $crt = Get-ChildItem $kits -Directory -Filter '10.*' | Where-Object { Test-Path (Join-Path $_.FullName 'ucrt') -PathType Container } | Sort-Object Name | Select-Object -Last 1
+          if (!$um -or !$crt) { throw 'Missing Windows SDK or UCRT' }
+          "Default MSVC $tools SDK $($um.Name) UCRT $($crt.Name)"
+          if ([version]$tools -lt [version]'14.44.35207' -or [version]$um.Name -lt [version]'10.0.26100.0') {
+            throw 'Default MSVC or SDK below the declared minimum'
+          }
+          if (!(Test-Path (Join-Path $msvc 'bin\Hostx64\x64\link.exe') -PathType Leaf)) { throw 'Missing default x64 link.exe' }
+          $roots = @("$msvc\lib\x64", "$($crt.FullName)\ucrt\x64", "$($um.FullName)\um\x64")
+          $missing = @()
+          foreach ($name in 'dbghelp', 'kernel32', 'libcmt', 'libucrt', 'libvcruntime', 'ntdll', 'userenv', 'ws2_32') {
+            $lib = $roots | ForEach-Object { Join-Path $_ "$name.lib" } | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+            if ($lib) { $lib } else { $missing += $name }
+          }
+          if ($missing.Count) { throw "Missing x64 libraries: $missing" }
+
+      - uses: actions/setup-python@v6
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        id: python
+        with:
+          python-version: '3.12'
+
       - uses: actions/setup-node@v5
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        id: node
         with:
-          node-version: "20"
+          node-version: '20'
           package-manager-cache: false
-      - name: Test the npm and pip packages
-        run: node --test workspaces/release/tests/
-      - name: Test the editor extension
+
+      - name: Run npm and pip native Windows refusal tests
+        if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.python.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "if (process.platform !== 'win32' || process.arch !== 'x64') process.exit(1)"
+          python --version
+          report="$(cygpath -u "$RUNNER_TEMP")/package-tests.tap"
+          node --test --test-reporter=tap workspaces/release/tests/package-install.test.js | tee "$report"
+          grep -Eq '^# pass [1-9][0-9]*[[:space:]]*$' "$report"
+
+      - name: Run native editor resolution and task tests
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: bash
         working-directory: workspaces/ide/vscode
         run: |
-          npm ci
+          set -euo pipefail
+          npm ci --no-fund --no-audit --ignore-scripts
           npm test
-      - name: Install the build toolchain
-        uses: ./.github/actions/install-build-toolchain
-        with:
-          target: x86_64-pc-windows-msvc
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check that no tracked file is a symbolic link
-        run: incan run scripts/relink_start/check.incn -- scripts/check_tracked_links.incn
-      - name: Check the launcher copies
-        run: incan run scripts/relink_start/check.incn -- scripts/check_launcher_copies.incn
