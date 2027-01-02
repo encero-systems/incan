@@ -181,18 +181,22 @@ pub def refresh_registry_pins(
         missing.extend([lock for lock in by_profile[profile] if len(lock.reused[profile]) == 0])
     stage_locked_archives(context, index, missing, REFRESH)?
     mut producers: list[RegistryProducerSelection] = []
+    mut bound = transition.clone()
     for profile in [profile for profile in profiles if profile in by_profile]:
-        producer, _roots = compile_profile(
+        producer, published = compile_profile(
             context, physical, oven, index, by_profile[profile], target, profile, rustc, environment, REFRESH,
         )?
+        carriers = [lock.carrier for lock in by_profile[profile]]
+        groups = [published.by_lock["sha256:" + lock.digest] for lock in by_profile[profile]]
+        bind_refresh_roots(bound, profile, carriers, groups)?
         producers.append(producer)
 
     # 2. The selected closure and producer choices lose the old rows together.
     restore_registry_manifest(toolchain, stage, PUBLISHER_VIEW)?
     prepared = prepare_registry_generation(
-        toolchain, REFRESH, producers, supply.pins, transition=Some(transition.clone()),
+        toolchain, REFRESH, producers, supply.pins, transition=Some(bound.clone()),
     )?
-    for note in transition.feature_notes(prepared.replacement_units, prepared.replacement_roots)?:
+    for note in bound.feature_notes(prepared.replacement_units, prepared.replacement_roots)?:
         println(f"registry pin refresh: {note}")
     require_registry_profiles(read_json(toolchain.joinpath(REFRESH).joinpath("closure.json"))?)?
     select_registry_generation(toolchain, REFRESH, prepared)?
@@ -207,6 +211,32 @@ pub def refresh_registry_pins(
     _ = name_publishers(final, index)?
     record_link_owners(final, context.evidence)?
     return Ok(index)
+
+
+pub def bind_refresh_roots(
+    mut transition: BorrowedMut[RegistryPinTransition], profile: str, carriers: list[list[str]], groups: list[list[str]],
+) -> Result[None, str]:
+    """
+    Limit each offered replacement to the roots authenticated for its own carrier lock.
+
+    A retained parent can require another feature variant of the same version. Both roots belong in the
+    producer graph. Only one carrier requested the offer, and root order need not match manifest order.
+    """
+    if len(carriers) != len(groups):
+        return Err("registry refresh requires one authenticated release_roots group per carrier")
+    for entry in sorted(list(transition.demands.keys())):
+        demand = transition.demands[entry]
+        if demand.profile != profile:
+            continue
+        request = carrier_dependency(demand.loaf, demand.version, sorted(demand.features), demand.defaults)?
+        found = [index for index in range(len(carriers)) if request in carriers[index]]
+        if len(found) != 1:
+            return Err(f"registry refresh expected one carrier for {request}, found {len(found)}")
+        index = found[0]
+        if len(groups[index]) != len(carriers[index]):
+            return Err(f"registry refresh release_roots differ in count from carrier {index}")
+        transition.offered_roots[entry] = groups[index]
+    return Ok(None)
 
 
 pub def refresh_carriers(
@@ -250,6 +280,7 @@ def refresh_locks(
         write(project.joinpath("loaf.toml"), carrier_manifest(carrier))?
         mut lock = lock_carrier(context, oven, project, environment, "newest", REFRESH)?
         lock.requests = len(carrier)
+        lock.carrier = carrier
         locks.append(lock)
     return Ok(locks)
 
@@ -267,6 +298,8 @@ pub model RegistryLock:
     pub seed: bool = false
     # How many Loaves the locked carrier requests, so how many roots its publication must return.
     pub requests: int = 1
+    # Keep the exact direct requests until the publisher returns the roots for this lock.
+    pub carrier: list[str] = []
     # A lock's unchanged admitted rows remain leased through its ordinary native publication.
     pub view: str = ""
 
@@ -283,6 +316,7 @@ pub model PublishedRoots:
 
     pub graphs: Dict[str, list[str]]
     pub products: Dict[str, RegistryProduct]
+    pub by_lock: Dict[str, list[str]] = {}
 
 
 def resolve_and_publish(
@@ -664,6 +698,7 @@ def published_roots(closure: Path, locks: list[RegistryLock], seed: bool = false
     projected = published_lock_roots(closure, {"sha256:" + lock.digest: lock.requests for lock in locks}, seed)?
     return Ok(PublishedRoots(
         graphs={lock.graph: projected.graphs["sha256:" + lock.digest] for lock in locks}, products=projected.products,
+        by_lock=projected.graphs,
     ))
 
 

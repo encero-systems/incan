@@ -17,7 +17,7 @@ from registry_pin_transition import (
 from release_helpers import host_target, read_json
 from registry_rows import place_seed_registry
 from registry_profiles import require_profile_supply, require_registry_profiles
-from release_registry_supply import refresh_carriers
+from release_registry_supply import bind_refresh_roots, refresh_carriers
 from registry_supply_views import narrow_supply_view, select_supply_view, supply_view_name
 from release_support import digest, write_json
 from registry_record_fixture import write_publisher
@@ -237,6 +237,18 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
     match transition.replacements(receipts + [incidental], {actual_root, incidental_root}):
         Ok(_) => return Err("ambiguous offered roots guessed the old feature variant")
         Err(reason) => assert "release_roots" in reason and "separate" in reason, reason
+    # Two carriers request the same placement. The inherited feature variant remains available to its parent.
+    mut scoped = transition.clone()
+    request = '{ loaf = "crates-io/serde-json", version = "=1.0.0", features = ["std"], default-features = false }'
+    old = '{ loaf = "crates-io/serde-json", version = "=1.0.0", features = ["old","std"], default-features = false }'
+    assert bind_refresh_roots(scoped, "release", [[old]], [[incidental_root]]).is_err()
+    assert bind_refresh_roots(scoped, "release", [[request], [request]], [[actual_root], [incidental_root]]).is_err()
+    assert bind_refresh_roots(scoped, "release", [[request]], [[]]).is_err()
+    bind_refresh_roots(scoped, "release", [[old], [request]], [[incidental_root], [actual_root]])?
+    both = {actual_root, incidental_root}
+    assert scoped.replacements(receipts + [incidental], both)?[serde] == REQUESTED
+    assert len(scoped.feature_notes(receipts + [incidental], both)?) == 1
+    assert scoped.successor(serde, receipts + [incidental], {incidental_root})? == ""
     generation = read_json(candidate.joinpath("refreshed/closure.json"))?
     carried = sorted([required_text(row, "entry")? for row in required_items(generation, "units")?])
     assert carried == sorted([REQUESTED, label_entry("crates-io/hex")]), str(carried)

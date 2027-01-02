@@ -168,6 +168,7 @@ def test_an_ordinary_package_requires_its_complete_selected_closure() -> Result[
     require_ordinary_inputs(units, "fixture-host")?
     lock = parse_toml(ordinary_lock(units)).map_err((error) => error.message())?
     require_locked_inputs(units, lock)?
+    ordinary_profile_checks()?
     mut wrong_checksum = ordinary_inputs()
     wrong_checksum["target:crates-io/markdown"].checksum = (
         "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
@@ -237,11 +238,38 @@ def test_an_ordinary_package_requires_its_complete_selected_closure() -> Result[
     return Ok(None)
 
 
+def ordinary_profile_checks() -> Result[None, str]:
+    """Exercise the caller-plan profile rule for the entire graph, including transitive target libraries."""
+    derive = "host:crates-io/serde_derive"
+    mut mixed = ordinary_inputs()
+    mixed[derive].profile = "debug"
+    require_ordinary_inputs(mixed, "fixture-host")?
+    for key in ["target:crates-io/markdown", "target:crates-io/tinyvec"]:
+        mixed[key].profile = "debug"
+        assert require_ordinary_inputs(mixed, "fixture-host").is_err(), f"a debug target producer passed for {key}"
+        mixed[key].profile = "release"
+    for profile in ["", "custom"]:
+        mixed[derive].profile = profile
+        assert require_ordinary_inputs(mixed, "fixture-host").is_err(), f"a host producer reported '{profile}'"
+    mixed[derive].profile = "debug"
+    mixed[derive].target = "another-host"
+    assert require_ordinary_inputs(mixed, "fixture-host").is_err(), "a debug host producer used another triple"
+    # This extra row has a matching key, profile and triple. Only its producer domain is wrong.
+    mut duplicate = ordinary_inputs()
+    mixed[derive].domain = "target"
+    mixed[derive].profile = "release"
+    mixed[derive].target = "fixture-target"
+    mixed[derive].entry = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    duplicate["target:crates-io/serde_derive"] = mixed[derive]
+    assert require_ordinary_inputs(duplicate, "fixture-host").is_err(), "a macro was also admitted as target code"
+    return Ok(None)
+
+
 def ordinary_inputs() -> Dict[str, RegistryInput]:
     """One coherent required closure; mutations above test omissions independently of native code generation."""
     mut units: Dict[str, RegistryInput] = {}
     mut position = 1
-    for loaf, version, domain, features in [
+    producers: list[tuple[str, str, str, list[str]]] = [
         ("markdown", "1.0.0", "target", ["serde"]),
         ("caseless", "0.2.2", "target", []),
         ("brotli", "9.0.0", "target", []),
@@ -251,7 +279,8 @@ def ordinary_inputs() -> Dict[str, RegistryInput]:
         ("serde", "1.0.229", "target", ["default", "derive", "std"]),
         ("serde_derive", "1.0.229", "host", ["default"]),
         ("serde_json", "1.0.151", "target", ["default", "raw_value", "std", "unbounded_depth"]),
-    ]:
+    ]
+    for loaf, version, domain, features in producers:
         name = f"crates-io/{loaf}"
         entry = "sha256:000000000000000000000000000000000000000000000000000000000000000" + str(position)
         position += 1
