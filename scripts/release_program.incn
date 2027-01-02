@@ -33,6 +33,8 @@ from release_source import (
     native_context,
     prepare_candidate_home,
     prepare_source_closure,
+    provider_checkout,
+    retain_projected_driver,
     seed_build_environment,
     source_stdlib,
 )
@@ -700,12 +702,15 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
         stdlib = source_stdlib(run).0
+    providers = provider_checkout(run, stdlib)?
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
     relink = Relink(
         repo=run.paths.source,
+        provider_repo=Some(providers),
         bootstrap=run.paths.lane.joinpath("bootstrap"),
         toolchain_home=run.paths.home,
+        bootstrap_seed=Some((run.seed_home, run.seed_oven)),
         builder=candidate.oven.0,
         stdlib=stdlib,
         profile="release",
@@ -722,7 +727,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     context = native_context(run, conductor, run.paths.home)
     built, retained = retain_candidate_compiler(context, helper, relink, first, run.earlier_receipts)?
     evidence = retain_driver_build_evidence(
-        run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion,
+        run.paths.toolchain, providers, run.paths.output, built.executable, built.companion,
         run.earlier_receipts,
     )?
     if conductor.0 != candidate.oven.0 and first.tools.provider_home is None:
@@ -730,8 +735,9 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
     if first.tools.provider_home is None:
         build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
+    retained_driver = retain_projected_driver(run, providers, built.executable)?
     return Ok(Candidate(
-        context=context, oven=conductor, lsp=Path(""), driver=Some(built.executable),
+        context=context, oven=conductor, lsp=Path(""), driver=Some(retained_driver),
         driver_evidence=Some(evidence), driver_pair=Some(retained),
     ))
 
@@ -784,6 +790,7 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
             repo=bridge,
             bootstrap=run.paths.lane.joinpath("bridge-bootstrap"),
             toolchain_home=run.paths.home,
+            bootstrap_seed=Some((run.seed_home, run.seed_oven)),
             builder=candidate.oven.0,
             stdlib=bridge.joinpath("loaves/stdlib").0,
             profile="release",

@@ -323,8 +323,8 @@ impl TypeChecker {
         field_ty: &ResolvedType,
         span: Span,
     ) {
-        let mut visiting = HashSet::new();
-        if self.type_contains_direct_recursive_model(field_ty, model_name, true, &mut visiting) {
+        let mut visited = HashSet::new();
+        if self.type_contains_direct_recursive_model(field_ty, model_name, true, &mut visited) {
             self.errors.push(CompileError::type_error(
                 format!(
                     "Model '{model_name}' has a direct recursive field type '{}'. Use an indirection such as List[...] for recursive payloads.",
@@ -344,8 +344,8 @@ impl TypeChecker {
         field_ty: &ResolvedType,
         span: Span,
     ) {
-        let mut visiting = HashSet::new();
-        if self.type_contains_direct_recursive_model(field_ty, class_name, false, &mut visiting) {
+        let mut visited = HashSet::new();
+        if self.type_contains_direct_recursive_model(field_ty, class_name, false, &mut visited) {
             self.errors
                 .push(errors::direct_recursive_class_field(class_name, field, span));
         }
@@ -359,15 +359,15 @@ impl TypeChecker {
         ty: &ResolvedType,
         model_name: &str,
         options_inline: bool,
-        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
     ) -> bool {
         match ty {
             ResolvedType::Named(name) => {
-                self.nominal_type_contains_direct_recursive_model(name, &[], model_name, options_inline, visiting)
+                self.nominal_type_contains_direct_recursive_model(name, &[], model_name, options_inline, visited)
             }
             ResolvedType::Generic(name, args) if name == UNION_TYPE_NAME => args
                 .iter()
-                .any(|arg| self.type_contains_direct_recursive_model(arg, model_name, options_inline, visiting)),
+                .any(|arg| self.type_contains_direct_recursive_model(arg, model_name, options_inline, visited)),
             ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
                 Some(
                     CollectionTypeId::List
@@ -381,14 +381,14 @@ impl TypeChecker {
                 Some(CollectionTypeId::Option) if !options_inline => false,
                 Some(CollectionTypeId::Tuple | CollectionTypeId::Option | CollectionTypeId::Result) => args
                     .iter()
-                    .any(|arg| self.type_contains_direct_recursive_model(arg, model_name, options_inline, visiting)),
+                    .any(|arg| self.type_contains_direct_recursive_model(arg, model_name, options_inline, visited)),
                 None => {
-                    self.nominal_type_contains_direct_recursive_model(name, args, model_name, options_inline, visiting)
+                    self.nominal_type_contains_direct_recursive_model(name, args, model_name, options_inline, visited)
                 }
             },
             ResolvedType::Tuple(items) => items
                 .iter()
-                .any(|item| self.type_contains_direct_recursive_model(item, model_name, options_inline, visiting)),
+                .any(|item| self.type_contains_direct_recursive_model(item, model_name, options_inline, visited)),
             ResolvedType::Ref(_)
             | ResolvedType::RefMut(_)
             | ResolvedType::TypeToken(_)
@@ -422,7 +422,7 @@ impl TypeChecker {
         type_args: &[ResolvedType],
         model_name: &str,
         options_inline: bool,
-        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
     ) -> bool {
         if type_name == model_name {
             return true;
@@ -437,17 +437,19 @@ impl TypeChecker {
                 type_args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
             )
         };
-        if !visiting.insert(visit_key.clone()) {
+        // A nominal walked before either is an ancestor of this one or reached no target, so every nominal is walked
+        // once. Walking it again per path doubles the work with each layer of shared fields.
+        if !visited.insert(visit_key) {
             return false;
         }
 
-        let result = match self.lookup_semantic_type_info(type_name) {
+        match self.lookup_semantic_type_info(type_name) {
             Some(TypeInfo::Model(info)) => {
                 let subst = type_param_subst_map(&info.type_params, type_args);
                 info.fields.values().any(|field| {
                     let field_ty = substitute_resolved_type(&field.ty, &subst);
                     let field_ty = self.expand_type_aliases(field_ty);
-                    self.type_contains_direct_recursive_model(&field_ty, model_name, options_inline, visiting)
+                    self.type_contains_direct_recursive_model(&field_ty, model_name, options_inline, visited)
                 })
             }
             Some(TypeInfo::Class(info)) => {
@@ -455,20 +457,17 @@ impl TypeChecker {
                 info.fields.values().any(|field| {
                     let field_ty = substitute_resolved_type(&field.ty, &subst);
                     let field_ty = self.expand_type_aliases(field_ty);
-                    self.type_contains_direct_recursive_model(&field_ty, model_name, options_inline, visiting)
+                    self.type_contains_direct_recursive_model(&field_ty, model_name, options_inline, visited)
                 })
             }
             Some(TypeInfo::Newtype(info)) => {
                 let subst = type_param_subst_map(&info.type_params, type_args);
                 let underlying = substitute_resolved_type(&info.underlying, &subst);
                 let underlying = self.expand_type_aliases(underlying);
-                self.type_contains_direct_recursive_model(&underlying, model_name, options_inline, visiting)
+                self.type_contains_direct_recursive_model(&underlying, model_name, options_inline, visited)
             }
             Some(TypeInfo::Enum(_) | TypeInfo::Builtin | TypeInfo::TypeAlias) | None => false,
-        };
-
-        visiting.remove(&visit_key);
-        result
+        }
     }
 
     /// Validate a model declaration that derives validation support.
@@ -606,3 +605,7 @@ impl TypeChecker {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "recursive_model_tests.rs"]
+mod recursive_model_tests;

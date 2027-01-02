@@ -1,0 +1,70 @@
+"""Stop feature-component expansion only at one unchanged leaf every admitted parent already shares."""
+
+from std.json import JsonValue
+from check_support import json_result, required_items, required_text
+from registry_checksums import moved_registry_source
+from registry_rows import row_placement, row_refusal
+from release_helpers import optional_string
+
+
+pub def common_leaf_features(closure: JsonValue, pins: JsonValue, target: str) -> Result[Dict[str, str], str]:
+    """
+    Project conservative leaf proofs from the already admitted catalog, without reading any native payload.
+
+    1. Index the source-pinned release products at the exact target. Only a sole usable product of a coordinate can
+       prove a cut: another candidate could make the ordinary conductor choose different entries for two parents.
+    2. Require recorded empty dependencies and a common exact entry in every retained target parent's edges.
+       Host products, other profiles, non-leaves and ambiguous coordinates leave ordinary component joining intact.
+
+    Each row and recorded edge is inspected once; compact identities and feature strings live for one planning call.
+    A proof names one existing leaf's features, never the union of features from different products.
+    """
+    rows = required_items(closure, "units")?
+    checksums = json_result(pins.require("checksums"))?
+    by_entry = {required_text(row, "entry")?: row for row in rows}
+    mut candidates: Dict[str, list[str]] = {}
+    mut parents: list[str] = []
+    # 1. Match the same admitted source identity and placement as the ordinary target release publisher.
+    for row in rows:
+        placed = row_placement(row)?
+        if placed.domain != "target" or placed.target != target or placed.profile != "release":
+            continue
+        if optional_string(row, "refusal")? != "":
+            continue
+        entry = required_text(row, "entry")?
+        parents.append(entry)
+        if moved_registry_source(row, pins, checksums)?:
+            continue
+        key = source_key(row)?
+        if key not in candidates:
+            candidates[key] = []
+        candidates[key].append(entry)
+    mut leaves: Dict[str, str] = {}
+    mut entries: Dict[str, str] = {}
+    for key in candidates.keys():
+        if len(candidates[key]) != 1:
+            continue
+        entry = candidates[key][0]
+        row = by_entry[entry]
+        if len(required_items(row, "dependencies")?) != 0:
+            continue
+        leaves[key] = ",".join(sorted([json_result(item.expect_str())? for item in required_items(row, "features")?]))
+        entries[key] = entry
+    # 2. No existing parent may hold a different exact producer at the proposed cut.
+    mut incompatible: set[str] = set()
+    for parent in parents:
+        for edge in required_items(by_entry[parent], "dependencies")?:
+            child = required_text(edge, "entry")?
+            if child not in by_entry:
+                return Err(row_refusal(
+                    by_entry[parent], "registry/closure.json", "dependencies", f"names absent entry {child}",
+                ))
+            key = source_key(by_entry[child])?
+            if key in entries and child != entries[key]:
+                incompatible.add(key)
+    return Ok({key: leaves[key] for key in leaves.keys() if key not in incompatible})
+
+
+def source_key(row: JsonValue) -> Result[str, str]:
+    """Use the ordinary source-lock feature key; placement and provenance are checked before a proof is admitted."""
+    return Ok(f"{required_text(row, 'loaf')?}@{required_text(row, 'version')?} {required_text(row, 'domain')?}")

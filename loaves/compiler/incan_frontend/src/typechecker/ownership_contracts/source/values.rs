@@ -992,7 +992,8 @@ impl Builder<'_> {
         Ok(sources)
     }
 
-    /// Require each stored borrow in a constructed view to resolve to the producing callable's one declared source.
+    /// Require each stored borrow in a constructed view to resolve to the producing callable's one declared source, or
+    /// to a part of it: a field or an element is borrowed from the value that holds it.
     /// Direct places and previously retained view locals are compared by canonical graph place, so diagnostics can
     /// name the two independent source bindings without inferring per-field lifetimes.
     fn validate_view_field_source(&mut self, value: &Spanned<Expr>) -> Result<(), Unavailable> {
@@ -1018,7 +1019,7 @@ impl Builder<'_> {
             super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => vec![path.place],
         };
         for actual in sources {
-            if actual != expected {
+            if !expected.contains(&actual) {
                 self.view_errors.push(super::view_error(
                     &format!(
                         "A view value must hold borrows from one source; '{}' differs from declared source '{}'",

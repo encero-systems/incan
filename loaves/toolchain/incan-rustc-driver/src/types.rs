@@ -792,6 +792,12 @@ pub fn model_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanE
             function: name.into(),
             reason: "model declaration is missing".into(),
         })?;
+    Ok(declared_layout_type(tcx, definition))
+}
+
+/// Read a declared layout as function bodies hold it. A declaration names the lifetimes of the views it stores; a
+/// body erases them, because the optimizer substitutes a body's types without the declaration's parameters.
+fn declared_layout_type<'tcx>(tcx: TyCtxt<'tcx>, definition: rustc_hir::def_id::DefId) -> Ty<'tcx> {
     let arguments =
         rustc_middle::ty::GenericArgs::for_item(tcx, definition, |parameter, arguments| match parameter.kind {
             rustc_middle::ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
@@ -801,7 +807,7 @@ pub fn model_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanE
                 .skip_normalization()
                 .into(),
         });
-    Ok(tcx.type_of(definition).instantiate(tcx, arguments).skip_normalization())
+    tcx.type_of(definition).instantiate(tcx, arguments).skip_normalization()
 }
 
 /// Select the primitive leaf and wrap it in the standard Vec ADT once per retained list dimension.
@@ -980,7 +986,7 @@ pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanEr
             function: name.into(),
             reason: "enum declaration is missing".into(),
         })?;
-    Ok(tcx.type_of(definition).instantiate_identity().skip_normalization())
+    Ok(declared_layout_type(tcx, definition))
 }
 
 /// Instantiate the exact Rust layout retained by the plan, using a trait object only for a trait principal.

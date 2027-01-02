@@ -251,6 +251,8 @@ mod stored_operation;
 mod stored_reconstruction;
 mod stored_scalar;
 mod stored_sequence;
+mod stored_shape_runtime;
+mod stored_shape_text;
 mod stored_shapes;
 mod stored_types;
 mod stored_walking;
@@ -280,6 +282,7 @@ mod validation_errors;
 mod value_enum_methods;
 mod value_enums;
 
+pub use classes::written_function_name;
 pub use closure_constructor::ClosureConstructor;
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};

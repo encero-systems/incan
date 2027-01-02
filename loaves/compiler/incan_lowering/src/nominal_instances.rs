@@ -177,7 +177,7 @@ pub(crate) fn specialize_nominals_with_instances(
         &enum_layouts.layouts()[frame_layouts],
         &mut instances,
     )?;
-    let (visited, instantiated_count) = discover_frame_layouts(
+    let (visited, instantiated_count, described) = discover_frame_layouts(
         constructors,
         module,
         recorded,
@@ -185,6 +185,9 @@ pub(crate) fn specialize_nominals_with_instances(
         &mut instances,
         &mut selected,
     )?;
+    // A closed enum that a frame only asks to describe is no local of it either.
+    let described = enum_layouts.close_frame_uses(module, &described)?;
+    collect_enum_payloads(constructors, module, &enum_layouts.layouts()[described], &mut instances)?;
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
     for declaration in &module.nominal_declarations {
@@ -318,7 +321,8 @@ fn specialized_owner_bodies(
     Ok(replacements)
 }
 
-/// Discover storage and member closures from the same checked frame inputs on a fresh and a retained request.
+/// Discover storage and member closures from the same checked frame inputs on a fresh and a retained request. Returns
+/// the frames visited, those of them that were instantiated, and the argument and reflected types they name.
 fn discover_frame_layouts<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
@@ -326,11 +330,12 @@ fn discover_frame_layouts<'a>(
     instantiated: Vec<NominalFrame<'a>>,
     instances: &mut NominalInstances,
     selected: &mut Vec<SelectedMember>,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, Vec<IncanType>), String> {
     let types = MemberReceiverTypes { module, constructors };
     let fields = ConstructorFields::new(constructors, &module.nominal_declarations);
     let instantiated_count = instantiated.len();
     let mut visited = 0;
+    let mut described = Vec::new();
     let authored = module.bodies.iter().map(|body| (body, recorded.namespace_frame(body)));
     let statics = computed_static_frames(module)
         .map(|body| (body, recorded.namespace_role(body, CheckedBodyRole::StaticInitializer)));
@@ -365,11 +370,12 @@ fn discover_frame_layouts<'a>(
             collect_nominal_type(constructors, module, ty, instances, &[])?;
         }
         frame.visit_argument_types(&fields, &mut |ty| {
+            described.push(ty.clone());
             collect_nominal_type(constructors, module, ty, instances, &[])
         })?;
         collect_nominal_type(constructors, module, result, instances, &[])?;
     }
-    Ok((visited, instantiated_count))
+    Ok((visited, instantiated_count, described))
 }
 
 /// Collect the instances the module's declared signatures, storage, enum payloads and statics name, before any frame
@@ -630,7 +636,17 @@ impl OwnerFrames<'_, '_> {
             for ty in closed.locals.iter().map(|local| &local.ty).chain([&closed.return_type]) {
                 collect_nominal_type(types.constructors, module, ty, instances, self.ancestors)?;
             }
+            let mut described = Vec::new();
+            NominalFrame::checked(body, self.recorded)?.visit_reflected_types(&mut |ty| {
+                // The only refusal is a binder of the method itself, which contributes no layout.
+                if let Ok(ty) = substitute(ty, &self.instance.declaration.type_parameters, &self.instance.arguments) {
+                    collect_nominal_type(types.constructors, module, &ty, instances, self.ancestors)?;
+                    described.push(ty);
+                }
+                Ok(())
+            })?;
             let named = closed.locals.iter().map(|local| &local.ty).chain([&closed.return_type]);
+            let named = named.chain(&described);
             let fresh = enum_layouts.close_frame_uses(module, named)?;
             collect_enum_payloads(types.constructors, module, &enum_layouts.layouts()[fresh], instances)?;
         }

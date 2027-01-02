@@ -1185,35 +1185,7 @@ fn canonical_digest(family: RecordFamily, value: &[u8]) -> Result<String, Librar
     };
     // Keep semantic digests in their predecessor format while publishing typed name fields.
     let mut changed = !value.starts_with(b"CRMB\x01");
-    changed |= super::signature_positions::strip(&mut decoded);
-    let descriptor = match family {
-        RecordFamily::ExecutableDescriptor => Some(&mut decoded),
-        RecordFamily::ContractMetadata => {
-            // The install record already contributes its normalized value. Its byte address can include positions.
-            changed |= remove_fields(&mut decoded, &["install_record_digest"]);
-            // Rust documentation presents the written defaults under their authored declaration anchors.
-            // The checked default expressions already contribute to the callable's semantic record.
-            changed |= remove_fields(&mut decoded, &["caller_default_docs"]);
-            // An authored alias spelling is displayed, not checked: the checked types beside it are the facts.
-            changed |= super::signature_positions::strip_presentation_spellings(&mut decoded);
-            // These are two views of the publishing package. Dependency versions elsewhere still identify the
-            // selected dependencies that the checker observed.
-            for name in ["api", "registry"] {
-                if let Some(package) = named_field(&mut decoded, name).and_then(|value| named_field(value, "package")) {
-                    changed |= remove_fields(package, &["version"]);
-                }
-            }
-            named_field(&mut decoded, "executable_representation")
-        }
-        _ => None,
-    };
-    if let Some(descriptor) = descriptor {
-        changed |= remove_fields(descriptor, &[BODIES_DIGEST_FIELD, "receiver_section"]);
-    }
-    if family == RecordFamily::InstallRecord {
-        // The exact lookup-byte receipt includes source positions. Its semantic rows each carry their own hash.
-        changed |= remove_fields(&mut decoded, &["path_lookup_digest", "indexed_rust_reexports"]);
-    }
+    changed |= strip_noncanonical_fields(family, &mut decoded);
     if !changed {
         return Ok(sha256_hex(value));
     }
@@ -1222,6 +1194,41 @@ fn canonical_digest(family: RecordFamily, value: &[u8]) -> Result<String, Librar
         .map_err(|error| {
             LibraryManifestError::Serialize(format!("canonical library {} record: {error}", family.as_str()))
         })
+}
+
+/// Remove the source positions and publication fields that one family's canonical hash leaves out, and report whether
+/// there were any.
+fn strip_noncanonical_fields(family: RecordFamily, decoded: &mut Metadata) -> bool {
+    let mut changed = super::signature_positions::strip(decoded);
+    let descriptor = match family {
+        RecordFamily::ExecutableDescriptor => Some(&mut *decoded),
+        RecordFamily::ContractMetadata => {
+            // The install record already contributes its normalized value. Its byte address can include positions.
+            changed |= remove_fields(decoded, &["install_record_digest"]);
+            // Rust documentation presents the written defaults under their authored declaration anchors.
+            // The checked default expressions already contribute to the callable's semantic record.
+            changed |= remove_fields(decoded, &["caller_default_docs"]);
+            // An authored alias spelling is displayed, not checked: the checked types beside it are the facts.
+            changed |= super::signature_positions::strip_presentation_spellings(decoded);
+            // These are two views of the publishing package. Dependency versions elsewhere still identify the
+            // selected dependencies that the checker observed.
+            for name in ["api", "registry"] {
+                if let Some(package) = named_field(decoded, name).and_then(|value| named_field(value, "package")) {
+                    changed |= remove_fields(package, &["version"]);
+                }
+            }
+            named_field(decoded, "executable_representation")
+        }
+        _ => None,
+    };
+    if let Some(descriptor) = descriptor {
+        changed |= remove_fields(descriptor, &[BODIES_DIGEST_FIELD, "receiver_section"]);
+    }
+    if family == RecordFamily::InstallRecord {
+        // The exact lookup-byte receipt includes source positions. Its semantic rows each carry their own hash.
+        changed |= remove_fields(decoded, &["path_lookup_digest", "indexed_rust_reexports"]);
+    }
+    changed
 }
 
 /// Select a named metadata child without copying its contents.

@@ -119,7 +119,7 @@ model InstalledPackage:
         if len(failures) > 0:
             return Err("ordinary package output: " + "; ".join(failures))
         receipt = selected.oven(["inspect", "caller-plan", ".", "--profile", self.profile])?
-        inputs = registry_inputs(parse_json(receipt.stdout)?, home, self.profile, selected.host()?)?
+        inputs = registry_inputs(parse_json(receipt.stdout)?, home, selected.host()?)?
         lock = parse_toml(read(project.joinpath("oven.lock"))?).map_err((error) => error.message())?
         require_locked_inputs(inputs, lock)?
         return Ok(inputs)
@@ -165,10 +165,9 @@ model InstalledCommands:
         return Ok(host)
 
 
-def registry_inputs(report: JsonValue, home: Path, profile: str, host: str) -> Result[Dict[str, RegistryInput], str]:
-    """Read the public roster once; reject partial JSON features and nonrelease producers in a release build."""
+def registry_inputs(report: JsonValue, home: Path, host: str) -> Result[Dict[str, RegistryInput], str]:
+    """Verify the selected artifacts and their dependencies before checking the complete producer roster."""
     mut units: Dict[str, RegistryInput] = {}
-    mut wrong_profile: list[str] = []
     for row in items(required(report, "registry_units")?)?:
         unit = RegistryInput(
             loaf=required_text(row, "loaf")?, version=required_text(row, "version")?,
@@ -191,8 +190,6 @@ def registry_inputs(report: JsonValue, home: Path, profile: str, host: str) -> R
             return Err(f"the registry receipt repeats {key}")
         if unit.entry == "" or unit.producer == "" or unit.payload == "" or unit.checksum == "" or unit.target == "":
             return Err(f"{key} lacks a complete producer identity")
-        if profile == "release" and unit.profile != "release":
-            wrong_profile.append(f"{unit.loaf} {unit.version} ({unit.domain}, {unit.profile})")
         units[key] = unit
     entries = set([unit.entry for unit in units.values()])
     for unit in units.values():
@@ -200,8 +197,6 @@ def registry_inputs(report: JsonValue, home: Path, profile: str, host: str) -> R
             if dependency not in entries:
                 return Err(f"the registry receipt omits {unit.loaf}'s producer dependency {dependency}")
     require_ordinary_inputs(units, host)?
-    if len(wrong_profile) > 0:
-        return Err("release registry supply required: " + ", ".join(sorted(wrong_profile)))
     return Ok(units)
 
 

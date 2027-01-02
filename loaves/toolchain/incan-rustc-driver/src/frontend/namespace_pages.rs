@@ -1,6 +1,6 @@
 //! Restore editable namespaces from request-local pages or the pinned store selected by Oven.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};

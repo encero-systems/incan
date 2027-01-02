@@ -184,6 +184,8 @@ A present optional field is `Some(None)` when `V=Option[T]`; a missing field is 
 
 Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
 
+Compiling a type and checking whether `spelling` is present do not expand its structural text. Reading that text counts its UTF-8 bytes before allocating the result and raises `ValueError` with `INCAN-SHAPE-SPELLING-LIMIT` above 64 MiB; the runtime error names the type, needed size, limit, and remedy: use `stored_type` or the model hash to compare types.
+
 `VariantInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `description: Option[FrozenStr]`, `fields: FrozenList[FieldInfo]`, `extra: FrozenDict[FrozenStr, FrozenStr]`, `renamed_from: FrozenList[FrozenStr]` and `renamed_from_lifecycle: Option[LifecycleInfo]`. All are supplied explicitly.
 
 `LifecycleInfo` has `since`, `retire_in`, `message`, `by` and `issue`, each `Option[FrozenStr]`, defaulting to `None`. Its derived equality compares all five fields. Field, shape and variant records use this same carrier. An explicitly empty label stays `Some("")`.

@@ -17,6 +17,7 @@ use super::columns::{Budget, Refused};
 use super::hash::{self, Node, RowView, Value};
 use super::row_cells::read_root;
 use super::row_cursor::{Place, Positioned, Span, at};
+use super::row_lookup::named_description;
 use super::row_write::write_root_charged;
 use super::rows::Stored;
 use crate::crumb::wide_count;
@@ -204,11 +205,7 @@ fn reach(
     budget.enter()?;
     let result = match node {
         Node::Nominal(_, _, arguments) => {
-            let key = hash::closed_selector_charged(node, budget)?;
-            budget.bytes(key.len().saturating_mul(2))?;
-            let index = dictionary
-                .binary_search_by(|entry| entry.key.cmp(&key))
-                .map_err(|_| "missing_description")?;
+            let index = named_description(node, dictionary, Some(&mut *budget))?.ok_or("missing_description")?;
             if !reached[index] {
                 reached[index] = true;
                 pending.push(index);

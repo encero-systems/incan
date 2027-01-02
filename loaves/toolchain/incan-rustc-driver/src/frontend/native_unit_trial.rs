@@ -299,7 +299,7 @@ impl CheckedUnit<'_> {
     /// Settle the declarations, the runtime requirements and every native frame before opening rustc.
     fn prepare_trial_declarations(
         &mut self,
-        mut recorded: Arc<RecordedLayouts>,
+        recorded: Arc<RecordedLayouts>,
         publication_surface: Option<&mut LoafSurfaceFragments>,
         stores: NativeFrameStores,
     ) -> Result<TrialDeclarations, Box<dyn std::error::Error>> {

@@ -5,6 +5,7 @@ use crate::ast_build::{
     local,
 };
 use crate::error::PlanError;
+use crate::native_declarations::DeclarationInputs;
 use crate::plan::{Carrier, EnumDeclaration, FieldLifecycle, FieldMetadata, ModelDeclaration, Plan, PlanType};
 use incan_lang::lang::conventions::STORED_IDENTITY_ABSENCE;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
@@ -58,15 +59,17 @@ pub fn result(models: &[crate::plan::ModelDeclaration], owner: i64, info: i64) -
 }
 
 /// Inject each selected metadata accessor and its immutable static records once, retaining native const evaluation.
-pub fn items(
+/// The plan owns the nominal layouts; the declaration view owns the callables, whose bodies may be held elsewhere.
+pub(crate) fn items(
     plan: &Plan,
+    declarations: &DeclarationInputs<'_>,
     uses: &[(i64, i64)],
     shape_uses: &[(String, i64, SharedShape)],
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut seen = BTreeSet::new();
-    let mut shapes = crate::shape_metadata::ShapeItems::default();
     let mut items = Vec::new();
+    let mut shapes = crate::shape_metadata::ShapeItems::new(plan, declarations, shape_uses, span, &mut items)?;
     for (name, carrier, shape) in shape_uses {
         shapes.insert(plan, name, *carrier, shape, span, &mut items)?;
     }
@@ -80,6 +83,17 @@ pub fn items(
         let info_index =
             usize::try_from(info).map_err(|_| PlanError::UnknownCallee(format!("field metadata owner {info}")))?;
         let model = &plan.models[index];
+        if shapes.field_view(
+            (plan, declarations),
+            model,
+            info,
+            &accessor_name(model),
+            &output,
+            span,
+            &mut items,
+        )? {
+            continue;
+        }
         let lifecycle = lifecycle_carrier((&plan.models, &plan.enums), &plan.models[info_index])?;
         items.push(storage(model, info, &plan.models[info_index], lifecycle, span));
         items.push(accessor(model, &output, span));
@@ -159,7 +173,7 @@ fn storage(
     )
 }
 
-/// Declare the native accessor with its exact validated frozen-list result type.
+/// Declare a zero-input native accessor with its exact checked result type.
 pub(crate) fn accessor_item(name: &str, output: &PlanType, value: Box<ast::Expr>, span: Span) -> Box<ast::Item> {
     crate::declarations::item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
@@ -334,7 +348,7 @@ pub(super) fn optional_lifecycle(value: &Option<FieldLifecycle>, carrier: &str, 
 }
 
 /// Emit a nonnegative source slot as an exact native integer literal.
-fn integer(value: i64, span: Span) -> Box<ast::Expr> {
+pub(super) fn integer(value: i64, span: Span) -> Box<ast::Expr> {
     expression(
         ast::ExprKind::Lit(ast::token::Lit::new(
             ast::token::LitKind::Integer,

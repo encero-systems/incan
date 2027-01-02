@@ -585,6 +585,48 @@ fn returned_field_views_retain_only_their_declared_source() -> Result<(), Box<dy
     Ok(())
 }
 
+/// A view value holds borrows from its declared source, whole or a part of it: an element, a field or a path through
+/// both. A second source, a value of the body itself, and a sibling or the owner of a declared field are refused.
+#[test]
+fn a_view_value_borrows_from_its_declared_source_or_a_part_of_it() -> Result<(), Box<dyn std::error::Error>> {
+    let declarations = "class Reader:\n    pub values: list[int]\n\nclass Shelf:\n    pub first: Reader\n    pub readers: list[Reader]\n\nclass Catalog:\n    pub shelves: list[Shelf]\n\nclass Held:\n    pub reader: Borrowed[Reader]\n\nclass HeldShelf:\n    pub shelf: Borrowed[Shelf]\n\nclass Pair:\n    pub left: Borrowed[Reader]\n    pub right: Borrowed[Reader]\n\nenum Visit:\n    Node(Borrowed[Reader], bool)\n\n";
+    for body in [
+        "def element(readers: Borrowed[list[Reader]]) -> Held from readers:\n    return Held(reader=readers[0])\n",
+        "def variant(readers: Borrowed[list[Reader]]) -> Visit from readers:\n    return Visit.Node(readers[0], true)\n",
+        "def field(shelf: Borrowed[Shelf]) -> Held from shelf:\n    return Held(reader=shelf.first)\n",
+        "def nested(catalog: Borrowed[Catalog]) -> Held from catalog:\n    return Held(reader=catalog.shelves[0].readers[1])\n",
+        "def parts(shelf: Borrowed[Shelf]) -> Pair from shelf:\n    return Pair(left=shelf.first, right=shelf.readers[0])\n",
+    ] {
+        let accepted = checked(&format!("{declarations}{body}"))?;
+        assert!(
+            accepted.errors.is_empty(),
+            "{body}: {:?} {:?}",
+            accepted.errors,
+            flow_summary(&accepted)
+        );
+    }
+    for body in [
+        "def sources(left: Borrowed[Reader], right: Borrowed[Reader]) -> Pair from left:\n    return Pair(left=left, right=right)\n",
+        "def elements(left: Borrowed[list[Reader]], right: Borrowed[list[Reader]]) -> Pair from left:\n    return Pair(left=left[0], right=right[0])\n",
+        "def local(shelf: Borrowed[Shelf]) -> Held from shelf:\n    reader = Reader(values=[1])\n    return Held(reader=reader)\n",
+        "def local_part(shelf: Borrowed[Shelf]) -> Held from shelf:\n    readers = [Reader(values=[1])]\n    return Held(reader=readers[0])\n",
+        "def sibling(shelf: Borrowed[Shelf]) -> Held from shelf.first:\n    return Held(reader=shelf.readers[0])\n",
+        "def owner(shelf: Borrowed[Shelf]) -> HeldShelf from shelf.first:\n    return HeldShelf(shelf=shelf)\n",
+    ] {
+        let refused = checked(&format!("{declarations}{body}"))?;
+        assert!(
+            refused
+                .errors
+                .iter()
+                .any(|error| error.stable_code() == Some("INCAN-T0124")),
+            "{body}: {:?} {:?}",
+            refused.errors,
+            flow_summary(&refused)
+        );
+    }
+    Ok(())
+}
+
 /// `+=` on a bytes local or field has the contract `+=` on text has: it reads its target and writes it again, so a
 /// body that binds a place stays analyzable, and a field write under a live alias is the same reported conflict.
 #[test]

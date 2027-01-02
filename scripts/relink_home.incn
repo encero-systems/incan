@@ -24,9 +24,8 @@ from native_build import (
 )
 from release_support import digest
 from release_residents import ReleaseResidents
-from installed_registry_files import select_seed_registry
-from relink_registry import declare_tree_registry, registry_publication_context
-from release_registry_supply import publish_registry_supply
+from registry_checksums import read_registry_supply
+from release_registry_supply import complete_registry_supply
 from release_helpers import host_target
 
 # The program the round trip builds and runs through the home's Oven and compiler.
@@ -277,17 +276,19 @@ def tool_environment(context: NativeContext, oven: Path) -> Dict[str, str]:
     return environment
 
 
-pub def publish_candidate_registry(
-    context: NativeContext, seed: Path, seed_source: str, helper: Path,
-) -> Result[None, str]:
-    """Complete the retained provider home's registry supply without republishing its support or standard closure."""
-    # The pair ran on its home's own copy of the seed's registry; the candidate's is prepared from the seed's.
-    select_seed_registry(context.toolchain_directory(), seed)?
-    supply, index, scratch = declare_tree_registry(context, seed, seed_source)?
-    publication = registry_publication_context(context, scratch)
-    if publish_registry_supply(publication, host_target()?, supply, index)?:
-        readmit_build_home(context, helper, "registry-supply-readmit")?
-    return Ok(None)
+pub def complete_pair_registry(context: NativeContext, helper: Path) -> Result[None, str]:
+    """
+    Add the declared registry crates the pair's home lacks, before its support and standard Loaves link any.
+
+    The pair's own Oven publishes them: it gives each later build the exact entries its native producers recorded. An
+    older seed reads the completed registry without those records and refuses the choice between its graphs, so the
+    home the seed builds in keeps only the seed's crates at this tree's pins. Every later stage keeps this registry.
+    """
+    supply = read_registry_supply(context.repo, context.repo)?
+    scratch = io_result(TemporaryDirectory.try_new_with("registry-supply-", "", Some(context.home)))?
+    mut publication = context.clone()
+    publication.lane = scratch.path()
+    return complete_registry_supply(publication, helper, host_target()?, supply)
 
 
 pub def remove_pair_home(tools: RelinkTools, oven: Path) -> Result[None, str]:

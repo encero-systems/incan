@@ -10,7 +10,7 @@ from native_build import (
     require_unique_runtime_root, standard_profiles, step,
 )
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from relink_home import RelinkTools, build_relink_tools, prepare_pair_destination
+from relink_home import RelinkTools, build_relink_tools, complete_pair_registry, prepare_pair_destination
 from release_residents import ReleaseResidents
 from release_support import append_timing, log_tail, run_step
 
@@ -28,6 +28,7 @@ pub def checked_bootstrap[Compiler with BootstrapDriver](
     mut residents: ReleaseResidents, tools: RelinkTools, describing_oven: Path,
     destination: Option[Path] = None,
     reuse_destination: bool = false,
+    launcher: str = "",
 ) -> Result[RelinkTools, str]:
     """
     1. Use the retained pair only when no replacement tools are required and its library forms are current.
@@ -40,9 +41,13 @@ pub def checked_bootstrap[Compiler with BootstrapDriver](
     """
     # This result owns independent executable/home metadata; no publication bytes are copied.
     mut selected_tools = tools.clone()
+    # Fixed-point generations launch the preceding Oven in its build home. Only the archive ships stdlib.
+    mut launcher_stdlib = ""
+    if reuse_destination and seed_home.0 == context.home.0:
+        launcher_stdlib = context.stdlib
     # 1. Library absence also selects replacement tools; it never selects an earlier reader.
     if selected_tools.conductor is None:
-        if check_bootstrap(repo, seed_home, context, driver, sysroot, describing_oven)?:
+        if check_bootstrap(repo, seed_home, context, driver, sysroot, describing_oven, launcher, launcher_stdlib)?:
             return Ok(selected_tools)
         selected_tools = build_relink_tools(context, true)?
     oven = match selected_tools.conductor:
@@ -61,12 +66,18 @@ pub def checked_bootstrap[Compiler with BootstrapDriver](
     reading.seed_driver_home = ""
     reading.builder = oven.0
     # 3. Successful publications keep their paths and producer identities through final installation.
-    result = prepare_and_check(seed_home, reading, compiler, selected_tools, sysroot, context.builder)
+    mut launch = launcher.clone()
+    if launch == "":
+        launch = context.builder
+    result = prepare_and_check(seed_home, reading, compiler, selected_tools, sysroot, launch, launcher_stdlib)
     if let Err(reason) = result:
         if destination is None:
             if let Err(cleanup) = remove_resident_scratch(oven, home):
                 return Err(f"{reason}\nCannot remove the bootstrap pair home: {cleanup}")
         return Err(reason)
+    # A release retires its BASE checkout before packing. Keep the executable name already owned by NEW.
+    if reuse_destination:
+        selected_tools.conductor = Some(home.joinpath(program_name("bootstrap-tools/incan")))
     selected_tools.provider_home = Some(home)
     return Ok(selected_tools)
 
@@ -87,10 +98,11 @@ def pair_provider_home(
 
 def prepare_and_check[Compiler with BootstrapDriver](
     seed_home: Path, mut context: NativeContext, compiler: Compiler, tools: RelinkTools, sysroot: str, launcher: str,
+    launcher_stdlib: str,
 ) -> Result[None, str]:
     """
     1. Bind NEW's executable names, compiler and support reader to the private provider home.
-    2. Publish its support and release-standard inputs once.
+    2. Complete its registry supply, then publish its support and release-standard inputs once.
     3. Describe and check the current bootstrap without borrowing BASE's workers.
     """
     # 1. All later producers select this home's current driver and the same Oven.
@@ -102,12 +114,13 @@ def prepare_and_check[Compiler with BootstrapDriver](
         None => return Err("bootstrap pair has no current support reader")
     # 2. These completed publications remain in place through qualification and installation.
     readmit_build_home(context, helper, "bootstrap-pair-readmit")?
+    complete_pair_registry(context, helper)?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     build_standard_packages(context, helper, "bootstrap-pair-", standard_profiles(StandardGeneration.SourceClosure))?
     # 3. The projection launcher stays BASE-built; description and checking belong to NEW.
     describing_oven = context.home.joinpath(program_name("bootstrap-tools/oven"))
-    if not check_bootstrap(context.repo, seed_home, context, driver, sysroot, describing_oven, launcher)?:
+    if not check_bootstrap(context.repo, seed_home, context, driver, sysroot, describing_oven, launcher, launcher_stdlib)?:
         return Err(f"bootstrap pair selection failed: Oven {context.builder} and driver {driver.0}: "
                    + "the reading compiler's own library forms are absent")
     return Ok(None)
@@ -143,7 +156,7 @@ pub def bootstrap_builder(home: Path, binary: Path) -> Result[Path, str]:
 
 pub def check_bootstrap(
     repo: Path, seed_home: Path, context: NativeContext, driver: Path, sysroot: str,
-    describing_oven: Path, launcher: str = "",
+    describing_oven: Path, launcher: str = "", launcher_stdlib: str = "",
 ) -> Result[bool, str]:
     """
     1. Start the projection helper with the seed's standard library while `driver`'s provider home still exists.
@@ -172,9 +185,12 @@ pub def check_bootstrap(
          context.toolchain_directory().0, temporary.path().0],
         environment, repo, context.evidence.joinpath(f"{BOOTSTRAP_CHECK_STEP}.log"),
     )
-    child.remove_environment = [
-        "INCAN_STDLIB", "SELFBUILD_STDLIB", "INCAN_BAKERY", "DEV8_LANE", "SELFBUILD_HELPER_HOME",
-    ]
+    child.remove_environment = ["INCAN_BAKERY", "DEV8_LANE", "SELFBUILD_HELPER_HOME"]
+    if launcher_stdlib == "":
+        child.remove_environment += ["INCAN_STDLIB", "SELFBUILD_STDLIB"]
+    else:
+        child.environment["INCAN_STDLIB"] = launcher_stdlib
+        child.environment["SELFBUILD_STDLIB"] = launcher_stdlib
     # 2. A form miss returns to the producer route without exposing an incompatible-record diagnostic.
     log = child.log.clone()
     code = run_step(child).map_err((reason) => f"{reason}\n{log_tail(log)}")?

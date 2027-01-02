@@ -7,6 +7,7 @@ use super::blocks::{fixed_integer, float_cell};
 use super::columns::{self, Budget};
 use super::hash::{self, Node, Projection, Value};
 use super::row_cursor::{CellIndex, Place, Positioned, Span, at, read_index, read_text};
+use super::row_lookup::named_description;
 use super::rows::{Stored, StoredField};
 
 /// Decode one root record or enum row whose bytes begin `origin` bytes into the envelope.
@@ -190,23 +191,19 @@ fn cell_inner(
         Node::Decimal(precision, scale) => decimal(*precision, *scale, view, origin, budget),
         Node::Reference(_) => scalar("reference", view, origin, None, budget),
         Node::Nominal(..) => {
-            let key = hash::closed_selector_charged(node, budget).map_err(|kind| {
-                at(
-                    if kind == "limit_exceeded" {
-                        kind
-                    } else {
-                        "invalid_selector"
-                    },
-                    origin,
-                )
-            })?;
-            budget.elements(1).place(origin)?;
-            budget.bytes(key.len().saturating_mul(2)).place(origin)?;
-            let entry = dictionary
-                .iter()
-                .find(|entry| entry.key == key)
+            let index = named_description(node, dictionary, Some(&mut *budget))
+                .map_err(|kind| {
+                    at(
+                        if kind == "limit_exceeded" {
+                            kind
+                        } else {
+                            "invalid_selector"
+                        },
+                        origin,
+                    )
+                })?
                 .ok_or_else(|| at("invalid_selector", origin))?;
-            read_root(entry, view, origin, dictionary, mapped, budget)
+            read_root(&dictionary[index], view, origin, dictionary, mapped, budget)
         }
         Node::Container(kind, arguments) => container(kind, arguments, view, origin, dictionary, mapped, budget),
         _ => Err(at("invalid_selector", origin)),

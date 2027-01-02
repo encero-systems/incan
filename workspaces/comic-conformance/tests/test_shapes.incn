@@ -2,7 +2,12 @@
 
 from std.primitives.crumb import Budget, CrumbError
 from std.primitives.hex import hexlify
-from std.primitives.crumb.spelling import selector_spelling, shape_spelling
+from std.primitives.crumb.spelling import selector_spelling, shape_spelling, spelling_plan
+from std.primitives.crumb.hashes import model_hash
+from std.primitives.crumb.spelling_parts import SpellingPlan
+from std.primitives.crumb.framing import frame
+from std.primitives.hash import sha256
+from std.primitives.text import decode_utf8, encode_utf8
 from std.primitives.crumb.types import (
     AbsentPolicy,
     ContainerKind,
@@ -35,6 +40,8 @@ def test_shape_identity_order_and_recursive_enum_payload() -> Result[None, Crumb
     payload = [field(AGE, TypeNode.Recursive("Tree"))]
     tree = TypeNode.Enum("Tree", [VariantShape(identity=EMAIL, fields=payload, name="", renamed_from=[])])
     assert shape_spelling(tree, budget)? == "enum{82244417f956:record{013f54400c82:^0:1:r}}"
+    check_model_hash_text(shape, "record{013f54400c82:i32:1:r;82244417f956:string:1:r}")?
+    check_model_hash_text(tree, "enum{82244417f956:record{013f54400c82:^0:1:r}}")?
     assert shape_spelling(TypeNode.Recursive("missing"), budget).is_err()
     return Ok(None)
 
@@ -46,6 +53,15 @@ def test_model_shape_multiplicity_is_not_union_selector_ambiguity() -> Result[No
     assert shape_spelling(structural, budget)? == "union<record{},record{}>"
     duplicate = TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.I8), TypeNode.Scalar(ScalarKind.I8)])
     assert selector_spelling(duplicate, budget).is_err()
+    check_model_hash_text(structural, "union<record{},record{}>")?
+    ordered = TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.I8), TypeNode.Scalar(ScalarKind.String)])
+    reordered = TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.String), TypeNode.Scalar(ScalarKind.I8)])
+    check_model_hash_text(ordered, "union<string,i8>")?
+    check_model_hash_text(reordered, "union<string,i8>")?
+    check_compact_shape_fragments()?
+    check_fragment_comparisons()?
+    check_nested_union_work()?
+    check_recursive_union_contexts()?
     assert ScalarKind.from_value("unknown").is_none()
     return Ok(None)
 
@@ -328,4 +344,135 @@ def test_generic_argument_cannot_capture_enclosing_shape_recursion() -> Result[N
     )
     outer = TypeNode.Record("Outer", [field(EMAIL, inner)])
     assert selector_spelling(outer, budget).is_err()
+    return Ok(None)
+
+
+def check_model_hash_text(node: TypeNode, expected: str) -> Result[None, CrumbError]:
+    """The streamed profile preserves the exact framed preimage in both normal and capture modes."""
+    # Two hashes, one plan and its text each pay for their own scratch slots: 1.5 MB for the eight-level shape.
+    mut budget = Budget.create(bytes=2097152, elements=1048576, depth=64)?
+    preimage = b"crumb1\x00\x03" + frame(encode_utf8(expected), budget)?
+    captured = model_hash(node, budget, true)?
+    ordinary = model_hash(node, budget)?
+    assert captured.preimage == Some(preimage)
+    assert captured.digest == sha256.digest(preimage)
+    assert ordinary.digest == captured.digest
+    assert ordinary.preimage.is_none()
+    plan = spelling_plan(node, false, budget)?
+    assert plan.length() == len(expected)
+    assert plan.render(budget)? == expected
+    return Ok(None)
+
+
+def check_compact_shape_fragments() -> Result[None, CrumbError]:
+    """Repeated identical children share the retained plan while their required hash bytes still repeat."""
+    mut node = TypeNode.Scalar(ScalarKind.I8)
+    for level in range(8):
+        node = TypeNode.Record(str(level), [field(AGE, node), field(EMAIL, node)])
+    mut budget = Budget.create(bytes=8388608, elements=1048576, depth=64)?
+    plan = spelling_plan(node, false, budget)?
+    assert plan.fragment_count() < 200
+    assert plan.length() > 10000
+    check_model_hash_text(node, plan.render(budget)?)?
+    return Ok(None)
+
+
+def check_fragment_comparisons() -> Result[None, CrumbError]:
+    """Byte ties, unequal prefixes and prefix lengths do not depend on fragment boundaries."""
+    mut budget = Budget.create(bytes=16384, elements=16384, depth=32)?
+    mut plan = SpellingPlan.create()
+    first = plan.literal("a", budget)?
+    tail = plan.literal("bc", budget)?
+    split = plan.compose("", [first, tail], "", "", budget)?
+    complete = plan.literal("abc", budget)?
+    prefix = plan.literal("ab", budget)?
+    later = plan.literal("abd", budget)?
+    # behavior: fragment composition refuses scratch storage before visiting or allocating child slots.
+    mut refused = Budget.create(bytes=0, elements=16384, depth=1)?
+    roots = [first for _ in range(4096)]
+    before = plan.fragment_count()
+    assert plan.compose("", roots, "", "", refused).is_err()
+    assert plan.fragment_count() == before
+    assert refused.codec_allowance() == (0, 16384)
+    assert plan.compare(split, complete, budget)? == 0
+    assert plan.compare(prefix, split, budget)? == -1
+    assert plan.compare(split, prefix, budget)? == 1
+    assert plan.compare(split, later, budget)? == -1
+    hexadecimal = plan.hexadecimal(split, budget)?
+    plan.select_root(hexadecimal)
+    assert plan.render(budget)? == "616263"
+    mut repeated = SpellingPlan.create()
+    mut root = repeated.literal("x", budget)?
+    for _level in range(30):
+        root = repeated.compose("", [root, root], "", "", budget)?
+    expanded = repeated.part_length(root)
+    hex_root = repeated.hexadecimal(root, budget)?
+    repeated.select_root(hex_root)
+    assert repeated.length() == expanded * 2
+    assert repeated.fragment_count() < 70
+    assert plan.compare(later, split, budget)? == 1
+    valid, zero = decode_utf8(b"\x00", false)
+    assert valid
+    assert SpellingPlan.from_literal(zero, budget).is_err()
+    assert SpellingPlan.from_literal("é", budget).is_err()
+    return Ok(None)
+
+
+def nested_union_fixture(levels: int) -> TypeNode:
+    """U0=i64 and Un=union<i64,list<U(n-1)>> have linear input and final-text size."""
+    mut node = TypeNode.Scalar(ScalarKind.I64)
+    for _ in range(levels):
+        node = TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.I64), TypeNode.Container(ContainerKind.List, [node])])
+    return node
+
+
+def check_nested_union_work() -> Result[None, CrumbError]:
+    """Preparations and digest completions scale linearly; complete SHA input bytes remain quadratic."""
+    mut observed: list[tuple[int, int, int, int]] = []
+    for levels in [200, 400]:
+        mut budget = Budget.create(bytes=134217728, elements=16777216, depth=2048)?
+        node = nested_union_fixture(levels)
+        plan = spelling_plan(node, true, budget)?
+        counts = plan.work_counts()
+        assert counts[0] == levels * 3 + 1
+        assert counts[1] == levels + 1
+        assert counts[2] > counts[0]
+        assert counts[3] > plan.length()
+        assert len(plan.render(budget)?) == 3 + levels * 17
+        observed.append(counts)
+    assert observed[1][0] <= observed[0][0] * 2
+    assert observed[1][1] <= observed[0][1] * 2
+    assert observed[1][2] > observed[0][2] * 2
+    assert observed[1][3] > observed[0][3] * 2
+    # The deep twin control is a unary-list chain, independently of U200/U400's union hash work.
+    mut deep = TypeNode.Scalar(ScalarKind.I64)
+    for _ in range(10000):
+        deep = TypeNode.Container(ContainerKind.List, [deep])
+    mut deep_budget = Budget.create(bytes=67108864, elements=4194304, depth=10002)?
+    deep_plan = spelling_plan(deep, true, deep_budget)?
+    assert deep_plan.work_counts()[0] == 10001
+    assert deep_plan.work_counts()[1] == 0
+    assert len(deep_plan.render(deep_budget)?) == 60003
+    # Independently owned equal closed occurrences reuse completed digests by exact fragment identity.
+    shared = TypeNode.Container(ContainerKind.Tuple, [nested_union_fixture(1), nested_union_fixture(1)])
+    mut shared_budget = Budget.create(bytes=65536, elements=65536, depth=32)?
+    assert spelling_plan(shared, true, shared_budget)?.work_counts()[1] == 2
+    return Ok(None)
+
+
+def recursive_union_branch() -> TypeNode:
+    """The same symbolic edge has a different observable distance inside a nested definition."""
+    return TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.I64), TypeNode.Container(ContainerKind.List, [TypeNode.Recursive("Outer")])])
+
+
+def check_recursive_union_contexts() -> Result[None, CrumbError]:
+    """Preserve recursive-union golden bytes and distinguish outgoing ^0 and ^1 contexts."""
+    nested = TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.String), TypeNode.Container(ContainerKind.Option, [recursive_union_branch()])])
+    recursive = TypeNode.Record("Outer", [field(AGE, nested)])
+    check_model_hash_text(recursive, "record{013f54400c82:union<string,option<union<i64,list<^0>>>>:1:r}")?
+    contexts = TypeNode.Record("Outer", [field(AGE, recursive_union_branch()), field(EMAIL, TypeNode.Record("Inner", [field(AGE, recursive_union_branch())]))])
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64)?
+    plan = spelling_plan(contexts, false, budget)?
+    assert plan.work_counts()[1] == 3
+    assert plan.render(budget)? == "record{013f54400c82:union<i64,list<^0>>:1:r;82244417f956:record{013f54400c82:union<list<^1>,i64>:1:r}:1:r}"
     return Ok(None)

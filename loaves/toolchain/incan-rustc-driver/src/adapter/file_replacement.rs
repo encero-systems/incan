@@ -49,7 +49,9 @@ pub(crate) fn publish_new(staged: tempfile::NamedTempFile, destination: &Path) -
 
 #[cfg(test)]
 mod tests {
-    use super::{program_file_name, publish_new, publish_staged};
+    #[cfg(windows)]
+    use super::publish_staged;
+    use super::{program_file_name, publish_new};
     use std::fs;
 
     /// A new file takes a free name and never one that is taken, whose file stays; neither leaves a staged file.

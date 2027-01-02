@@ -3,16 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::{FieldMetadata, ShapeDeclaration, ShapeVariant, StoredShape};
-use incan_semantics_core::body_ir::{BodyIrModule, FieldMetadata as CheckedField, nominal_carrier_key};
+use incan_semantics_core::body_ir::{BodyIrModule, FieldMetadata as CheckedField};
 use incan_semantics_core::record_identity::{CheckedRename, record_member_identity};
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::decls::{planned_field, planned_lifecycle};
 use crate::native_type_identity::ConstructorIndex;
-use crate::nominal_instances::nominal_symbol;
+use crate::stored_shape_text::ShapeTexts;
 use crate::stored_types::{
-    StoredDeclaration, StoredNominal, close_stored_slot, collection_spelling, composite_spelling, primitive_selector,
-    reference_referent, result_variants, stored_nominal, stored_type,
+    StoredDeclaration, StoredNominal, close_stored_slot, collection_spelling, reference_referent, result_variants,
+    stored_nominal, stored_type,
 };
 
 /// Describe one closed type. The closure is a flat, selector-ordered inventory with no repeated declaration.
@@ -26,16 +26,21 @@ pub(super) fn stored_shape(
         constructors,
         closure: BTreeMap::new(),
         selected: BTreeSet::new(),
+        texts: ShapeTexts::new(module, constructors),
     };
     let selector = shapes.nominal_selector(ty);
     if let Some(selector) = &selector {
         shapes.selected.insert(selector.clone());
     }
     let root = shapes.declaration(ty, selector)?;
-    Ok(StoredShape {
+    let mut shape = StoredShape {
         root,
         declarations: shapes.closure.into_values().collect(),
-    })
+        spelling_graph: shapes.texts.finish()?,
+    };
+    crate::stored_shape_text::remove_unavailable(&mut shape)?;
+    shape.validate_spelling_graph()?;
+    Ok(shape)
 }
 
 /// The checked tables and the declaration selections already reached from this shape.
@@ -44,12 +49,20 @@ struct Shapes<'a> {
     constructors: &'a ConstructorIndex,
     closure: BTreeMap<String, ShapeDeclaration>,
     selected: BTreeSet<String>,
+    texts: ShapeTexts<'a>,
 }
 
 impl Shapes<'_> {
-    /// Build the complete record, independently of whether it has a persistent selector.
+    /// Record direct dependencies separately from the flat public closure so emission never stores every path.
     fn declaration(&mut self, ty: &IncanType, selector: Option<String>) -> Result<ShapeDeclaration, String> {
-        let spelling = self.spelling(ty, &mut Vec::new());
+        let mut declaration = self.declaration_data(ty, selector)?;
+        declaration.reaches = self.direct_reaches(ty)?;
+        Ok(declaration)
+    }
+
+    /// Build the complete record, independently of whether it has a persistent selector.
+    fn declaration_data(&mut self, ty: &IncanType, selector: Option<String>) -> Result<ShapeDeclaration, String> {
+        let spelling = Some(self.texts.select(ty)?);
         let Some(nominal) = shape_nominal(self.module, self.constructors, ty) else {
             self.reach(ty)?;
             let mut shape = empty_declaration(ty.to_string(), spelling);
@@ -197,6 +210,88 @@ impl Shapes<'_> {
         Ok(())
     }
 
+    /// Retain the same immediate reach gates as declaration construction, including phantom generic arguments.
+    fn direct_reaches(&self, ty: &IncanType) -> Result<Vec<String>, String> {
+        let mut reached = BTreeSet::new();
+        let Some(nominal) = shape_nominal(self.module, self.constructors, ty) else {
+            self.direct_reach(ty, &mut reached)?;
+            return Ok(reached.into_iter().collect());
+        };
+        match nominal {
+            StoredNominal::Fields(declaration, arguments) => {
+                for argument in arguments {
+                    self.direct_reach(argument, &mut reached)?;
+                }
+                if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
+                    let inner = declaration
+                        .field_types
+                        .first()
+                        .ok_or("stored newtype has no underlying type")?;
+                    let closed = close_stored_slot(inner, &declaration.type_parameters, arguments)
+                        .map_err(|_| "stored direct dependency has an open underlying type")?;
+                    self.direct_reach(&closed, &mut reached)?;
+                } else {
+                    for field in declaration
+                        .reflection_metadata
+                        .as_deref()
+                        .ok_or("stored model has no checked field metadata")?
+                    {
+                        let field = declaration
+                            .field_types
+                            .get(field.position)
+                            .ok_or("stored field slot is missing")?;
+                        let closed = close_stored_slot(field, &declaration.type_parameters, arguments)
+                            .map_err(|_| "stored direct dependency has an open field type")?;
+                        if stored_type(self.module, self.constructors, &closed).is_ok() {
+                            self.direct_reach(&closed, &mut reached)?;
+                        }
+                    }
+                }
+            }
+            StoredNominal::Enum(declaration, arguments) => {
+                for argument in arguments {
+                    self.direct_reach(argument, &mut reached)?;
+                }
+                for variant in &declaration.variants {
+                    for field in &variant.fields {
+                        let closed = close_stored_slot(field, &declaration.type_parameters, arguments)
+                            .map_err(|_| "stored direct dependency has an open payload type")?;
+                        if stored_type(self.module, self.constructors, &closed).is_ok() {
+                            self.direct_reach(&closed, &mut reached)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(reached.into_iter().collect())
+    }
+
+    /// Stop at each persistent nominal: its own direct row owns traversal of fields and closed binders.
+    fn direct_reach(&self, ty: &IncanType, reached: &mut BTreeSet<String>) -> Result<(), String> {
+        if let Some((_, elements)) = composite(ty) {
+            for element in elements {
+                self.direct_reach(element, reached)?;
+            }
+            return Ok(());
+        }
+        let nominal = shape_nominal(self.module, self.constructors, ty);
+        if let Some(referent) = nominal.as_ref().and_then(reference_referent) {
+            return self.direct_reach(referent.as_ref(), reached);
+        }
+        if let Some(StoredNominal::Fields(newtype, arguments)) = nominal
+            && newtype.canonical.kind == SemanticSourceTargetKind::Newtype
+            && let Some(inner) = newtype.field_types.first()
+        {
+            let closed = close_stored_slot(inner, &newtype.type_parameters, arguments)
+                .map_err(|_| "stored direct dependency has an open underlying type")?;
+            return self.direct_reach(&closed, reached);
+        }
+        if let Some(selector) = self.nominal_selector(ty) {
+            reached.insert(selector);
+        }
+        Ok(())
+    }
+
     /// A top-level selector is present only for a model or enum with a persistent closed identity.
     fn nominal_selector(&self, ty: &IncanType) -> Option<String> {
         let nominal = shape_nominal(self.module, self.constructors, ty)?;
@@ -210,99 +305,10 @@ impl Shapes<'_> {
             _ => stored_type(self.module, self.constructors, ty).ok(),
         }
     }
-
-    /// Fold canonical structural types. Only active ancestors contribute a distance-based back-reference.
-    fn spelling(&self, ty: &IncanType, active: &mut Vec<String>) -> Option<String> {
-        match ty {
-            IncanType::Primitive(primitive) => return primitive_selector(primitive),
-            IncanType::Decimal { precision, scale } => return Some(format!("decimal<{precision},{scale}>")),
-            _ => {}
-        }
-        if let Some((kind, components)) = composite(ty) {
-            let components = components
-                .iter()
-                .map(|component| self.spelling(component, active))
-                .collect::<Option<Vec<_>>>()?;
-            return Some(composite_spelling(kind, components));
-        }
-        let nominal = shape_nominal(self.module, self.constructors, ty)?;
-        if reference_referent(&nominal).is_some() {
-            return stored_type(self.module, self.constructors, ty).ok();
-        }
-        let (identity, arguments) = match &nominal {
-            StoredNominal::Fields(declaration, arguments) => (&declaration.canonical, arguments),
-            StoredNominal::Enum(declaration, arguments) => (&declaration.canonical, arguments),
-        };
-        let carrier = nominal_symbol(&nominal_carrier_key(identity)?, arguments);
-        if let Some(distance) = active.iter().rev().position(|ancestor| ancestor == &carrier) {
-            return Some(format!("backref<{}>", distance + 1));
-        }
-        active.push(carrier);
-        let spelling = self.nominal_spelling(nominal, active);
-        active.pop();
-        spelling
-    }
-
-    /// Fold only stored identities, types, canonical settings and absent-value behavior.
-    fn nominal_spelling(&self, nominal: StoredNominal<'_>, active: &mut Vec<String>) -> Option<String> {
-        match nominal {
-            StoredNominal::Fields(declaration, arguments) => {
-                let close = |ty| close_stored_slot(ty, &declaration.type_parameters, arguments).ok();
-                if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
-                    let inner = close(declaration.field_types.first()?)?;
-                    return self.spelling(&inner, active);
-                }
-                let mut fields = declaration.reflection_metadata.as_ref()?.iter().collect::<Vec<_>>();
-                fields.sort_unstable_by(|left, right| left.record_identity.cmp(&right.record_identity));
-                let entries = fields
-                    .into_iter()
-                    .map(|field| {
-                        let ty = close(declaration.field_types.get(field.position)?)?;
-                        let spelling = self.spelling(&ty, active)?;
-                        let absent = if composite(&ty).is_some_and(|(kind, _)| kind == "option") {
-                            "none"
-                        } else if field.default_is_empty {
-                            "empty"
-                        } else {
-                            "required"
-                        };
-                        Some(field_spelling(field, absent, &spelling))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(composite_spelling("record", entries))
-            }
-            StoredNominal::Enum(declaration, arguments) => {
-                let mut variants = declaration
-                    .variants
-                    .iter()
-                    .map(|variant| (variant.record_identity(), variant))
-                    .collect::<Vec<_>>();
-                variants.sort_unstable_by_key(|(identity, _)| *identity);
-                let entries = variants
-                    .into_iter()
-                    .map(|(identity, variant)| {
-                        let payload = variant
-                            .fields
-                            .iter()
-                            .enumerate()
-                            .map(|(position, ty)| {
-                                let ty = close_stored_slot(ty, &declaration.type_parameters, arguments).ok()?;
-                                let field = positional_field(position, &ty);
-                                let spelling = self.spelling(&ty, active)?;
-                                Some(field_spelling(&field, "required", &spelling))
-                            })
-                            .collect::<Option<Vec<_>>>()?;
-                        Some(composite_spelling(&hex::encode(identity), payload))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(composite_spelling("enum", entries))
-            }
-        }
-    }
 }
 
 /// Find a source model, enum or newtype only through the exact retained layout and closed arguments.
-fn shape_nominal<'a>(
+pub(super) fn shape_nominal<'a>(
     module: &'a BodyIrModule,
     constructors: &ConstructorIndex,
     ty: &'a IncanType,
@@ -339,7 +345,7 @@ pub(super) fn composite(ty: &IncanType) -> Option<(&'static str, &[IncanType])> 
 }
 
 /// Expose an underlying type or builtin spelling without assigning a nominal identity to it.
-fn empty_declaration(name: String, spelling: Option<String>) -> ShapeDeclaration {
+fn empty_declaration(name: String, spelling: Option<i64>) -> ShapeDeclaration {
     ShapeDeclaration {
         name,
         identity: None,
@@ -350,6 +356,7 @@ fn empty_declaration(name: String, spelling: Option<String>) -> ShapeDeclaration
         fields: Vec::new(),
         variants: Vec::new(),
         identity_absence: None,
+        reaches: Vec::new(),
     }
 }
 
@@ -357,7 +364,7 @@ fn empty_declaration(name: String, spelling: Option<String>) -> ShapeDeclaration
 fn named_declaration(
     declaration: StoredDeclaration<'_>,
     selector: Option<String>,
-    spelling: Option<String>,
+    spelling: Option<i64>,
 ) -> ShapeDeclaration {
     let mut result = empty_declaration(declaration.symbol.declaration_name.clone(), spelling);
     result.identity = declaration
@@ -378,7 +385,7 @@ fn rename_parts(rename: Option<&CheckedRename>) -> (Vec<String>, Option<incan_mi
 }
 
 /// Give positional enum payloads the same identity and carrier as model fields.
-fn positional_field(position: usize, ty: &IncanType) -> CheckedField {
+pub(super) fn positional_field(position: usize, ty: &IncanType) -> CheckedField {
     let name = position.to_string();
     CheckedField {
         record_identity: record_member_identity(&name).to_vec(),
@@ -393,13 +400,4 @@ fn positional_field(position: usize, ty: &IncanType) -> CheckedField {
         type_name: ty.to_string(),
         has_default: false,
     }
-}
-
-/// Spell the record-hash inputs for one field, independently of its source name and position.
-fn field_spelling(field: &CheckedField, absent: &str, spelling: &str) -> String {
-    format!(
-        "{}:{}:{absent}:{spelling}",
-        hex::encode(&field.record_identity),
-        field.record_canonical
-    )
 }

@@ -21,20 +21,24 @@ pub def shared_carriers(requests: list[tuple[str, str]]) -> list[list[str]]:
     return [[carrier[key] for key in sorted(list(carrier.keys()))] for carrier in carriers]
 
 
-pub def joined_requests(sources: list[list[Dict[str, str]]], installed: set[str]) -> list[list[int]]:
+pub def joined_requests(
+    sources: list[list[Dict[str, str]]], active: set[int], leaf_features: Dict[str, str] = {},
+) -> list[list[int]]:
     """
-    Group the requests, by position, that must be locked together. `sources` holds, for each request and each version
-    mode, the features its own lock enables of every `LOAF@VERSION DOMAIN` it selects.
+    Return only request components that contain an `active` missing-work position, including their covered neighbors.
+    `sources` holds, for each deduplicated request and each version mode, the features its own lock enables of every
+    `LOAF@VERSION DOMAIN` it selects. Covered-only components retain their existing qualification and need no new lock.
 
-    Two locks that enable different features of one Loaf version each compile their own unit of it, and a program links
-    only one: `Hmac[Sha256]` needs the digest traits of `hmac` and of `sha2` to be the same. A version in `installed`
-    already has a unit that locks reuse, and joining their requests could ask for two installed units at once, so it
-    joins nothing.
+    `leaf_features` may name one admitted leaf producer per source key. The caller must establish its exact source pin,
+    domain, target/profile and recorded empty dependency list, and that both locks keep this same producer. One such
+    leaf covering every occurrence across requests and modes stops feature-only propagation; never combine producers.
+    The empty map retains ordinary source-lock grouping. Non-leaf reuse and every unproved mismatch still require it.
     """
+    covered = covered_leaf_sources(sources, leaf_features)
     mut group = [position for position in range(len(sources))]
     for right in range(len(sources)):
         for left in range(right):
-            if group[left] == group[right] or not compile_apart(sources[left], sources[right], installed):
+            if group[left] == group[right] or not compile_apart(sources[left], sources[right], covered):
                 continue
             kept = min([group[left], group[right]])
             retired = max([group[left], group[right]])
@@ -44,17 +48,30 @@ pub def joined_requests(sources: list[list[Dict[str, str]]], installed: set[str]
     mut groups: list[list[int]] = []
     for first in range(len(group)):
         members = [position for position in range(len(group)) if group[position] == first]
-        if len(members) > 0:
+        if len([position for position in members if position in active]) > 0:
             groups.append(members)
     return groups
 
 
-def compile_apart(left: list[Dict[str, str]], right: list[Dict[str, str]], installed: set[str]) -> bool:
-    """Whether two requests enable different features of one Loaf version that has no installed unit, in any mode."""
+def compile_apart(left: list[Dict[str, str]], right: list[Dict[str, str]], covered: set[str]) -> bool:
+    """Different features still require a shared source lock unless an admitted covering leaf stops propagation."""
     for mode in range(len(left)):
         for source in left[mode].keys():
-            if source.split(" ")[0] in installed:
-                continue
-            if source in right[mode] and right[mode][source] != left[mode][source]:
+            if source not in covered and source in right[mode] and right[mode][source] != left[mode][source]:
                 return true
     return false
+
+
+def covered_leaf_sources(sources: list[list[Dict[str, str]]], leaf_features: Dict[str, str]) -> set[str]:
+    """Index immutable proof features once, then invalidate insufficient proofs in one pass over source facts."""
+    available: Dict[str, set[str]] = {source: set(leaf_features[source].split(",")) for source in leaf_features.keys()}
+    mut uncovered: set[str] = set()
+    for request in sources:
+        for mode in request:
+            for source in mode.keys():
+                if source not in available or source in uncovered:
+                    continue
+                for feature in mode[source].split(","):
+                    if feature != "" and feature not in available[source]:
+                        uncovered.add(source)
+    return set([source for source in available.keys() if source not in uncovered])

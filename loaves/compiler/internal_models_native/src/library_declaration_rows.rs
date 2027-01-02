@@ -628,10 +628,12 @@ mod tests {
     /// Schema errors identify the selected record, and complete declaration meaning includes its observable body.
     #[test]
     fn library_declaration_records_bind_schema_separately_from_body() -> Result<(), String> {
-        // Namespace publication must not change the dictionary of this previously published std/system Path alias.
+        // A signature names its dictionary by hash, so a moved dictionary makes every published library unreadable
+        // until it is built again. This std/system Path alias last moved when callables gained the source identity
+        // that reflection reads; namespace publication must not move it.
         let published_alias = crate::hex_text::unhexlify(concat!(
-            "494e435349473031c19f15a6a30239b1a8d077beb9f505d7c3cf248e7d1d6e7c",
-            "e619107cb711d26501305101004e0901004a010001292e2f4142000100162401",
+            "494e435349473031778622ed01ce0f4a989a8d28ca15d0a9a9b7f933a2a84986",
+            "c769cb7fabcc1b4301305101004e0901004a010001292e2f4142000100162401",
             "0001091100000000000000000000000000000000000d70726f636573733a3a50",
             "61746804506174680003010004070c03737464026673045061746800",
         ))?;

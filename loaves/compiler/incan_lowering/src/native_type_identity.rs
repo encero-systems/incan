@@ -136,14 +136,20 @@ pub fn extend_constructor_index(constructors: &mut ConstructorIndex, declaration
     constructors.count = declarations.len();
 }
 
-/// Index the source enums appended since the last generation by carrier name, keeping each name's first position. The
-/// indexed rows must be an unchanged prefix of `declarations`.
+/// Index the source enums appended since the last generation by carrier name, keeping each name's first position and
+/// a generic enum's arity. The indexed rows must be an unchanged prefix of `declarations`.
 pub fn extend_enum_index(constructors: &mut ConstructorIndex, declarations: &[EnumDeclaration]) {
     for (position, declaration) in declarations.iter().enumerate().skip(constructors.enum_count) {
         constructors
             .enum_carriers
             .entry(declaration.carrier_name())
             .or_insert(position);
+        if !declaration.type_parameters.is_empty() {
+            constructors
+                .generic_arities
+                .entry(declaration.carrier_name())
+                .or_insert(declaration.type_parameters.len());
+        }
     }
     constructors.enum_count = declarations.len();
 }

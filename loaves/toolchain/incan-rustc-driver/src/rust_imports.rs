@@ -29,6 +29,8 @@ pub(crate) use mixed_models::require_layout as require_mixed_model_layout;
 /// Written declarations available during expansion, and callable results that must be refused after resolution.
 pub(crate) struct MixedWrittenDeclarations {
     pub(crate) plan: crate::plan::Plan,
+    /// The source name by which Rust calls a function of another module than the entry, beside its native name.
+    pub(crate) source_names: Vec<(String, String)>,
     unsettled: Vec<(String, String)>,
 }
 
@@ -39,6 +41,7 @@ impl MixedWrittenDeclarations {
         let Some((name, dependency)) = self.unsettled.first() else {
             return Ok(());
         };
+        // A function of another module than the entry is resolved through its source-name import.
         let target = resolved_local_function(tcx, std::iter::once(name.as_str()));
         let caller = resolved_local_function(tcx, dependency.split("::").skip(1));
         if let (Some(target), Some(caller)) = (target, caller) {
@@ -133,6 +136,7 @@ pub(crate) fn mixed_dependency_declarations(
     .map_err(|error| error.render_human())?;
     let written = mixed_declarations(
         &modules,
+        &unit.source,
         session.loaves(),
         name,
         unit.source_package(),
@@ -149,8 +153,12 @@ pub(crate) fn mixed_dependency_declarations(
 /// emitter consumes this plan header before Rust expansion, and native compilation binds the full plan to it.
 /// `package` is the owner the unit's checking gives its source declarations, a program's included, so a written
 /// model carries the name its checked declaration has. Only a unit that `publishes` exports its declarations.
+///
+/// A function of the `entry` source keeps its source name in the plan; one of another module has the native name its
+/// module gives it, and its source name stays the name Rust calls it by at the crate root.
 pub(crate) fn mixed_declarations(
     modules: &[ParsedModule],
+    entry: &Path,
     loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
     rust_crate: &str,
     package: Option<&str>,
@@ -167,7 +175,9 @@ pub(crate) fn mixed_declarations(
     let mut models = Vec::new();
     let mut exports = Vec::new();
     let mut unsettled = Vec::new();
+    let mut source_names = Vec::new();
     for module in modules {
+        let in_entry = module.file_path == entry;
         let mut checker = TypeChecker::new();
         checker.set_loaves(std::sync::Arc::clone(loaves));
         checker.set_current_module_path(Some(module.path_segments.clone()));
@@ -213,6 +223,11 @@ pub(crate) fn mixed_declarations(
             if !names.insert(function.name.as_str()) {
                 return Err(failure("the shared Rust crate needs a unique Incan declaration name"));
             }
+            let native = if in_entry {
+                function.name.clone()
+            } else {
+                native_function_name(function, header).ok_or_else(|| failure("its module gives it no native name"))?
+            };
             if publishes && let Some(identity) = &header.identity {
                 let stable = checker
                     .declaration_view()
@@ -220,14 +235,14 @@ pub(crate) fn mixed_declarations(
                     .ok_or_else(|| failure("checked source signature is unavailable"))?;
                 exports.push(PlanExport {
                     name: incan_semantics_core::encode_emitted_symbol(stable),
-                    path: format!("crate::{}", function.name),
+                    path: format!("crate::{native}"),
                     declaration: Some(identity.clone()),
                 });
             }
             let dependency = inferred_callback_dependency(module, function, &header.return_type, rust_crate);
             functions.push(mixed_function(
                 module,
-                function,
+                (function, &native),
                 declaration.span,
                 header,
                 rust_crate,
@@ -235,6 +250,9 @@ pub(crate) fn mixed_declarations(
             )?);
             if let Some(dependency) = dependency {
                 unsettled.push((function.name.clone(), dependency));
+            }
+            if native != function.name {
+                source_names.push((function.name.clone(), native));
             }
         }
     }
@@ -244,14 +262,36 @@ pub(crate) fn mixed_declarations(
         .ok_or("the mixed unit has no Incan function declarations")?;
     let mut plan = Plan::new(Vec::new(), models, functions, Vec::new(), span);
     plan.exports = exports;
-    Ok(MixedWrittenDeclarations { plan, unsettled })
+    Ok(MixedWrittenDeclarations {
+        plan,
+        source_names,
+        unsettled,
+    })
+}
+
+/// The native name lowering gives the written function of another module than the entry.
+fn native_function_name(
+    function: &incan_frontend::ast::FunctionDecl,
+    header: &incan_frontend::typechecker::FunctionBindingInfo,
+) -> Option<String> {
+    use incan_frontend::typechecker::semantic_type_from_resolved;
+
+    let Some(identity) = &header.identity else {
+        return Some(function.name.clone());
+    };
+    let parameters: Vec<_> = header
+        .params
+        .iter()
+        .map(|parameter| semantic_type_from_resolved(&parameter.ty))
+        .collect();
+    incan_lowering::written_function_name(identity, &parameters, &semantic_type_from_resolved(&header.return_type))
 }
 
 /// Use the same context-free carrier projection as ordinary lowering, and leave body-dependent parameters to
 /// the checked native signature comparison. An unresolved annotation never enters Rust name resolution.
 fn mixed_function(
     module: &ParsedModule,
-    function: &incan_frontend::ast::FunctionDecl,
+    (function, native): (&incan_frontend::ast::FunctionDecl, &str),
     span: incan_frontend::ast::Span,
     header: &incan_frontend::typechecker::FunctionBindingInfo,
     rust_crate: &str,
@@ -312,7 +352,7 @@ fn mixed_function(
         project(&header.return_type).map_err(&error)?
     };
     Ok(Function::new(
-        function.name.clone(),
+        native.to_owned(),
         parameters,
         result,
         Vec::new(),

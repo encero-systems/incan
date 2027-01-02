@@ -6,7 +6,7 @@ from closure_sources import locked_source
 from lock_format import OvenLock
 from registry_units import RegistryUnit, RegistryUnits, ReusedRegistryUnit
 from registry_profile_selection import matches_profile
-from registry_reuse_choices import ReuseChoice, choose_reuse
+from pub::incan_registry_contract.reuse_choices import ReuseChoice, choose_reuse
 from json_fields import required_text
 from target_selection import build_host
 

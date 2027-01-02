@@ -7,15 +7,25 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
-from registry_checksums import REGISTRY_CHECKSUMS
+from registry_checksums import REGISTRY_CHECKSUMS, PreparedRegistrySupply
+from registry_pin_transition import RegistryPinTransition
+from relink_seed_standard import SEED_NATIVE_CARRIERS, SEED_STANDARD_SOURCE
 from release_archive_writer import require_archive_writer
 from release_git import command_text
 from release_helpers import host_target
 from release_run import ReleasePaths, ReleaseRun, release_paths
-from release_source import SEED_READ_PROJECTS, native_context, require_seed_manifest_forms, seed_tool_source
-from release_support import parse_release_options
+from release_source import (
+    SEED_READ_PROJECTS,
+    SourceTools,
+    finish_source_closure,
+    native_context,
+    require_seed_manifest_forms,
+    seed_tool_source,
+)
+from release_support import TOOLCHAIN_DIRECTORY, parse_release_options
 from release_trace import ReleaseTrace
 
 # One file per source the old tool checkout took from either side: the qualified tree, the restored kernel crates,
@@ -27,6 +37,77 @@ const SOURCES: FrozenList[str] = [
     "loaves/platform/rust/src/lib.rs",
     "loaves/compiler/internal_models_native/src/lib.rs",
 ]
+
+
+# The native helper receives the repository alone to publish support and a package and profile to describe it.
+# Record the bytes while each process is running. Stop before identification, compilation or publication of a Loaf.
+const RECORD_SOURCE_CARRIER: str = """#!/bin/sh
+set -eu
+[ "$1" != --readmit ] || exit 0
+case "$#" in
+  1) record=producer ;;
+  3) test "$2" = primitives; test "$3" = release; record=consumer ;;
+  *) exit 2 ;;
+esac
+IFS= read -r carrier < "$1/@carrier@"
+printf '%s\\n' "$1" "$INCAN_STDLIB" "$carrier" > "$DEV8_LANE/$record"
+if [ "$record" = consumer ]; then
+    echo "first description recorded" >&2
+    exit 1
+fi
+"""
+
+
+def test_native_support_and_the_first_standard_description_share_the_seed_carrier() -> Result[None, str]:
+    """
+    Only the native carrier changes within the standard library between the seed and release commits.
+
+    1. Support and the first standard description see the same checkout, library and carrier bytes.
+    2. Both see the seed layout while the release source retains its new layout.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    paths = release_paths(root.joinpath("out"))
+    carrier = SEED_NATIVE_CARRIERS[0]
+    source = paths.source.joinpath(carrier)
+    fixture_loaf(paths.source.joinpath("loaves/stdlib/primitives"), "std/primitives")?
+    make_directory(source.parent())?
+    write(source, "seed carrier\n")?
+    seed = commit_sources(paths.source, "seed")?
+    write(source, "release carrier\n")?
+    qualified = commit_sources(paths.source, "release")?
+
+    home = root.joinpath("seed-home")
+    installed = home.joinpath(TOOLCHAIN_DIRECTORY)
+    fixture_loaf(installed.joinpath("stdlib/primitives"), "std/primitives")?
+    write(installed.joinpath("toolchain.json"), "{}")?
+    make_directory(paths.toolchain)?
+    write(paths.toolchain.joinpath("toolchain.json"), "{\"driver\":\"unused\",\"sysroot\":\"sysroot\"}")?
+    io_result(paths.toolchain.joinpath("loaves").symlink_to(installed.joinpath("stdlib")))?
+    make_directory(paths.lane)?
+    helper = root.joinpath("record-native")
+    write(helper, RECORD_SOURCE_CARRIER.replace("@carrier@", carrier))?
+    status = Command.new("chmod").arg("755").arg(helper.0).status().map_err((error) => str(error))?
+    assert status.success()
+
+    run = fixture_run(paths, paths.source, qualified, seed, home)?
+    tools = SourceTools(context=native_context(run, helper, paths.home), seed_repo=paths.source, helper=helper)
+    empty = JsonValue.object({})
+    supply = PreparedRegistrySupply(pins=empty, evidence=empty, offers=[])
+    transition = RegistryPinTransition(entries={}, roots=[], withdrawn={}, parents={}, demands={}, reasons={})
+    match finish_source_closure(run, tools, supply, transition):
+        Ok(_) => return Err("the recording helper must stop at the first standard description")
+        Err(reason) => assert "first description recorded" in reason, reason
+    # 1. Check what both helper invocations actually read.
+    producer = read(paths.lane.joinpath("producer"))?
+    consumer = read(paths.lane.joinpath("consumer"))?
+    assert producer == consumer, f"support saw {producer} but the first description saw {consumer}"
+    # 2. Sharing the unprojected release checkout would also be wrong.
+    projected = paths.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(qualified).joinpath(seed)
+    library = projected.joinpath("loaves/stdlib")
+    assert producer == f"{projected.0}\n{library.0}\nseed carrier\n", producer
+    assert read(source)? == "release carrier\n"
+    return Ok(None)
 
 
 def test_seed_tools_check_out_the_seed_commit_whole() -> Result[None, str]:

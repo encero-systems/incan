@@ -46,6 +46,8 @@ def test_each_differing_id_names_the_side_that_lacks_it() -> Result[None, str]:
     write(root, consumer + "tests/test_records.incn", "def test_records() -> None:\n    pass\n")?
     ids = "test_records.incn::test_records\ntest_unit.incn::test_unit\n"
     write(root, "workspaces/contracts/oven-tests.txt", ids)?
+    restrictions = "workspaces/contracts/oven-tests-only-on.txt"
+    write(root, restrictions, "test_unit.incn::test_unit\tmacos\n")?
     _ = git(root, ["add", "."])?
     assert check(root)? == [
         "workspaces/contracts/oven-tests.txt names test_records.incn::test_records, "
@@ -54,6 +56,13 @@ def test_each_differing_id_names_the_side_that_lacks_it() -> Result[None, str]:
     write(root, consumer + "loaf.toml", "[project]\nname = \"consumer\"\n")?
     _ = git(root, ["add", "."])?
     assert check(root)? == []
+    # A renamed test can leave the host restriction pointing at an id outside the full list.
+    write(root, restrictions, "test_unit.incn::test_old\tmacos\n")?
+    assert check(root)? == [
+        "workspaces/contracts/oven-tests-only-on.txt names test_unit.incn::test_old, "
+        + "which workspaces/contracts/oven-tests.txt does not list",
+    ]
+    write(root, restrictions, "")?
     # Listed definitions must also name modules and exported items that exist in this tree.
     source = "workspaces/oven/src/test_unit.incn"
     write(root, source, "from missing import value\ndef test_unit() -> None:\n    pass\n")?

@@ -14,6 +14,7 @@ use super::columns::{self, Budget, Cursor, Refused};
 use super::hash::{self, Node, Projection, RowView, Value};
 use super::row_cells::read_root;
 use super::row_cursor::{Place, Positioned, Refusal, Span, at, bounded_count, read_text};
+use super::row_lookup::named_description;
 use crate::crumb::wide_count;
 
 #[path = "semantic_metadata_write.rs"]
@@ -646,13 +647,9 @@ fn check_references(node: &Node, entries: &[Stored], budget: &mut Budget) -> Res
     budget.enter()?;
     let result = match node {
         Node::Nominal(kind, _, arguments) => {
-            let key =
-                hash::closed_selector_charged(node, budget).map_err(|kind| invalid_as(kind, "invalid_selector"))?;
-            budget.elements(1)?;
-            budget.bytes(key.len().saturating_mul(2))?;
-            let index = entries
-                .binary_search_by(|entry| entry.key.cmp(&key))
-                .map_err(|_| "invalid_selector")?;
+            let index = named_description(node, entries, Some(&mut *budget))
+                .map_err(|kind| invalid_as(kind, "invalid_selector"))?
+                .ok_or("invalid_selector")?;
             if entries[index].record != (kind == "record") {
                 return Err("invalid_selector");
             }
@@ -1017,7 +1014,8 @@ pub(super) fn parse_key(key: &[u8], record: bool, budget: &mut Budget) -> Result
     }
     let kind = if record { "record" } else { "enum" };
     let node = Node::Nominal(kind.to_string(), key[..6].to_vec(), arguments);
-    if hash::closed_selector_charged(&node, budget)? != key {
+    // Without arguments the identity and the minimal count just read are the whole key.
+    if count != 0 && !hash::closed_selector_plan(&node, Some(&mut *budget))?.matches(key) {
         return Err("invalid_cell");
     }
     Ok(node)
@@ -1028,7 +1026,7 @@ pub fn parse_type(text: &str, budget: &mut Budget) -> Result<Node, Refused> {
     budget.bytes(text.len().saturating_mul(4))?;
     let mut position = 0;
     let node = type_node(text.as_bytes(), &mut position, budget)?;
-    if position != text.len() || hash::charged_selector_spelling(&node, budget)?.as_str() != text {
+    if position != text.len() || !hash::charged_selector_matches(&node, text, budget)? {
         return Err("invalid_cell");
     }
     Ok(node)

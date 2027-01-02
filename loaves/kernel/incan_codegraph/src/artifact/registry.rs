@@ -84,6 +84,7 @@ impl Registries {
             member(KEY, "key", key, false),
         ];
         admit(&mut self.models, selector, description_path, fields)?;
+        self.models.sort_by(|left, right| left.key.cmp(&right.key));
         self.groups.insert(
             selector,
             Group {

@@ -42,7 +42,7 @@ from installed_registry_files import own_seed_registry
 from registry_checksums import link_seed_entries
 from release_git import command_text
 from release_helpers import host_target
-from release_registry_supply import clear_relink_registry_scratch, publish_registry_supply
+from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
@@ -50,7 +50,7 @@ from relink_registry import declare_tree_registry, registry_publication_context,
 from relink_home import (
     RelinkCustody, RelinkTools, after_cleanup, build_relink_tools, candidate_tools, commit_candidate,
     install_release_archive, pack_release_home,
-    place_tool, publish_candidate_registry, remove_pair_home, require_one_generation, stopped_before_commit,
+    place_tool, remove_pair_home, require_one_generation, stopped_before_commit,
 )
 from relink_driver_build import DriverBuild, selected_driver_build
 from relink_install_mode import DriverInstall, driver_install, installs
@@ -94,6 +94,10 @@ pub model Relink:
     pub trace_directory: str = ""
     # A release builds against providers already admitted in its candidate home and Bakery.
     pub use_candidate_home: bool = false
+    # The release's BASE providers may come from the seed projection. NEW always uses repo.
+    pub provider_repo: Option[Path] = None
+    # The script launcher still needs its installed seed after the candidate home switches to the new driver.
+    pub bootstrap_seed: Option[tuple[Path, Path]] = None
     # Re-admit the destination after installing the driver. Release production owns this step through its helper.
     pub readmit: bool = false
     # Rebuild the runtime and standard Loaves with the relinked compiler, as a release does after its relink. A release
@@ -128,24 +132,9 @@ pub model Relink:
 
     pub def built_by(self, builder: Path) -> Relink:
         """This relink with every later step run by `builder`."""
-        return Relink(
-            repo=self.repo,
-            bootstrap=self.bootstrap,
-            toolchain_home=self.toolchain_home,
-            builder=builder.0,
-            stdlib=self.stdlib,
-            profile=self.profile,
-            log=self.log,
-            trace_directory=self.trace_directory,
-            use_candidate_home=self.use_candidate_home,
-            readmit=self.readmit,
-            standard=self.standard,
-            helper_home=self.helper_home,
-            seed_source=self.seed_source,
-            install=self.install,
-            private_home=self.private_home,
-            link_owner=self.link_owner,
-        )
+        mut selected = self.clone()
+        selected.builder = builder.0
+        return selected
 
     pub def in_candidate(self, candidate: Path) -> Relink:
         """This relink building in the candidate home `candidate`, with every later step run by its own Oven."""
@@ -311,7 +300,10 @@ def prepare_relink_build(
 ) -> Result[NativeContext, str]:
     """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
-        if not relink.use_candidate_home:
+        if relink.use_candidate_home:
+            if let Some(selected) = relink.provider_repo:
+                return Ok(context.with_repo(selected))
+        else:
             refresh_compiler_home(
                 context.builder, relink.toolchain_home, relink.compiler_home(), timings=context.timings,
             )?
@@ -341,19 +333,20 @@ def publish_relink_providers(
     context: NativeContext, seed: Path, seed_version: str, seed_source: str, support: Path,
 ) -> Result[NativeContext, str]:
     """
-    Build the candidate's native support, then qualify the seed compiler's standard Loaf publications. Return the
-    context of the standard Loaves: the checkout and standard library that later builds read their sources from.
+    Project the seed's standard sources and native carriers before publishing BASE support, then qualify its standard
+    Loaves. Every BASE producer reads this same source identity; NEW separately publishes the live candidate sources,
+    after it completes the registry supply BASE has no reader for (`complete_pair_registry`).
     """
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain, private=true)?
     bind_seed_version(toolchain, seed_version)?
-    # The relinked driver builds in this home and resolves the registry crates this tree declares.
-    _supply, _registry_index, _registry_scratch = declare_tree_registry(context, seed, seed_source)?
-    withdraw_seed_providers(context.home)?
-    readmit_build_home(context, support, "relink-bootstrap-readmit")?
-    publish_support(context, support)?
-    require_unique_runtime_root(context)?
     standards = seed_standard_context(context, seed_source, seed.joinpath("stdlib"))?
+    # The relinked driver builds in this home and resolves the registry crates this tree declares.
+    _supply, _registry_index, _registry_scratch = declare_tree_registry(standards, seed, seed_source)?
+    withdraw_seed_providers(standards.home)?
+    readmit_build_home(standards, support, "relink-bootstrap-readmit")?
+    publish_support(standards, support)?
+    require_unique_runtime_root(standards)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
     build_standard_packages(standards, support, "relink-bootstrap-", profiles, bootstrap=true)?
     return Ok(standards)
@@ -414,9 +407,12 @@ def compile_relink(
         mut describing_oven = relink.toolchain_home.joinpath(program_name("bin/oven"))
         if relink.use_candidate_home:
             describing_oven = Path(tools.builder)
+        seed_home, launcher = match relink.bootstrap_seed:
+            Some(selected) => selected
+            None => (relink.toolchain_home, Path(tools.builder))
         compiled.tools = checked_bootstrap(
-            relink.repo, relink.toolchain_home, checking, built.executable, sysroot, compiler,
-            residents, compiled.tools, describing_oven, destination, relink.use_candidate_home,
+            relink.repo, seed_home, checking, built.executable, sysroot, compiler,
+            residents, compiled.tools, describing_oven, destination, relink.use_candidate_home, launcher.0,
         )?
     return Ok(compiled)
 
@@ -546,9 +542,9 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     if relinked.built.tools.provider_home is None:
         prepare_candidate_generation(building, relinked, context, seed_home)?
     elif let Some(helper) = relinked.helper:
-        # Release publications already qualified the bootstrap; only the distinct debug inputs remain owed.
+        # Release publications already qualified the bootstrap over the completed registry supply; only the distinct
+        # debug inputs remain owed.
         build_standard_packages(context, helper, "relink-", [StandardProfile.Debug])?
-        publish_candidate_registry(context, installed_toolchain(Path(seed_home))?, building.seed_source, helper)?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
     identity = match relinked.source_identity:
         Some(found) => found
@@ -591,16 +587,17 @@ def prepare_candidate_generation(
     if building.readmit and relinked.helper is None:
         building.readmit_home(context.timings, "relink-driver-readmission")?
     if let Some(helper) = relinked.helper:
-        # 4. The support crates and the standard Loaves, with the relinked compiler.
-        rebuild_standard(context, helper)?
+        # 4. The declared registry crates, then the support crates and the standard Loaves that link them, with the
+        # relinked compiler.
+        withdraw_seed_providers(context.home)?
+        readmit_build_home(context, helper, "relink-driver-readmit")?
+        publication = registry_publication_context(context, registry_scratch)
+        complete_registry_supply(publication, helper, host_target()?, supply, registry_index)?
+        publish_standard(context, helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if building.readmit:
             building.readmit_home(context.timings, "relink-standard-readmission")?
-        # The candidate's Oven is of this tree's generation, so its readmission writes the page the candidate reads.
-        publication = registry_publication_context(context, registry_scratch)
-        if publish_registry_supply(publication, host_target()?, supply, registry_index)?:
-            building.readmit_home(context.timings, "registry-supply-readmit")?
     return Ok(None)
 
 
@@ -712,6 +709,11 @@ def rebuild_standard(context: NativeContext, helper: Path) -> Result[None, str]:
     """
     withdraw_seed_providers(context.home)?
     readmit_build_home(context, helper, "relink-driver-readmit")?
+    return publish_standard(context, helper)
+
+
+def publish_standard(context: NativeContext, helper: Path) -> Result[None, str]:
+    """Build the support crates and the standard Loaves over them in a readmitted home without standard providers."""
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     return build_standard_packages(context, helper, "relink-", standard_profiles(StandardGeneration.Candidate))

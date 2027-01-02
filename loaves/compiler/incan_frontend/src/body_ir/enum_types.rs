@@ -91,6 +91,73 @@ impl BodyBuilder<'_, '_> {
         )
     }
 
+    /// Lend each payload that the selected variant stores as a view. The checker records the value a stored view reads,
+    /// which names an owned slot; the variant's own layout decides that the slot holds a reference to it.
+    pub(super) fn lend_viewed_payloads(&self, variant: &CanonicalSymbolId, slots: &mut [super::args::DeclaredSlot]) {
+        for (index, slot) in slots.iter_mut().enumerate() {
+            if let Some(view) = self.viewed_payload(variant, index, &slot.ty) {
+                slot.ty = view;
+            }
+        }
+    }
+
+    /// The reference that the selected variant stores at `index` when its declaration names a view there, around the
+    /// checked `value` that a read of the view yields. A payload that the variant owns has none.
+    pub(super) fn viewed_payload(
+        &self,
+        variant: &CanonicalSymbolId,
+        index: usize,
+        value: &IncanType,
+    ) -> Option<IncanType> {
+        let stored = self.stored_view(variant, index)?;
+        Some(
+            match (super::parameter_types::physical_type_argument(value.clone()), stored) {
+                (view @ (IncanType::Ref(_) | IncanType::RefMut(_)), _) => view,
+                (value, IncanType::RefMut(_)) => IncanType::RefMut(Box::new(value)),
+                (value, _) => IncanType::Ref(Box::new(value)),
+            },
+        )
+    }
+
+    /// The reference that the selected variant's declaration stores at `index`, in the declaration's own spelling.
+    fn stored_view(&self, variant: &CanonicalSymbolId, index: usize) -> Option<IncanType> {
+        let owner = self.declarations.variant_owner(variant)?;
+        let declaration = owner
+            .variants
+            .iter()
+            .find(|candidate| candidate.canonical == *variant)?;
+        let stored = super::parameter_types::physical_type_argument(declaration.fields.get(index)?.clone());
+        matches!(stored, IncanType::Ref(_) | IncanType::RefMut(_)).then_some(stored)
+    }
+
+    /// Give a name that binds a whole stored view the view itself. The checker records the value the view reads; as
+    /// storage, that would make the name an owner whose own payloads could leave it, and each use a copy. A Copy
+    /// value stays a copy, and a name written `mut` keeps the storage that its assignments need. A native variant's
+    /// text or slice reference has another layout than a view of the value it reads as, so that read stays a
+    /// conversion.
+    pub(super) fn bind_viewed_payload(
+        &mut self,
+        variant: &CanonicalSymbolId,
+        index: usize,
+        pattern: &ast::Spanned<ast::Pattern>,
+    ) {
+        if !matches!(pattern.node, ast::Pattern::Binding(_)) {
+            return;
+        }
+        let Some(IncanType::Ref(stored)) = self.stored_view(variant, index) else {
+            return;
+        };
+        let Some(IncanType::Ref(value)) = self.viewed_payload(variant, index, &self.resolve_ty(pattern.span)) else {
+            return;
+        };
+        let kind = |ty: &IncanType| ty.collection().map(|(kind, _)| kind);
+        let same_layout = matches!(*stored, IncanType::TypeVar(_))
+            || (std::mem::discriminant(&*stored) == std::mem::discriminant(&*value) && kind(&stored) == kind(&value));
+        if same_layout && value.has_shared_executable_form() && !self.reads_as_copy(&value) {
+            self.settled_types.insert(pattern.span, IncanType::Ref(value));
+        }
+    }
+
     /// Retain a checked generic destination for an exact selected variant and recursively pin its literal payloads.
     pub(super) fn settle_enum_result_value(
         &mut self,

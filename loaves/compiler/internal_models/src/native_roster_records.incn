@@ -1,235 +1,82 @@
-"""One declared native roster dictionary with exact pooled shapes and independently selected callable rows."""
+"""Declared native declaration and requirement facts, separate from positioned body payloads."""
 
 from rust::std::mem import take
 from record_receipt_rows import RecordReceiptRows
-from std.primitives.reflection import ShapeInfo, Walk
 from std.primitives.views import MappedFile, MappedView
-from native_handoff_models import NativeCallableRecord, NativeShapeDeclaration
-from native_roster_wire import NativeRosterWire, WireHeader, WireCallable
-from native_shape_pool import ShapePool, ShapeDescriptor
-from native_shape_rows import ShapeRows, WireDeclaration, SpellingChunk
+from native_handoff_models import NativeCallableRecord
+
+
 pub from native_roster_models import (
     NativeRosterTransfer, NativeRosterGuard, NativeRosterClosure, NativeRosterInjected,
     NativeRosterRequirements, NativeRosterReceipt,
 )
-from native_record_context import roster_callable_context
-
-const ROW_LIMIT: int = 67108864
 
 
 pub model NativeRosterDirectory:
-    """One request's metadata, unopened callable ranges and the same retained view and shape authority.
-
-    This runtime owner is never a reflected row root. Its private resources remain alive until the selected callable
-    rows have been restored; a reader cannot pair its local shape ordinals with a foreign mapped file.
-    """
+    """Unit declaration authority and the positions of independently selected callable rows."""
 
     pub metadata: NativeRosterReceipt
     pub ranges: list[tuple[int, int]]
-    view: MappedView
-    wire: NativeRosterWire
-    @staticmethod
-    pub def create(
-        metadata: Owned[NativeRosterReceipt], ranges: Owned[list[tuple[int, int]]],
-        view: Owned[MappedView], wire: Owned[NativeRosterWire],
-    ) -> Self:
-        """Bind restored metadata, exact callable positions and private resources to this single request."""
-        return NativeRosterDirectory(metadata=metadata, ranges=ranges, view=view, wire=wire)
-
-    pub def callable(mut self, rows: Borrowed[RecordReceiptRows], position: int) -> Result[NativeCallableRecord, str]:
-        """Restore one local callable position with this owner's authenticated view and exact declaration pool."""
-        if position < 0 or position >= len(self.ranges):
-            return Err("native roster callable position is outside this request; rebuild the native request")
-        offset, size = self.ranges[position]
-        let selected_view: Borrowed[MappedView] = self.view
-        selected = rows.read[WireCallable](selected_view, offset, size)?
-        self.wire.restore_callable(selected)?
-        require_one(len(self.wire.restored_callables))?
-        for restored in take(self.wire.restored_callables):
-            return Ok(restored)
-        return Err("native roster callable output is missing; rebuild the selected native request")
-
+    # The sibling codec reads this shared owner; callers must retain it with its admitted ranges and metadata.
+    pub view: MappedView
 
 
 pub class NativeRosterRowCodec:
-    """Immutable current declared metadata; selected files and mutable shape pools belong to request directories."""
+    """One declared current roster dictionary, shared across every callable in its request."""
 
     rows: RecordReceiptRows
 
     @staticmethod
     pub def create() -> Result[Self, str]:
-        """Admit the finite direct row roots once without expanding a synthetic union declaration."""
-        roots = [
-            ShapeInfo.of[WireHeader](), ShapeInfo.of[WireCallable](), ShapeInfo.of[ShapeDescriptor](),
-            ShapeInfo.of[WireDeclaration](), ShapeInfo.of[SpellingChunk](),
-        ]
-        return Ok(NativeRosterRowCodec(rows=RecordReceiptRows.create_shapes(roots)?))
+        """Admit the closure of the complete roster, including each callable's declaration model."""
+        return Ok(NativeRosterRowCodec(rows=RecordReceiptRows.create[NativeRosterReceipt]()?))
 
     pub def encode(self, mut value: Owned[NativeRosterReceipt]) -> Result[bytes, str]:
         """
-        1. Factor every shape-bearing header and callable field through one exact declaration pool.
-        2. Encode unique declarations and bounded spelling chunks once, then write the partitioned file.
-
-        Each typed row stays within 64 MiB. Canonical spelling text is preserved exactly and the existing 1 GiB file
-        bound remains at RecordReceiptRows.write; no dictionary or full shape closure accompanies a reference.
+        1. Require the current semantic format and write its unit authority once.
+        2. Write each borrowed callable as a separately addressed bare row.
         """
-        # 1. Drain each complete builder output before the next operation; fresh take iterables transfer ownership.
-        mut callables = take(value.callables)
-        mut wire = NativeRosterWire(pool=ShapePool.create())
-        wire.header(value)?
-        require_one(len(wire.pending_headers))?
-        mut headers = take(wire.pending_headers)
-        mut callable_rows: list[bytes] = []
-        mut callable_index = 0
-        for callable in take(callables):
-            wire.callable(callable)?
-            require_one(len(wire.pending_callables))?
-            for selected in take(wire.pending_callables):
-                match self.encode_row(selected, "callable"):
-                    Ok(encoded) => callable_rows.append(encoded)
-                    Err(error) => return Err(roster_callable_context(callable_index, selected.base.name, error))
-            callable_index += 1
-        # 2. Only a declaration's long spelling is partitioned; its remaining complete facts stay in a typed row.
-        shape_count = len(wire.pool.shapes)
-        declaration_count = len(wire.pool.entries)
-        mut spelling = ShapeRows.create()
-        mut declaration_rows: list[bytes] = []
-        for declaration in take(wire.pool.entries):
-            spelling.pack(declaration)?
-            require_one(len(spelling.pending))?
-            for selected in take(spelling.pending):
-                declaration_rows.append(self.encode_row(selected, f"declaration[{len(declaration_rows)}]")?)
-        mut encoded: list[bytes] = []
-        for header in take(headers):
-            selected = counted_header(
-                header, shape_count, declaration_count, len(spelling.chunks), len(callable_rows),
-            )
-            encoded.append(self.encode_row(selected, "header")?)
-        for descriptor in wire.pool.shapes:
-            encoded.append(self.encode_row(descriptor, f"shape descriptor[{len(encoded) - 1}]")?)
-        for row in take(declaration_rows):
-            encoded.append(row)
-        for chunk in take(spelling.chunks):
-            context = f"spelling chunk[{len(encoded) - shape_count - declaration_count - 1}]"
-            encoded.append(self.encode_row(chunk, context)?)
-        for row in take(callable_rows):
-            encoded.append(row)
+        # 1. Earlier semantic formats never acquire this matched compiler's reader.
+        if value.format != 2:
+            return Err("native roster has another format; prepare it with the matching compiler")
+        selected = take(value.callables)
+        mut encoded = [self.rows.encode(value)?]
+        # 2. A callable never carries a dictionary or spends another callable's allowance.
+        for row in selected:
+            encoded.append(self.rows.encode(row)?)
         return self.rows.write(encoded)
 
     pub def open(self, source: Borrowed[MappedView]) -> Result[NativeRosterDirectory, str]:
-        """
-        1. Admit the file once and require exact bounded row partitions from its header.
-        2. Restore each unique declaration once, load the request pool and reconstruct unit metadata.
-        3. Retain the same file and unopened callable extents in the request owner.
-        """
-        # 1. Partition arithmetic uses subtraction after nonnegative/count checks, without overflowing sums.
+        """Admit the selected file once, then return its unit row and unopened callable extents."""
         mut data = retain_roster_view(source)?
         ranges = self.rows.admit(data)?
         if len(ranges) == 0:
-            return Err("native roster has no header row; prepare it with the matching compiler")
-        for row_offset, row_size in ranges:
-            if row_size > ROW_LIMIT:
-                return Err("native roster row exceeds64 MiB; split the selected native request")
-        header_offset, header_size = ranges[0]
-        header = self.rows.read[WireHeader](data, header_offset, header_size)?
-        require_partitions(header, len(ranges) - 1)?
-        declaration_start = 1 + header.shape_count
-        chunk_start = declaration_start + header.declaration_count
-        callable_start = chunk_start + header.chunk_count
-        # 2. All chunk references and shape descriptors are validated before exposing restored metadata.
-        mut spelling = ShapeRows.create()
-        mut chunks: list[SpellingChunk] = []
-        for position in range(chunk_start, callable_start):
-            chunk_offset, chunk_size = ranges[position]
-            chunks.append(self.rows.read[SpellingChunk](data, chunk_offset, chunk_size)?)
-        spelling.load_chunks(chunks)?
-        mut declarations: list[NativeShapeDeclaration] = []
-        for position in range(declaration_start, chunk_start):
-            declaration_offset, declaration_size = ranges[position]
-            spelling.restore(self.rows.read[WireDeclaration](data, declaration_offset, declaration_size)?)?
-            require_one(len(spelling.restored))?
-            for restored in take(spelling.restored):
-                declarations.append(restored)
-        # Joined declaration strings now own the spelling; release temporary chunks before legacy DTO copies.
-        spelling.chunks = []
-        mut descriptors: list[ShapeDescriptor] = []
-        for position in range(1, declaration_start):
-            descriptor_offset, descriptor_size = ranges[position]
-            descriptors.append(self.rows.read[ShapeDescriptor](data, descriptor_offset, descriptor_size)?)
-        mut wire = NativeRosterWire(pool=ShapePool.create())
-        wire.pool.load(declarations, descriptors)?
-        wire.restore_header(header)?
-        require_one(len(wire.restored_headers))?
-        # 3. Transfer the retained shared handle into this directory; no mapped payload bytes are copied.
-        mut callable_ranges: list[tuple[int, int]] = ranges[callable_start:]
-        for metadata in take(wire.restored_headers):
-            return Ok(NativeRosterDirectory.create(metadata, callable_ranges, data, wire))
-        return Err("native roster header output is missing; rebuild the selected native request")
+            return Err("native roster has no unit metadata row; prepare it with the matching compiler")
+        offset, size = ranges[0]
+        metadata = self.rows.read[NativeRosterReceipt](data, offset, size)?
+        if metadata.format != 2 or len(metadata.callables) != 0:
+            return Err("native roster unit row has another format; prepare it with the matching compiler")
+        return Ok(NativeRosterDirectory(metadata=metadata, ranges=ranges[1:], view=data))
 
     pub def callable(
-        self, mut directory: BorrowedMut[NativeRosterDirectory], position: int,
+        self, directory: Borrowed[NativeRosterDirectory], position: int,
     ) -> Result[NativeCallableRecord, str]:
-        """Select one authenticated position in constant time and restore only that callable using its own pool."""
-        return directory.callable(self.rows, position)
-
-    def encode_row[T with Walk](self, value: Borrowed[T], context: Borrowed[str]) -> Result[bytes, str]:
-        """Bound every roster carrier independently while preserving its row identity on a refusal."""
-        row = match self.rows.encode(value):
-            Ok(encoded) => encoded
-            Err(error) => return Err(f"native roster {context}: {error}")
-        if len(row) > ROW_LIMIT:
-            return Err(f"native roster {context} exceeds64 MiB; split the selected native request")
-        return Ok(row)
-
-
-def retain_roster_view(source: Borrowed[MappedView]) -> Result[MappedView, str]:
-    """Retain one independent handle to the selected range; the immutable payload allocation stays shared."""
-    match source.slice(0, source.len()):
-        Some(retained) => return Ok(retained)
-        None => return Err("native roster view cannot retain its selected range; rebuild the native request")
-
-
-def require_one(count: int) -> Result[None, str]:
-    """Require exactly one complete builder output before moving it into the next transport stage."""
-    if count != 1:
-        return Err("native roster builder has no single complete output; rebuild the selected native request")
-    return Ok(None)
-
-
-def counted_header(
-    mut header: Owned[WireHeader], shapes: int, declarations: int, chunks: int, callables: int,
-) -> WireHeader:
-    """Publish the completed contiguous row counts only after all request shapes have been factored."""
-    header.shape_count = shapes
-    header.declaration_count = declarations
-    header.chunk_count = chunks
-    header.callable_count = callables
-    return header
-
-
-def require_partitions(header: Borrowed[WireHeader], mut count: int) -> Result[None, str]:
-    """Refuse negative counts, incomplete partitions and extra rows before interpreting local references."""
-    if header.version != 2 or header.shape_count < 0 or header.declaration_count < 0 or header.chunk_count < 0 or (
-        header.callable_count < 0
-    ):
-        return Err("native roster header has invalid row counts or version; rebuild the native request")
-    for selected in [header.shape_count, header.declaration_count, header.chunk_count, header.callable_count]:
-        if selected > count:
-            return Err("native roster row partition exceeds its directory; rebuild the native request")
-        count -= selected
-    if count != 0:
-        return Err("native roster directory has unclaimed rows; rebuild the native request")
-    return Ok(None)
+        """Read one authenticated callable extent from the directory's own shared file allocation."""
+        if position < 0 or position >= len(directory.ranges):
+            return Err("native roster callable index is outside its directory; rebuild the native request")
+        offset, size = directory.ranges[position]
+        let selected_view: Borrowed[MappedView] = directory.view
+        return self.rows.read[NativeCallableRecord](selected_view, offset, size)
 
 
 pub def encode_native_roster_receipt(value: Owned[NativeRosterReceipt]) -> Result[bytes, str]:
-    """Transfer one exact roster into its pooled, bounded current transport."""
+    """Transfer one exact row roster; native callers retain their prepared codec across requests."""
     codec = NativeRosterRowCodec.create()?
     return codec.encode(value)
 
 
 pub def decode_native_roster_receipt(data: bytes) -> Result[NativeRosterReceipt, str]:
-    """Materialize all callable rows for consumers requiring the complete native declaration roster."""
+    """Materialize callable rows for consumers requiring the complete native declaration roster."""
     owner = MappedFile.owned(data)?
     view = match owner.view(0, owner.len()):
         Some(value) => value
@@ -237,32 +84,38 @@ pub def decode_native_roster_receipt(data: bytes) -> Result[NativeRosterReceipt,
     codec = NativeRosterRowCodec.create()?
     mut directory = codec.open(view)?
     for position in range(len(directory.ranges)):
-        selected = codec.callable(directory, position)?
-        directory.metadata.callables.append(selected)
+        directory.metadata.callables.append(codec.callable(directory, position)?)
     return Ok(directory.metadata)
 
 
 pub def prepare_native_roster_codec() -> Result[NativeRosterRowCodec, str]:
-    """Prepare immutable declaration metadata for repeated request-local roster operations."""
+    """Prepare one declaration roster dictionary for repeated native-boundary row operations."""
     return NativeRosterRowCodec.create()
 
 
 pub def encode_native_roster_rows(
     codec: Borrowed[NativeRosterRowCodec], value: Owned[NativeRosterReceipt],
 ) -> Result[bytes, str]:
-    """Transfer a roster into one dictionary without copying callable payloads before factoring."""
+    """Transfer one roster into its existing dictionary without copying callable payloads."""
     return codec.encode(value)
 
 
 pub def open_native_roster_rows(
     codec: Borrowed[NativeRosterRowCodec], view: Borrowed[MappedView],
 ) -> Result[NativeRosterDirectory, str]:
-    """Admit a file and retain its same view, exact declaration pool and unopened callable positions."""
+    """Admit one roster and return its unit metadata and unopened callable ranges."""
     return codec.open(view)
 
 
 pub def read_native_roster_callable(
-    codec: Borrowed[NativeRosterRowCodec], mut directory: BorrowedMut[NativeRosterDirectory], position: int,
+    codec: Borrowed[NativeRosterRowCodec], directory: BorrowedMut[NativeRosterDirectory], position: int,
 ) -> Result[NativeCallableRecord, str]:
-    """Restore one selected callable from the authenticated view and pool owned by its request."""
+    """Read one admitted callable without rebuilding the dictionary or opening its neighbors."""
     return codec.callable(directory, position)
+
+
+def retain_roster_view(source: Borrowed[MappedView]) -> Result[MappedView, str]:
+    """Retain an independent handle to this range while sharing its immutable payload allocation."""
+    match source.slice(0, source.len()):
+        Some(retained) => return Ok(retained)
+        None => return Err("native roster view cannot retain its selected range; rebuild the native request")

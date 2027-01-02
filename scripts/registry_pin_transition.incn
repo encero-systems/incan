@@ -57,6 +57,8 @@ pub model RegistryPinTransition:
     pub parents: Dict[str, list[str]]
     pub demands: Dict[str, RefreshDemand]
     pub reasons: Dict[str, str]
+    # The lock that requested each offered variant may publish other packages, but no competing variant.
+    pub offered_roots: Dict[str, list[str]] = {}
 
     pub def needed(self) -> bool:
         """Whether the candidate needs a new registry generation before compiling."""
@@ -94,9 +96,9 @@ pub model RegistryPinTransition:
         mut notes: list[str] = []
         for entry in sorted(list(self.demands.keys())):
             row = self.entries[entry]
-            if len(bindings.get(binding(row)?, [])) != 0:
-                continue
             successor = self.successor(entry, published, roots)?
+            if successor in bindings.get(binding(row)?, []):
+                continue
             mut outcome = "no unit of the offers' request succeeds it"
             if successor != "":
                 outcome = f"the offers' request compiled {successor} in its place"
@@ -114,6 +116,8 @@ pub model RegistryPinTransition:
         key = placement(row)?
         mut found: list[str] = []
         for unit in selected_roots(published, roots)?:
+            if entry in self.offered_roots and required_text(unit, "entry")? not in self.offered_roots[entry]:
+                continue
             if placement(unit)? == key:
                 found.append(required_text(unit, "entry")?)
         if len(found) > 1:

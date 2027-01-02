@@ -253,7 +253,7 @@ where
         if !self.analysis_only {
             super::completed_codegen::install(config, None, false, false);
         }
-        config.override_queries = Some(|session, providers| {
+        config.override_queries = Some(|_session, providers| {
             // Every session counts a caller location's column in characters; only a supported one keeps cells to bind.
             providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
@@ -280,7 +280,7 @@ where
             .unwrap_or_else(|error| compiler.sess.dcx().fatal(error.to_string()));
         if let Err(error) = crate::declarations::mixed_items(
             krate,
-            &self.declarations.written.plan,
+            &self.declarations.written,
             &compiler.sess.psess.attr_id_generator,
             debug.as_ref().map(|sources| &sources.declarations),
         ) {

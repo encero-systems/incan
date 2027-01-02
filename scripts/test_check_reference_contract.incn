@@ -11,7 +11,7 @@ from check_reference_contract import page_findings, changed_pages
 from check_support import filesystem_error, git, read, repository_from_working_directory
 from check_test_support import Outcome, write
 
-const FULL_REFERENCE_SCAN: str = "incan run scripts/check_reference_contract.incn -- --all"
+const FULL_REFERENCE_SCAN: str = "incan run scripts/relink_start/check.incn -- scripts/check_reference_contract.incn --all"
 
 
 def test_flags_each_rule_in_prose() -> Result[None, str]:

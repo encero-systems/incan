@@ -216,12 +216,28 @@ pub def item_interface(text: str, item: str) -> list[str]:
             in_impl = false
         for kind in ["struct", "enum", "type", "trait"]:
             if declares(stripped, kind, item):
-                signatures.append(collapse(stripped.split("{")[0]))
-        if stripped.startswith("pub fn "):
-            name = stripped[len("pub fn "):].split("(")[0].split("<")[0]
+                signatures.append(declaration(stripped, kind, item))
+        # The seed calls these through Incan at runtime. Both forms must keep the same callable signature.
+        function = stripped.replace("pub const fn ", "pub fn ")
+        if function.startswith("pub fn "):
+            name = function[len("pub fn "):].split("(")[0].split("<")[0]
             if (in_impl and margin == indent + "    ") or (not block and name == item):
-                signatures.append(signature(lines, index))
+                signatures.append(signature(lines, index).replace("pub const fn ", "pub fn "))
     return signatures
+
+
+def declaration(line: str, kind: str, item: str) -> str:
+    """
+    Keep a tuple constructor and its field types when a field has explicit visibility. Private tuple fields, like
+    private fields behind braces, are implementation details. Preserve generics and unfamiliar declarations verbatim.
+    """
+    head = collapse(line.split("{")[0])
+    prefix = f"pub struct {item}("
+    if kind == "struct" and head.startswith(prefix) and head.endswith(");"):
+        fields = head[len(prefix):len(head) - 2]
+        if fields != "" and "pub" not in fields and "#" not in fields and "/" not in fields:
+            return f"pub struct {item}(private)"
+    return head
 
 
 def implements(stripped: str, item: str) -> bool:

@@ -328,7 +328,7 @@ fn root_target(declarations: &FacadeDeclarations<'_>, name: &str) -> Option<Stri
 }
 
 /// Spell a checked alias as one Rust item, shared by canonical exports and public facade projections.
-fn public_use(name: &str, path: &str, span: Span) -> Box<ast::Item> {
+pub(crate) fn public_use(name: &str, path: &str, span: Span) -> Box<ast::Item> {
     let tree = ast::UseTree {
         prefix: export_path(path, span),
         kind: ast::UseTreeKind::Simple(Some(ident(name, span))),

@@ -1,6 +1,8 @@
-"""Requests are locked together only when their own locks would compile two units of one new Loaf version."""
+"""Requests share source resolution when their own locks need different units of one dependency version."""
 
 from registry_supply_groups import joined_requests, shared_carriers
+from registry_supply_choices import coherent_supply_choices
+from std.json import JsonValue
 
 const DIGEST: str = "crates-io/digest@0.11.3 target"
 const TYPENUM: str = "crates-io/typenum@1.20.1 target"
@@ -8,26 +10,69 @@ const TYPENUM: str = "crates-io/typenum@1.20.1 target"
 
 def test_only_requests_that_would_compile_a_shared_loaf_apart_are_locked_together() -> Result[None, str]:
     """
-    1. Two requests that enable different features of a new Loaf version are joined, through a third one too.
-    2. Equal features, and a version that has an installed unit, join nothing.
+    1. Two requests that enable different features of one Loaf version are joined, through a third one too.
+    2. Equal features join nothing; a covered old root still joins a new demand for wider shared features.
     3. A difference in one version mode is enough.
+    4. Covered-only components stay out of the plan; active singletons still keep their own lock.
     """
-    no_units: set[str] = set()
-    sha2 = {DIGEST: "alloc,oid", TYPENUM: "const-generics"}
-    hmac = {DIGEST: "mac", TYPENUM: "const-generics"}
-    brotli = {"crates-io/alloc-stdlib@0.3.0 target": ""}
+    sha2: Dict[str, str] = {DIGEST: "alloc,oid", TYPENUM: "const-generics"}
+    hmac: Dict[str, str] = {DIGEST: "mac", TYPENUM: "const-generics"}
+    brotli: Dict[str, str] = {"crates-io/alloc-stdlib@0.3.0 target": ""}
     # 1. The unrelated request between them keeps its own lock.
-    assert joined_requests([[sha2, sha2], [brotli, brotli], [hmac, hmac]], no_units) == [[0, 2], [1]]
-    plain = {DIGEST: "", "crates-io/other@1.0.0 target": "std"}
-    other = {"crates-io/other@1.0.0 target": ""}
-    assert joined_requests([[sha2, sha2], [other, other], [plain, plain]], no_units) == [[0, 1, 2]]
-    # 2. The unit of `typenum` is one for both already.
-    typenum = {TYPENUM: "const-generics"}
-    assert joined_requests([[sha2, sha2], [typenum, typenum]], no_units) == [[0], [1]]
-    installed = set(["crates-io/digest@0.11.3"])
-    assert joined_requests([[sha2, sha2], [hmac, hmac]], installed) == [[0], [1]]
+    assert joined_requests([[sha2, sha2], [brotli, brotli], [hmac, hmac]], set([0, 1, 2])) == [[0, 2], [1]]
+    plain: Dict[str, str] = {DIGEST: "", "crates-io/other@1.0.0 target": "std"}
+    other: Dict[str, str] = {"crates-io/other@1.0.0 target": ""}
+    assert joined_requests([[sha2, sha2], [other, other], [plain, plain]], set([0])) == [[0, 1, 2]]
+    # 2. The installed coordinate does not establish that its compiled features satisfy the new graph.
+    typenum: Dict[str, str] = {TYPENUM: "const-generics"}
+    assert joined_requests([[sha2, sha2], [typenum, typenum]], set([0, 1])) == [[0], [1]]
+    covered: Dict[str, str] = {TYPENUM: "", "crates-io/digest@0.10.7 target": "std"}
+    assert joined_requests([[covered, covered], [sha2, sha2], [hmac, hmac]], set([2])) == [[0, 1, 2]]
     # 3. The newest selection may enable what the lowest does not.
-    assert joined_requests([[typenum, sha2], [typenum, hmac]], no_units) == [[0, 1]]
+    assert joined_requests([[typenum, sha2], [typenum, hmac]], set([1])) == [[0, 1]]
+    # 4. Another feature cohort is not source work unless missing work reaches that component.
+    narrow: Dict[str, str] = {"crates-io/rustix@1.1.5 target": "fs"}
+    broad: Dict[str, str] = {"crates-io/rustix@1.1.5 target": "fs,net"}
+    sources = [[covered, covered], [sha2, sha2], [hmac, hmac], [narrow, narrow], [broad, broad], [brotli, brotli]]
+    assert joined_requests(sources, set([2, 5])) == [[0, 1, 2], [5]]
+    assert joined_requests(sources, set([5])) == [[5]]
+    assert joined_requests(sources, set([3])) == [[3, 4]]
+    no_active: set[int] = set()
+    assert joined_requests(sources, no_active) == []
+    check_coherent_supply_choices()?
+    check_covering_leaf_boundaries()?
+    return Ok(None)
+
+
+def check_covering_leaf_boundaries() -> Result[None, str]:
+    """One admitted covering leaf stops propagation; incomplete or differently placed proof stops nothing."""
+    libc = "crates-io/libc@0.2.190 target"
+    cfg_if = "crates-io/cfg-if@1.0.5 target"
+    crypto: Dict[str, str] = {DIGEST: "alloc,oid", TYPENUM: "const-generics", libc: "", cfg_if: ""}
+    mac: Dict[str, str] = {DIGEST: "mac", TYPENUM: "const-generics"}
+    system: Dict[str, str] = {libc: "std", "crates-io/rustix@1.1.5 target": "alloc,default,fs,std"}
+    sources = [[crypto, crypto], [mac, mac], [system, system]]
+    # The current post-refresh libc producer is a covering superset on the same target, domain and issued source.
+    admitted: Dict[str, str] = {libc: "default,extra_traits,std", cfg_if: ""}
+    assert joined_requests(sources, set([0])) == [[0, 1, 2]]
+    assert joined_requests(sources, set([0]), admitted) == [[0, 1]]
+    assert joined_requests(sources, set([0, 2]), admitted) == [[0, 1], [2]]
+    insufficient: Dict[str, str] = {libc: "default"}
+    other_domain: Dict[str, str] = {"crates-io/libc@0.2.190 host": "default,extra_traits,std"}
+    assert joined_requests(sources, set([0]), insufficient) == [[0, 1, 2]]
+    assert joined_requests(sources, set([0]), other_domain) == [[0, 1, 2]]
+    # A missing leaf feature still reaches its covered exact parents, despite a separate adequate libc proof.
+    old: Dict[str, str] = {TYPENUM: "", libc: "std"}
+    assert joined_requests([[old, old], [crypto, crypto]], set([1]), admitted) == [[0, 1]]
+    # One version mode requiring an uncovered feature prevents treating that coordinate as an unchanged boundary.
+    wider: Dict[str, str] = {libc: "new-feature"}
+    assert joined_requests([[crypto, crypto], [system, wider]], set([0]), admitted) == [[0, 1]]
+    # Do not stop a pairwise edge if this same proof leaf cannot cover a third request's demand.
+    first: Dict[str, str] = {libc: "default"}
+    second: Dict[str, str] = {libc: "std"}
+    third: Dict[str, str] = {libc: "extra"}
+    incomplete: Dict[str, str] = {libc: "default,std"}
+    assert joined_requests([[first, first], [second, second], [third, third]], set([0]), incomplete) == [[0, 1, 2]]
     return Ok(None)
 
 
@@ -39,3 +84,148 @@ def test_a_carrier_holds_one_request_for_each_version() -> Result[None, str]:
     ])
     assert carriers == [["json", "sha2 0.10", "sha2 0.11"], ["json raw"]]
     return Ok(None)
+
+
+def check_coherent_supply_choices() -> Result[None, str]:
+    """The actual source carrier chooses globally reusable exact rows, ignoring unrelated catalog parents."""
+    child = choice_source("child", [], ["wide"])
+    left = choice_source("left", ["child"])
+    right = choice_source("right", ["child"])
+    lock = choice_lock(["left", "right"], [left, right, child])
+    rows = [
+        choice_unit("left-narrow", "left", ["child-narrow"]),
+        choice_unit("left-wide", "left", ["child-wide"]),
+        choice_unit("right", "right", ["child-wide"]),
+        choice_unit("child-narrow", "child", [], ["wide"]),
+        choice_unit("child-wide", "child", [], ["wide"]),
+        choice_unit("unrelated-a", "unrelated-a", ["child-narrow"]),
+        choice_unit("unrelated-b", "unrelated-b", ["child-narrow"]),
+    ]
+    closure = JsonValue.object({"units": JsonValue.array(rows)})
+    upstream = JsonValue.object({})
+    installed: set[str] = set()
+    selected = coherent_supply_choices(lock, closure, upstream, "release", "native", installed)?
+    assert selected.kept == set(["left-wide", "right", "child-wide"])
+    assert selected.visited_states > 0
+    reversed_closure = JsonValue.object({"units": JsonValue.array([
+        rows[len(rows) - position - 1] for position in range(len(rows))
+    ])})
+    reversed_lock = choice_lock(["right", "left"], [child, right, left])
+    reordered = coherent_supply_choices(reversed_lock, reversed_closure, upstream, "release", "native", installed)?
+    assert reordered.kept == selected.kept
+    check_supply_candidate_coverage()?
+    check_supply_binding_selectors()?
+    return Ok(None)
+
+
+def check_supply_candidate_coverage() -> Result[None, str]:
+    """Feature/source/refusal evidence stays exact, legacy checksums retain upstream authority, ties stay stable."""
+    lock = choice_lock(["child"], [choice_source("child", [], ["wide"])])
+    mut wrong_revision = choice_unit("a-revision", "child", [], ["wide"])
+    wrong_revision.set("revision", JsonValue.string("2")).map_err((error) => error.message())?
+    mut refused = choice_unit("a-refused", "child", [], ["wide"])
+    refused.set("refusal", JsonValue.string("withdrawn")).map_err((error) => error.message())?
+    mut unrecorded = choice_unit("a-unrecorded", "child", [], ["wide"])
+    unrecorded.remove("dependencies").map_err((error) => error.message())?
+    mut legacy = choice_unit("z-legacy", "child", [], ["wide"])
+    legacy.set("registry", JsonValue.string("")).map_err((error) => error.message())?
+    legacy.set("checksum", JsonValue.string("legacy-upstream")).map_err((error) => error.message())?
+    rows = [
+        choice_unit("a-feature", "child", []), choice_unit("a-domain", "child", [], ["wide"], "host"),
+        choice_unit("a-source", "child", [], ["wide"], "target", "other-issuer"),
+        wrong_revision, refused, unrecorded, legacy,
+    ]
+    upstream = JsonValue.object({"crates-io/child": JsonValue.object({"1.0.0": JsonValue.string("legacy-upstream")})})
+    installed: set[str] = set()
+    selected = coherent_supply_choices(
+        lock, JsonValue.object({"units": JsonValue.array(rows)}), upstream, "release", "native", installed,
+    )?
+    assert selected.kept == set(["z-legacy"])
+    absent = coherent_supply_choices(lock, JsonValue.object({"units": JsonValue.array(rows)}), JsonValue.object({}),
+        "release", "native", installed)?
+    assert len(absent.kept) == 0
+    ranked = JsonValue.object({"units": JsonValue.array([
+        choice_unit("a-other-profile", "child", [], ["wide"], "target", "issuer", "debug"),
+        choice_unit("a-ordinary", "child", [], ["wide"]), choice_unit("z-installed", "child", [], ["wide"]),
+    ])})
+    preferred = coherent_supply_choices(lock, ranked, upstream, "release", "native", set([
+        "a-other-profile", "z-installed",
+    ]))?
+    assert preferred.kept == set(["z-installed"])
+    return Ok(None)
+
+
+def check_supply_binding_selectors() -> Result[None, str]:
+    """Exact aliases and source facets select one child; extra or missing compiled edges never become reuse."""
+    child = choice_source("child", [])
+    parent = choice_source("parent", ["child"])
+    lock = choice_lock(["parent"], [parent, child])
+    closure = JsonValue.object({"units": JsonValue.array([
+        choice_unit("a-extra", "parent", ["child", "unrelated"]),
+        choice_unit("a-missing", "parent", []), choice_unit("z-parent", "parent", ["child"]),
+        choice_unit("child", "child", []), choice_unit("unrelated", "unrelated", []),
+    ])})
+    installed: set[str] = set()
+    selected = coherent_supply_choices(lock, closure, JsonValue.object({}), "release", "native", installed)?
+    assert selected.kept == set(["z-parent", "child"])
+    ambiguous = choice_lock(["parent"], [parent, child, choice_source("child", [], [], "target", "native", "other")])
+    match coherent_supply_choices(ambiguous, closure, JsonValue.object({}), "release", "native", installed):
+        Ok(_) => return Err("ambiguous ordinary source bindings were accepted")
+        Err(reason) => assert "INCAN-REGISTRY-PLAN" in reason and "2 source bindings" in reason
+    # Unmatched dependency evidence does not become an artificial reusable candidate.
+    broken = JsonValue.object({"units": JsonValue.array([
+        choice_unit("parent", "parent", ["child"]), choice_unit("child", "child", ["missing"]),
+    ])})
+    no_reuse = coherent_supply_choices(lock, broken, JsonValue.object({}), "release", "native", installed)?
+    assert len(no_reuse.kept) == 0
+    missing = choice_lock(["parent"], [parent])
+    match coherent_supply_choices(missing, closure, JsonValue.object({}), "release", "native", installed):
+        Ok(_) => return Err("missing source binding was accepted")
+        Err(reason) => assert "INCAN-REGISTRY-PLAN" in reason and "0 source bindings" in reason
+    return Ok(None)
+
+
+def choice_lock(roots: list[str], sources: list[str]) -> str:
+    """Ordinary lock syntax with one carrier root; the producer validates its graph before projection."""
+    dependencies = ", ".join([choice_edge(root) for root in roots])
+    return (
+        "format = 1\n[[loaf]]\nname = \"carrier\"\nversion = \"1.0.0\"\norigin = \"root\"\n"
+        + f"dependencies = [{dependencies}]\n" + "".join(sources)
+    )
+
+
+def choice_source(
+    name: str, children: list[str], features: list[str] = [], domain: str = "target", target: str = "native",
+    entry: str = "",
+) -> str:
+    """One ordinary issued source facet, retaining its exact source identity and enabled features."""
+    dependencies = ", ".join([choice_edge(child) for child in children])
+    enabled = ", ".join([f'"{feature}"' for feature in features])
+    return (
+        f'\n[[loaf]]\nname = "crates-io/{name}"\nversion = "1.0.0"\norigin = "registry"\n'
+        + f'registry = "issuer"\nrevision = 1\nchecksum = "issued-{name}"\nentry = "{entry}"\n'
+        + f'dependencies = [{dependencies}]\nfeatures = [{{domain = "{domain}", target = "{target}", '
+        + f'enabled = [{enabled}]}}]\n'
+    )
+
+
+def choice_edge(name: str) -> str:
+    """An ordinary dependency key retains hyphen-to-underscore alias normalization at projection."""
+    return f'{{key = "{name}", loaf = "crates-io/{name}", version = "1.0.0", domain = "target", target = "native"}}'
+
+
+def choice_unit(
+    entry: str, name: str, dependencies: list[str], features: list[str] = [], domain: str = "target",
+    registry: str = "issuer", profile: str = "release",
+) -> JsonValue:
+    """An unchanged compact producer fixture, with exact dependency identities rather than inferred features."""
+    return JsonValue.object({
+        "entry": JsonValue.string(entry), "loaf": JsonValue.string("crates-io/" + name),
+        "version": JsonValue.string("1.0.0"), "registry": JsonValue.string(registry),
+        "revision": JsonValue.string("1"), "checksum": JsonValue.string("issued-" + name),
+        "domain": JsonValue.string(domain), "target": JsonValue.string("native"), "profile": JsonValue.string(profile),
+        "features": JsonValue.array([JsonValue.string(feature) for feature in features]),
+        "dependencies": JsonValue.array([
+            JsonValue.object({"entry": JsonValue.string(child)}) for child in dependencies
+        ]),
+    })

@@ -9,7 +9,12 @@ from registry_index_reader import IndexRow, index_root_member
 from native_build import NativeContext
 from registry_checksums import PreparedRegistrySupply
 from relink_registry import registry_publication_context
-from release_registry_supply import publish_registry_supply
+from release_registry_supply import (
+    RegistryLock, complete_registry_supply, missing_graphs, profile_roots, publication_groups, published_lock_roots,
+)
+from registry_supply_products import RegistryProduct, supersede_modes
+from registry_supply_views import split_supply_plan
+from registry_supply_leaves import common_leaf_features
 from release_helpers import read_json
 from release_support import digest, write_json
 from release_registry_index import RegistryIndex, RegistryIndexPins, enroll_index, refuse_unsigned_files, reopen_index
@@ -182,9 +187,13 @@ def sign(path: Path, kind: StatementKind) -> Result[None, str]:
 
 def test_a_pin_transition_keeps_its_source_plan_through_the_supply_lock_inputs() -> Result[None, str]:
     """
-    The pin transition's temporary owner keeps its admitted index and source plan alive until the later supply lock
-    reads them. The plan the lock child names holds the exact pinned candidate, without another staging or write.
+    Supply completion before support compilation retains the pin transition's index and source plan through the
+    missing offer's lock. Covered offers participate too, since the missing root can share their dependencies. The
+    lock child sees the exact pinned candidate without another staging or write; a failed lock preserves its carrier
+    input for reproduction and prevents readmission.
     """
+    check_supply_lock_groups()?
+    check_common_leaf_features()?
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
     index, pins, scratch = transition_index(root)?
@@ -201,29 +210,236 @@ def test_a_pin_transition_keeps_its_source_plan_through_the_supply_lock_inputs()
     write_json(toolchain.joinpath("toolchain.json"), JsonValue.object({
         "registry_units": JsonValue.string("closure.json"), "externs": JsonValue.array([]),
     }))?
-    write_json(toolchain.joinpath("closure.json"), JsonValue.object({"units": JsonValue.array([])}))?
+    covered = JsonValue.object({
+        "entry": JsonValue.string("covered-tower"), "loaf": JsonValue.string("crates-io/tower"),
+        "version": JsonValue.string("0.5.3"), "domain": JsonValue.string("target"),
+        "target": JsonValue.string("fixture-target"), "profile": JsonValue.string("release"),
+        "features": JsonValue.array([JsonValue.string("default")]), "dependencies": JsonValue.array([]),
+        "artifact": JsonValue.string("registry/covered-tower/artifacts/libtower.rlib"),
+        "registry": JsonValue.string("r"), "revision": JsonValue.string("1"),
+        "checksum": JsonValue.string(ISSUED),
+    })
+    write_json(toolchain.joinpath("closure.json"), JsonValue.object({"units": JsonValue.array([covered])}))?
     request = RegistryRequest(loaf="crates-io/tower", requirement="0.5.3", features=[])
     supply = PreparedRegistrySupply(pins=pins, evidence=pins, offers=[RegistryOffer(
         request=request, version="0.5.3", defines_default=true,
+    ), RegistryOffer(
+        request=RegistryRequest(loaf="crates-io/fixture_missing", requirement="=0.1.0", features=[]),
+        version="0.1.0", defines_default=false,
     )])
     # Match the relink and target-support handoff, then run ordinary supply preparation into the lock child.
     publication = registry_publication_context(context, scratch)
     assert publication.lane.0 == lane.0
-    match publish_registry_supply(publication, "fixture-target", supply, Some(index)):
+    helper = root.joinpath("support-reader-must-not-run-before-registry-ready")
+    match complete_registry_supply(publication, helper, "fixture-target", supply, Some(index)):
         Ok(_) => return Err("the lock-input fixture unexpectedly published a closure")
-        Err(reason) => assert "registry lock inputs checked" in reason, reason
+        Err(reason) =>
+            assert "registry lock inputs checked" in reason, reason
+            assert "crates-io/tower" in reason and "0.5.3" in reason, reason
     named = Path(read(root.joinpath("registry-supply-lock-project-0-lowest.log"))?.strip().split("\n")[0])
     assert named.0 == plan.0 and named.is_file(), named.0
     assert read(named)? == original, "supply publication rewrote the transition's source plan"
+    carrier = publication.lane.joinpath("registry-release-supply/project-0-lowest/loaf.toml")
+    assert "crates-io/tower" in read(carrier)?, "the covered offer was filtered out of source planning"
     document = read_json(named)?
     assert required_text(document, "index")? == index.root.0
+    discovery = split_supply_plan(read_json(named)?, named.0)?
+    assert discovery.sources.get("upstream") is None
+    assert required_text(discovery.sources, "index")? == index.root.0
+    assert json_result(discovery.sources.require("candidates").and_then((value) => value.to_json()))? == (
+        json_result(document.require("candidates").and_then((value) => value.to_json()))?
+    )
+    assert json_result(discovery.upstream.to_json())? == json_result(document.require("upstream").and_then(
+        (value) => value.to_json(),
+    ))?
+    assert read(named)? == original, "source discovery changed the normal reuse plan"
+    future = split_supply_plan(json_result(JsonValue.parse(
+        '{"upstream":{},"future":{"preserved":[1,2]},"candidates":[]}',
+    ))?, "future-plan")?
+    assert json_result(future.sources.require("future").and_then((value) => value.to_json()))? == '{"preserved":[1,2]}'
+    assert split_supply_plan(JsonValue.object({}), "absent-plan").is_err()
     candidates = required_items(document, "candidates")?
     assert len(candidates) == 1
     candidate = candidates[0]
     for key, value in [("loaf", "crates-io/tower"), ("version", "0.5.3"), ("revision", "1"), ("checksum", ISSUED)]:
         assert required_text(candidate, key)? == value, key
     assert index.root.joinpath(ROOT_FILE).is_file()
+    # A partial carrier publishes only its new units; its exact roots still include the borrowed installed entry.
+    published = root.joinpath("partial-closure.json")
+    new_unit = JsonValue.object({
+        "entry": JsonValue.string("new-unit"), "loaf": JsonValue.string("crates-io/fixture_missing"),
+        "version": JsonValue.string("0.1.0"), "domain": JsonValue.string("target"),
+        "target": JsonValue.string("fixture-target"), "profile": JsonValue.string("release"),
+    })
+    write_json(published, JsonValue.object({
+        "locks": JsonValue.array([JsonValue.string("sha256:fixture-lock")]),
+        "release_roots": JsonValue.object({"sha256:fixture-lock": JsonValue.array([
+            JsonValue.string("covered-tower"), JsonValue.string("new-unit"),
+        ])}),
+        "units": JsonValue.array([new_unit]),
+    }))?
+    projected = published_lock_roots(published, {"sha256:fixture-lock": 2}, seed=true)?
+    assert projected.graphs == {"sha256:fixture-lock": ["covered-tower", "new-unit"]}
+    assert sorted(list(projected.products.keys())) == ["new-unit"]
+    products: Dict[str, RegistryProduct] = {
+        "covered-tower": RegistryProduct(loaf="crates-io/tower", version="0.5.3", domain="target",
+            target="fixture-target", profile="release"),
+        "new-unit": projected.products["new-unit"],
+    }
+    actual: Dict[str, set[str]] = {entry: set(["newest"]) for entry in projected.graphs["sha256:fixture-lock"]}
+    assert supersede_modes({}, products, actual)? == actual
+    assert supersede_modes({}, projected.products, actual).is_err()
+    assert published_lock_roots(published, {"sha256:fixture-lock": 1}, seed=true).is_err()
     return Ok(None)
+
+
+def check_supply_lock_groups() -> Result[None, str]:
+    """One graph compiles once while both version modes keep its roots; distinct catalogs publish separately."""
+    mut locks: list[RegistryLock] = []
+    for mode in ["lowest", "newest"]:
+        locks.append(RegistryLock(
+            path=Path(mode), digest="same-lock", compiler="compiler", graph="same-graph", mode=mode,
+            resolution=Path("resolution"), reused={"release": []}, view="same-view",
+        ))
+    another = RegistryLock(
+        path=Path("another"), digest="another-lock", compiler="compiler", graph="another-graph", mode="lowest",
+        resolution=Path("resolution"), reused={"release": []}, view="another-view",
+    )
+    covered = RegistryLock(
+        path=Path("covered"), digest="covered-lock", compiler="compiler", graph="covered-graph", mode="newest",
+        resolution=Path("resolution"), reused={"release": ["retained-root"]},
+    )
+    groups = publication_groups(locks + [another, covered])
+    assert [len(group) for group in groups] == [1, 1, 2]
+    assert [lock.mode for lock in groups[2]] == ["lowest", "newest"]
+    pending = missing_graphs(locks + [another, covered], "release")
+    assert [lock.graph for lock in pending] == ["another-graph", "same-graph"]
+    assert pending[1].mode == "lowest"
+    compiled: Dict[str, list[str]] = {"same-graph": ["new-root"]}
+    mut modes: Dict[str, set[str]] = {}
+    for lock in locks:
+        for root in profile_roots(lock, "release", compiled):
+            modes[root] = set(list(modes.get(root, set())) + [lock.mode])
+    assert modes == {"new-root": set(["lowest", "newest"])}
+    assert profile_roots(covered, "release", compiled) == ["retained-root"]
+    return Ok(None)
+
+
+def check_common_leaf_features() -> Result[None, str]:
+    """
+    1. The post-refresh libc-style leaf is shared by exact parent entries and covers both feature demands.
+    2. Source, placement and refusal changes remove that proof; non-leaf parents never supply leaf proofs.
+    3. Competing eligible producers or a parent's different-profile child keep component propagation intact.
+    4. Legacy typenum without const-generics proves only its empty features, leaving widening to the grouping layer.
+    """
+    rows = common_leaf_rows()
+    pins = common_leaf_pins(rows)?
+    key = "crates-io/libc@0.2.190 target"
+    target = "aarch64-apple-darwin"
+    # 1. These exact source facts and child pins follow the retained post-195 catalog.
+    proved = common_leaf_features(JsonValue.object({"units": JsonValue.array(rows)}), pins, target)?
+    assert proved == {key: "default,extra_traits,std"}
+    assert "crates-io/cpufeatures@0.2.17 target" not in proved, "a parent with dependencies is not a leaf"
+    # 2. Each small independent control row changes one reason the same cut would be unsafe.
+    for field, value in [
+        ("registry", "other-issuer"), ("revision", "2"), ("checksum", WITHDRAWN), ("domain", "host"),
+        ("target", "another-target"), ("profile", "debug"), ("refusal", "withdrawn"),
+    ]:
+        mut changed = rows[0].clone()
+        changed.set(field, JsonValue.string(value)).map_err((error) => error.message())?
+        excluded = common_leaf_features(JsonValue.object({"units": JsonValue.array([
+            changed, rows[1], rows[2],
+        ])}), pins, target)?
+        assert key not in excluded, field
+    # 3. Never choose between two adequate producers or disregard an exact entry an existing parent pins.
+    mut competing = rows[0].clone()
+    competing.set("entry", JsonValue.string(WITHDRAWN)).map_err((error) => error.message())?
+    ambiguous = common_leaf_features(JsonValue.object({"units": JsonValue.array(rows + [competing])}), pins, target)?
+    assert key not in ambiguous
+    mut other_profile = competing.clone()
+    other_profile.set("profile", JsonValue.string("debug")).map_err((error) => error.message())?
+    mut parent = rows[1].clone()
+    parent.set("dependencies", JsonValue.array([JsonValue.object({
+        "entry": JsonValue.string(WITHDRAWN),
+    })])).map_err((error) => error.message())?
+    incompatible = common_leaf_features(JsonValue.object({"units": JsonValue.array([
+        rows[0], parent, rows[2], other_profile,
+    ])}), pins, target)?
+    assert key not in incompatible
+    mut broken_parent = rows[1].clone()
+    broken_parent.set("dependencies", JsonValue.array([JsonValue.object({
+        "entry": JsonValue.string(WITHDRAWN),
+    })])).map_err((error) => error.message())?
+    parent_entry = required_text(rows[1], "entry")?
+    match common_leaf_features(JsonValue.object({"units": JsonValue.array([
+        rows[0], broken_parent, rows[2],
+    ])}), pins, target):
+        Ok(_) => return Err("a leaf proof accepted an absent parent dependency")
+        Err(reason) =>
+            assert "INCAN-REGISTRY-ROW" in reason and "registry/closure.json" in reason, reason
+            assert parent_entry in reason and WITHDRAWN in reason and "regenerate" in reason, reason
+    # 4. The retained legacy leaf's upstream pin is valid, but its features do not acquire a new requirement.
+    typenum = common_leaf_row(
+        "sha256:724462a94e92f3bc14c0ac2d085bd0c6213aa9b69feb6d33b77f51c0d1053a3d",
+        "crates-io/typenum", "1.20.1",
+        "sha256:b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20", [], [],
+    )
+    mut legacy = typenum.clone()
+    legacy.set("registry", JsonValue.string("")).map_err((error) => error.message())?
+    legacy.set("revision", JsonValue.string("")).map_err((error) => error.message())?
+    narrow = common_leaf_features(JsonValue.object({"units": JsonValue.array([legacy])}),
+        common_leaf_pins([typenum])?, target)?
+    assert narrow == {"crates-io/typenum@1.20.1 target": ""}
+    return Ok(None)
+
+
+def common_leaf_rows() -> list[JsonValue]:
+    """Three compact post-refresh control rows: both existing parents pin the same release libc leaf."""
+    libc = "sha256:24f3bf466f3f805f7cf46c3ae7406525f6633e657e7b521a258502ebfe32f7fa"
+    return [common_leaf_row(
+        libc, "crates-io/libc", "0.2.190",
+        "sha256:3fec3f472ffb15d260e8fc2fe33ed7601db935fcfc7cf5a9b277af6967cc3e71",
+        ["default", "extra_traits", "std"], [],
+    ), common_leaf_row(
+        "sha256:9284f4f383f353058bcc8bb9781ed20d989c8e5403735374e136cf4552eea01b",
+        "crates-io/cpufeatures", "0.2.17",
+        "sha256:87be4b6793fb7037b65cf61a7730f9b02763e56dc750a80d57db6b5437c572fe", [], [libc],
+    ), common_leaf_row(
+        "sha256:128ef7923a0cebe12ab3435684478360cc5a24682fc68d7d870109dede34ead0",
+        "crates-io/num_threads", "0.1.7",
+        "sha256:0b4d6d1d744bb8b857cf6bfd66dfc2836268bed96c083d765d720266a597e1fd", [], [libc],
+    )]
+
+
+def common_leaf_row(
+    entry: str, loaf: str, version: str, checksum: str, features: list[str], children: list[str],
+) -> JsonValue:
+    """Keep only the admitted source, placement, enabled features and exact dependency facts the public helper uses."""
+    return JsonValue.object({
+        "entry": JsonValue.string(entry), "loaf": JsonValue.string(loaf), "version": JsonValue.string(version),
+        "registry": JsonValue.string("sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90"),
+        "revision": JsonValue.string("1"), "checksum": JsonValue.string(checksum),
+        "domain": JsonValue.string("target"), "target": JsonValue.string("aarch64-apple-darwin"),
+        "profile": JsonValue.string("release"), "refusal": JsonValue.string(""),
+        "features": JsonValue.array([JsonValue.string(feature) for feature in features]),
+        "dependencies": JsonValue.array([JsonValue.object({"entry": JsonValue.string(child)}) for child in children]),
+    })
+
+
+def common_leaf_pins(rows: list[JsonValue]) -> Result[JsonValue, str]:
+    """Pin each issued fixture's source facts; its valid upstream placeholder is compared only for legacy typenum."""
+    mut checksums: Dict[str, JsonValue] = {}
+    mut archives: Dict[str, JsonValue] = {}
+    for row in rows:
+        loaf = required_text(row, "loaf")?
+        version = required_text(row, "version")?
+        checksum = required_text(row, "checksum")?
+        checksums[loaf] = JsonValue.object({version: JsonValue.string(checksum)})
+        archives[loaf] = JsonValue.object({version: JsonValue.object({
+            "registry": JsonValue.string(required_text(row, "registry")?),
+            "revision": JsonValue.string(required_text(row, "revision")?), "checksum": JsonValue.string(checksum),
+        })})
+    return Ok(JsonValue.object({"checksums": JsonValue.object(checksums), "source_archives": JsonValue.object(archives)}))
 
 
 def transition_index(root: Path) -> Result[tuple[RegistryIndex, JsonValue, Option[TemporaryDirectory]], str]:
@@ -233,7 +449,7 @@ def transition_index(root: Path) -> Result[tuple[RegistryIndex, JsonValue, Optio
     index = staged(preparation.joinpath("index"), pin(ISSUED, "1"))?
     pins = JsonValue.object({
         "source_archives": index.archives,
-        "checksums": JsonValue.object({}),
+        "checksums": JsonValue.object({"crates-io/tower": JsonValue.object({"0.5.3": JsonValue.string(ISSUED)})}),
     })
     _selected, sources = RegistryIndexPins.read(pins)?.select(index.root, index.issuer, read_index_root(
         index.root, index.issuer,

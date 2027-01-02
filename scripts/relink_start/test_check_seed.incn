@@ -22,6 +22,8 @@ def test_every_seed_compiled_program_is_checked_once() -> Result[None, str]:
     assert len(projected) == len(names) - 1 and len(set(names)) == len(names), str(names)
     for entry in [str(RELEASE_ENTRY), str(OVEN_TESTS_ENTRY), str(CONTRACT_RUNNER_ENTRY)]:
         assert f"--seed-scripts check {entry}" in projected, str(projected)
+    for name in ["develop", "check_us_english", "check_reference_contract", "check_docs_examples"]:
+        assert f"--seed-scripts check scripts/{name}.incn" in projected, str(projected)
     for entry in CHECK_ENTRIES:
         assert f"--seed-scripts check {entry}" in projected, str(projected)
     return Ok(None)

@@ -3,26 +3,29 @@
 use crate::closures::CaptureTransfer;
 use crate::native_requirements::{InjectedBody, LiftedClosure};
 use incan_mir_plan_native::SourceSpan;
-use incan_mir_plan_native::{capture_native_callee, restore_native_callee, restore_native_source_span};
+use incan_mir_plan_native::shape_authority::{ShapeAuthority, ShapeAuthorityBuilder};
+use incan_mir_plan_native::{capture_native_shape_callee, restore_native_shape_callee, restore_native_source_span};
 use std::collections::BTreeMap;
 
 /// Capture each named environment once; names and ABI metadata must outlive the borrowed compilation owner.
 pub(super) fn capture_map(
     values: &BTreeMap<String, InjectedBody>,
+    shapes: &mut ShapeAuthorityBuilder,
 ) -> Result<Vec<(String, internal_models::NativeRosterInjected)>, String> {
     values
         .iter()
-        .map(|(name, value)| Ok((name.clone(), capture(value)?)))
+        .map(|(name, value)| Ok((name.clone(), capture(value, shapes)?)))
         .collect()
 }
 
 /// Restore unique named environment owners without dropping a duplicated declaration.
 pub(super) fn restore_map(
     values: Vec<(String, internal_models::NativeRosterInjected)>,
+    shapes: &ShapeAuthority,
 ) -> Result<BTreeMap<String, InjectedBody>, String> {
     let mut result = BTreeMap::new();
     for (name, value) in values {
-        if result.insert(name, restore(value)?).is_some() {
+        if result.insert(name, restore(value, shapes)?).is_some() {
             return Err("native roster repeats an injected body; prepare the request again".into());
         }
     }
@@ -30,7 +33,10 @@ pub(super) fn restore_map(
 }
 
 /// Keep each generator/open-call fact and closure ABI under its declared field identity.
-fn capture(value: &InjectedBody) -> Result<internal_models::NativeRosterInjected, String> {
+fn capture(
+    value: &InjectedBody,
+    shapes: &mut ShapeAuthorityBuilder,
+) -> Result<internal_models::NativeRosterInjected, String> {
     let InjectedBody {
         generator,
         closure,
@@ -38,26 +44,32 @@ fn capture(value: &InjectedBody) -> Result<internal_models::NativeRosterInjected
         open_callees,
     } = value;
     Ok(internal_models::NativeRosterInjected {
-        generator: generator.as_ref().map(capture_native_callee).transpose()?,
+        generator: generator
+            .as_ref()
+            .map(|callee| capture_native_shape_callee(callee, shapes))
+            .transpose()?,
         closure: closure.as_ref().map(capture_closure).transpose()?,
         shared: *shared,
         open_callees: open_callees
             .iter()
-            .map(capture_native_callee)
+            .map(|callee| capture_native_shape_callee(callee, shapes))
             .collect::<Result<_, _>>()?,
     })
 }
 
 /// Move each admitted obligation into the existing injected-body owner, without running body use discovery.
-fn restore(value: internal_models::NativeRosterInjected) -> Result<InjectedBody, String> {
+fn restore(value: internal_models::NativeRosterInjected, shapes: &ShapeAuthority) -> Result<InjectedBody, String> {
     Ok(InjectedBody {
-        generator: value.generator.map(restore_native_callee).transpose()?,
+        generator: value
+            .generator
+            .map(|callee| restore_native_shape_callee(callee, shapes))
+            .transpose()?,
         closure: value.closure.map(restore_closure).transpose()?,
         shared: value.shared,
         open_callees: value
             .open_callees
             .into_iter()
-            .map(restore_native_callee)
+            .map(|callee| restore_native_shape_callee(callee, shapes))
             .collect::<Result<_, _>>()?,
     })
 }

@@ -8,12 +8,14 @@ use incan_frontend::library_manifest::package_internal::MissingProgramEntry;
 /// the crate with those bodies lowered. No executable or native archive is generated.
 ///
 /// 1. Collect the Incan sources and open the shared session; its private outputs lie beside the dependency evidence the
-///    caller asked for.
-/// 2. Check the Incan bodies when the crate's headers are resolved, and lower them only if checking passed.
+///    caller asked for. A source-module check collects what that module reaches, under the module's own name, and only
+///    its session has the library kind: collected as a library root, the module would claim the name of `lib.incn`.
+/// 2. Check the Incan bodies when the crate's headers are resolved, and lower them only if checking passed. A check
+///    publishes nothing, so a library's bodies are lowered without the manifest its build would publish.
 /// 3. Report a refusal of the Incan check as every check reports it. A refusal of the Rust crate, which rustc has
 ///    already printed, joins the same report through its request-local collection and is never replayed.
 pub(in crate::frontend) fn check_mixed(
-    mut unit: UnitDescription,
+    unit: UnitDescription,
     mut dependencies: Dependencies,
     sysroot: &Path,
     resident: bool,
@@ -21,7 +23,6 @@ pub(in crate::frontend) fn check_mixed(
     mut observation: CheckObservation,
 ) -> Result<(CheckOutput, CheckedBodies), Box<dyn std::error::Error>> {
     // ---- 1. The shared session ----
-    unit.kind = observation.native_analysis_kind(unit.kind);
     let output = source
         .dependencies
         .as_deref()
@@ -49,6 +50,7 @@ pub(in crate::frontend) fn check_mixed(
         Ok(sources) => sources,
         Err(failure) => return super::super::checked_report(Err(failure), observation),
     };
+    intake.unit.kind = observation.native_analysis_kind(intake.unit.kind);
     let (declarations, mut compiler) = intake.open_mixed(source, &sources)?;
     compiler.collect_diagnostics(diagnostics.clone());
     // ---- 2. The Incan bodies ----
@@ -77,6 +79,7 @@ pub(in crate::frontend) fn check_mixed(
             }
         };
         checked = Some((Ok(()), observed));
+        drop(unit.program.manifest.take());
         let prepared = unit
             .prepare_checked_native(&arguments)
             .map_err(|error| error.to_string())

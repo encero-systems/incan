@@ -116,6 +116,8 @@ pub(super) fn emit_shape(
         return Err("invalid generated stored shape carrier".into());
     };
     let callee = shape_accessor(module, builder, receiver, *index)?;
+    crate::stored_shape_runtime::retain_renderer(builder)?;
+    crate::stored_shape_runtime::retain_factory(builder, &output)?;
     lower_callable_result(builder, callee, Vec::new(), destination, output, span)
 }
 
@@ -143,6 +145,28 @@ pub(crate) fn checked_shape_receiver<'a>(
 pub(crate) fn is_shape_slot(target: &CanonicalSymbolId) -> bool {
     target.kind == SemanticSourceTargetKind::Method
         && target.declaration_name == magic_methods::as_str(MagicMethodId::Shape)
+}
+
+/// The type a generated reflection member describes, with that member. Its layout is read although no value may name
+/// it.
+pub(crate) fn reflected_type<'a>(
+    callee: &'a Callee,
+    arguments: &'a [ArgumentElement],
+) -> Option<(&'a CanonicalSymbolId, &'a IncanType)> {
+    match callee {
+        Callee::TypeMetadata(target) => {
+            is_reflection_member(&target.member).then_some((&target.member, &target.receiver_type))
+        }
+        _ => checked_shape_receiver(callee, arguments),
+    }
+}
+
+/// Whether a member describes its type's layout. A signature's display names a type without reading its layout.
+pub(crate) fn is_reflection_member(member: &CanonicalSymbolId) -> bool {
+    member.kind == SemanticSourceTargetKind::Method
+        && [MagicMethodId::Shape, MagicMethodId::Fields, MagicMethodId::ClassName]
+            .into_iter()
+            .any(|method| member.declaration_name == magic_methods::as_str(method))
 }
 
 /// Use the same immutable ShapeInfo table and symbol for the native declaration and its call sites.

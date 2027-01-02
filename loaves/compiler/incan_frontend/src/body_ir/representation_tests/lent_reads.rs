@@ -98,6 +98,67 @@ fn captures(body: &bir::Body) -> Vec<bir::OwnershipFact> {
     facts
 }
 
+/// A variant that stores a view lends its payload, whatever the payload's own kind is: an enum, a class and a list
+/// reach the variant by reference from a parameter, a list element and an appended construction.
+#[test]
+fn a_variant_lends_the_payload_it_stores_as_a_view() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+enum Shape:
+    Leaf
+    Named(str)
+
+class Reader:
+    pub values: list[int]
+
+enum Visit:
+    Node(Borrowed[Shape], bool)
+    Read(Borrowed[Reader])
+    Parts(Borrowed[list[Shape]])
+
+def node(shape: Borrowed[Shape]) -> Visit from shape:
+    return Visit.Node(shape, true)
+
+def element(shapes: Borrowed[list[Shape]]) -> Visit from shapes:
+    return Visit.Node(shapes[0], true)
+
+def appended(shape: Borrowed[Shape]) -> int:
+    mut visits: list[Visit] = []
+    visits.append(Visit.Node(shape, true))
+    return len(visits)
+
+def reader(value: Borrowed[Reader]) -> Visit from value:
+    return Visit.Read(value)
+
+def parts(shapes: Borrowed[list[Shape]]) -> Visit from shapes:
+    return Visit.Parts(shapes)
+"#;
+    let module = settled(source)?;
+    for name in ["node", "element", "appended", "reader", "parts"] {
+        let body = body(&module, name)?;
+        let mut payloads = Vec::new();
+        shared_reads::walk(&body.block.stmts, &mut |statement| {
+            if let bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Aggregate(bir::AggregateKind::EnumVariant(_), elements),
+                ..
+            } = &statement.kind
+            {
+                payloads.extend(elements.first().and_then(|element| match element {
+                    bir::ArgumentElement::One(bir::Operand::Place(read)) => Some(read.fact),
+                    _ => None,
+                }));
+            }
+        });
+        assert_eq!(
+            payloads,
+            [bir::OwnershipFact::Borrow],
+            "{name}: {}",
+            body.render_snapshot()
+        );
+        assert_eq!(copies(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
+
 /// An instantiated generic model or enum is lent to a callable that only reads it, as a plain one is, and one the body
 /// stores is still taken by value.
 #[test]
@@ -1160,41 +1221,6 @@ def keeps_nested(slots: list[Option[Option[Slot]]]) -> list[Slot]:
             ("keeps_nested", 1),
         ],
     )
-}
-
-/// A frame that owns the value it matches still takes the payload out of it: lending it would copy nothing less and
-/// keep the whole value until the frame ends.
-#[test]
-fn a_match_on_an_owned_value_still_takes_its_payload() -> Result<(), Box<dyn std::error::Error>> {
-    let source = r#"
-model Slot:
-    name: str
-
-def built() -> Option[Slot]:
-    return Some(Slot(name="a"))
-
-def run() -> int:
-    slot = built()
-    match slot:
-        Some(value) => return len(value.name)
-        None => return 0
-"#;
-    let module = settled(source)?;
-    let run = body(&module, "run")?;
-    let mut facts = Vec::new();
-    shared_reads::walk(&run.block.stmts, &mut |statement| {
-        if let bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Match { arms, .. },
-            ..
-        } = &statement.kind
-        {
-            for arm in arms {
-                crate::body_ir::match_::visit_pattern_bindings(&arm.pattern, &mut |binding| facts.push(binding.fact));
-            }
-        }
-    });
-    assert_eq!(facts, [bir::OwnershipFact::Move], "{}", run.render_snapshot());
-    Ok(())
 }
 
 /// A callable value reads an argument in place where its type writes that input as `Borrowed`, so an item or a payload

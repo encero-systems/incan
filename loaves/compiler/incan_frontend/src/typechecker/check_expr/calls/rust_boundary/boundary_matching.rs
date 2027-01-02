@@ -601,7 +601,7 @@ impl TypeChecker {
             self.diagnostic_type(arg_ty)
         };
         let mut error = match callee {
-            Some(callee) => errors::call_argument_type_mismatch(callee, parameter, &wanted, &given, span),
+            Some(callee) => errors::rust_argument_type_mismatch(callee, parameter, &wanted, &given, span),
             None => errors::type_mismatch(&wanted, &given, span),
         };
         if let Some(referent) = path_target
@@ -617,6 +617,10 @@ impl TypeChecker {
             } else {
                 format!("Pass a `{referent}` value, made with one of its Rust constructors")
             });
+        } else if let Some(callee) = callee
+            && error.hints().is_empty()
+        {
+            error = error.with_hint(format!("Pass a value of type '{wanted}' to '{callee}'"));
         }
         self.errors.push(error);
     }

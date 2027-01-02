@@ -2,7 +2,6 @@
 # cli-commands:
 #   run src/main.incn --profile release
 # fresh-project:
-# pending: Awaits a coherent release registry closure; debug producers do not qualify.
 # expect-stdout:
 #   <h1>Ordinary package</h1>
 # expect-stderr:

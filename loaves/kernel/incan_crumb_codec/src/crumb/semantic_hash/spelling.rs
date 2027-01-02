@@ -1,136 +1,169 @@
-// Selector and shape spellings: a node spelled with bound definitions kept unexpanded, nominal records and variants
-// named, and recursion refused. Included by the native semantic hash module.
+// Canonical selector/shape grammar. Public rendering is explicit; internal consumers retain fragment plans.
 
-/// Return the selector spelling N; bound definitions never expand into it.
+use std::borrow::Cow;
+
+use fragments::FragmentGraph;
+
+/// Return the selector spelling N only when a caller explicitly requests text.
 pub fn selector_spelling(node: &Node) -> Option<String> {
-    spell(node, true, &mut Vec::new())
+    selector_plan(node)?.render()
 }
 
-/// Return the structural spelling S; a bare nominal selector supplies no shape.
+/// Return the structural spelling S only when a caller explicitly requests text.
 pub fn shape_spelling(node: &Node) -> Option<String> {
-    spell(node, false, &mut Vec::new())
+    spelling_plan(node, false, None).ok()?.render()
 }
 
-/// Spell one node as N (nominal) or S (structural) under the active definition stack.
-fn spell(node: &Node, nominal: bool, active: &mut Vec<String>) -> Option<String> {
-    match node {
-        Node::Scalar(kind) => Some(kind.clone()),
-        Node::Decimal(precision, scale) => (*precision > 0 && *precision <= 38 && *scale >= 0 && scale <= precision)
-            .then(|| format!("decimal<{precision},{scale}>")),
-        Node::Container(kind, items) => container(kind, items, nominal, active),
-        Node::Nominal(kind, identity, arguments) => {
-            if !nominal || identity.len() != 6 {
-                return None;
+/// Validate N and retain exact fragments for framing, comparison or hashing without expanded text.
+pub fn selector_plan(node: &Node) -> Option<SpellingPlan<'_>> {
+    spelling_plan(node, true, None).ok()
+}
+
+/// Validate S without constructing the structural text that admission will discard.
+pub fn valid_shape(node: &Node) -> bool {
+    spelling_plan(node, false, None).is_ok()
+}
+
+/// Build one validated root while keeping all request-only indexes private to the grammar traversal.
+fn spelling_plan<'input>(
+    node: &'input Node,
+    nominal: bool,
+    budget: Option<&mut super::columns::Budget>,
+) -> Result<SpellingPlan<'input>, super::columns::Refused> {
+    let mut builder = SpellingBuilder::new(budget);
+    let root = builder.spell(node, nominal, &mut Vec::new())?;
+    Ok(builder.graph.finish(root))
+}
+
+/// Build K as byte fragments so internal ordering does not retain its expanded argument spellings.
+pub(super) fn closed_selector_plan<'input>(
+    node: &'input Node,
+    budget: Option<&mut super::columns::Budget>,
+) -> Result<SpellingPlan<'input>, super::columns::Refused> {
+    let mut builder = SpellingBuilder::new(budget);
+    let root = builder.closed_key(node)?;
+    Ok(builder.graph.finish(root))
+}
+
+include!("tasks.rs");
+
+/// One grammar traversal owns its exact interning graph and optionally settles a caller's resource allowance.
+struct SpellingBuilder<'input, 'budget> {
+    graph: FragmentGraph<'input>,
+    budget: Option<&'budget mut super::columns::Budget>,
+}
+
+impl<'input, 'budget> SpellingBuilder<'input, 'budget> {
+    /// Retain the allowance for this traversal only; all fragment data borrows the independently owned input.
+    fn new(budget: Option<&'budget mut super::columns::Budget>) -> Self {
+        Self {
+            graph: FragmentGraph::new(),
+            budget,
+        }
+    }
+
+    /// Frame K with the same graph as N/S, keeping every argument's exact bytes without retaining its text.
+    fn closed_key(&mut self, node: &'input Node) -> Result<usize, &'static str> {
+        if let Some(budget) = self.budget.as_deref_mut() {
+            budget.elements(1)?;
+            budget.enter()?;
+        }
+        let result = self.closed_key_inner(node);
+        if let Some(budget) = self.budget.as_deref_mut() {
+            budget.leave();
+        }
+        result
+    }
+
+    /// Validate the outer nominal and close each argument once before retaining its shortest length frame.
+    fn closed_key_inner(&mut self, node: &'input Node) -> Result<usize, &'static str> {
+        let Node::Nominal(_, identity, arguments) = node else {
+            return Err("invalid_cell");
+        };
+        if identity.len() != 6 {
+            return Err("invalid_cell");
+        }
+        let capacity = arguments
+            .len()
+            .checked_mul(2)
+            .and_then(|count| count.checked_add(2))
+            .ok_or("limit_exceeded")?;
+        self.allocate(capacity, std::mem::size_of::<usize>())?;
+        let mut children = Vec::with_capacity(capacity);
+        children.push(self.atom(Cow::Borrowed(identity))?);
+        children.push(self.count(arguments.len())?);
+        for argument in arguments {
+            let root = self.spell(argument, true, &mut Vec::new())?;
+            children.push(self.count(self.graph.len(root))?);
+            children.push(root);
+        }
+        self.group(children)
+    }
+
+    /// Produce a shortest-U token for a known length or argument count.
+    fn count(&mut self, count: usize) -> Result<usize, &'static str> {
+        let mut bytes = Vec::new();
+        unsigned(&mut bytes, wide_count(count));
+        self.atom(Cow::Owned(bytes))
+    }
+
+    /// Settle literal metadata before interning; borrowed input tokens never acquire an owned copy.
+    fn atom(&mut self, value: Cow<'input, [u8]>) -> Result<usize, &'static str> {
+        if let Some(budget) = self.budget.as_deref_mut() {
+            budget.bytes(value.len())?;
+            // Bound the shared payload, Arc header, graph slot and interning-map entry before allocation.
+            budget.bytes(128usize)?;
+            budget.elements(1)?;
+        }
+        Ok(self.graph.literal(value))
+    }
+
+    /// Settle retained child indices and compare exact identities before sharing immutable concatenations.
+    fn group(&mut self, children: Vec<usize>) -> Result<usize, &'static str> {
+        if let Some(budget) = self.budget.as_deref_mut() {
+            budget.bytes(
+                children
+                    .len()
+                    .checked_mul(std::mem::size_of::<usize>())
+                    .ok_or("limit_exceeded")?,
+            )?;
+            // Bound the shared payload, Arc header, graph slot and interning-map entry before allocation.
+            budget.bytes(128usize)?;
+            budget.elements(1)?;
+        }
+        self.graph.group(children).ok_or("limit_exceeded")
+    }
+
+    /// Refuse oversized declaration scratch before allocating its index or reference table.
+    fn allocate(&mut self, count: usize, width: usize) -> Result<(), &'static str> {
+        if let Some(budget) = self.budget.as_deref_mut() {
+            budget.bytes(count.checked_mul(width).ok_or("limit_exceeded")?)?;
+            budget.elements(count)?;
+        }
+        Ok(())
+    }
+
+    /// Compose bounded grammar punctuation and child references without joining their expanded text.
+    fn compose(&mut self, prefix: &str, parts: &[usize], separator: &str, suffix: &str) -> Result<usize, &'static str> {
+        let capacity = parts
+            .len()
+            .checked_mul(2)
+            .and_then(|count| count.checked_add(2))
+            .ok_or("limit_exceeded")?;
+        self.allocate(capacity, std::mem::size_of::<usize>())?;
+        let mut children = Vec::with_capacity(capacity);
+        if !prefix.is_empty() {
+            children.push(self.atom(Cow::Owned(prefix.as_bytes().to_vec()))?);
+        }
+        for (index, part) in parts.iter().enumerate() {
+            if index != 0 && !separator.is_empty() {
+                children.push(self.atom(Cow::Owned(separator.as_bytes().to_vec()))?);
             }
-            let stem = format!("{kind}@{}", hex_string(identity));
-            if arguments.is_empty() {
-                return Some(stem);
-            }
-            let parts: Option<Vec<String>> = arguments
-                .iter()
-                .map(|argument| spell(argument, true, &mut Vec::new()))
-                .collect();
-            Some(format!("{stem}<{}>", parts?.join(",")))
+            children.push(*part);
         }
-        Node::Record(key, fields) => {
-            enter(key, active)?;
-            let result = record_fields(fields, nominal, active);
-            active.pop();
-            result
+        if !suffix.is_empty() {
+            children.push(self.atom(Cow::Owned(suffix.as_bytes().to_vec()))?);
         }
-        Node::Enum(key, variants) => {
-            enter(key, active)?;
-            let result = variant_fields(variants, nominal, active);
-            active.pop();
-            result
-        }
-        Node::Reference(item) => {
-            if nominal {
-                Some(format!("ref<{}>", spell(item, true, active)?))
-            } else {
-                Some("reference".to_string())
-            }
-        }
-        Node::Recursive(key) => {
-            let offset = active.iter().rev().position(|item| item == key)?;
-            Some(format!("^{offset}"))
-        }
+        self.group(children)
     }
-}
-
-/// Push one active definition, refusing a duplicate on the current path.
-fn enter(key: &str, active: &mut Vec<String>) -> Option<()> {
-    if active.iter().any(|item| item == key) {
-        return None;
-    }
-    active.push(key.to_string());
-    Some(())
-}
-
-/// Validate constructor arity and sort unions by hashed spelling with full tie-breaks.
-fn container(kind: &str, items: &[Node], nominal: bool, active: &mut Vec<String>) -> Option<String> {
-    let arity = match kind {
-        "list" | "set" | "option" => items.len() == 1,
-        "map" => items.len() == 2,
-        "union" => !items.is_empty(),
-        "tuple" => true,
-        _ => false,
-    };
-    if !arity {
-        return None;
-    }
-    let mut parts = items
-        .iter()
-        .map(|item| spell(item, nominal, active))
-        .collect::<Option<Vec<String>>>()?;
-    if kind == "union" {
-        let mut keyed = Vec::with_capacity(parts.len());
-        for part in parts {
-            if nominal && keyed.iter().any(|(_, seen)| seen == &part) {
-                return None;
-            }
-            keyed.push((hex_string(&Sha256::digest(part.as_bytes())), part));
-        }
-        keyed.sort();
-        parts = keyed.into_iter().map(|(_, part)| part).collect();
-    }
-    Some(format!("{kind}<{}>", parts.join(",")))
-}
-
-/// Spell identity-sorted fields with their canonical flag and absence code.
-fn record_fields(fields: &[Shape], nominal: bool, active: &mut Vec<String>) -> Option<String> {
-    let mut ordered: Vec<(String, &Shape)> = Vec::with_capacity(fields.len());
-    for field in fields {
-        let identity = hex_string(&field.identity);
-        if field.identity.len() != 6 || ordered.iter().any(|(seen, _)| seen == &identity) {
-            return None;
-        }
-        ordered.push((identity, field));
-    }
-    ordered.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut parts = Vec::with_capacity(ordered.len());
-    for (identity, field) in ordered {
-        let spelling = spell(&field.storage, nominal, active)?;
-        let canonical = if field.canonical { '1' } else { '0' };
-        parts.push(format!("{identity}:{spelling}:{canonical}:{}", field.absent));
-    }
-    Some(format!("record{{{}}}", parts.join(";")))
-}
-
-/// Spell identity-sorted variants with their payload records.
-fn variant_fields(variants: &[(Vec<u8>, Vec<Shape>)], nominal: bool, active: &mut Vec<String>) -> Option<String> {
-    let mut ordered: Vec<(String, &Vec<Shape>)> = Vec::with_capacity(variants.len());
-    for (identity, fields) in variants {
-        let name = hex_string(identity);
-        if identity.len() != 6 || ordered.iter().any(|(seen, _)| seen == &name) {
-            return None;
-        }
-        ordered.push((name, fields));
-    }
-    ordered.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut parts = Vec::with_capacity(ordered.len());
-    for (identity, fields) in ordered {
-        parts.push(format!("{identity}:{}", record_fields(fields, nominal, active)?));
-    }
-    Some(format!("enum{{{}}}", parts.join(";")))
 }

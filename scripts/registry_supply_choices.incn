@@ -1,0 +1,407 @@
+"""Choose an unchanged coherent catalog view for an ordinary installed-seed source lock to confirm."""
+
+from std.json import JsonValue
+from std.toml import TomlValue
+from rust::std::rc import Rc
+from pub::incan_registry_contract.reuse_choices import ReuseChoice, choose_reuse_with_evidence
+
+
+pub model SupplyChoices:
+    """Exact unchanged rows to retain for this carrier only, plus the solver's actual visited-state count."""
+
+    pub kept: set[str]
+    pub visited_states: int
+
+
+model SupplyEdge:
+    """An ordinary lock's dependency alias and exact source/domain selector."""
+
+    alias: str
+    loaf: str
+    version: str
+    domain: str
+    target: str
+    entry: str
+
+
+model SupplyBinding:
+    """Compact source facts for one lock facet; no source archive or native payload is retained."""
+
+    loaf: str
+    version: str
+    issuer: str
+    revision: str
+    checksum: str
+    entry: str
+    domain: str
+    target: str
+    features: list[str]
+    edges: list[SupplyEdge]
+
+    def key(self) -> str:
+        """Match the pinned seed's source-coordinate, old-entry, domain and target binding identity."""
+        return coordinate([self.loaf + "@" + self.version, self.entry, self.domain, self.target])
+
+
+model SupplyUnit:
+    """Only candidate control facts from an already admitted compiled row, without artifact or search payloads."""
+
+    entry: str
+    loaf: str
+    version: str
+    registry: str
+    revision: str
+    checksum: str
+    domain: str
+    target: str
+    profile: str
+    features: list[str]
+    dependencies: list[str]
+    recorded: bool
+    refusal: str
+
+
+model SupplyGraph:
+    """Immutable compact source and producer facts, shared across recursive candidate discovery."""
+
+    bindings: Dict[str, SupplyBinding]
+    bindings_by_selector: Dict[str, list[str]]
+    units: Dict[str, SupplyUnit]
+    by_coordinate: Dict[str, list[str]]
+    upstream: JsonValue
+    profile: str
+    installed: set[str]
+
+
+class SupplyCandidates:
+    """Own one carrier's compact graph and memoized candidate admission until the view has been selected."""
+
+    graph: Rc[SupplyGraph]
+    matches: Dict[str, list[ReuseChoice]] = {}
+    pending: Dict[str, bool] = {}
+    resolved_edges: Dict[str, list[tuple[str, str]]] = {}
+
+    @staticmethod
+    pub def create(
+        bindings: Dict[str, SupplyBinding], units: Dict[str, SupplyUnit], upstream: JsonValue, profile: str,
+        installed: set[str], bindings_by_selector: Dict[str, list[str]],
+    ) -> Self:
+        """Index compact rows once; the caller retains ownership of its original admitted native catalog."""
+        mut indexed: Dict[str, list[str]] = {}
+        for entry in sorted(list(units.keys())):
+            unit = units[entry]
+            key = unit.loaf + "@" + unit.version
+            if key not in indexed:
+                indexed[key] = []
+            indexed[key].append(entry)
+        return SupplyCandidates(graph=Rc.new(SupplyGraph(
+            bindings=bindings, units=units, by_coordinate=indexed, upstream=upstream, profile=profile,
+            installed=installed, bindings_by_selector=bindings_by_selector,
+        )))
+
+    pub def select(mut self, roots: list[str]) -> Result[SupplyChoices, str]:
+        """
+        1. Admit candidates only for actual reachable lock bindings, preserving the seed's coverage and edge checks.
+        2. Solve the compact graph for maximum coherent reuse, then retain every selected exact transitive row.
+        3. Refuse a view with competing producers for one physical source facet; installed Oven confirms admission.
+        """
+        # 1. Catalog-only roots never contribute to the objective.
+        shared = self.graph.clone()
+        graph = shared.as_ref()
+        for root in roots:
+            _ = self.candidates(root)?
+        mut dependencies: Dict[str, list[str]] = {}
+        for key in sorted(list(self.matches.keys())):
+            dependencies[key] = [child for _, child in self.children(key)?]
+        # 2. The shared solver inspects only identities, preferences and immutable exact child pins.
+        selected = choose_reuse_with_evidence(roots, dependencies, self.matches)?
+        kept = self.reachable(list(selected.entries.values()))?
+        # 3. Hidden candidates must not become visible again as redundant transitive dependency rows.
+        for key in sorted(list(self.matches.keys())):
+            if len([candidate for candidate in self.matches[key] if candidate.entry in kept]) > 1:
+                return Err(choice_error(f"{graph.bindings[key].loaf}: retained view has competing source candidates"))
+        mut slots: Dict[str, str] = {}
+        for entry in sorted(list(kept)):
+            unit = graph.units[entry]
+            slot = coordinate([unit.loaf, unit.version, unit.domain, unit.target])
+            if slot in slots and slots[slot] != entry:
+                return Err(choice_error(f"{unit.loaf} {unit.version}: competing exact rows in retained source facet"))
+            slots[slot] = entry
+        return Ok(SupplyChoices(kept=kept, visited_states=selected.visited_states))
+
+    def candidates(mut self, key: str) -> Result[list[ReuseChoice], str]:
+        """Mirror the pinned seed's recursive covers/linked-children boundary without native payload copies."""
+        if key in self.matches:
+            return Ok(self.matches[key])
+        if self.pending.get(key, false):
+            return Err(choice_error("source bindings contain a dependency cycle"))
+        self.pending[key] = true
+        shared = self.graph.clone()
+        graph = shared.as_ref()
+        binding = graph.bindings[key]
+        edges = self.children(key)?
+        mut children: Dict[str, list[str]] = {}
+        for alias, child in edges:
+            children[alias] = [candidate.entry for candidate in self.candidates(child)?]
+        mut matches: list[ReuseChoice] = []
+        for entry in graph.by_coordinate.get(binding.loaf + "@" + binding.version, []):
+            unit = graph.units[entry]
+            if not self.covers(unit, binding)?:
+                continue
+            if let Some(bound) = self.linked_children(unit, children)?:
+                mut rank = "1"
+                if unit.profile == graph.profile:
+                    rank = "0"
+                mut selected = "1"
+                if entry in graph.installed:
+                    selected = "0"
+                matches.append(ReuseChoice(
+                    entry=entry, preference=rank + selected + entry,
+                    pins=[(child, bound[alias]) for alias, child in edges],
+                ))
+        self.pending[key] = false
+        self.matches[key] = matches
+        return Ok(matches)
+
+    def children(mut self, key: str) -> Result[list[tuple[str, str]], str]:
+        """Cache exact direct aliases once per reachable binding for candidate admission and solver projection."""
+        if key in self.resolved_edges:
+            return Ok(self.resolved_edges[key])
+        mut children: list[tuple[str, str]] = []
+        shared = self.graph.clone()
+        graph = shared.as_ref()
+        binding = graph.bindings[key]
+        for edge in binding.edges:
+            children.append((edge.alias, dependency_binding(graph.bindings_by_selector, edge, binding.target)?))
+        self.resolved_edges[key] = children
+        return Ok(children)
+
+    def covers(self, unit: SupplyUnit, binding: SupplyBinding) -> Result[bool, str]:
+        """Preserve the old seed's recorded/refusal, domain, enabled-feature and issued-or-legacy source checks."""
+        if not unit.recorded or unit.refusal != "" or unit.domain != binding.domain:
+            return Ok(false)
+        if len([feature for feature in binding.features if feature not in unit.features]) > 0:
+            return Ok(false)
+        if unit.registry != "":
+            return Ok(
+                unit.registry == binding.issuer and unit.checksum == binding.checksum
+                and unit.revision == binding.revision,
+            )
+        shared = self.graph.clone()
+        if let Some(versions) = shared.as_ref().upstream.get(binding.loaf):
+            if let Some(checksum) = versions.get(binding.version):
+                return Ok(unit.checksum == json_text(checksum)?)
+        return Ok(false)
+
+    def linked_children(
+        self, unit: SupplyUnit, wanted: Dict[str, list[str]],
+    ) -> Result[Option[Dict[str, str]], str]:
+        """Each direct alias binds one candidate; redundant legacy transitive rows must be reachable from them."""
+        mut bound: Dict[str, str] = {}
+        for alias in wanted.keys():
+            available = [entry for entry in unit.dependencies if entry in wanted[alias]]
+            if len(available) != 1:
+                return Ok(None)
+            bound[alias] = available[0]
+        reached = self.reachable(list(bound.values()))?
+        if len([entry for entry in unit.dependencies if entry not in reached]) > 0:
+            return Ok(None)
+        return Ok(Some(bound))
+
+    def reachable(self, roots: list[str]) -> Result[set[str], str]:
+        """Retain unchanged exact transitive edges; a missing admitted dependency is refused, never dropped."""
+        mut seen: set[str] = set()
+        # A traversal owns only a small entry-key worklist, never a compiled row or native payload.
+        mut pending = roots.clone()
+        shared = self.graph.clone()
+        graph = shared.as_ref()
+        while len(pending) > 0:
+            entry = pending.pop()
+            if entry in seen:
+                continue
+            if entry not in graph.units:
+                return Err(choice_error(f"installed registry producer names absent dependency {entry}"))
+            seen.add(entry)
+            pending.extend(graph.units[entry].dependencies)
+        return Ok(seen)
+
+
+pub def coherent_supply_choices(
+    lock_text: str, closure: JsonValue, upstream: JsonValue, profile: str, target: str, installed: set[str],
+) -> Result[SupplyChoices, str]:
+    """
+    Project one freshly written ordinary installed-seed lock into a temporary unchanged candidate view.
+
+    The lock's actual reachable source facets determine maximum reuse. Coverage and exact child admission follow
+    the pinned seed; ties prefer the requested profile, the explicit installation selection, then stable entry identity.
+    This is not native admission:
+    the caller selects only `kept` rows through the governed publisher-view API and reruns the installed Oven before
+    publishing. Restore the original catalog before merging results. The owner releases all compact state on return.
+    """
+    document = TomlValue.parse(lock_text).map_err((error) => choice_error(error.message()))?
+    if document.get[int]("format").map_err((error) => choice_error(error.message()))? != 1:
+        return Err(choice_error("unsupported ordinary lock format"))
+    loaves = document.get_value("loaf").and_then((value) => value.as_array())
+        .map_err((error) => choice_error(error.message()))?
+    bindings = source_bindings(loaves)?
+    indexed = index_bindings(bindings)
+    mut roots: list[str] = []
+    for loaf in loaves:
+        if toml_text(loaf, "origin")? == "root":
+            for edge in lock_edges(loaf)?:
+                roots.append(dependency_binding(indexed, edge, target)?)
+    if len(roots) == 0:
+        return Err(choice_error("carrier has no source dependency roots"))
+    mut candidates = SupplyCandidates.create(bindings, compiled_units(closure)?, upstream, profile, installed, indexed)
+    return candidates.select(roots)
+
+
+def source_bindings(loaves: list[TomlValue]) -> Result[Dict[str, SupplyBinding], str]:
+    """Project registry source facets exactly as release_registry_reuse constructs them from an ordinary lock."""
+    mut bindings: Dict[str, SupplyBinding] = {}
+    for loaf in loaves:
+        if toml_text(loaf, "origin")? != "registry":
+            continue
+        selections = loaf.get_value("features").and_then((value) => value.as_array())
+            .map_err((error) => choice_error(error.message()))?
+        edges = lock_edges(loaf)?
+        if len(selections) > 1 and len(edges) > 0:
+            return Err(choice_error(f"{toml_text(loaf, "name")?}: lock edges have no unique parent binding"))
+        for selection in selections:
+            binding = SupplyBinding(
+                loaf=toml_text(loaf, "name")?, version=toml_text(loaf, "version")?,
+                issuer=toml_text(loaf, "registry")?,
+                revision=str(loaf.get[int]("revision").map_err((error) => choice_error(error.message()))?),
+                checksum=toml_text(loaf, "checksum")?, entry=toml_optional(loaf, "entry")?,
+                domain=toml_text(selection, "domain")?, target=toml_text(selection, "target")?,
+                features=selection.get[list[str]]("enabled").map_err((error) => choice_error(error.message()))?,
+                edges=edges,
+            )
+            if binding.key() in bindings:
+                return Err(choice_error(f"{binding.loaf}: repeated source binding"))
+            bindings[binding.key()] = binding
+    return Ok(bindings)
+
+
+def lock_edges(loaf: TomlValue) -> Result[list[SupplyEdge], str]:
+    """Read exact dependency selectors; the seed passes borrowed=None for release source locking."""
+    mut edges: list[SupplyEdge] = []
+    fields = loaf.as_table().map_err((error) => choice_error(error.message()))?
+    if "dependencies" not in fields:
+        return Ok(edges)
+    values = fields["dependencies"].as_array().map_err((error) => choice_error(error.message()))?
+    for value in values:
+        mut domain = toml_optional(value, "domain")?
+        if domain == "":
+            domain = "target"
+        edges.append(SupplyEdge(
+            alias=toml_text(value, "key")?.replace("-", "_"), loaf=toml_text(value, "loaf")?,
+            version=toml_text(value, "version")?, domain=domain, target=toml_optional(value, "target")?,
+            entry=toml_optional(value, "entry")?,
+        ))
+    return Ok(edges)
+
+
+def index_bindings(bindings: Dict[str, SupplyBinding]) -> Dict[str, list[str]]:
+    """Index four exact/wildcard selector combinations per binding once, preserving ambiguous-match cardinality."""
+    mut indexed: Dict[str, list[str]] = {}
+    for key in bindings.keys():
+        binding = bindings[key]
+        for entry in ["any", "exact:" + binding.entry]:
+            for target in ["any", "exact:" + binding.target]:
+                selector = coordinate([binding.loaf, binding.version, binding.domain, entry, target])
+                if selector not in indexed:
+                    indexed[selector] = []
+                indexed[selector].append(key)
+    return indexed
+
+
+def dependency_binding(indexed: Dict[str, list[str]], edge: SupplyEdge, parent: str) -> Result[str, str]:
+    """Keep old-entry, domain, explicit-target and target-parent selectors, including exact empty target values."""
+    mut entry = "any"
+    if edge.entry != "":
+        entry = "exact:" + edge.entry
+    mut target = "any"
+    if edge.target != "":
+        target = "exact:" + edge.target
+    elif edge.domain == "target":
+        target = "exact:" + parent
+    matches = indexed.get(coordinate([edge.loaf, edge.version, edge.domain, entry, target]), [])
+    if len(matches) != 1:
+        return Err(choice_error(f"{edge.loaf} {edge.version}: {len(matches)} source bindings for {edge.alias}"))
+    return Ok(matches[0])
+
+
+def compiled_units(closure: JsonValue) -> Result[Dict[str, SupplyUnit], str]:
+    """Decode control facts once, retaining no row/artifact payload in candidate search branches."""
+    mut units: Dict[str, SupplyUnit] = {}
+    for row in json_array(closure, "units")?:
+        mut dependencies: list[str] = []
+        recorded = row.get("dependencies").is_some()
+        if recorded:
+            dependencies = [json_field(edge, "entry")? for edge in json_array(row, "dependencies")?]
+        unit = SupplyUnit(
+            entry=json_field(row, "entry")?, loaf=json_field(row, "loaf")?, version=json_field(row, "version")?,
+            registry=json_optional(row, "registry")?, revision=json_optional(row, "revision")?,
+            checksum=json_optional(row, "checksum")?, domain=json_field(row, "domain")?,
+            target=json_field(row, "target")?, profile=json_field(row, "profile")?,
+            features=json_strings(row, "features")?, dependencies=dependencies, recorded=recorded,
+            refusal=json_optional(row, "refusal")?,
+        )
+        if unit.entry in units:
+            return Err(choice_error(f"{unit.entry}: repeated compiled producer"))
+        units[unit.entry] = unit
+    return Ok(units)
+
+
+def coordinate(parts: list[str]) -> str:
+    """Keep arbitrary source coordinates collision-free using the seed's UTF-8 length prefixes."""
+    return "".join([f"{len(part.encode("utf-8"))}:{part}" for part in parts])
+
+
+def choice_error(reason: str) -> str:
+    """Keep refusals at the existing registry-plan boundary with the input place and normal producer remedy."""
+    return (
+        "INCAN-REGISTRY-PLAN: oven.lock / selected registry: " + reason
+        + "; regenerate the carrier with the installed Oven"
+    )
+
+
+def toml_text(value: TomlValue, key: str) -> Result[str, str]:
+    """Read a required ordinary-lock string without coercion."""
+    return value.get[str](key).map_err((error) => choice_error(error.message()))
+
+
+def toml_optional(value: TomlValue, key: str) -> Result[str, str]:
+    """Preserve absence separately from malformed supplied source facts."""
+    return Ok(value.get_optional[str](key).map_err((error) => choice_error(error.message()))?.unwrap_or(""))
+
+
+def json_text(value: JsonValue) -> Result[str, str]:
+    """Read unchanged compiled control text without accepting another JSON type."""
+    return value.expect_str().map_err((error) => choice_error(error.message()))
+
+
+def json_field(value: JsonValue, key: str) -> Result[str, str]:
+    """Read a required compiled control field with the selected-registry context."""
+    return json_text(value.require(key).map_err((error) => choice_error(error.message()))?)
+
+
+def json_optional(value: JsonValue, key: str) -> Result[str, str]:
+    """An absent optional compiled fact stays empty; a present fact must be text."""
+    if let Some(field) = value.get(key):
+        return json_text(field)
+    return Ok("")
+
+
+def json_array(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
+    """Read an unchanged compiled-row array rather than inventing missing dependency evidence."""
+    return value.require(key).and_then((field) => field.expect_array())
+        .map_err((error) => choice_error(error.message()))
+
+
+def json_strings(value: JsonValue, key: str) -> Result[list[str], str]:
+    """An omitted legacy feature list is empty; malformed present features are refused."""
+    if value.get(key).is_none():
+        return Ok([])
+    return Ok([json_text(item)? for item in json_array(value, key)?])

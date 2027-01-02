@@ -1,7 +1,17 @@
-incan.BuildToolchain = Record { version: string, aarch64_apple_darwin: string, x86_64_unknown_linux_gnu: string }
+incan.BuildToolchain = Record {
+    version: string
+    aarch64_apple_darwin: string
+    x86_64_unknown_linux_gnu: string
+    stage_source: string
+    stage_aarch64_apple_darwin: string
+    stage_x86_64_unknown_linux_gnu: string
+}
 
 incan.BuildToolchain << (
     version="0.6.0-dev.16",
     aarch64_apple_darwin="ghcr.io/encero-systems/loaves.pub/toolchain/incan:e580f4debdd98d5171c1c9c5cc15af57db33f798-aarch64-apple-darwin@sha256:0507aef650c4059d8c80979e21b9f99033c9930177321d9a383262f63440e81b",
     x86_64_unknown_linux_gnu="ghcr.io/encero-systems/loaves.pub/toolchain/incan:e580f4debdd98d5171c1c9c5cc15af57db33f798-x86_64-unknown-linux-gnu@sha256:99c59ff5882bdf578aa0a35c7053411cd7a1e21de6ee16763b5bc08cfd97c74f",
+    stage_source="24bb0649c012f89994ece74c5dc3ada3bdb0c06a",
+    stage_aarch64_apple_darwin="sha256:ffec49e08c911b57816da18d4c406c4fcee022df0769b41d77fcb2e24b90268f",
+    stage_x86_64_unknown_linux_gnu="sha256:809169371eeabb0df9295219770f53b0050020c49a39513a2804dd215d0a7bf2",
 )

@@ -1,71 +1,68 @@
-"""Qualify pooled roster values, selected callable rows and malformed private file boundaries."""
+"""Qualify retained graph facts, selected callable rows and malformed private file boundaries."""
 
-from native_roster_wire import NativeRosterWire, WireCallee, WireCallable, WireHeader, WireInjected
-from native_shape_pool import ShapePool
-from native_shape_pool import ShapeDescriptor
-from native_shape_rows import ShapeRows, WireDeclaration, SpellingChunk
-from native_roster_records import NativeRosterRowCodec
+from native_roster_records import NativeRosterRowCodec, read_native_roster_callable
 from record_receipt_rows import RecordReceiptRows
-from std.primitives.reflection import ShapeInfo
-from std.primitives.views import MappedFile
+from std.primitives.views import MappedFile, MappedView
 from native_roster_models import (
     NativeRosterReceipt, NativeRosterRequirements, NativeRosterInjected, NativeRosterClosure,
 )
+from native_shape_authority import NativeShapeAuthority, NativeShapeSelection
 from native_declaration_tables import NativeDeclarationTables
 from native_handoff_models import (
     NativeCallableRecord, NativeCallee, NativeCalleeKind, NativeConstant, NativeOperand, NativeOperandKind,
-    NativeShapeDeclaration, NativeSourceSpan, NativeStoredShape,
+    NativeShapeDeclaration, NativeShapeText, NativeShapeTextNode, NativeSourceSpan,
 )
 from native_receipt_types import NativeReceiptType
-from rust::std::mem import take
-from rust::std::primitive import str as NativeText
 
 
 pub def roster_row_controls() -> Result[None, str]:
     """
-    1. Preserve every pooled shape path, original call and builder refusal.
-    2. Qualify integrated selected rows, exact partitions and lazy malformed-neighbor refusal.
+    1. Preserve all nine reference paths and independent callable/header facts.
+    2. Refuse malformed headers and selected rows without opening their neighbors.
+    3. Preserve exact graph facts and bound a repeated-child DAG's encoded size.
     """
-    # 1. Small repeated declarations expose copy counts without allocating a large research fixture.
-    mut wire = NativeRosterWire(pool=ShapePool.create())
-    round_trip(wire)?
-    header_refusals(wire)?
-    callable_refusals(wire)?
-    environment_refusals(wire)?
-    assert wire.restore_callee(WireCallee.Original(shape_callee("not-canonical", 99))).is_err()
-    assert wire.restore_callee(WireCallee.ShapeRef("missing", 100, 999, location(100))).is_err()
-    assert len(wire.pending_headers) == 0 and len(wire.pending_callables) == 0
-    assert len(wire.restored_headers) == 0 and len(wire.restored_callables) == 0
-    # 2. The same models exercise the actual codec's mapping and typed row boundaries.
-    integrated_codec_controls()?
-    spelling_row_controls()?
+    codec = NativeRosterRowCodec.create()?
+    rows = RecordReceiptRows.create[NativeRosterReceipt]()?
+    # 1. Each directory retains its own view and unit authority across a second live request.
+    selected_roster_controls(codec, rows)?
+    # 2. Exact row roots and formats are admitted before exposing metadata or selected callables.
+    header_refusals(codec, rows)?
+    lazy_neighbor_controls(codec, rows)?
+    # 3. Transport retains compact operations and optional facts without expanding canonical text.
+    graph_fact_controls(codec, rows)?
+    graph_operation_controls(codec)?
+    deep_graph_controls(codec, rows)?
     return Ok(None)
 
 
 def location(line: int) -> NativeSourceSpan:
     """Keep every callee's source coordinates independent of its shape identity."""
-    return NativeSourceSpan(file="wire-control.incn", line=line, column=line + 1)
+    return NativeSourceSpan(file="graph-control.incn", line=line, column=line + 1)
 
 
-def declaration(name: str, selector: str, spelling: str) -> NativeShapeDeclaration:
-    """Supply complete small declaration values with stable selectors and exact independent spellings."""
+def declaration(name: str, selector: str, spelling: int) -> NativeShapeDeclaration:
+    """Supply complete declaration facts with an explicit ordinal into the unit's graph."""
     return NativeShapeDeclaration(
         name=name, identity=Some([1, 2, 3, 4, 5, 6]), renamed_from=[], renamed_from_lifecycle=None,
-        selector=Some(selector), spelling=Some(spelling), fields=[], variants=[], identity_absence=None,
+        selector=Some(selector), spelling=Some(spelling), fields=[], variants=[], identity_absence=None, reaches=[],
     )
 
 
-def shape() -> NativeStoredShape:
-    """Repeated occurrences share two exact declarations while retaining one ordered closure per occurrence."""
-    return NativeStoredShape(
-        root=declaration("Root", "model:root", "record<root spelling>"),
-        declarations=[declaration("Child", "model:child", "record<child spelling>")],
+def authority() -> NativeShapeAuthority:
+    """Share exact declaration/graph facts; fixture digests are opaque transport facts, verified by Rust consumers."""
+    return NativeShapeAuthority(
+        nodes=[
+            NativeShapeTextNode(key="root", value=NativeShapeText.Text("record<root héllo🙂>")),
+            NativeShapeTextNode(key="child", value=NativeShapeText.Text("record<child spelling>")),
+        ],
+        declarations=[declaration("Root", "model:root", 0), declaration("Child", "model:child", 1)],
+        selections=[NativeShapeSelection(root=0, declarations=Some([1]), nodes=Some([0, 1]), digest=b"shape-control")],
     )
 
 
 def shape_callee(name: str, carrier: int) -> NativeCallee:
-    """Give each shape-bearing path a distinct accessor, carrier and authored span."""
-    return NativeCallee(kind=NativeCalleeKind.ShapeMetadata(name, carrier, shape()), span=location(carrier))
+    """Give each shape-reference path a distinct accessor, carrier and authored span."""
+    return NativeCallee(kind=NativeCalleeKind.ShapeReference(name, carrier, b"shape-control"), span=location(carrier))
 
 
 def original_callee() -> NativeCallee:
@@ -75,7 +72,7 @@ def original_callee() -> NativeCallee:
 
 
 def environment(generator: str, generator_id: int, opened: str, opened_id: int) -> NativeRosterInjected:
-    """Populate generator/open paths and preserve the tuple-bearing closure ABI in the unchanged base."""
+    """Populate generator/open paths and preserve the tuple-bearing closure ABI."""
     closure = NativeRosterClosure(
         evaluator="closure-evaluator", arity=2, consumes=true, exclusive=false, has_exclusive_capture=true,
         transfers=[], span=("closure.incn", 27, 9),
@@ -84,11 +81,6 @@ def environment(generator: str, generator_id: int, opened: str, opened_id: int) 
         generator=Some(shape_callee(generator, generator_id)), closure=Some(closure), shared=true,
         open_callees=[shape_callee(opened, opened_id), original_callee()],
     )
-
-
-def empty_environment() -> NativeRosterInjected:
-    """Construct an environment with no deferred callee fields."""
-    return NativeRosterInjected(generator=None, closure=None, shared=false, open_callees=[])
 
 
 def empty_receipt() -> NativeRosterReceipt:
@@ -104,7 +96,8 @@ def empty_receipt() -> NativeRosterReceipt:
         shared_signatures=[], cloned_signatures=[], panic_signatures=[],
     )
     return NativeRosterReceipt(
-        format=1, declarations=declarations, callables=[], requirements=requirements, injected=[],
+        format=2, declarations=declarations, callables=[], requirements=requirements, injected=[],
+        shape_authority=NativeShapeAuthority(nodes=[], declarations=[], selections=[]),
     )
 
 
@@ -115,8 +108,9 @@ def header_fixture() -> NativeRosterReceipt:
     value.requirements.injected_bodies = [
         ("requirements", environment("requirements-generator", 5, "requirements-open", 6)),
     ]
-    value.requirements.shape_metadata = [("direct", 9, shape())]
+    value.requirements.shape_metadata = [("direct", 9, b"shape-control")]
     value.injected = [("roster", environment("roster-generator", 7, "roster-open", 8))]
+    value.shape_authority = authority()
     return value
 
 
@@ -131,7 +125,7 @@ def empty_callable() -> NativeCallableRecord:
 
 
 def callable_fixture() -> NativeCallableRecord:
-    """Populate the three callable shape paths and one unchanged Value operand call."""
+    """Populate three callable shape paths and one unchanged Value operand call."""
     mut value = empty_callable()
     value.future_callee = Some(shape_callee("future", 1))
     value.injected_call = Some(shape_callee("callable-injected", 2))
@@ -139,45 +133,41 @@ def callable_fixture() -> NativeCallableRecord:
     return value
 
 
-def raw_header() -> WireHeader:
-    """Build a valid empty wire base without using the packer, for refusal mutations."""
-    return WireHeader(
-        version=2, base=empty_receipt(), clone_bounds=[], requirements_injected=[], shape_metadata=[], injected=[],
-    )
-
-
-def raw_callable() -> WireCallable:
-    """Build a valid empty wire callable before adding a competing embedded callee."""
-    return WireCallable(base=empty_callable(), future_callee=None, injected_call=None, native_effects=[])
-
-
-def refusal(result: Result[None, str], expected: str) -> Result[None, str]:
-    """Require the intended primitive-result refusal rather than accepting an unrelated failure."""
-    match result:
-        Ok(_) => return Err("wire control accepted malformed or undrained output")
-        Err(reason) => assert expected in reason, reason
+def check_authority(value: Borrowed[NativeShapeAuthority]) -> Result[None, str]:
+    """Require exact spelling operations, declaration facts and the original ordered selection."""
+    assert len(value.nodes) == 2 and len(value.declarations) == 2 and len(value.selections) == 1
+    assert value.nodes[0].key == "root" and value.nodes[1].key == "child"
+    check_text(value.nodes[0].value, "record<root héllo🙂>")?
+    check_text(value.nodes[1].value, "record<child spelling>")?
+    assert value.declarations[0].name == "Root"
+    assert value.declarations[0].selector == Some("model:root")
+    assert value.declarations[0].spelling == Some(0)
+    assert value.declarations[1].name == "Child"
+    assert value.declarations[1].selector == Some("model:child")
+    assert value.declarations[1].spelling == Some(1)
+    assert value.selections[0].root == 0
+    assert value.selections[0].declarations == Some([1])
+    assert value.selections[0].nodes == Some([0, 1])
+    assert value.selections[0].digest == b"shape-control"
     return Ok(None)
 
 
-def check_shape(value: Borrowed[NativeStoredShape]) -> None:
-    """Require exact spelling/selector values and original closure order after every restored occurrence."""
-    assert value.root.name == "Root"
-    assert value.root.selector == Some("model:root")
-    assert value.root.spelling == Some("record<root spelling>")
-    assert len(value.declarations) == 1
-    assert value.declarations[0].name == "Child"
-    assert value.declarations[0].selector == Some("model:child")
-    assert value.declarations[0].spelling == Some("record<child spelling>")
+def check_text(value: Borrowed[NativeShapeText], expected: str) -> Result[None, str]:
+    """Compare Unicode spelling bytes through the declared text operation."""
+    match value:
+        NativeShapeText.Text(text) => assert text == expected
+        _ => return Err("graph control lost a text operation")
+    return Ok(None)
 
 
 def check_shape_callee(value: Borrowed[NativeCallee], name: str, carrier: int) -> Result[None, str]:
     """Check every original shape-call field, including the independent source coordinates."""
     match value.kind:
-        NativeCalleeKind.ShapeMetadata(accessor, selected, stored) =>
+        NativeCalleeKind.ShapeReference(accessor, selected, digest) =>
             assert accessor == name and selected == carrier
-            check_shape(stored)
-        other => return Err("wire control lost a shape callee")
-    assert value.span.file == "wire-control.incn"
+            assert digest == b"shape-control"
+        _ => return Err("graph control lost a shape reference")
+    assert value.span.file == "graph-control.incn"
     assert value.span.line == carrier and value.span.column == carrier + 1
     return Ok(None)
 
@@ -190,10 +180,10 @@ def check_original(value: Borrowed[NativeCallee]) -> Result[None, str]:
                 NativeOperandKind.Literal(literal) =>
                     match literal:
                         NativeConstant.Text(text) => assert text == "retained literal"
-                        other => return Err("wire control changed the original literal")
-                other => return Err("wire control changed the original operand kind")
+                        _ => return Err("graph control changed the original literal")
+                _ => return Err("graph control changed the original operand kind")
             assert operand.span.line == 70 and operand.span.column == 71
-        other => return Err("wire control changed the original callee kind")
+        _ => return Err("graph control changed the original callee kind")
     assert value.span.line == 71 and value.span.column == 72
     return Ok(None)
 
@@ -201,10 +191,10 @@ def check_original(value: Borrowed[NativeCallee]) -> Result[None, str]:
 def check_environment(
     value: Borrowed[NativeRosterInjected], generator: str, generator_id: int, opened: str, opened_id: int,
 ) -> Result[None, str]:
-    """Check both deferred paths and the unchanged tuple-bearing closure facts."""
+    """Check both reference paths and the unchanged tuple-bearing closure facts."""
     match value.generator:
         Some(callee) => check_shape_callee(callee, generator, generator_id)?
-        None => return Err("wire control lost an environment generator")
+        None => return Err("graph control lost an environment generator")
     assert len(value.open_callees) == 2
     check_shape_callee(value.open_callees[0], opened, opened_id)?
     check_original(value.open_callees[1])?
@@ -215,13 +205,13 @@ def check_environment(
             assert closure.consumes and not closure.exclusive and closure.has_exclusive_capture
             file, line, column = closure.span
             assert file == "closure.incn" and line == 27 and column == 9
-        None => return Err("wire control lost the original closure ABI")
+        None => return Err("graph control lost the original closure ABI")
     return Ok(None)
 
 
 def check_header(value: Borrowed[NativeRosterReceipt]) -> Result[None, str]:
-    """Check all six header shape paths and unrelated metadata after restoration."""
-    assert value.format == 1 and len(value.callables) == 0
+    """Check all six header shape paths and independent metadata after typed reconstruction."""
+    assert value.format == 2 and len(value.callables) == 0
     assert value.declarations.tests == ["kept-test"] and value.declarations.programs == ["kept-program"]
     assert value.requirements.roots == ["kept-root"] and value.requirements.static_loads == [5]
     assert value.requirements.formats == [true] and value.requirements.field_metadata == [(4, 9)]
@@ -235,351 +225,243 @@ def check_header(value: Borrowed[NativeRosterReceipt]) -> Result[None, str]:
     for name, selected in value.injected:
         assert name == "roster"
         check_environment(selected, "roster-generator", 7, "roster-open", 8)?
-    assert len(value.requirements.shape_metadata) == 1
-    for accessor, carrier, stored in value.requirements.shape_metadata:
-        assert accessor == "direct" and carrier == 9
-        check_shape(stored)
+    assert value.requirements.shape_metadata == [("direct", 9, b"shape-control")]
+    check_authority(value.shape_authority)?
     return Ok(None)
 
 
 def check_callable(value: Borrowed[NativeCallableRecord]) -> Result[None, str]:
-    """Check the three callable paths, Value retention and independent declaration metadata."""
+    """Check three callable paths, Value retention and independent declaration metadata."""
     assert value.name == "kept-callable" and value.span.line == 90
     assert value.rust_items == ["kept-rust-item"] and value.signature_lifetimes == [["kept-lifetime"]]
     assert value.retained_result_source == 3
     match value.future_callee:
         Some(callee) => check_shape_callee(callee, "future", 1)?
-        None => return Err("wire control lost the future callee")
+        None => return Err("graph control lost the future callee")
     match value.injected_call:
         Some(callee) => check_shape_callee(callee, "callable-injected", 2)?
-        None => return Err("wire control lost the injected callee")
+        None => return Err("graph control lost the injected callee")
     assert len(value.native_effects) == 2
     check_shape_callee(value.native_effects[0], "effect", 3)?
     check_original(value.native_effects[1])?
     return Ok(None)
 
 
-def check_output_guards(mut wire: NativeRosterWire) -> Result[None, str]:
-    """Every entry point refuses an existing output without appending or replacing another value."""
-    refusal(wire.header(empty_receipt()), "output is still pending")?
-    refusal(wire.callable(empty_callable()), "output is still pending")?
-    refusal(wire.restore_header(raw_header()), "output is still pending")?
-    refusal(wire.restore_callable(raw_callable()), "output is still pending")?
-    assert len(wire.pending_headers) == 1
-    assert len(wire.pending_callables) == 0 and len(wire.restored_headers) == 0
-    assert len(wire.restored_callables) == 0
-    return Ok(None)
-
-
-def round_trip(mut wire: NativeRosterWire) -> Result[None, str]:
-    """Pack and restore all nine paths while proving exact declaration sharing and output consumption."""
-    wire.header(header_fixture())?
-    check_output_guards(wire)?
-    mut header_count = 0
-    for packed in take(wire.pending_headers):
-        assert packed.version == 2
-        assert len(packed.base.requirements.shape_metadata) == 0
-        assert len(packed.base.requirements.clone_bounds) == 0
-        wire.restore_header(packed)?
-        assert len(wire.restored_headers) == 1
-        for restored in take(wire.restored_headers):
-            check_header(restored)?
-            header_count += 1
-    assert header_count == 1
-    wire.callable(callable_fixture())?
-    assert len(wire.pending_callables) == 1
-    mut callable_count = 0
-    for packed in take(wire.pending_callables):
-        assert packed.base.future_callee.is_none() and packed.base.injected_call.is_none()
-        assert len(packed.base.native_effects) == 0
-        wire.restore_callable(packed)?
-        assert len(wire.restored_callables) == 1
-        for restored in take(wire.restored_callables):
-            check_callable(restored)?
-            callable_count += 1
-    assert callable_count == 1
-    assert len(wire.pool.entries) == 2 and len(wire.pool.shapes) == 9
-    assert wire.pool.admitted_shapes == 9 and wire.pool.restored_shapes == 9
-    assert wire.pool.admitted_declarations == 18 and wire.pool.restored_declarations == 18
-    assert wire.pool.restoration_spelling_bytes == wire.pool.admission_spelling_bytes * 9
-    return Ok(None)
-
-
-def header_refusals(mut wire: NativeRosterWire) -> Result[None, str]:
-    """Isolate each deferred header base field, semantic format and wire version refusal."""
-    for mode in range(7):
-        mut packed = raw_header()
-        if mode == 0:
-            packed.base.callables = [empty_callable()]
-        elif mode == 1:
-            packed.base.requirements.clone_bounds = [original_callee()]
-        elif mode == 2:
-            packed.base.requirements.injected_bodies = [("embedded", empty_environment())]
-        elif mode == 3:
-            packed.base.requirements.shape_metadata = [("embedded", 1, shape())]
-        elif mode == 4:
-            packed.base.injected = [("embedded", empty_environment())]
-        elif mode == 5:
-            packed.base.format = 2
-        else:
-            packed.version = 1
-        refusal(wire.restore_header(packed), "embeds deferred facts or has another version")?
-        assert len(wire.restored_headers) == 0
-    return Ok(None)
-
-
-def callable_refusals(mut wire: NativeRosterWire) -> Result[None, str]:
-    """Isolate all three competing callee fields in a wire callable's original base."""
-    for mode in range(3):
-        mut packed = raw_callable()
-        if mode == 0:
-            packed.base.future_callee = Some(original_callee())
-        elif mode == 1:
-            packed.base.injected_call = Some(original_callee())
-        else:
-            packed.base.native_effects = [original_callee()]
-        refusal(wire.restore_callable(packed), "callable embeds deferred callees")?
-        assert len(wire.restored_callables) == 0
-    return Ok(None)
-
-
-def environment_refusals(mut wire: NativeRosterWire) -> Result[None, str]:
-    """Refuse each embedded generator/open field in either named environment map."""
-    for mode in range(4):
-        mut packed = raw_header()
-        mut base = empty_environment()
-        if mode % 2 == 0:
-            base.generator = Some(original_callee())
-        else:
-            base.open_callees = [original_callee()]
-        selected = WireInjected(base=base, generator=None, open_callees=[])
-        if mode < 2:
-            packed.requirements_injected = [("embedded", selected)]
-        else:
-            packed.injected = [("embedded", selected)]
-        refusal(wire.restore_header(packed), "environment embeds deferred callees")?
-        assert len(wire.restored_headers) == 0
-    return Ok(None)
-
-
-def integrated_codec_controls() -> Result[None, str]:
-    """Use the production codec and its exact five-root dictionary for controlled malformed private files."""
-    codec = NativeRosterRowCodec.create()?
-    rows = RecordReceiptRows.create_shapes([
-        ShapeInfo.of[WireHeader](), ShapeInfo.of[WireCallable](), ShapeInfo.of[ShapeDescriptor](),
-        ShapeInfo.of[WireDeclaration](), ShapeInfo.of[SpellingChunk](),
-    ])?
-    selected_roster_controls(codec, rows)?
-    lazy_neighbor_controls(codec, rows)?
-    partition_controls(codec, rows)?
-    row_kind_controls(codec, rows)?
-    return Ok(None)
-
-
 def selected_roster_controls(
     codec: Borrowed[NativeRosterRowCodec], rows: Borrowed[RecordReceiptRows],
 ) -> Result[None, str]:
-    """Restore all nine shape paths through actual files and bind selected positions to their own mapped owners."""
+    """Restore all nine shape paths while binding positions to the directory's own mapped owner."""
     mut value = header_fixture()
     value.callables = [callable_fixture(), empty_callable()]
+    assert len(rows.encode(callable_fixture())?) < 4096
     encoded = codec.encode(value)?
     owner = MappedFile.owned(encoded)?
-    view = match owner.view(0, owner.len()):
-        Some(found) => found
-        None => return Err("roster row control has no complete mapped view")
+    view = complete_view(owner)?
     mut directory = codec.open(view)?
     assert len(directory.ranges) == 2
     check_header(directory.metadata)?
-    ranges = rows.admit(view)?
-    assert len(ranges) == 16
-    offset, size = ranges[0]
-    header = rows.read[WireHeader](view, offset, size)?
-    assert header.shape_count == 9 and header.declaration_count == 2
-    assert header.chunk_count == 2 and header.callable_count == 2
+    assert len(rows.admit(view)?) == 3
     assert codec.callable(directory, -1).is_err()
     assert codec.callable(directory, 2).is_err()
-    # A second live request must not replace the first directory's view or local pool ordinals.
+    # Each callable read uses its directory's retained view; callers preserve that view/range pairing.
     mut other = empty_receipt()
     mut other_callable = empty_callable()
     other_callable.name = "other-request-callable"
     other.callables = [other_callable]
     other_owner = MappedFile.owned(codec.encode(other)?)?
-    other_view = match other_owner.view(0, other_owner.len()):
-        Some(found) => found
-        None => return Err("second roster row control has no complete mapped view")
-    mut other_directory = codec.open(other_view)?
-    selected = codec.callable(directory, 0)?
-    check_callable(selected)?
+    other_view = complete_view(other_owner)?
+    other_directory = codec.open(other_view)?
+    check_callable(read_native_roster_callable(codec, directory, 0)?)?
     plain = codec.callable(directory, 1)?
     assert plain.name == "kept-callable" and plain.future_callee.is_none()
     other_selected = codec.callable(other_directory, 0)?
     assert other_selected.name == "other-request-callable" and other_selected.future_callee.is_none()
+    check_header(directory.metadata)?
+    # Public range metadata still cannot address outside its retained source allocation.
+    for offset, size in [(-1, 1), (view.len(), 1), (0, -1)]:
+        directory.ranges[0] = (offset, size)
+        assert codec.callable(directory, 0).is_err()
     return Ok(None)
 
 
-def partition_header(shapes: int, declarations: int, chunks: int, callables: int) -> WireHeader:
-    """Set only the file partition authority on an otherwise valid empty wire header."""
-    mut header = raw_header()
-    header.shape_count = shapes
-    header.declaration_count = declarations
-    header.chunk_count = chunks
-    header.callable_count = callables
-    return header
+def complete_view(owner: Borrowed[MappedFile]) -> Result[MappedView, str]:
+    """Borrow the fixture owner while returning its independently retained complete mapped range."""
+    match owner.view(0, owner.len()):
+        Some(found) => return Ok(found)
+        None => return Err("roster row control has no complete mapped view")
+
+
+def refuses_file(codec: Borrowed[NativeRosterRowCodec], data: bytes) -> Result[None, str]:
+    """Require file admission to reject a fresh fixture before exposing metadata or selected rows."""
+    owner = MappedFile.owned(data)?
+    view = complete_view(owner)?
+    assert codec.open(view).is_err()
+    return Ok(None)
+
+
+def header_refusals(
+    codec: Borrowed[NativeRosterRowCodec], rows: Borrowed[RecordReceiptRows],
+) -> Result[None, str]:
+    """Refuse missing metadata, wrong roots/dictionaries, old formats and embedded callable rows."""
+    refuses_file(codec, rows.write([])?)?
+    refuses_file(codec, rows.write([rows.encode(empty_callable())?])?)?
+    other_rows = RecordReceiptRows.create[NativeCallableRecord]()?
+    refuses_file(codec, other_rows.write([other_rows.encode(empty_callable())?])?)?
+    mut obsolete = empty_receipt()
+    obsolete.format = 1
+    obsolete_row = rows.encode(obsolete)?
+    assert codec.encode(obsolete).is_err()
+    refuses_file(codec, rows.write([obsolete_row])?)?
+    mut embedded = empty_receipt()
+    embedded.callables = [empty_callable()]
+    refuses_file(codec, rows.write([rows.encode(embedded)?])?)?
+    return Ok(None)
 
 
 def lazy_neighbor_controls(
     codec: Borrowed[NativeRosterRowCodec], rows: Borrowed[RecordReceiptRows],
 ) -> Result[None, str]:
-    """Open a valid directory and read its selected callable before refusing an unopened wrong-root neighbor."""
-    header = partition_header(0, 0, 0, 2)
-    good = rows.encode(raw_callable())?
-    wrong = rows.encode(SpellingChunk(text="this selected row is not a callable"))?
-    owner = MappedFile.owned(rows.write([rows.encode(header)?, good, wrong])?)?
-    view = match owner.view(0, owner.len()):
-        Some(found) => found
-        None => return Err("lazy neighbor control has no complete mapped view")
+    """Read a selected callable before refusing either an unopened wrong root or a corrupt payload."""
+    header = rows.encode(empty_receipt())?
+    good = rows.encode(empty_callable())?
+    wrong = rows.encode(authority())?
+    owner = MappedFile.owned(rows.write([header, good, wrong, b"\x00"])?)?
+    view = complete_view(owner)?
     mut directory = codec.open(view)?
-    assert len(directory.ranges) == 2
-    selected = codec.callable(directory, 0)?
+    assert len(directory.ranges) == 3
+    selected = read_native_roster_callable(codec, directory, 0)?
     assert selected.name == "kept-callable" and len(selected.native_effects) == 0
     assert codec.callable(directory, -1).is_err()
-    assert codec.callable(directory, 2).is_err()
+    assert codec.callable(directory, 3).is_err()
     assert codec.callable(directory, 1).is_err()
+    assert codec.callable(directory, 2).is_err()
+    assert codec.callable(directory, 0)?.name == "kept-callable"
     return Ok(None)
 
 
-def refuses_file(codec: NativeRosterRowCodec, mut data: bytes) -> Result[None, str]:
-    """Require admission to reject a fresh tiny fixture without exposing its metadata or selected owners."""
-    owner = MappedFile.owned(data)?
-    view = match owner.view(0, owner.len()):
-        Some(found) => found
-        None => return Err("malformed roster row control has no complete mapped view")
-    assert codec.open(view).is_err()
-    return Ok(None)
-
-
-def partition_controls(
+def graph_fact_controls(
     codec: Borrowed[NativeRosterRowCodec], rows: Borrowed[RecordReceiptRows],
 ) -> Result[None, str]:
-    """Refuse each negative, excess and overflow-sized count, plus unclaimed trailing rows and a missing header."""
-    for field in range(4):
-        for count in [-1, 1, 9223372036854775807]:
-            mut header = partition_header(0, 0, 0, 0)
-            if field == 0:
-                header.shape_count = count
-            elif field == 1:
-                header.declaration_count = count
-            elif field == 2:
-                header.chunk_count = count
-            else:
-                header.callable_count = count
-            refuses_file(codec, rows.write([rows.encode(header)?])?)?
-    unclaimed = rows.write([rows.encode(partition_header(0, 0, 0, 0))?, rows.encode(raw_callable())?])?
-    refuses_file(codec, unclaimed)?
-    refuses_file(codec, rows.write([])?)?
-    return Ok(None)
-
-
-def row_kind_controls(
-    codec: Borrowed[NativeRosterRowCodec], rows: Borrowed[RecordReceiptRows],
-) -> Result[None, str]:
-    """Keep exact framing/counts while independently substituting a wrong typed root in each eager partition."""
-    wrong_header = rows.write([rows.encode(SpellingChunk(text="not a header"))?])?
-    refuses_file(codec, wrong_header)?
-    wrong_shape = rows.write([
-        rows.encode(partition_header(1, 0, 0, 0))?, rows.encode(SpellingChunk(text="not a descriptor"))?,
-    ])?
-    refuses_file(codec, wrong_shape)?
-    wrong_declaration = rows.write([
-        rows.encode(partition_header(0, 1, 0, 0))?, rows.encode(ShapeDescriptor(root=0, declarations=[]))?,
-    ])?
-    refuses_file(codec, wrong_declaration)?
-    wrong_chunk = rows.write([
-        rows.encode(partition_header(0, 0, 1, 0))?, rows.encode(raw_callable())?,
-    ])?
-    refuses_file(codec, wrong_chunk)?
-    return Ok(None)
-
-
-def spelling_declaration(spelling: Owned[Option[str]]) -> NativeShapeDeclaration:
-    """Keep every nonspelling fact present while testing None and Someempty independently."""
-    return NativeShapeDeclaration(
-        name="Root", identity=Some([1, 2, 3, 4, 5, 6]), renamed_from=[], renamed_from_lifecycle=None,
-        selector=Some("model:010203040506"), spelling=spelling, fields=[], variants=[], identity_absence=None,
-    )
-
-
-def absent_spelling_declaration() -> NativeShapeDeclaration:
-    """Construct the absent spelling without passing a frozen constant through an explicit owned call."""
-    return NativeShapeDeclaration(
-        name="Root", identity=Some([1, 2, 3, 4, 5, 6]), renamed_from=[], renamed_from_lifecycle=None,
-        selector=Some("model:010203040506"), spelling=None, fields=[], variants=[], identity_absence=None,
-    )
-
-
-def spelling_row_controls() -> Result[None, str]:
-    """Prove Unicode range access, actual pack/load/restore, exact absence and malformed reference refusal."""
-    assert not NativeText.is_char_boundary("héllo🙂", 2usize)
-    mut writer = ShapeRows.create()
-    unicode_decl = spelling_declaration(Some("héllo🙂"))
-    writer.pack(unicode_decl)?
-    assert writer.packed_spelling_bytes == 10
-    assert len(writer.pending) == 1 and len(writer.chunks) == 1
-    mut packed: list[WireDeclaration] = []
-    for packed_decl in take(writer.pending):
-        assert packed_decl.base.spelling.is_none() and packed_decl.spelling.is_some()
-        packed.append(packed_decl)
-    chunks = take(writer.chunks)
-    mut reader = ShapeRows.create()
-    reader.load_chunks(chunks)?
-    for wire_decl in take(packed):
-        reader.restore(wire_decl)?
-        for restored_decl in take(reader.restored):
-            assert restored_decl.name == "Root"
-            assert restored_decl.spelling == Some("héllo🙂")
-    assert reader.restored_spelling_bytes == 10
+    """Keep None distinct from empty inventories/text and preserve changed facts sharing a selector."""
+    baseline = rows.encode(header_fixture())?
+    assert len(baseline) < 16384
+    mut changed = header_fixture()
+    changed.shape_authority.declarations[0].name = "RenamedRoot"
+    assert rows.encode(changed)? != baseline
+    changed_owner = MappedFile.owned(codec.encode(changed)?)?
+    changed_view = complete_view(changed_owner)?
+    changed_directory = codec.open(changed_view)?
+    assert changed_directory.metadata.shape_authority.declarations[0].name == "RenamedRoot"
+    assert changed_directory.metadata.shape_authority.declarations[0].selector == Some("model:root")
+    mut exact = header_fixture()
+    exact.shape_authority.nodes[0].value = NativeShapeText.Text("record<root hello🙂>")
+    assert rows.encode(exact)? != baseline
+    exact_owner = MappedFile.owned(codec.encode(exact)?)?
+    exact_view = complete_view(exact_owner)?
+    exact_directory = codec.open(exact_view)?
+    check_text(exact_directory.metadata.shape_authority.nodes[0].value, "record<root hello🙂>")?
     for present in [false, true]:
-        mut rows = ShapeRows.create()
-        mut optional_spelling: Option[str] = None
+        mut value = empty_receipt()
+        mut selected = NativeShapeSelection(root=0, declarations=None, nodes=None, digest=b"optional-control")
+        mut declared = declaration("Root", "same-selector", 0)
+        declared.spelling = None
         if present:
-            optional_spelling = Some("")
-        optional_decl = spelling_declaration(optional_spelling)
-        rows.pack(optional_decl)?
-        assert len(rows.chunks) == 0
-        for optional_wire in take(rows.pending):
-            assert optional_wire.spelling.is_some() == present
-            rows.restore(optional_wire)?
-            for optional_restored in take(rows.restored):
-                assert optional_restored.spelling.is_some() == present
-                if present:
-                    assert optional_restored.spelling == Some("")
-    for index in [-1, 0]:
-        mut rows = ShapeRows.create()
-        invalid_wire = WireDeclaration(base=absent_spelling_declaration(), spelling=Some([index]))
-        assert rows.restore(invalid_wire).is_err()
-    mut competing = ShapeRows.create()
-    competing_wire = WireDeclaration(base=spelling_declaration(Some("embedded")), spelling=None)
-    assert competing.restore(competing_wire).is_err()
-    mut busy = ShapeRows.create()
-    busy.pack(absent_spelling_declaration())?
-    assert busy.pack(absent_spelling_declaration()).is_err()
-    mut empty = ShapeRows.create()
-    pieces = [SpellingChunk(text="")]
-    assert empty.load_chunks(pieces).is_err()
-    assert empty.load_chunks([]).is_err()
-    mut used = ShapeRows.create()
-    used.restore(WireDeclaration(base=absent_spelling_declaration(), spelling=None))?
-    for used_decl in take(used.restored):
-        assert used_decl.spelling.is_none()
-    assert used.load_chunks([]).is_err()
-    # A second reference to the same physical byte cannot amplify the restored unique declaration pool.
-    mut bounded = ShapeRows.create()
-    one_byte = [SpellingChunk(text="x")]
-    bounded.load_chunks(one_byte)?
-    first_reference = WireDeclaration(base=absent_spelling_declaration(), spelling=Some([0]))
-    bounded.restore(first_reference)?
-    for first_restored in take(bounded.restored):
-        assert first_restored.spelling == Some("x")
-    repeated_reference = WireDeclaration(base=absent_spelling_declaration(), spelling=Some([0]))
-    assert bounded.restore(repeated_reference).is_err()
+            declared.spelling = Some(0)
+            selected.declarations = Some([])
+            selected.nodes = Some([])
+        value.shape_authority = NativeShapeAuthority(
+            nodes=[NativeShapeTextNode(key="empty", value=NativeShapeText.Text(""))],
+            declarations=[declared], selections=[selected],
+        )
+        owner = MappedFile.owned(codec.encode(value)?)?
+        view = complete_view(owner)?
+        directory = codec.open(view)?
+        restored = directory.metadata.shape_authority
+        assert restored.declarations[0].spelling.is_some() == present
+        assert restored.selections[0].declarations.is_some() == present
+        assert restored.selections[0].nodes.is_some() == present
+        if present:
+            assert restored.declarations[0].spelling == Some(0)
+            assert restored.selections[0].declarations == Some([])
+            assert restored.selections[0].nodes == Some([])
+        check_text(restored.nodes[0].value, "")?
+    return Ok(None)
+
+
+def graph_operation_controls(codec: Borrowed[NativeRosterRowCodec]) -> Result[None, str]:
+    """Retain nominal, ordered union and unavailable operations alongside exact text and sequence controls."""
+    mut value = header_fixture()
+    value.shape_authority.nodes.extend([
+        NativeShapeTextNode(key="nominal", value=NativeShapeText.Nominal(1)),
+        NativeShapeTextNode(key="union", value=NativeShapeText.Union([2, 0])),
+        NativeShapeTextNode(key="unavailable", value=NativeShapeText.Unavailable),
+    ])
+    owner = MappedFile.owned(codec.encode(value)?)?
+    view = complete_view(owner)?
+    directory = codec.open(view)?
+    restored = directory.metadata.shape_authority
+    assert len(restored.nodes) == 5
+    match restored.nodes[2].value:
+        NativeShapeText.Nominal(index) => assert index == 1
+        _ => return Err("graph control lost a nominal operation")
+    match restored.nodes[3].value:
+        NativeShapeText.Union(members) => assert members == [2, 0]
+        _ => return Err("graph control changed ordered union members")
+    match restored.nodes[4].value:
+        NativeShapeText.Unavailable => assert restored.nodes[4].key == "unavailable"
+        _ => return Err("graph control lost explicit unavailability")
+    return Ok(None)
+
+
+def deep_graph_controls(
+    codec: Borrowed[NativeRosterRowCodec], rows: Borrowed[RecordReceiptRows],
+) -> Result[None, str]:
+    """Encode 31 repeated-child levels once each; expanded spelling would exceed a billion leaves."""
+    mut value = empty_receipt()
+    mut graph: list[NativeShapeTextNode] = []
+    mut declarations: list[NativeShapeDeclaration] = []
+    mut closure: list[int] = []
+    mut nodes: list[int] = []
+    for level in range(31):
+        mut operation = NativeShapeText.Text("int")
+        if level < 30:
+            operation = NativeShapeText.Sequence("tuple<", ",", ">", [level + 1, level + 1])
+        graph.append(NativeShapeTextNode(key=f"level{level}", value=operation))
+        mut declared = declaration(f"Level{level}", f"type{level}", level)
+        if level < 30:
+            declared.reaches = [f"type{level + 1}"]
+        declarations.append(declared)
+        nodes.append(level)
+        if level > 0:
+            closure.append(level)
+    value.shape_authority = NativeShapeAuthority(
+        nodes=graph, declarations=declarations,
+        selections=[NativeShapeSelection(
+            root=0, declarations=Some(closure), nodes=Some(nodes), digest=b"deep-control",
+        )],
+    )
+    encoded_header = rows.encode(value)?
+    assert len(encoded_header) < 32768
+    owner = MappedFile.owned(codec.encode(value)?)?
+    view = complete_view(owner)?
+    directory = codec.open(view)?
+    restored = directory.metadata.shape_authority
+    assert len(restored.nodes) == 31 and len(restored.declarations) == 31
+    assert restored.selections[0].root == 0 and restored.selections[0].digest == b"deep-control"
+    assert restored.selections[0].declarations == Some([level for level in range(1, 31)])
+    assert restored.selections[0].nodes == Some([level for level in range(31)])
+    for level in range(31):
+        assert restored.nodes[level].key == f"level{level}"
+        assert restored.declarations[level].spelling == Some(level)
+        assert restored.declarations[level].selector == Some(f"type{level}")
+        if level < 30:
+            assert restored.declarations[level].reaches == [f"type{level + 1}"]
+            match restored.nodes[level].value:
+                NativeShapeText.Sequence(prefix, separator, suffix, children) =>
+                    assert prefix == "tuple<" and separator == "," and suffix == ">"
+                    assert children == [level + 1, level + 1]
+                _ => return Err("deep graph control lost a repeated-child operation")
+        else:
+            assert len(restored.declarations[level].reaches) == 0
+            check_text(restored.nodes[level].value, "int")?
     return Ok(None)

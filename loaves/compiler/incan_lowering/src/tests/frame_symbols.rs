@@ -11,7 +11,7 @@ use incan_semantics_core::{
 };
 
 use super::bodies::empty_body;
-use crate::classes::function_name;
+use crate::classes::{function_name, written_function_name};
 
 /// The module `store` holding `frames`, as the unit that declares them.
 fn declaring(frames: Vec<Body>) -> BodyIrModule {
@@ -347,4 +347,17 @@ fn a_moved_generic_instance_keeps_its_frame_symbol() {
     let named = function_name(&before, &before.bodies[0]);
     assert_eq!(named, function_name(&after, &after.bodies[0]));
     assert!(named.ends_with("_named_3_int") && !named.contains("356"), "{named}");
+}
+
+/// A Rust crate that shares the unit declares a function of another module before its body is checked, so the written
+/// signature alone gives the name its frame has.
+#[test]
+fn a_written_signature_names_the_frame_of_another_module() -> Result<(), &'static str> {
+    let module = consumer(vec![pick(10, 20, vec![parameter(1, int()), parameter(2, text())])]);
+    let body = &module.bodies[0];
+    let identity = body.canonical.as_ref().ok_or("the function has no identity")?;
+    let parameters = [int(), text()];
+    let written = written_function_name(identity, &parameters, &body.return_type);
+    assert_eq!(written, Some(function_name(&module, body)));
+    Ok(())
 }

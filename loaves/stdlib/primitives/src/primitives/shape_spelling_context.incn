@@ -1,0 +1,206 @@
+"""Share immutable observation conditions without copying growing ancestor or suffix collections."""
+
+
+pub class SpellingConditions:
+    """Own interned fixed-width tries for one spelling observation, released with its renderer.
+
+    Root zero is empty. Other roots name immutable nodes: internal nodes hold two child IDs and a lazy value
+    bias; leaves hold one observed absolute nominal position. Guard sets use the same structure with value one.
+    Ordinals are checked nonnegative native graph indices, so every path has exactly 63 bits. Changes copy at
+    most that fixed path and share all other nodes. No operation follows the native call stack.
+    """
+
+    nodes: list[tuple[int, int, int, int]]
+    interned: dict[tuple[int, int, int, int], int]
+    widths: list[int]
+    intersections: dict[tuple[int, int], bool]
+    work: int = 0
+
+    @staticmethod
+    pub def create(node_count: int) -> Self:
+        """Use one fixed ordinal width for all graph sizes, including paired work-growth controls.
+
+        The graph's admitted node count is intentionally unused: its native signed ordinal width supplies the
+        bound, and keeping this argument makes that input boundary explicit without changing paired trie depth.
+        """
+        mut widths: list[int] = []
+        mut width = 1
+        for position in range(63):
+            widths.append(width)
+            if position < 62:
+                width *= 2
+        return SpellingConditions(nodes=[(0, 0, 0, 0)], interned={}, widths=widths, intersections={})
+
+    pub def guard_add(mut self, root: int, anchor: int) -> int:
+        """Return a set containing the anchor while sharing every unaffected suffix subtree."""
+        return self.replace(root, anchor, 1, false)
+
+    pub def guard_remove(mut self, root: int, anchor: int) -> int:
+        """Return a set without the anchor; removing the final leaf restores empty root zero."""
+        return self.replace(root, anchor, 0, true)
+
+    pub def guard_union(mut self, left: int, right: int) -> int:
+        """Combine absence conditions, reusing equal or empty immutable subtrees immediately."""
+        return self.merge(left, right)
+
+    pub def positive_add(mut self, root: int, anchor: int, position: int) -> int:
+        """Record an anchor's observed absolute position without copying other observations."""
+        return self.replace(root, anchor, position, false)
+
+    pub def positive_remove(mut self, root: int, anchor: int) -> int:
+        """Remove a dependency bound by the nominal part currently being completed."""
+        return self.replace(root, anchor, 0, true)
+
+    pub def positive_union(mut self, left: int, right: int) -> int:
+        """Combine observations from one active path; overlapping anchor positions must already agree.
+
+        The renderer shifts a reused child's observations into its actual entry depth before combining them.
+        Thus an overlap is the same active anchor at the same absolute position; either leaf is equivalent.
+        """
+        return self.merge(left, right)
+
+    pub def positive_shift(mut self, root: int, delta: int) -> int:
+        """Shift every observed absolute position through one lazy root bias in constant work and storage."""
+        if root == 0 or delta == 0:
+            return root
+        self.work += 1
+        left, right, value, bias = self.nodes[root]
+        if left < 0:
+            return self.node(-1, -1, value + delta, 0)
+        return self.node(left, right, 0, bias + delta)
+
+    pub def positives_match(
+        mut self, root: int, active: Borrowed[dict[int, int]], entry_depth: int, actual_depth: int,
+    ) -> bool:
+        """Check only emitted back-reference dependencies, translating their saved entry depth.
+
+        Each positive leaf represents an outgoing reference that contributes to the result. Traversal therefore
+        follows observed dependencies rather than all nominal declarations or all active ancestors.
+        """
+        mut pending: list[tuple[int, int, int, int]] = [(root, 0, 62, 0)]
+        delta = actual_depth - entry_depth
+        while len(pending) > 0:
+            self.work += 1
+            selected, anchor, level, inherited = pending.pop()
+            if selected == 0:
+                continue
+            left, right, value, bias = self.nodes[selected]
+            if left < 0:
+                if anchor not in active or active[anchor] != value + inherited + delta:
+                    return false
+            else:
+                offset = inherited + bias
+                if right != 0:
+                    pending.append((right, anchor + self.widths[level], level - 1, offset))
+                if left != 0:
+                    pending.append((left, anchor, level - 1, offset))
+        return true
+
+    pub def guard_matches(mut self, root: int, active_root: int) -> bool:
+        """Require every absent anchor to stay absent, caching immutable subtree intersections.
+
+        Active roots change persistently on entry and cleanup. Subpair results remain valid across those changes,
+        so a shared negative suffix is not scanned again merely because one unrelated anchor was pushed.
+        """
+        mut pending: list[tuple[int, int, bool]] = [(root, active_root, false)]
+        while len(pending) > 0:
+            self.work += 1
+            left, right, finished = pending.pop()
+            key = (left, right)
+            if key in self.intersections:
+                continue
+            if left == 0 or right == 0:
+                self.intersections[key] = false
+            elif left == right:
+                self.intersections[key] = true
+            elif self.nodes[left][0] < 0:
+                self.intersections[key] = true
+            else:
+                first = (self.nodes[left][0], self.nodes[right][0])
+                second = (self.nodes[left][1], self.nodes[right][1])
+                if finished:
+                    self.intersections[key] = self.intersections[first] or self.intersections[second]
+                else:
+                    pending.append((left, right, true))
+                    pending.append((second[0], second[1], false))
+                    pending.append((first[0], first[1], false))
+        return not self.intersections[(root, active_root)]
+
+    pub def storage_count(self) -> int:
+        """Count retained trie nodes, interning keys and immutable intersection-cache entries."""
+        return len(self.nodes) + len(self.interned) + len(self.intersections)
+
+    pub def work_count(self) -> int:
+        """Return actual trie operations for source-local preparation growth controls."""
+        return self.work
+
+    def node(mut self, left: int, right: int, value: int, bias: int) -> int:
+        """Intern one immutable scalar node; an internal node without children is the shared empty root."""
+        self.work += 1
+        if left == 0 and right == 0:
+            return 0
+        key = (left, right, value, bias)
+        if key not in self.interned:
+            self.interned[key] = len(self.nodes)
+            self.nodes.append(key)
+        return self.interned[key] + 0
+
+    def branches(mut self, root: int) -> tuple[int, int]:
+        """Expose two child handles while pushing a lazy value bias only across the visited branch boundary."""
+        if root == 0:
+            return (0, 0)
+        left, right, value, bias = self.nodes[root]
+        return (self.positive_shift(left, bias), self.positive_shift(right, bias))
+
+    def replace(mut self, root: int, anchor: int, value: int, remove: bool) -> int:
+        """Copy one fixed-width path iteratively, retaining untouched sibling IDs at every level."""
+        mut selected = root + 0
+        mut pending: list[tuple[int, int]] = []
+        mut level = 62
+        while level >= 0:
+            self.work += 1
+            left, right = self.branches(selected)
+            bit = (anchor // self.widths[level]) % 2
+            if bit == 0:
+                pending.append((right, bit))
+                selected = left
+            else:
+                pending.append((left, bit))
+                selected = right
+            level -= 1
+        if remove:
+            selected = 0
+        else:
+            selected = self.node(-1, -1, value, 0)
+        while len(pending) > 0:
+            sibling, bit = pending.pop()
+            if bit == 0:
+                selected = self.node(selected, sibling, 0, 0)
+            else:
+                selected = self.node(sibling, selected, 0, 0)
+        return selected
+
+    def merge(mut self, left: int, right: int) -> int:
+        """Union immutable tries with an explicit postorder stack and shared-subtree short circuits."""
+        mut pending: list[tuple[int, int, bool]] = [(left, right, false)]
+        mut results: list[int] = []
+        while len(pending) > 0:
+            self.work += 1
+            first, second, finished = pending.pop()
+            if first == 0:
+                results.append(second)
+            elif second == 0 or first == second:
+                results.append(first)
+            elif self.nodes[first][0] < 0:
+                results.append(first)
+            elif finished:
+                last = results.pop()
+                earlier = results.pop()
+                results.append(self.node(earlier, last, 0, 0))
+            else:
+                first_left, first_right = self.branches(first)
+                second_left, second_right = self.branches(second)
+                pending.append((first, second, true))
+                pending.append((first_right, second_right, false))
+                pending.append((first_left, second_left, false))
+        return results.pop()

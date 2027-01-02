@@ -5,9 +5,10 @@ use std::cell::OnceCell;
 use internal_models_bindings::MappedView;
 
 use super::{
-    capture_native_external_function, capture_native_function, restore_native_external_function,
-    restore_native_function,
+    capture_native_external_function, capture_native_function_with_callees, capture_native_shape_callee,
+    restore_native_external_function, restore_native_function_with_callees, restore_native_shape_callee,
 };
+use crate::shape_authority::{ShapeAuthority, ShapeAuthorityBuilder};
 use crate::{ExternalFunction, Function};
 
 thread_local! {
@@ -50,9 +51,15 @@ pub fn staged_native_product_schema() -> Result<Vec<u8>, String> {
 
 /// Walk one changed function and its runtime facts directly to a bare declared cell. No schema or writer-side
 /// reconstruction belongs to an individual product.
-pub fn encode_staged_native_product(function: &Function, externals: &[ExternalFunction]) -> Result<Vec<u8>, String> {
+pub fn encode_staged_native_product(
+    function: &Function,
+    externals: &[ExternalFunction],
+    shapes: &mut ShapeAuthorityBuilder,
+) -> Result<Vec<u8>, String> {
     let value = internal_models::NativeStagedProduct {
-        function: capture_native_function(function)?,
+        function: capture_native_function_with_callees(function, &mut |callee| {
+            capture_native_shape_callee(callee, shapes)
+        })?,
         externals: externals
             .iter()
             .map(capture_native_external_function)
@@ -64,26 +71,37 @@ pub fn encode_staged_native_product(function: &Function, externals: &[ExternalFu
 }
 
 /// Restore one owned selected function under the shared current dictionary, on its own extent-sized allowance.
-pub fn decode_staged_native_product(bytes: Vec<u8>) -> Result<(Function, Vec<ExternalFunction>), String> {
+pub fn decode_staged_native_product(
+    bytes: Vec<u8>,
+    shapes: &ShapeAuthority,
+) -> Result<(Function, Vec<ExternalFunction>), String> {
     let value = with_codec(|codec| {
         incan_semantics_core::incan_call!(internal_models::decode_prepared_native_staged_product(codec, bytes))
     })?;
-    restore_product(value)
+    restore_product(value, shapes)
 }
 
 /// Restore one selected immutable mapped function without copying its bytes or rereading the file schema.
-pub fn decode_staged_native_product_view(view: MappedView) -> Result<(Function, Vec<ExternalFunction>), String> {
+pub fn decode_staged_native_product_view(
+    view: MappedView,
+    shapes: &ShapeAuthority,
+) -> Result<(Function, Vec<ExternalFunction>), String> {
     let value = with_codec(|codec| {
         incan_semantics_core::incan_call!(internal_models::decode_prepared_native_staged_product_view(codec, view))
     })?;
-    restore_product(value)
+    restore_product(value, shapes)
 }
 
 /// Move all selected function facts into native owners while sharing their immutable source-file handles.
-fn restore_product(value: internal_models::NativeStagedProduct) -> Result<(Function, Vec<ExternalFunction>), String> {
+fn restore_product(
+    value: internal_models::NativeStagedProduct,
+    shapes: &ShapeAuthority,
+) -> Result<(Function, Vec<ExternalFunction>), String> {
     crate::span_file::with_decoded_span_files(|| {
         Ok((
-            restore_native_function(value.function)?,
+            restore_native_function_with_callees(value.function, &mut |callee| {
+                restore_native_shape_callee(callee, shapes)
+            })?,
             value
                 .externals
                 .into_iter()

@@ -25,13 +25,15 @@ mod receipts;
 
 #[path = "prepared_staged_retained.rs"]
 mod retained;
+#[path = "prepared_staged_shapes.rs"]
+mod shapes;
 
 use retained::RetainedCache;
 
 /// The file that carries a unit's staged products beside its native handoff.
 const PRODUCTS: &str = "native-products";
 /// One private format header followed by its canonical schema-only Crumb envelope and bare extent-addressed cells.
-const PRODUCTS_MAGIC: &[u8] = b"incan.native-products/2\n";
+const PRODUCTS_MAGIC: &[u8] = b"incan.native-products/3\n";
 /// Bound retained selected bodies by their encoded input extents and entry count, independently of total unit size.
 const BODY_CACHE_BYTES: usize = 67_108_864;
 const BODY_CACHE_ROWS: usize = 64;
@@ -179,6 +181,13 @@ pub(super) struct StagedProducts {
     opened: Mutex<BodyCache>,
     cache_ready: Condvar,
     retained: Mutex<RetainedCache>,
+    /// Append-only compact facts while producing this request, without any thread-confined Incan dictionary.
+    shapes: Mutex<Option<incan_mir_plan_native::shape_authority::ShapeAuthorityBuilder>>,
+    frozen_shapes: OnceLock<Result<Arc<incan_mir_plan_native::shape_authority::ShapeAuthority>, String>>,
+    /// The one admitted immutable authority when reopening a detached request.
+    admitted_shapes: Option<Arc<incan_mir_plan_native::shape_authority::ShapeAuthority>>,
+    /// A sealed file receives exactly one authority/footer and cannot accept a later body.
+    sealed: OnceLock<Result<(), String>>,
 }
 
 /// The one place a unit's staged products are written.
@@ -199,6 +208,10 @@ impl Default for StagedProducts {
             opened: Mutex::default(),
             cache_ready: Condvar::new(),
             retained: Mutex::default(),
+            shapes: Mutex::new(Some(Default::default())),
+            frozen_shapes: OnceLock::new(),
+            admitted_shapes: None,
+            sealed: OnceLock::new(),
         }
     }
 }
@@ -236,9 +249,11 @@ impl StagedProducts {
                 "native products have an unsupported or truncated schema header; rebuild the native request",
             ));
         }
+        let (authority, body_end) = shapes::read_footer(view.0.as_bytes(), expected.len()).map_err(io::Error::other)?;
         let products = Self {
-            end: u64::try_from(view.0.as_bytes().len()).map_err(io::Error::other)?,
+            end: body_end,
             store: ProductStore::Mapped(view),
+            admitted_shapes: Some(Arc::new(authority)),
             ..Self::default()
         };
         #[cfg(test)]
@@ -248,6 +263,19 @@ impl StagedProducts {
 
     /// Leave the products where a native handoff's reader finds them.
     pub(super) fn transfer(&self, directory: &Path) -> io::Result<()> {
+        if let ProductStore::File(file) = &self.store {
+            return self
+                .sealed
+                .get_or_init(|| {
+                    if file.metadata().map_err(|why| why.to_string())?.len() != self.end {
+                        return Err("INCAN-NATIVE-SHAPE-AUTHORITY: native products changed before shape sealing; rebuild the native request".into());
+                    }
+                    shapes::write_footer(&mut &*file, self.authority()?.as_ref()).map_err(|why| why.to_string())
+                })
+                .as_ref()
+                .map(|_| ())
+                .map_err(|why| io::Error::other(why.clone()));
+        }
         let ProductStore::Memory(bytes) = &self.store else {
             return Ok(());
         };
@@ -260,6 +288,9 @@ impl StagedProducts {
         } else {
             file.write_all(bytes)?;
         }
+        shapes::write_footer(&mut file, self.authority().map_err(io::Error::other)?.as_ref())
+            .map_err(io::Error::other)?;
+        let _ = self.sealed.set(Ok(()));
         file.flush()
     }
 
@@ -297,7 +328,7 @@ impl StagedProducts {
         frame_body("encoded", &function.name);
         #[cfg(test)]
         self.counts.functions_encoded.fetch_add(1, Ordering::Relaxed);
-        let payload = incan_mir_plan_native::encode_staged_native_product(function, externals)
+        let payload = incan_mir_plan_native::encode_staged_native_product(function, externals, self.capture_shapes()?)
             .map_err(|why| format!("cannot encode staged product of {}: {why}", function.name))?;
         self.write(&function.name, &[&payload], &named_cells(function))
             .map(NativeProduct::Lowered)
@@ -308,13 +339,13 @@ impl StagedProducts {
         frame_body("encoded", &function.name);
         #[cfg(test)]
         self.counts.functions_encoded.fetch_add(1, Ordering::Relaxed);
-        let payload = incan_mir_plan_native::encode_staged_native_product(function, &[])
+        let payload = incan_mir_plan_native::encode_staged_native_product(function, &[], self.capture_shapes()?)
             .map_err(|why| format!("cannot encode placed product of {}: {why}", function.name))?;
         self.write(&function.name, &[&payload], &named_cells(function))
             .map(NativeProduct::Placed)
     }
 
-    /// Stage unchanged publication bytes beside one typed placement row; executable functions are never encoded.
+    /// Factor an unchanged publication into this request's authority; its function producer is never rerun.
     pub(super) fn retain(
         &mut self,
         function: &Function,
@@ -323,11 +354,15 @@ impl StagedProducts {
         helpers: &[Function],
     ) -> Result<Vec<NativeProduct>, String> {
         frame_body("retained", &function.name);
+        let record = incan_mir_plan_native::records::shape_authority::factor_retained_shape_authority(
+            record,
+            self.capture_shapes()?,
+        )?;
         let header = retained::encode(frame)?;
         let length = u64::try_from(header.len())
             .map_err(|why| why.to_string())?
             .to_le_bytes();
-        let extent = self.write(&function.name, &[&length, &header, record], &[])?;
+        let extent = self.write(&function.name, &[&length, &header, &record], &[])?;
         std::iter::once(function)
             .chain(helpers)
             .enumerate()
@@ -337,6 +372,11 @@ impl StagedProducts {
 
     /// Append one payload to the store, with the static cells its functions name.
     fn write(&mut self, name: &str, parts: &[&[u8]], cells: &[i64]) -> Result<ProductExtent, String> {
+        if self.sealed.get().is_some() {
+            return Err(
+                "INCAN-NATIVE-SHAPE-AUTHORITY: native products already have a sealed shape authority; finish body staging before transfer".into(),
+            );
+        }
         self.ensure_header()?;
         let mut digest = WireDigest::new(io::sink());
         let mut size = 0;
@@ -422,6 +462,10 @@ impl StagedProducts {
 
     /// Authenticate and reconstruct one selected bare cell. A reopened file's shared mapping avoids a payload copy.
     fn decode(&self, extent: &ProductExtent) -> Result<FrameProduct, String> {
+        let size = u64::try_from(extent.size).map_err(|why| why.to_string())?;
+        if extent.offset.checked_add(size).is_none_or(|end| end > self.end) {
+            return Err("INCAN-NATIVE-SHAPE-AUTHORITY: selected body extent reaches outside its body region; rebuild the native request".into());
+        }
         #[cfg(test)]
         self.counts.rows_checked.fetch_add(1, Ordering::Relaxed);
         if let ProductStore::Mapped(view) = &self.store {
@@ -433,9 +477,9 @@ impl StagedProducts {
             let size = i64::try_from(extent.size).map_err(|why| why.to_string())?;
             let selected = incan_semantics_core::incan_call!(internal_models_bindings::slice_view(view, offset, size))
                 .ok_or("staged product lies outside its mapping")?;
-            return incan_mir_plan_native::decode_staged_native_product_view(selected);
+            return incan_mir_plan_native::decode_staged_native_product_view(selected, self.authority()?.as_ref());
         }
-        incan_mir_plan_native::decode_staged_native_product(self.bytes(extent)?)
+        incan_mir_plan_native::decode_staged_native_product(self.bytes(extent)?, self.authority()?.as_ref())
     }
 
     /// Cache only selected final bodies under this request's immutable generation, placement and redirect context.
@@ -621,7 +665,25 @@ mod cell_tests {
                 references: Vec::new(),
                 declared: None,
             };
-            let rows = staged.retain(&reading(slot), b"record", &frame, &[])?;
+            let function = reading(slot);
+            let references = incan_mir_plan_native::product_nominals(&function, &[], &[])?;
+            let nominals = references
+                .iter()
+                .map(|reference| incan_mir_plan_native::ProductNominal {
+                    kind: reference.kind,
+                    identity: format!("cell:{}", reference.index),
+                    digest: "current".into(),
+                })
+                .collect::<Vec<_>>();
+            let body = incan_mir_plan_native::encode_product(&function, &[], &nominals, &[])?;
+            let record = incan_mir_plan_native::PlanFunctionRecord {
+                inputs: vec!["staged-static-cell-control".into()],
+                requests: Vec::new(),
+                digest: incan_mir_plan_native::plan_function_digest(&body, &[])?,
+                function: body,
+            };
+            let record = incan_mir_plan_native::encode_plan_function_record(&record)?;
+            let rows = staged.retain(&function, &record, &frame, &[])?;
             rows.first()
                 .copied()
                 .map(cells)
@@ -631,6 +693,7 @@ mod cell_tests {
         assert!(reused(Some(0))? == lowered_at_0);
         assert!(reused(None)?.is_none());
         verify_selected_product_rows()?;
+        verify_shape_product_authority()?;
         verify_inflight_body_reuse()?;
         verify_retained_selection()?;
         super::super::native_bodies::verify_native_receipt()?;
@@ -748,6 +811,130 @@ mod cell_tests {
         );
         let partial = Some(groups[0][..1].to_vec());
         assert!(super::DeclaredFrame::retained(&owner, Vec::new(), &helpers, partial, &Default::default()).is_err());
+        Ok(())
+    }
+
+    /// Fresh rows and unchanged publications share one sealed graph, while the original publication remains
+    /// self-contained.
+    fn verify_shape_product_authority() -> Result<(), String> {
+        use incan_mir_plan_native::{EventReference, NominalKind, ProductNominal};
+        use incan_mir_plan_native::{ShapeDeclaration, ShapeText, ShapeTextNode, StoredShape};
+
+        let mut function = reading(None);
+        let mut shape = StoredShape {
+            root: ShapeDeclaration {
+                name: "Root".into(),
+                identity: None,
+                renamed_from: Vec::new(),
+                renamed_from_lifecycle: None,
+                selector: Some("record@010203040506".into()),
+                spelling: Some(0),
+                reaches: Vec::new(),
+                fields: Vec::new(),
+                variants: Vec::new(),
+                identity_absence: Some("test control".into()),
+            },
+            declarations: Vec::new(),
+            spelling_graph: (0..=30)
+                .map(|level| ShapeTextNode {
+                    key: format!("level{level:02}"),
+                    value: if level == 30 {
+                        ShapeText::Text("int".into())
+                    } else {
+                        ShapeText::Sequence("tuple<".into(), ",".into(), ">".into(), vec![level + 1, level + 1])
+                    },
+                })
+                .collect(),
+        };
+        shape.root.selector = Some("type00".into());
+        shape.root.reaches = vec!["type01".into()];
+        shape.declarations = (1..=30)
+            .map(|level| {
+                let mut declaration = shape.root.clone();
+                declaration.name = format!("Level{level}");
+                declaration.selector = Some(format!("type{level:02}"));
+                declaration.spelling = Some(level);
+                declaration.reaches = if level == 30 {
+                    Vec::new()
+                } else {
+                    vec![format!("type{:02}", level + 1)]
+                };
+                declaration
+            })
+            .collect();
+        function.blocks[0].terminator.kind = TerminatorKind::Call(
+            Callee {
+                kind: CalleeKind::ShapeMetadata("Root".into(), 1, shape.into()),
+                span: function.span.clone(),
+            },
+            Vec::new(),
+            place(0, &function.span),
+            1,
+            Unwind::Continue,
+        );
+        let mut staged = StagedProducts::default();
+        let rows = (0..32)
+            .map(|_| staged.stage(&function, &[]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let identities = [ProductNominal {
+            kind: NominalKind::Model,
+            identity: "shape-info".into(),
+            digest: "current".into(),
+        }];
+        let body = incan_mir_plan_native::encode_product(&function, &[], &identities, &[])?;
+        let publication =
+            incan_mir_plan_native::encode_plan_function_record(&incan_mir_plan_native::PlanFunctionRecord {
+                inputs: vec!["shape-control".into()],
+                requests: Vec::new(),
+                digest: incan_mir_plan_native::plan_function_digest(&body, &[])?,
+                function: body.clone(),
+            })?;
+        let references = [EventReference {
+            kind: "model".into(),
+            index: 1,
+            name: String::new(),
+        }];
+        let frame = RetainedFrame {
+            placement: RecordPlacement::Kept,
+            references: references.to_vec(),
+            declared: None,
+        };
+        let retained = staged.retain(&function, &publication, &frame, &[])?;
+        assert_eq!(
+            (
+                staged.authority()?.nodes().len(),
+                staged.authority()?.declarations().len(),
+                staged.authority()?.selections().len()
+            ),
+            (31, 31, 1)
+        );
+        assert!(
+            staged.authority()?.selections()[0].declarations.is_none()
+                && staged.authority()?.selections()[0].nodes.is_none()
+        );
+        assert!(staged.read(&rows[0])?.0 == function);
+        let nominal = [incan_mir_plan_native::NominalReference::unnamed(NominalKind::Model, 1)];
+        assert!(incan_mir_plan_native::decode_product(&body, &nominal)?.0 == function);
+        assert_eq!(
+            incan_mir_plan_native::decode_plan_function_record(&publication)?.function,
+            body
+        );
+        let scratch = ProductDirectory::create()?;
+        staged.transfer(&scratch.0).map_err(|why| why.to_string())?;
+        let size = std::fs::metadata(scratch.0.join(super::PRODUCTS))
+            .map_err(|why| why.to_string())?
+            .len();
+        assert!(size < 262_144);
+        let mapped = StagedProducts::reopen(&scratch.0).map_err(|why| why.to_string())?;
+        assert!(mapped.read(&rows[31])?.0 == function);
+        let opened = mapped.take_retained(&retained[0], |(function, externals)| {
+            Ok((
+                incan_mir_plan_native::FunctionSlot::from(function).share_body(),
+                externals,
+            ))
+        })?;
+        assert!(**opened.0 == function);
+        assert_eq!(staged.counts().functions_encoded, 32);
         Ok(())
     }
 
@@ -906,6 +1093,14 @@ mod cell_tests {
         // ---- File schema: every earlier, truncated or foreign dictionary is refused before a row is read. ----
         let header = super::product_header()?;
         for invalid in [b"old native products".as_slice(), &header[..header.len() - 1]] {
+            std::fs::write(&path, invalid).map_err(|why| why.to_string())?;
+            assert!(StagedProducts::reopen(&scratch.0).is_err());
+        }
+        // ---- Shared authority: a truncated or damaged footer is refused before selecting any body. ----
+        let mut damaged_footer = bytes.clone();
+        let last = damaged_footer.len() - 1;
+        damaged_footer[last] ^= 1;
+        for invalid in [&bytes[..bytes.len() - 1], damaged_footer.as_slice()] {
             std::fs::write(&path, invalid).map_err(|why| why.to_string())?;
             assert!(StagedProducts::reopen(&scratch.0).is_err());
         }

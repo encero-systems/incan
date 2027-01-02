@@ -206,6 +206,7 @@ pub fn emit_field_metadata(
 ) -> Result<bool, String> {
     let (info, name) = field_metadata_carrier(builder.nominals(), owner)?;
     let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(info, name.into())]);
+    crate::stored_shape_runtime::retain_field_view(builder, &ty)?;
     let mut output = temporary(builder, ty.clone(), span);
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;

@@ -9,10 +9,11 @@ from pub::incan_registry_contract import (
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 from installed_registry_files import (
     IndexOrigins, TypedFacts, installed_registry, own_receipt, own_seed_registry, record_publishers,
-    select_seed_registry, typed_facts, write_registry, write_selection,
+    typed_facts, write_registry, write_selection,
 )
 from registry_checksums import prepare_seed_registry
-from release_helpers import host_target, read_json
+from release_helpers import host_target, optional_string, read_json, replace_json
+from release_paths import placed_path
 from registry_rows import place_seed_registry
 from release_registry_fixture import assert_paired_registry
 
@@ -132,7 +133,7 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
 pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None, str]:
     """
     1. The seeded home selects its own files, keeps the seed's exact text and entries, and leaves the seed unchanged.
-    2. The home may then become a candidate: the seed's registry is selected again and prepared as any candidate's is.
+    2. A toolchain that names the seed's registry again is prepared as any candidate's is.
     3. A later preparation takes the selected seed's changed choices, or its absence of choices.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -162,7 +163,7 @@ pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None,
     pins = json_result(JsonValue.parse(PINS))?
     assert prepare_seed_registry(toolchain, pins, [], "one-triple").is_err()
     write(seed.parent().joinpath("toolchain.json"), SEED_MANIFEST)?
-    select_seed_registry(toolchain, seed.parent())?
+    name_seed_registry(toolchain, seed.parent())?
     prepared = prepare_seed_registry(toolchain, pins, [], "one-triple")?
     assert len(required_items(prepared, "units")?) == 3
     assert_paired_registry(registry)?
@@ -177,12 +178,12 @@ pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None,
     changed_choices["units"] = JsonValue.array(required_items(original_choices, "units")?[1:])
     changed = json_result(JsonValue.object(changed_choices).to_json())?
     write(seed.joinpath("selected.json"), changed)?
-    select_seed_registry(toolchain, seed.parent())?
+    name_seed_registry(toolchain, seed.parent())?
     _ = prepare_seed_registry(toolchain, pins, [], "one-triple")?
     assert read(registry.joinpath("selected.json"))? == changed
     assert_paired_registry(registry)?
     # A relative choice outside the registry is copied there, and the manifest names that owned pair.
-    select_seed_registry(toolchain, seed.parent())?
+    name_seed_registry(toolchain, seed.parent())?
     make_directory(toolchain.joinpath("inputs"))?
     write(toolchain.joinpath("inputs/selected.comic"), changed)?
     mut relative = json_result(read_json(toolchain.joinpath("toolchain.json"))?.expect_object())?
@@ -195,9 +196,23 @@ pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None,
     assert_paired_registry(registry)?
     # A seed without producer choices does not inherit the home's preceding choice.
     write(seed.parent().joinpath("toolchain.json"), '{"registry_units":"registry/closure.json"}')?
-    select_seed_registry(toolchain, seed.parent())?
+    name_seed_registry(toolchain, seed.parent())?
     assert read_json(toolchain.joinpath("toolchain.json"))?.get("registry_lock").is_none()
     return Ok(None)
+
+
+def name_seed_registry(toolchain: Path, seed: Path) -> Result[None, str]:
+    """Name the registry of `seed` in a toolchain by absolute path, as a seeded candidate manifest does."""
+    manifest = toolchain.joinpath("toolchain.json")
+    inherited = read_json(seed.joinpath("toolchain.json"))?
+    selected = json_result(read_json(manifest)?.expect_object())?
+    # A missing seed selection removes the preceding home's choice, rather than inheriting it.
+    mut fields = {key: selected[key] for key in selected.keys() if key not in ["registry_units", "registry_lock"]}
+    for field in ["registry_units", "registry_lock"]:
+        named = optional_string(inherited, field)?
+        if named != "":
+            fields[field] = JsonValue.string(placed_path(seed, named).0)
+    return replace_json(manifest, JsonValue.object(fields))
 
 
 pub def test_the_typed_record_alone_keeps_each_units_native_owners_and_publisher() -> Result[None, str]:

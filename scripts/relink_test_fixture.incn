@@ -1,9 +1,11 @@
-"""Create executable and installed-manifest fixtures for the relink tests."""
+"""Create executable, installed-manifest, repository and driver fixtures for the relink tests."""
 
 from rust::std::process import Command
+from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from check_support import json_result, read, required_text, write
+from check_support import json_result, make_directory, read, required_text, write
+from relink_bootstrap_check import BootstrapDriver
 
 # The fields of an installed manifest every compiler home needs, before its registry fields.
 pub const MANIFEST_HEAD: str = "{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[],"
@@ -32,3 +34,28 @@ pub def executable(path: Path, text: str) -> Result[None, str]:
     if not status.success():
         return Err(f"cannot make {path.0} executable")
     return Ok(None)
+
+
+pub model PreparedBootstrapDriver with BootstrapDriver:
+    """Accept pair binding so the fixture can observe what the prepared provider home is asked for first."""
+
+    def prepare(self, home: Path, toolchain: Path) -> Result[Path, str]:
+        """Select a toolchain that holds no provider yet."""
+        make_directory(toolchain)?
+        return Ok(toolchain)
+
+
+pub def fixture_git(repo: Path, arguments: list[str]) -> Result[str, str]:
+    """Prepare and read the temporary repository's two source generations."""
+    mut command = Command.new("git")
+    command.current_dir(repo.0).arg("-c").arg("core.hooksPath=/dev/null")
+    command.arg("-c").arg("user.name=Incan relink fixture").arg("-c").arg("user.email=relink@localhost")
+    for variable in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]:
+        command.env_remove(variable)
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => error.to_string())?
+    if not output.status.success():
+        error = RustString.from_utf8_lossy(output.stderr).into_owned()
+        return Err(f"relink fixture Git command failed: {' '.join(arguments)}: {error}")
+    return Ok(RustString.from_utf8_lossy(output.stdout).into_owned())

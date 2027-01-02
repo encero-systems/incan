@@ -1,6 +1,6 @@
 //! Consume and publish project layout companions from the selected compiler's checked modules.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -16,7 +16,7 @@ use incan_frontend::typechecker::executable_frames::{
 use incan_lowering::{PlanFrameSource, RecordedLayouts};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_checked_declaration_identity};
+use incan_semantics_core::{CanonicalSymbolId, encode_checked_declaration_identity};
 use internal_models::NamespaceReference;
 use internal_models_native::namespace_layout_output_directory;
 use internal_models_native::namespace_layout_records::{

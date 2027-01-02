@@ -71,9 +71,9 @@ pub(super) fn adaptation(document: &Json) -> Option<Vec<u8>> {
         &hash::value_preimage(&before, Projection::Canonical)?,
         &hash::value_preimage(&after, Projection::Canonical)?,
     ));
-    encoded.push(changed(
-        &hash::model_preimage(&Node::Record("source".to_string(), source))?,
-        &hash::model_preimage(&Node::Record("target".to_string(), target))?,
+    encoded.push(u8::from(
+        hash::model_digest(&Node::Record("source".to_string(), source))?
+            != hash::model_digest(&Node::Record("target".to_string(), target))?,
     ));
     Some(encoded)
 }
@@ -165,9 +165,7 @@ fn check_fields(fields: &[Shape], ordered: bool, prefix: &str) -> Planned<()> {
         }
         seen.push(identity);
         check_nested(&field.storage, ordered, &path)?;
-        if prefix.is_empty()
-            && (hash::selector_spelling(&field.storage).is_none() || hash::shape_spelling(&field.storage).is_none())
-        {
+        if prefix.is_empty() && (hash::selector_plan(&field.storage).is_none() || !hash::valid_shape(&field.storage)) {
             return Err(refusal("InvalidType", &path));
         }
         if !allows_absence(&field.storage, field.absent) {
@@ -329,10 +327,10 @@ fn plan_variants(
 fn plan_members(written: &[Node], requested: &[Node], path: &str, active: &mut Vec<(String, String)>) -> Planned<()> {
     let mut targets = Vec::with_capacity(requested.len());
     for member in requested {
-        targets.push(hash::selector_spelling(member).ok_or_else(|| refusal("InvalidType", path))?);
+        targets.push(hash::selector_plan(member).ok_or_else(|| refusal("InvalidType", path))?);
     }
     for member in written {
-        let name = hash::selector_spelling(member).ok_or_else(|| refusal("InvalidType", path))?;
+        let name = hash::selector_plan(member).ok_or_else(|| refusal("InvalidType", path))?;
         let Some(index) = targets.iter().rposition(|target| *target == name) else {
             return Err(refusal("IncompatibleType", path));
         };

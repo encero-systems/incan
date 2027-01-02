@@ -1,7 +1,7 @@
 //! Enum and value-enum variant calls, checked `isinstance` calls, and intrinsic result and option constructors.
 
 use super::{
-    BodyBuilder, ConstructorId, DeclaredSlot, IdentKind, IncanCallableParamKind, SemanticSourceTargetKind,
+    BodyBuilder, ConstructorId, DeclaredSlot, IdentKind, IncanCallableParamKind, IncanType, SemanticSourceTargetKind,
     SymbolOrigin, ast, bir, constructors, hir_span, plan_declared_args, result_variant_kind,
     semantic_type_from_resolved,
 };
@@ -107,7 +107,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
-        let declared: Option<Vec<DeclaredSlot>> = self
+        let mut declared: Option<Vec<DeclaredSlot>> = self
             .type_info
             .body_ir_call_site_callable_params(span)
             .map(|params| params.iter().map(DeclaredSlot::from_checked_param).collect())
@@ -129,6 +129,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                             .collect()
                     })
             });
+        let mut views = Vec::new();
+        if let Some(slots) = &mut declared {
+            self.lend_viewed_payloads(&target.variant_canonical, slots);
+            // A stored view of a list names the list itself, which a slice of it cannot supply.
+            views.extend(slots.iter().map(|slot| match &slot.ty {
+                view @ (IncanType::Ref(_) | IncanType::RefMut(_)) => view.clone(),
+                _ => IncanType::Unknown,
+            }));
+        }
         let what = format!("enum variant `{}.{}`", target.enum_name, target.variant_name);
         let (operands, binding) = match self.bind_declared_args(&what, declared, args, scope, out) {
             Ok(bound) => bound,
@@ -136,6 +145,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 return self.unsupported_operand(description, scope, hir_span_value, out);
             }
         };
+        self.retain_vector_views(&views, &operands, &binding);
         target.binding = binding;
         let ty = self.resolve_constructor_ty(span);
         self.push_assign_temp(

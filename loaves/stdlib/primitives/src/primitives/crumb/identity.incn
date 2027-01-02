@@ -2,10 +2,12 @@
 
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
-from loaf.primitives.crumb.framing import encode_native_unsigned, frame
+from loaf.primitives.crumb.framing import encode_native_unsigned
 from loaf.primitives.crumb.types import TypeNode
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.spelling import nominal_selector_parts
+from loaf.primitives.crumb.spelling_parts import SpellingCursor, SpellingPlan
 from loaf.primitives.hash import sha256
+from loaf.primitives.hex import hexlify
 from loaf.primitives.text import encode_utf8
 
 
@@ -65,26 +67,40 @@ pub def closed_selector(node: TypeNode, mut budget: Budget) -> Result[bytes, Cru
     """
     Construct K from a nominal node with closed arguments; binding arity is checked separately.
 
-    1. Validate the complete N spelling, including every nested argument.
+    1. Validate identity and each independently closed N argument once.
     2. Frame the declaration identity, argument count and exact argument spellings.
     """
-    # 1. No unresolved parameter, malformed identity or unknown scalar may cross this boundary.
-    selector_spelling(node, budget)?
-    match node:
-        TypeNode.Nominal(_, _, Some(identity), arguments) =>
-            # 2. Arguments are framed individually; parameter names never enter K.
-            mut output: list[u8] = []
-            append_bytes(output, identity, budget)?
-            append_bytes(output, encode_native_unsigned(len(arguments).wrapping_resize[u128](), budget)?, budget)?
-            for argument in arguments:
-                spelling = selector_spelling(argument, budget)?
-                append_bytes(output, frame(encode_utf8(spelling), budget)?, budget)?
-            return Ok(output)
-        TypeNode.Underlying(target) =>
-            if len(target) != 1:
-                return Err(CrumbError.invalid_input("underlying type arity"))
-            return closed_selector(target[0], budget)
-        _ => return Err(CrumbError.invalid_input("nominal selector required"))
+    # 1. Keep the validated roots; no enclosing N graph is built and discarded.
+    identity, plan, arguments = nominal_selector_parts(node, budget)?
+    # 2. This explicit byte API owns its requested result; comparisons use closed_selector_key instead.
+    mut output: list[u8] = []
+    append_bytes(output, identity, budget)?
+    append_bytes(output, encode_native_unsigned(len(arguments).wrapping_resize[u128](), budget)?, budget)?
+    for argument in arguments:
+        append_bytes(output, encode_native_unsigned(plan.part_length(argument).wrapping_resize[u128](), budget)?, budget)?
+        mut cursor = SpellingCursor.create(argument)
+        loop:
+            chunk = match cursor.next(plan, budget)?:
+                Some(text) => text
+                None => break
+            budget.charge_bytes(len(chunk))?
+            append_bytes(output, encode_utf8(chunk), budget)?
+    return Ok(output)
+
+
+pub def closed_selector_key(node: TypeNode, mut budget: Budget) -> Result[SpellingPlan, CrumbError]:
+    """Retain the existing hex K comparison primary as a fragment graph, framing each admitted argument once."""
+    mut identity, plan, arguments = nominal_selector_parts(node, budget)?
+    mut parts = [plan.literal(hexlify(identity), budget)?]
+    count = encode_native_unsigned(len(arguments).wrapping_resize[u128](), budget)?
+    parts.append(plan.text(hexlify(count), budget)?)
+    for argument in arguments:
+        length = encode_native_unsigned(plan.part_length(argument).wrapping_resize[u128](), budget)?
+        parts.append(plan.text(hexlify(length), budget)?)
+        parts.append(plan.hexadecimal(argument, budget)?)
+    root = plan.compose("", parts, "", "", budget)?
+    plan.select_root(root)
+    return Ok(plan)
 
 
 pub def check_arity(node: TypeNode, expected: int) -> Result[None, CrumbError]:

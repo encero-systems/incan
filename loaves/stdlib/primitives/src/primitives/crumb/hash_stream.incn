@@ -7,7 +7,8 @@ from loaf.primitives.crumb.framing import encode_integer, encode_native_signed, 
 from loaf.primitives.crumb.native_numbers import normalize_decimal
 from loaf.primitives.crumb.ordering import absence_depth, fields_in_order, order_values, order_entries
 from loaf.primitives.crumb.scalars import float64_bits
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.spelling import spelling_plan
+from loaf.primitives.crumb.spelling_parts import SpellingPlan
 from loaf.primitives.crumb.values import MapEntry, Projection, Value, ValueField
 from loaf.primitives.hash import Sha256Hasher, sha256
 from loaf.primitives.text import encode_utf8
@@ -91,6 +92,18 @@ pub class HashOutput:
         charge_characters(len(value), 4, budget)?
         return self.framed(encode_utf8(value), budget)
 
+    pub def spelling(mut self, plan: Borrowed[SpellingPlan], mut budget: Budget) -> Result[None, CrumbError]:
+        """Frame validated ASCII spelling fragments directly; only this output's explicit capture retains them."""
+        self.unsigned(plan.length(), budget)?
+        mut cursor = plan.cursor()
+        loop:
+            chunk = match cursor.next(plan, budget)?:
+                Some(text) => text
+                None => break
+            budget.charge_bytes(len(chunk))?
+            self.write(encode_utf8(chunk), budget)?
+        return Ok(None)
+
     pub def emit(mut self, value: Value, projection: Projection, mut budget: Budget) -> Result[None, CrumbError]:
         """Balance recursive depth on every error; a caller exposes the digest only after complete success."""
         budget.charge_elements(1)?
@@ -149,7 +162,7 @@ pub class HashOutput:
                 return self.emit_record(fields, projection, budget)
             Value.Union(member, items) =>
                 self.write(b"\x0e", budget)?
-                self.text(selector_spelling(member, budget)?, budget)?
+                self.spelling(spelling_plan(member, true, budget)?, budget)?
                 return self.emit(items[0], projection, budget)
             Value.Reference(target, identity) =>
                 self.write(b"\x0f", budget)?

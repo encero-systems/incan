@@ -22,14 +22,14 @@
 #   Cannot select the Rust callee of `rust::std::path::PathBuf.as_ref`: `std::convert::AsRef<std::ffi::OsStr>::as_ref` and `std::convert::AsRef<std::path::Path>::as_ref` apply equally
 #   Cannot select the Rust callee of `rust::std::process::Command.args`: its type parameter `S` is not fixed by the call
 #   Cannot select the Rust callee of `HashMap.new`: its type parameters `K` and `V` are not fixed by the call
-#   Type mismatch: expected 'String', found 'Int'
-#   Type mismatch: expected 'i64', found 'Str'
+#   Argument 'k' of 'rust::std::collections::HashMap.insert' has type mismatch: expected 'String', found 'Int'
+#   Argument 'v' of 'rust::std::collections::HashMap.insert' has type mismatch: expected 'i64', found 'Str'
 #   Rust parameter requires a mutable borrow of 'shared_socket'
 #   does not satisfy bound `std::convert::AsRef<std::ffi::OsStr>`
 #   sum`: its type parameter `S` is not fixed by the call
 #   Rust callback cannot return a borrowed scalar without a retained lifetime contract
 #   native field is reached through a shared owner
-#   Type mismatch: expected '[u8; 8]', found 'rust::[u8;16]'
+#   Argument 'bytes' of 'rust::std::primitive::u64.from_be_bytes' has type mismatch: expected '[u8; 8]', found 'rust::[u8;16]'
 #   Rust callee `rust::std::array::from_fn`: its const parameter `N` is not fixed by the call
 # expect-exit: 1
 

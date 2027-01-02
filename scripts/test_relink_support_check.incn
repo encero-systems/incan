@@ -2,6 +2,7 @@
 
 from relink_support_check import (
     compiler_support_helper, outcome_counts, support_fixture_producer, support_profiles, support_test_step,
+    uncovered_registry_supply,
 )
 from relink_driver_build import DriverBuild
 from relink_home import RelinkTools
@@ -11,6 +12,11 @@ from relink_graph_check import compare_origins
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, write
+from registry_checksums import PreparedRegistrySupply
+from release_helpers import host_target
+from release_support import write_json
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 
 
 def test_the_support_check_counts_each_outcome_of_a_report() -> None:
@@ -106,6 +112,7 @@ def test_support_builds_only_the_standard_profiles_its_requested_tests_read() ->
     1. Retain the seed standard projection for each support test.
     2. Select the current reader and the standard profiles the requested Loaves require.
     3. Compare the exact graph origins the selected records expose.
+    4. Count only the manifest-selected registry generation, even when the default closure disagrees.
     """
     # 1. Project paths, environment and working directory stay together.
     standards = NativeContext(
@@ -184,4 +191,30 @@ def test_support_builds_only_the_standard_profiles_its_requested_tests_read() ->
     assert compare_origins([origins[0]], records).is_err()
     assert compare_origins(origins, "damaged").is_err()
     assert compare_origins(origins + [origins[0]], records).is_err()
+    # 4. Supply completion selects its new generation instead of rewriting the seed's default document.
+    supplied_home = io_result(TemporaryDirectory.try_new())?
+    toolchain = supplied_home.path()
+    make_directory(toolchain.joinpath("registry"))?
+    make_directory(toolchain.joinpath("registry-release-supply"))?
+    empty = JsonValue.object({"units": JsonValue.array([])})
+    supplied = JsonValue.object({"units": JsonValue.array([JsonValue.object({
+        "loaf": JsonValue.string("crates-io/hmac"), "version": JsonValue.string("0.13.0"),
+        "features": JsonValue.array([]), "profile": JsonValue.string("release"),
+        "domain": JsonValue.string("target"), "target": JsonValue.string(host_target()?),
+    })])})
+    manifest = JsonValue.object({"registry_units": JsonValue.string("registry-release-supply/closure.json")})
+    write_json(toolchain.joinpath("toolchain.json"), manifest)?
+    default_closure = toolchain.joinpath("registry/closure.json")
+    selected_closure = toolchain.joinpath("registry-release-supply/closure.json")
+    request = RegistryRequest(loaf="crates-io/hmac", requirement="=0.13.0", features=[], default_features=false)
+    supply = PreparedRegistrySupply(pins=empty, evidence=empty, offers=[RegistryOffer(
+        request=request, version="0.13.0", defines_default=false,
+    )])
+    write_json(default_closure, empty)?
+    write_json(selected_closure, supplied)?
+    assert uncovered_registry_supply(toolchain, supply)? == []
+    write_json(default_closure, supplied)?
+    write_json(selected_closure, empty)?
+    missing = uncovered_registry_supply(toolchain, supply)?
+    assert len(missing) == 1 and "crates-io/hmac 0.13.0" in missing[0]
     return Ok(None)

@@ -1,3 +1,6 @@
+from std.primitives.reflection import ShapeInfo
+
+
 pub model Item:
     pub value: int
 
@@ -53,3 +56,230 @@ pub def own_selector() -> str:
     match Record.__fields__()[0].stored_type:
         Some(value) => return str(value)
         None => return "missing"
+
+
+pub model MachineWidth:
+    """A target-width field has no persistent canonical spelling."""
+
+    pub value: usize
+
+
+pub def repeated_shape() -> ShapeInfo:
+    """Return a thirty-level repeated-child shape without reading its exponential spelling."""
+    return Layer0.__shape__()
+
+
+pub model Layer0:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer1
+    pub right: Layer1
+
+
+pub model Layer1:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer2
+    pub right: Layer2
+
+
+pub model Layer2:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer3
+    pub right: Layer3
+
+
+pub model Layer3:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer4
+    pub right: Layer4
+
+
+pub model Layer4:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer5
+    pub right: Layer5
+
+
+pub model Layer5:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer6
+    pub right: Layer6
+
+
+pub model Layer6:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer7
+    pub right: Layer7
+
+
+pub model Layer7:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer8
+    pub right: Layer8
+
+
+pub model Layer8:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer9
+    pub right: Layer9
+
+
+pub model Layer9:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer10
+    pub right: Layer10
+
+
+pub model Layer10:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer11
+    pub right: Layer11
+
+
+pub model Layer11:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer12
+    pub right: Layer12
+
+
+pub model Layer12:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer13
+    pub right: Layer13
+
+
+pub model Layer13:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer14
+    pub right: Layer14
+
+
+pub model Layer14:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer15
+    pub right: Layer15
+
+
+pub model Layer15:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer16
+    pub right: Layer16
+
+
+pub model Layer16:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer17
+    pub right: Layer17
+
+
+pub model Layer17:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer18
+    pub right: Layer18
+
+
+pub model Layer18:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer19
+    pub right: Layer19
+
+
+pub model Layer19:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer20
+    pub right: Layer20
+
+
+pub model Layer20:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer21
+    pub right: Layer21
+
+
+pub model Layer21:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer22
+    pub right: Layer22
+
+
+pub model Layer22:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer23
+    pub right: Layer23
+
+
+pub model Layer23:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer24
+    pub right: Layer24
+
+
+pub model Layer24:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer25
+    pub right: Layer25
+
+
+pub model Layer25:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer26
+    pub right: Layer26
+
+
+pub model Layer26:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer27
+    pub right: Layer27
+
+
+pub model Layer27:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer28
+    pub right: Layer28
+
+
+pub model Layer28:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer29
+    pub right: Layer29
+
+
+pub model Layer29:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub left: Layer30
+    pub right: Layer30
+
+
+pub model Layer30:
+    """One level of a declaration graph with two edges to the same next declaration."""
+
+    pub value: int

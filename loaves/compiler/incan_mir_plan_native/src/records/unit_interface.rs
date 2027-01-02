@@ -12,8 +12,7 @@ use super::layout::{
 use super::wire_schema::UNIT_TABLE_SCHEMA;
 use crate::plan::{Plan, PlanExport};
 use crate::wire::{
-    GRAPH_RECORD_BYTES, Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant,
-    write_wire_within,
+    Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant, write_wire_within,
 };
 
 const TABLE: &[u8] = b"mirtbl\0";
@@ -48,15 +47,15 @@ macro_rules! unit_tables {
 
             /// Encode the changed table and restore it into the retained snapshot to check losslessness.
             pub fn encode(self, plan: &Plan, retained: &mut Plan) -> Result<Vec<u8>, String> {
-                self.encode_within(plan, retained, GRAPH_RECORD_BYTES)
+                self.encode_within(plan, retained, None)
             }
 
-            /// Encode under a byte allowance; a refusal names the table, its row count and the sizes the writer met.
+            /// Encode under `allowance`, or under one sized by the table; a refusal names the table, its row count and the sizes the writer met.
             pub(crate) fn encode_within(
                 self,
                 plan: &Plan,
                 retained: &mut Plan,
-                allowance: i64,
+                allowance: Option<i64>,
             ) -> Result<Vec<u8>, String> {
                 let (tag, value) = match self { $(Self::$table => ($tag, $encode(&plan.$member)?)),+ };
                 let rows = match &value {

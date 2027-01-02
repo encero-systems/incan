@@ -13,7 +13,16 @@ fn a_written_model_keeps_its_package_in_a_program_and_a_library() -> Result<(), 
         "pub model Score:\n    pub value: int\n\n\npub def whole() -> int:\n    return 1\n",
     )?];
     let loaves = std::sync::Arc::default();
-    let written = |package, publishes| super::mixed_declarations(&modules, &loaves, "pair_native", package, publishes);
+    let written = |package, publishes| {
+        super::mixed_declarations(
+            &modules,
+            &modules[0].file_path,
+            &loaves,
+            "pair_native",
+            package,
+            publishes,
+        )
+    };
     let library = written(Some("pair"), true)?.plan;
     let program = written(Some("pair"), false)?.plan;
     let script = written(None, false)?.plan;
@@ -21,6 +30,23 @@ fn a_written_model_keeps_its_package_in_a_program_and_a_library() -> Result<(), 
     assert_ne!(program.models[0].name, script.models[0].name);
     assert!(library.models[0].public && !library.exports.is_empty());
     assert!(program.exports.is_empty());
+
+    // ---- A function of a second module: its native name, and the source name Rust calls ----
+    let mut helper = parsed("pub def other(n: int) -> int:\n    return n\n")?;
+    helper.path_segments = vec!["helper".into()];
+    helper.file_path = "/project/src/helper.incn".into();
+    let [entry] = modules;
+    let path = entry.file_path.clone();
+    let written = super::mixed_declarations(&[helper, entry], &path, &loaves, "pair_native", Some("pair"), false)?;
+    let names: Vec<_> = written
+        .plan
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect();
+    assert_eq!(names[1], "whole");
+    assert!(names[0].starts_with("__incan_module"), "{names:?}");
+    assert_eq!(written.source_names, [("other".to_owned(), names[0].to_owned())]);
     Ok(())
 }
 

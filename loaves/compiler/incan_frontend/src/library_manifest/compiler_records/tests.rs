@@ -55,6 +55,19 @@ fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     Ok(manifest)
 }
 
+/// The canonical hash of a checked value that was never stored: what its typed record must be digested as, whatever
+/// form the record is stored in.
+fn generic_projection_digest(
+    family: RecordFamily,
+    value: &impl serde::Serialize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use internal_models_native::library_fact_values::{canonical_digest, project};
+
+    let mut fields = project(value)?;
+    super::strip_noncanonical_fields(family, &mut fields);
+    Ok(hex::encode(canonical_digest(fields)?))
+}
+
 /// The digests of the records of `source` published as `version`; `manifest_digest` stands for its file's digest.
 fn digests(source: &str, version: &str, manifest_digest: &str) -> Result<FactDigests, String> {
     let set = manifest(source, version)?
@@ -142,7 +155,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     legacy["path_lookup_digest"] = named_digest.into();
     let before = crate::library_manifest::fact_value::encode(&legacy)?;
     assert_eq!(
-        sha256_hex(&before),
+        generic_projection_digest(RecordFamily::InstallRecord, &legacy)?,
         super::canonical_digest(RecordFamily::InstallRecord, &value)?,
     );
     assert!(value.len() < before.len());
@@ -793,7 +806,7 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
     };
     let prior = crate::library_manifest::fact_value::encode(&expected)?;
     assert_eq!(
-        sha256_hex(&prior),
+        generic_projection_digest(RecordFamily::ContractMetadata, &expected)?,
         super::canonical_digest(RecordFamily::ContractMetadata, &typed.value)?,
     );
     assert_eq!(

@@ -139,15 +139,9 @@ pub fn assignment_type_mismatch(binding: &str, expected: &str, found: &str, span
     )
 }
 
-/// Build a type mismatch diagnostic for a function call argument.
-pub fn call_argument_type_mismatch(
-    callee: &str,
-    parameter: Option<&str>,
-    expected: &str,
-    found: &str,
-    span: Span,
-) -> CompileError {
-    let message = match parameter {
+/// State which argument of which callable has the wrong type.
+fn call_argument_mismatch_message(callee: &str, parameter: Option<&str>, expected: &str, found: &str) -> String {
+    match parameter {
         Some(parameter) => format!(
             "Argument '{}' of '{}' has type mismatch: expected '{}', found '{}'",
             parameter, callee, expected, found
@@ -156,7 +150,35 @@ pub fn call_argument_type_mismatch(
             "Argument to '{}' has type mismatch: expected '{}', found '{}'",
             callee, expected, found
         ),
-    };
+    }
+}
+
+/// Build a type mismatch diagnostic for an argument of a Rust function or method. The caller adds the note and remedy
+/// of the Rust parameter: its declaration is not Incan source that the reader could change to accept the value.
+pub fn rust_argument_type_mismatch(
+    callee: &str,
+    parameter: Option<&str>,
+    expected: &str,
+    found: &str,
+    span: Span,
+) -> CompileError {
+    let message = call_argument_mismatch_message(callee, parameter, expected, found);
+    add_type_mismatch_hints(
+        CompileError::type_error(message, span).with_expected_actual(expected, found),
+        expected,
+        found,
+    )
+}
+
+/// Build a type mismatch diagnostic for a function call argument.
+pub fn call_argument_type_mismatch(
+    callee: &str,
+    parameter: Option<&str>,
+    expected: &str,
+    found: &str,
+    span: Span,
+) -> CompileError {
+    let message = call_argument_mismatch_message(callee, parameter, expected, found);
     let note = match parameter {
         Some(parameter) => format!(
             "Parameter '{}' of '{}' is declared as '{}'",

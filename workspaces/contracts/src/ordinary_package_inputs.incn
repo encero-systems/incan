@@ -24,19 +24,26 @@ pub def require_ordinary_inputs(units: Dict[str, RegistryInput], host: str) -> R
     """
     Require the named ordinary-package closure without confusing host macros and target libraries.
 
-    1. Check every reported identity and bind host producers to the tested installation's verified host triple.
+    1. Check producer identities and profiles by domain for both debug and release consumers.
     2. Require the exact requested versions and their necessary features.
     3. Require the unified JSON feature set and matching serde/derive versions.
     """
-    # 1. Each reported row must describe the domain/key it was selected under.
+    # 1. Both consumers link release target code. Host tools run only during compilation and retain either profile.
+    mut wrong_profile: list[str] = []
     for key in units.keys():
         unit = units[key]
         if unit.domain not in ["host", "target"] or key != f"{unit.domain}:{unit.loaf}":
             return Err(f"the ordinary package receipt misidentifies {key}; report its selected domain and Loaf")
+        if unit.domain == "host" and unit.profile not in ["debug", "release"]:
+            return Err(f"{key} reports profile '{unit.profile}', expected debug or release for a host producer")
+        if unit.domain == "target" and unit.profile != "release":
+            wrong_profile.append(f"{unit.loaf} {unit.version} ({unit.domain}, {unit.profile})")
         for digest in [unit.checksum, unit.entry, unit.producer] + unit.dependencies:
             require_digest(digest)?
         # Payload admissions expose bare SHA-256 hex; producer identities retain their scheme tag.
         require_digest("sha256:" + unit.payload)?
+    if len(wrong_profile) > 0:
+        return Err("release registry supply required: " + ", ".join(sorted(wrong_profile)))
     # 2. These versions/features are the issue's requested closure, not the current SDK's available subset.
     required = [
         ("markdown", "1.0.0", ["serde"]),

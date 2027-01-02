@@ -2,8 +2,8 @@
 
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
-from loaf.primitives.crumb.identity import closed_selector
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.identity import closed_selector_key
+from loaf.primitives.crumb.spelling import spelling_plan
 from loaf.primitives.crumb.registrations import KindRegistry
 from loaf.primitives.crumb.descriptions import Description, StoredDescription, admit
 from loaf.primitives.crumb.metadata_values import charge_copy
@@ -87,6 +87,24 @@ def key_text(key: bytes, mut budget: Budget) -> Result[str, CrumbError]:
     return Ok(hexlify(key))
 
 
+pub def slot_type(dictionary: Borrowed[Dictionary], node: TypeNode, mut budget: Budget) -> Result[int, CrumbError]:
+    """Find a closed type by streamed K comparison against the admitted dictionary's sorted stored keys."""
+    plan = closed_selector_key(node, budget)?
+    mut first = 0
+    mut end = len(dictionary.entries)
+    while first < end:
+        budget.charge_elements(1)?
+        middle = first + (end - first) // 2
+        order = plan.compare_hex_bytes(dictionary.entries[middle].key, budget)?
+        if order == 0:
+            return Ok(middle)
+        if order < 0:
+            end = middle
+        else:
+            first = middle + 1
+    return Err(CrumbError.invalid_input("missing dictionary description"))
+
+
 def check_references(node: TypeNode, dictionary: Borrowed[Dictionary], mut budget: Budget) -> Result[None, CrumbError]:
     """Follow finite selector arguments only; nominal recursion does not recursively expand definitions."""
     budget.charge_elements(1)?
@@ -100,7 +118,7 @@ def check_inner(node: TypeNode, dictionary: Borrowed[Dictionary], mut budget: Bu
     """Every named dependency must already exist with the same record/enum shape."""
     match node:
         TypeNode.Nominal(kind, _, _, arguments) =>
-            index = slot(dictionary, closed_selector(node, budget)?, budget)?
+            index = slot_type(dictionary, node, budget)?
             if dictionary.entries[index].kind != kind:
                 return Err(CrumbError.invalid_input("nominal dictionary kind"))
             for argument in arguments:
@@ -111,7 +129,7 @@ def check_inner(node: TypeNode, dictionary: Borrowed[Dictionary], mut budget: Bu
         TypeNode.Reference(arguments) =>
             if len(arguments) != 1:
                 return Err(CrumbError.invalid_input("reference type arity"))
-            selector_spelling(arguments[0], budget)?
+            spelling_plan(arguments[0], true, budget)?
         TypeNode.Scalar(_) | TypeNode.Decimal(_, _) => pass
         _ => return Err(CrumbError.invalid_input("noncanonical dictionary type"))
     return Ok(None)

@@ -11,6 +11,7 @@ use std::rc::Rc;
 use super::function::{project_positioned_function, restore_positioned_function};
 use super::module_bytes::{Input, put_count, put_signed, put_unsigned};
 use super::module_schema::{Body, Cell, Field, Profile, Revision, Table};
+use super::shape_authority::{decode_shape_authority, encode_shape_authority};
 use crate::nominal::{NominalKind, NominalReference, NominalRemap, bind_module_remap, capture_module_remap};
 use crate::plan::{Function, FunctionSlot};
 use crate::positions::WirePositions;
@@ -19,6 +20,8 @@ use crate::wire::{Wire, WireField, required, text};
 const MODULE_CELLS: usize = 16_777_216;
 const MODULE_TEXT_BYTES: usize = 134_217_728;
 const DEPTH: usize = 128;
+/// Bind the new required authority section; earlier modules are absent, without an earlier-form reader.
+const SHAPE_AUTHORITY_FORM: &[u8] = b"incan.positioned-shapes/1\n";
 
 /// Encode positioned functions in their joined order, using only module-local ordinals.
 pub(super) fn encode<Body: Deref<Target = Function>>(
@@ -36,9 +39,14 @@ pub(super) fn encode<Body: Deref<Target = Function>>(
         writer.shape(profile.function, wire, &mut functions)?;
     }
 
+    let shapes = crate::shape_authority::ShapeScope::finish(&mut remap.shapes)?;
+    let authority = encode_shape_authority(&shapes)?;
     let mut nominals = writer.write_nominals(remap.references);
     let mut output = Vec::new();
+    output.extend_from_slice(SHAPE_AUTHORITY_FORM);
     output.extend_from_slice(profile.digest(writer.revision));
+    put_count(authority.len(), &mut output);
+    output.extend_from_slice(&authority);
     write_dictionary(writer.text, &mut output, String::as_bytes);
     output.append(&mut nominals);
     for table in writer.tables {
@@ -90,10 +98,16 @@ impl<'a> ModuleBodies<'a> {
     fn open(row: &'a [u8]) -> Result<Self, String> {
         let profile = Profile::get()?;
         let mut input = Input::new(row, MODULE_CELLS, MODULE_TEXT_BYTES);
+        if input.take(SHAPE_AUTHORITY_FORM.len())? != SHAPE_AUTHORITY_FORM {
+            return Err("INCAN-NATIVE-SHAPE-AUTHORITY: positioned module has no current shape authority; rebuild the native request".into());
+        }
         let revision = profile.revision(input.take(profile.digest(Revision::Original).len())?)?;
+        let authority_size = input.index()?;
+        let authority = std::sync::Arc::new(decode_shape_authority(input.take(authority_size)?)?);
         let mut reader = Reader::new(profile, revision);
         reader.read_text(&mut input)?;
-        let remap = bind_module_remap(reader.read_nominals(&mut input)?, MODULE_TEXT_BYTES);
+        let mut remap = bind_module_remap(reader.read_nominals(&mut input)?, MODULE_TEXT_BYTES);
+        remap.shapes = Some(crate::shape_authority::ShapeScope::Restore(authority));
         for table in Table::ALL {
             reader.read_table(table, &mut input)?;
         }

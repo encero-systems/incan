@@ -1,13 +1,19 @@
 //! Exhaustive adapters for declared native shapes facts; no serialized value crosses this boundary.
 
 use crate::body::{FieldLifecycle, FieldMetadata};
-use crate::shape_metadata::{ShapeDeclaration, ShapeVariant, StoredShape};
+use crate::shape_metadata::{ShapeDeclaration, ShapeText, ShapeTextNode, ShapeVariant, StoredShape};
 
 /// Borrow each StoredShape fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_stored_shape(value: &StoredShape) -> Result<internal_models::NativeStoredShape, String> {
-    let StoredShape { root, declarations } = value;
+    value.validate_spelling_graph()?;
+    let StoredShape {
+        root,
+        declarations,
+        spelling_graph,
+    } = value;
     Ok(internal_models::NativeStoredShape {
         root: capture_native_shape_declaration(root)?,
+        spelling_graph: spelling_graph.iter().map(capture_native_shape_text).collect(),
         declarations: declarations
             .iter()
             .map(capture_native_shape_declaration)
@@ -17,14 +23,21 @@ pub fn capture_native_stored_shape(value: &StoredShape) -> Result<internal_model
 
 /// Move admitted StoredShape facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_stored_shape(value: internal_models::NativeStoredShape) -> Result<StoredShape, String> {
-    Ok(StoredShape {
+    let shape = StoredShape {
         root: restore_native_shape_declaration(value.root)?,
+        spelling_graph: value
+            .spelling_graph
+            .into_iter()
+            .map(restore_native_shape_text)
+            .collect(),
         declarations: value
             .declarations
             .into_iter()
             .map(restore_native_shape_declaration)
             .collect::<Result<_, String>>()?,
-    })
+    };
+    shape.validate_spelling_graph()?;
+    Ok(shape)
 }
 
 /// Borrow each ShapeDeclaration fact once into its declared model; owned text is copied only at this transfer boundary.
@@ -41,6 +54,7 @@ pub fn capture_native_shape_declaration(
         fields,
         variants,
         identity_absence,
+        reaches,
     } = value;
     Ok(internal_models::NativeShapeDeclaration {
         name: name.clone(),
@@ -51,7 +65,7 @@ pub fn capture_native_shape_declaration(
             .map(capture_native_field_lifecycle)
             .transpose()?,
         selector: selector.clone(),
-        spelling: spelling.clone(),
+        spelling: *spelling,
         fields: fields
             .iter()
             .map(capture_native_field_metadata)
@@ -61,6 +75,7 @@ pub fn capture_native_shape_declaration(
             .map(capture_native_shape_variant)
             .collect::<Result<_, String>>()?,
         identity_absence: identity_absence.clone(),
+        reaches: reaches.clone(),
     })
 }
 
@@ -89,6 +104,7 @@ pub fn restore_native_shape_declaration(
             .map(restore_native_shape_variant)
             .collect::<Result<_, String>>()?,
         identity_absence: value.identity_absence,
+        reaches: value.reaches,
     })
 }
 
@@ -220,4 +236,37 @@ pub fn restore_native_shape_variant(value: internal_models::NativeShapeVariant) 
             .map(restore_native_field_metadata)
             .collect::<Result<_, String>>()?,
     })
+}
+
+/// Copy compact tokens once at the native ownership boundary, never rendering an expanded spelling.
+pub(super) fn capture_native_shape_text(node: &ShapeTextNode) -> internal_models::NativeShapeTextNode {
+    use internal_models::NativeShapeText as Native;
+    let value = match &node.value {
+        ShapeText::Text(text) => Native::Text(text.clone()),
+        ShapeText::Sequence(prefix, separator, suffix, children) => {
+            Native::Sequence(prefix.clone(), separator.clone(), suffix.clone(), children.clone())
+        }
+        ShapeText::Nominal(body) => Native::Nominal(*body),
+        ShapeText::Union(children) => Native::Union(children.clone()),
+        ShapeText::Unavailable => Native::Unavailable,
+    };
+    internal_models::NativeShapeTextNode {
+        key: node.key.clone(),
+        value,
+    }
+}
+
+/// Move checked graph tokens into their native owner without retaining a second syntax tree.
+pub(super) fn restore_native_shape_text(node: internal_models::NativeShapeTextNode) -> ShapeTextNode {
+    use internal_models::NativeShapeText as Native;
+    let value = match node.value {
+        Native::Text(text) => ShapeText::Text(text),
+        Native::Sequence(prefix, separator, suffix, children) => {
+            ShapeText::Sequence(prefix, separator, suffix, children)
+        }
+        Native::Nominal(body) => ShapeText::Nominal(body),
+        Native::Union(children) => ShapeText::Union(children),
+        Native::Unavailable => ShapeText::Unavailable,
+    };
+    ShapeTextNode { key: node.key, value }
 }

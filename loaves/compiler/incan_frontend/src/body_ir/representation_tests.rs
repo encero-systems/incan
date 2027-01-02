@@ -66,6 +66,7 @@ mod static_observer_reads;
 mod static_reads;
 mod static_slice_reads;
 mod stored_collection_inputs;
+mod stored_views;
 mod string_conversion_adopters;
 mod table_views;
 mod text_path_views;

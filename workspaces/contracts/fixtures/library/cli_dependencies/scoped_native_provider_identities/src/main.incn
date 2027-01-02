@@ -1,8 +1,11 @@
-# behavior: scoped Incan providers retain distinct native and stored-type identities under consumer aliases, including maximum-length names (#2889)
+# behavior: scoped Incan providers retain distinct native and stored-type identities under consumer aliases, including maximum-length names and compact exponential shape text (#2889)
 # expect-stdout:
 #   11,22,33,44,55
 
-from pub::first import Record as LeftRecord, Moved, Node, Original, own_selector as left_selector
+from pub::first import (
+    Record as LeftRecord, Box, Item, MachineWidth, Moved, Node, Original, repeated_shape,
+    own_selector as left_selector,
+)
 from pub::second import Record as RightRecord, own_selector as right_selector
 from pub::first import make as make_first
 from pub::second import make as make_second
@@ -29,7 +32,13 @@ def assert_complete_shape() -> None:
         assert len(item.declarations) == 0
     node = Node.__shape__()
     assert len(node.declarations) == 0
-    assert "backref<1>" in selected(node.spelling)
+    assert selected(node.spelling) == "record<10910087de24:true:required:list<backref<1>>>"
+    assert selected(Box[Item].__shape__().spelling) == "record<cd42404d52ad:true:required:record<cd42404d52ad:true:required:i64>>"
+    assert MachineWidth.__shape__().spelling is None
+    repeated = repeated_shape()
+    assert len(repeated.declarations) == 30
+    assert len(repeated.fields) == 2
+    assert repeated.spelling is not None
     moved = Moved.__shape__()
     original = Original.__shape__()
     assert selected(moved.selector) == "record@0526e96620fe"
