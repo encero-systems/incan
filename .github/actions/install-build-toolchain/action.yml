@@ -9,6 +9,10 @@ inputs:
   token:
     description: Token that can read the bundle's GHCR package.
     required: true
+  release-checkout:
+    description: Run release commands from an isolated checkout on Linux.
+    required: false
+    default: 'false'
   verify:
     description: Run installed verification after the bootstrap installation.
     required: false
@@ -59,6 +63,33 @@ runs:
         GHCR_USER: ${{ github.actor }}
         GHCR_TOKEN: ${{ inputs.token }}
       run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
+    - name: Select the seed and release paths
+      shell: bash
+      env:
+        RELEASE_CHECKOUT: ${{ inputs.release-checkout }}
+      run: |
+        root="$RUNNER_TEMP"
+        checkout="$GITHUB_WORKSPACE"
+        if [ "$RUNNER_OS" = Linux ]; then
+          # Runner homes can inherit a non-private /home ancestor. Keep every live Incan home under sticky /tmp.
+          if [[ ! -k /tmp ]]; then echo "::error::expected sticky /tmp for the Linux release"; exit 1; fi
+          root="$(mktemp -d /tmp/i.XXXXXXXX)"
+          mkdir "$root/tmp"
+          printf '%s=%s\n' TMPDIR "$root/tmp" TMP "$root/tmp" TEMP "$root/tmp" >> "$GITHUB_ENV"
+          if [ "$RELEASE_CHECKOUT" = true ]; then
+            checkout="$root/src"
+            git clone --quiet --shared --no-checkout "$GITHUB_WORKSPACE" "$checkout"
+            git -C "$checkout" checkout --quiet --detach "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+            # actions/cache needs stable path names across runs. Its restored tree is only a transfer location.
+            cache="$root/incan-build-toolchain/cache"
+            mkdir -p "$cache"
+            for name in release-reference release-rust; do
+              saved="$RUNNER_TEMP/incan-build-toolchain/cache/$name"
+              if [ -d "$saved" ]; then mv "$saved" "$cache/"; fi
+            done
+          fi
+        fi
+        printf 'INCAN_RUN_ROOT=%s\nINCAN_RUN_CHECKOUT=%s\n' "$root" "$checkout" >> "$GITHUB_ENV"
     - name: Install pinned Rust
       id: rust
       shell: bash
@@ -87,8 +118,8 @@ runs:
         # A path handed to later steps and programs is in the host's own spelling: on Windows `$RUNNER_TEMP` is
         # `D:\a\_temp`, and a `/` joined to it would give a mixed path that differs from a resolved one as text.
         native() { if [ "$RUNNER_OS" = "Windows" ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
-        oras pull "$TOOLCHAIN_REF" --output "$RUNNER_TEMP/build-toolchain-bundle"
-        printf 'bundle=%s\n' "$(native "$RUNNER_TEMP/build-toolchain-bundle")" >> "$GITHUB_OUTPUT"
+        oras pull "$TOOLCHAIN_REF" --output "$INCAN_RUN_ROOT/build-toolchain-bundle"
+        printf 'bundle=%s\n' "$(native "$INCAN_RUN_ROOT/build-toolchain-bundle")" >> "$GITHUB_OUTPUT"
     - name: Install the build toolchain
       shell: bash
       env:
@@ -98,22 +129,23 @@ runs:
         exe=""
         if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
         native() { if [ "$RUNNER_OS" = "Windows" ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi; }
-        home="$(native "$RUNNER_TEMP/incan-build-toolchain")"
-        bin="$RUNNER_TEMP/incan-build-toolchain/bin"
+        cd "$INCAN_RUN_CHECKOUT" || exit 1
+        home="$(native "$INCAN_RUN_ROOT/incan-build-toolchain")"
+        bin="$INCAN_RUN_ROOT/incan-build-toolchain/bin"
         mkdir -p "$bin"
-        cp "$RUNNER_TEMP/build-toolchain-bundle/incan$exe" "$bin/incan$exe"
-        cp "$RUNNER_TEMP/build-toolchain-bundle/incan-lsp$exe" "$bin/incan-lsp$exe"
+        cp "$INCAN_RUN_ROOT/build-toolchain-bundle/incan$exe" "$bin/incan$exe"
+        cp "$INCAN_RUN_ROOT/build-toolchain-bundle/incan-lsp$exe" "$bin/incan-lsp$exe"
         chmod +x "$bin/incan$exe" "$bin/incan-lsp$exe"
         INCAN_HOME="$home" \
           "$bin/incan$exe" toolchain install \
-          "$(native "$RUNNER_TEMP/build-toolchain-bundle/toolchain.tar.zst")"
-        if [ ! -d "$GITHUB_WORKSPACE/loaves/stdlib" ]; then
+          "$(native "$INCAN_RUN_ROOT/build-toolchain-bundle/toolchain.tar.zst")"
+        if [ ! -d "$INCAN_RUN_CHECKOUT/loaves/stdlib" ]; then
           echo "::error::the checkout has no loaves/stdlib; check the repository out before installing the build toolchain"
           exit 1
         fi
         {
           # The repository's programs are written against this checkout's standard library.
-          printf 'INCAN_STDLIB=%s\n' "$(native "$GITHUB_WORKSPACE/loaves/stdlib")"
+          printf 'INCAN_STDLIB=%s\n' "$(native "$INCAN_RUN_CHECKOUT/loaves/stdlib")"
           printf 'INCAN_HOME=%s\n' "$home"
           printf 'INCAN_LSP=%s\n' "$(native "$bin/incan-lsp$exe")"
           printf 'INCAN_SYSROOT=%s\n' "$(native "$(rustup run "$RUSTUP_TOOLCHAIN" rustc --print sysroot)")"
@@ -123,12 +155,13 @@ runs:
         printf '%s\n' "$(native "$bin")" >> "$GITHUB_PATH"
     - name: Verify the installed toolchain
       if: inputs.verify == 'true'
+      working-directory: ${{ env.INCAN_RUN_CHECKOUT }}
       shell: bash
       env:
-        INCAN_HOME: ${{ runner.temp }}/incan-build-toolchain
-        INCAN_LSP: ${{ runner.temp }}/incan-build-toolchain/bin/incan-lsp
-        INCAN_RELEASE_ARCHIVE: ${{ runner.temp }}/build-toolchain-bundle/toolchain.tar.zst
+        INCAN_HOME: ${{ env.INCAN_RUN_ROOT }}/incan-build-toolchain
+        INCAN_LSP: ${{ env.INCAN_RUN_ROOT }}/incan-build-toolchain/bin/incan-lsp
+        INCAN_RELEASE_ARCHIVE: ${{ env.INCAN_RUN_ROOT }}/build-toolchain-bundle/toolchain.tar.zst
         RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.release }}
       run: >-
         "$INCAN_HOME/bin/incan" run scripts/verify_installation.incn --
-        "$RUNNER_TEMP/release-verification" --jobs 2 --timeout 120
+        "$INCAN_RUN_ROOT/release-verification" --jobs 2 --timeout 120

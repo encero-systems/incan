@@ -258,6 +258,7 @@ impl GraphWriter {
             Form::Nested(nested) => {
                 if self.nested.is_empty() {
                     self.nested = nested_descriptions()?;
+                    self.nested.sort_by(|left, right| left.key.cmp(&right.key));
                 }
                 vec![wrap(nested.encode(value)?)]
             }
