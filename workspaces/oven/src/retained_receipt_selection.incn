@@ -21,6 +21,7 @@ from compiler_graph_records import EditCutoff
 from compiler_publication_local_receipts import PublicationLocalReceipts
 from compiler_source_projection import SourceFamily
 from stale_retention import StaleKind, StaleRetention
+from rust::internal_models_native import RecordKey
 
 
 pub def retained_declaration_families() -> list[str]:

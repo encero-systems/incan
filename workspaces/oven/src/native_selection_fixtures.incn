@@ -1,0 +1,157 @@
+"""Selection regressions carried by the existing capture and native freshness contracts."""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from engine_epochs import CapturedRequest, capture_submit, probe_submit
+from engine_messages import Submit
+from freshness_fixtures import Fixture
+from link_policy import LINK_ENVIRONMENT_NAMES
+from link_scope import native_environment_selection
+from pub::incan_platform.store import SnapshotAdmission
+from observation import Ledger, load_ledger
+from request_environment import EnvironmentEntry, begin_environment, end_environment, environment_value, oven_environment
+from store_path_conversion import store_path
+from target_selection import COMPILE_ONLY_SELECTION, build_host
+from unit import UnitDescription
+from unit_freshness import description_digest, unit_key_with
+from unit_sources import SourceGraph
+
+
+pub def prove_environment_selections(store: Path, submit: Submit, mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """
+    1. Change policy and native preparation selections before either capture shortcut.
+    2. Change each linker input with a linked product, then with a local compile-only plan.
+    3. Restore every setting so later assertions retain their original selection.
+    """
+    # 1. Each preparation selection changes the epoch while keeping its source observations.
+    for name in ["INCAN_VOCAB_POLICY", "INCAN_TOOLCHAIN_HOST", "INCAN_C_ABI_CLANG"]:
+        before = environment_value(name)?
+        env.set(name, "first-selection")
+        original = capture_submit(store, submit)?
+        prove_changed_selection(store, submit, original, env, name)?
+        restore_setting(env, name, before)
+    for name, default in [
+        ("INCAN_VOCAB_POLICY", "locked-dependencies"), ("INCAN_TOOLCHAIN_HOST", build_host()),
+        ("INCAN_C_ABI_CLANG", ""),
+    ]:
+        before = environment_value(name)?
+        env.unset(name)
+        implicit = capture_submit(store, submit)?
+        env.set(name, default)
+        prove_same_selection(store, submit, implicit)?
+        restore_setting(env, name, before)
+    # 2. The full key binds inherited linker selections only for a local plan.
+    for name in LINK_ENVIRONMENT_NAMES:
+        before = environment_value(name)?
+        env.set(name, "first-selection")
+        prove_forwarded_selection(name)?
+        original = capture_submit(store, submit)?
+        env.set(name, "changed-selection")
+        fixed = name in ["LC_ALL", "ZERO_AR_DATE", "RC_UUID_SALT"]
+        prove_same_selection(store, submit, original)?
+        env.set(COMPILE_ONLY_SELECTION, "1")
+        env.set(name, "first-selection")
+        plan = capture_submit(store, submit)?
+        if fixed:
+            env.set(name, "changed-selection")
+            prove_same_selection(store, submit, plan)?
+        else:
+            prove_changed_selection(store, submit, plan, env, name)?
+        env.unset(COMPILE_ONLY_SELECTION)
+        # 3. Unset differs from an empty inherited value on a local plan.
+        if not fixed:
+            env.set(COMPILE_ONLY_SELECTION, "1")
+            env.unset(name)
+            absent = capture_submit(store, submit)?
+            env.set(name, "")
+            empty = capture_submit(store, submit)?
+            assert empty.identity != absent.identity, f"{name}: empty and unset selected the same plan"
+            env.unset(COMPILE_ONLY_SELECTION)
+        restore_setting(env, name, before)
+    return Ok(None)
+
+
+def prove_changed_selection(
+    store: Path, submit: Submit, original: CapturedRequest, mut env: BorrowedMut[TestEnv], name: str,
+) -> Result[None, str]:
+    """An edited selection misses the local probe, reuses source custody and settles to an unchanged repeat."""
+    repeated = capture_submit(store, submit)?
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    env.set(name, "changed-selection")
+    assert probe_submit(admission, submit)?.is_none(), f"{name}: the local probe reused the previous selection"
+    changed = capture_submit(store, submit)?
+    assert changed.head == original.head and changed.identity != original.identity, name
+    assert changed.counters.in_reach.reads == repeated.counters.in_reach.reads, name
+    prove_same_selection(store, submit, changed)?
+    env.set(name, "first-selection")
+    restored = capture_submit(store, submit)?
+    assert restored.identity == original.identity, f"{name}: restoring a selection changed its identity"
+    return Ok(None)
+
+
+def prove_same_selection(store: Path, submit: Submit, original: CapturedRequest) -> Result[None, str]:
+    """An equal selection returns the exact epoch without encoding it or reading captured inputs."""
+    assert original.epoch.selection.features == sorted(original.epoch.selection.features)
+    repeated = capture_submit(store, submit)?
+    assert repeated.identity == original.identity
+    assert repeated.encodings == 0 and repeated.commits == 0 and repeated.identity_encodings == 0
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    local: CapturedRequest = match probe_submit(admission, submit)?:
+        Some(current) => current
+        None => return Err("an unchanged native selection missed the local probe")
+    assert local.identity == original.identity and local.counters.in_reach.reads == 0
+    return Ok(None)
+
+
+pub def prove_native_environment_keys(setup: Fixture, mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """Native key assembly and early selection agree with fixed compiler facts, without probing fake SDKs."""
+    previous_mode = environment_value(COMPILE_ONLY_SELECTION)?
+    previous_sdk = environment_value("SDKROOT")?
+    env.set("SDKROOT", "fixture-sdk-selection")
+    mut unit = setup.unit.clone()
+    unit.kind = "program"
+    unit.vocabulary = false
+    for name in LINK_ENVIRONMENT_NAMES:
+        before = environment_value(name)?
+        for mode in [false, true]:
+            if mode:
+                env.set(COMPILE_ONLY_SELECTION, "1")
+            else:
+                env.set(COMPILE_ONLY_SELECTION, "")
+            env.set(name, "first-selection")
+            first = native_key(setup.root, unit)?
+            selected = native_environment_selection()?
+            env.set(name, "changed-selection")
+            changed = native_key(setup.root, unit)?
+            next_selection = native_environment_selection()?
+            differs = mode and name not in ["LC_ALL", "ZERO_AR_DATE", "RC_UUID_SALT"]
+            assert (first != changed) == differs, name
+            assert (selected != next_selection) == differs, name
+        restore_setting(env, name, before)
+    restore_setting(env, COMPILE_ONLY_SELECTION, previous_mode)
+    restore_setting(env, "SDKROOT", previous_sdk)
+    return Ok(None)
+
+
+def native_key(root: Path, unit: UnitDescription) -> Result[str, str]:
+    """Exercise the full native assembly with admitted compiler facts and a known source reach."""
+    mut ledger = load_ledger(root.joinpath("selection-ledger.crumb"))
+    graph = SourceGraph(read=[unit.source], absent=[])
+    return Ok(unit_key_with(unit, "fixture-compiler", description_digest(unit)?, ledger, Some(graph))?.digest)
+
+
+def prove_forwarded_selection(name: str) -> Result[None, str]:
+    """Every canonical linker name reaches the receiving request, including names absent from the old small set."""
+    entries = oven_environment()
+    begin_environment(Some(entries))
+    observed = environment_value(name)
+    end_environment()
+    assert observed? == Some("first-selection"), f"{name}: Submit omitted a native environment selection"
+    return Ok(None)
+
+
+def restore_setting(mut env: BorrowedMut[TestEnv], name: str, value: Option[str]) -> None:
+    """Restore the selected text value, including its absence, between assertions sharing the same fixture."""
+    match value:
+        Some(found) => env.set(name, found)
+        None => env.unset(name)

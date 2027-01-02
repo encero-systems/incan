@@ -24,7 +24,7 @@ from error_text import json_result
 from files import json_text
 from git_store import GitStore
 from json_fields import array_value, required_items
-from overlay_location import EDITOR_VIEW_PREFIX, mirrors_entry, origin_record
+from overlay_location import EDITOR_VIEW_PREFIX, MirrorExclusions, mirrors_entry, origin_record
 
 # The schema of the editor document a check report carries for its root module.
 pub const EDITOR_DOCUMENT_SCHEMA: str = "incan.editor-document/1"
@@ -152,8 +152,12 @@ pub def mirror_into(
     document: str,
     buffer: str,
     siblings: Dict[str, str] = {},
+    excluded: MirrorExclusions = MirrorExclusions(),
 ) -> Result[int, str]:
-    """Reconcile disk generations and the current editor snapshot in the same mirror."""
+    """
+    Reconcile disk generations and the current editor snapshot in the same mirror. `excluded` names the places below
+    the project that hold no sources of it, such as its Bakery (see `bakery_places`).
+    """
     root = program.0 + "\n" + overlay.0
     if state.root != root:
         state.files = {}
@@ -172,12 +176,18 @@ pub def mirror_into(
         while not names_current_directory(parent.0) and parent.0 not in virtual_directories:
             virtual_directories.add(parent.0)
             parent = parent.parent()
+    # Link destinations can change between requests. Retain their spellings for this walk and its cleanup only.
+    mut blocked = excluded.clone()
     mut pending: list[MirrorWrite] = []
-    mut written = mirror_directory(state, program, overlay, "", buffers, pending)?
+    mut written = mirror_directory(state, program, overlay, "", buffers, blocked, pending)?
+    if blocked.covers(document):
+        return Err(f"the editor document lies inside an excluded Bakery directory: {document}")
     for path in buffers.keys():
+        if blocked.covers(path):
+            continue
         if write_if_changed(overlay.joinpath(path), buffers[path].encode("utf-8"))?:
             written += 1
-    remove_absent(program, overlay, "", buffers, virtual_directories)?
+    remove_absent(program, overlay, "", buffers, blocked.places, virtual_directories)?
     if len(pending) > 0:
         retain_writes(state, overlay, pending)?
     trace(f"overlay mirror read {state.read_files} disk sources, {state.read_bytes} source bytes, wrote {written} files")
@@ -197,6 +207,7 @@ def mirror_directory(
     destination: Path,
     relative: str,
     buffers: Dict[str, str],
+    mut excluded: MirrorExclusions,
     mut pending: list[MirrorWrite],
 ) -> Result[int, str]:
     """Mirror one directory, observing each source entry once and opening only files whose generations changed."""
@@ -208,11 +219,13 @@ def mirror_directory(
         mut path = name.clone()
         if relative != "":
             path = f"{relative}/{name}"
-        if path in buffers:
+        if path in buffers or path in excluded.places:
             continue
         if let Some(before) = file_metadata(entry)?:
             if before.is_directory():
-                written += mirror_directory(state, entry, destination.joinpath(name), path, buffers, pending)?
+                if excluded.linked_directory(entry, path)?:
+                    continue
+                written += mirror_directory(state, entry, destination.joinpath(name), path, buffers, excluded, pending)?
             elif before.is_file():
                 if mirror_file(state, entry, destination.joinpath(name), path, before, pending)?:
                     written += 1
@@ -279,6 +292,7 @@ def remove_absent(
     destination: Path,
     relative: str,
     buffers: Dict[str, str],
+    excluded: set[str],
     virtual_directories: set[str],
 ) -> Result[None, str]:
     """
@@ -294,12 +308,19 @@ def remove_absent(
         mut path = name.clone()
         if relative != "":
             path = f"{relative}/{name}"
+        # A stale copy must leave even if a sibling buffer would otherwise keep its parent directory alive.
+        if path in excluded:
+            if entry.is_dir() and not entry.is_symlink():
+                entry.remove_tree().map_err((error) => f"cannot {error.message()}")?
+            else:
+                entry.unlink().map_err((error) => f"cannot {error.message()}")?
+            continue
         if path in buffers:
             continue
         original = source.joinpath(name)
         if entry.is_dir():
             if original.is_dir() or path in virtual_directories:
-                remove_absent(original, entry, path, buffers, virtual_directories)?
+                remove_absent(original, entry, path, buffers, excluded, virtual_directories)?
             else:
                 entry.remove_tree().map_err((error) => f"cannot {error.message()}")?
         elif not original.is_file():

@@ -206,6 +206,8 @@ def bake_original(root: Path, toolchain: Toolchain) -> Result[OriginalBake, str]
     graph = artifact_graph(library, unit.name)
     mut products: list[ArtifactProof] = []
     for path in [library, graph] + declaration_set_files(graph):
+        # The export's portable publications name no file generation until this home admits the exported bytes.
+        import_publication(path)?
         proof = verified_payload(path)?
         assert proof.identity == unit.entry, "the writer replaced the compiler product's producer"
         assert file_digest(path)? == proof.payload, "the writer changed a compiler product"

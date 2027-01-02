@@ -1,5 +1,4 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
-
 from pub::incan_platform.store import stage_delete, stage_put
 from pub::incan_platform.entropy import fresh_identity
 from std.encoding.hex import hexlify
@@ -13,7 +12,7 @@ from engine_body_selection import body_graph_view, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, CapturedInput, InputRole, SelectedHome
 from bakery_records import Fact
 from bakery_selection_roots import displaced_standalone_selectors
-from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
+from compiler_body_publication import LoweringDemandWork, PreparedCompiledBodies, PreparedSourceInputs, source_origin
 from engine_program_checks import checked_program_request
 from compiler_refusals import replayed_check
 from project_library import checked_entry_options, reports_entry
@@ -26,7 +25,7 @@ from compiler_graph_records import (
     retire_compiler_versions, retire_executable_predecessors, stale_readers, supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
-from graph_read_demands import note_graph_demand
+from graph_read_demands import GraphDemand, note_graph_demand
 from engine_epochs import load_epoch
 from installed_read_report import ask_installed_read_report, installed_read_report
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
@@ -43,7 +42,7 @@ from selection_owners import OWNER_KEY, encode_owner, stored_owner
 from engine_view_names import PROJECT_PREFIX
 from home import StandardPackage, configured_stdlib
 from link_reuse import admit_previous_link
-from pub::incan_platform.ipc import process_owner
+from pub::incan_platform.ipc import Owner, process_owner
 from incan_units import (
     Made, check_prepared, check_report_options, executable_view, obtain_executable, place_executable,
     prepare_project_library, program_binary,
@@ -53,7 +52,7 @@ from project_library import RootUnit, checked_purpose, planned_program, root_lib
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
-    EXPECT_REPAIR, HOME_VIEW, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, get, put,
+    EXPECT_REPAIR, HOME_VIEW, FrameRead, PreparedPayload, Snapshot, SnapshotAdmission, Transaction, begin, commit, get, put,
 )
 from compile_time_trust import MISSING_TRUST_CODE
 from engine_overlay import OverlayDiagnostic, is_editor_view
@@ -97,6 +96,8 @@ from engine_program_staging import (
     select_program_records,
     stage_program_bodies,
 )
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model CheckOutcome:

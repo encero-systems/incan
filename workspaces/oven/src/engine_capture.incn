@@ -48,7 +48,7 @@ from git_pins import GitPins
 from git_store import GitStore
 from git_sources import GitRequest, GitRevisionKind
 from lock_format import read_lock_text
-from closure_sources import locked_source
+from closure_sources import LockedSource, locked_source
 from registry_source_store import held_registry_source
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
@@ -64,6 +64,7 @@ from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from error_text import intake_result
 from rust_freshness import refresh_environment
+from pub::incan_platform.trace.schema import Clock
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -263,7 +264,7 @@ pub model BuildEpoch:
     pub listings: list[CapturedListing] = []
     # What each manifest in reach declares, sorted by manifest.
     pub declarations: list[Declarations] = []
-    # The admitted roots the toolchain pin names, derived when the pin was read and reused while it is unchanged.
+    # The admitted roots and installation/revocation identities selected for this request, without file reads.
     pub admitted: list[str] = []
     # None denotes a capture made before native preparation attested its dep-info.
     pub compiler_environment: Option[list[tuple[str, str]]] = None
@@ -271,8 +272,10 @@ pub model BuildEpoch:
     pub source_view: str = ""
 
     pub def identity(self) -> Result[str, str]:
-        """The digest of the roots, the selection and what each path in reach held; metadata never enters it."""
+        """Bind roots, selection, admitted identities and editable content; metadata never enters the digest."""
         mut inputs = [(item.path, item.role.value(), item.digest) for item in self.inputs]
+        # Admission already proved these immutable inputs; their identity needs neither a stat nor another read.
+        inputs.extend([(identity, "admitted", "") for identity in sorted(self.admitted)])
         if let Some(environment) = self.compiler_environment:
             inputs.extend([(name, "compiler-environment", digest) for name, digest in environment])
         return capture_identity(

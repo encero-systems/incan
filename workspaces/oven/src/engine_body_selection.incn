@@ -2,10 +2,10 @@
 
 from pub::incan_platform.path_components import place_below
 
-from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, get
+from pub::incan_platform.store import Transaction, HOME_VIEW, Snapshot, SnapshotAdmission, begin, get
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
-from compiler_body_values import ReachedBodyOwners, reached_body_owners, select_body_inventory_except
+from compiler_body_values import SelectedBodyRecord, ReachedBodyOwners, reached_body_owners, select_body_inventory_except
 from compiler_captured_sources import PreparedSourceInputs, prepare_captured_source_inputs, source_origin
 from compiler_graph_records import EditReaders, select_edit_readers
 from compiler_plan_values import LOWERING_PROFILE
@@ -23,6 +23,8 @@ from selected_provider_call_shapes import (
 from unit import UnitDescription
 from unit_freshness import fingerprint
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.trace.schema import Clock
+from rust::internal_models_native import RecordKey
 
 
 pub model BodyReading:

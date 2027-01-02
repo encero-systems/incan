@@ -1,8 +1,8 @@
 """Run `oven publish` and `oven yank`, keeping a usage refusal apart from a refusal of the request itself."""
 
 from rust::std::env import current_exe
-from publish_command import parse_publish, publish_project
-from yank_command import parse_yank, yank_version
+from publish_command import PublishRequest, parse_publish, publish_project
+from yank_command import YankCommand, parse_yank, yank_version
 from registry_mirror import PreparedPublication
 
 

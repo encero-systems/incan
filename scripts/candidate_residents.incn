@@ -6,7 +6,7 @@ from std.toml import TomlValue
 from pub::incan_platform.native_source_evidence import fingerprint
 from pub::incan_platform.resident_processes import ENGINE_ROLE, engine_store, process_rows
 from check_support import io_result, read
-from release_residents import compiler_worker_of
+from release_residents import bakery_stores, compiler_worker_of
 from release_support import builder_bakery
 
 # These are the per-generation records published while an engine holds its service lock.
@@ -37,7 +37,7 @@ pub model CandidateResidents:
         Include every generation recorded for this Bakery and snapshot workers serving it. Ordinary compiler
         workers are owned by the selected home and can also serve another build there.
         """
-        stores = [self.bakery.0]
+        stores = bakery_stores(self.bakery)?
         mut roots: list[int] = []
         for row in process_rows()?:
             if compiler_worker_of(row.command, self.home, stores) or recorded_engine(row.command, stores)?:

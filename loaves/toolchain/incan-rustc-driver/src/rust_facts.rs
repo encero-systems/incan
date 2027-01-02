@@ -46,7 +46,7 @@ mod reexport_tests;
 mod thread_safety;
 
 use crate_discovery::{
-    describe_crate_items, describe_crates, describe_paths, display, macro_forms, public_items, visible_path,
+    describe_crate_items, describe_crates, describe_paths, display, macro_forms, printed, public_items, visible_path,
 };
 pub(crate) use crate_discovery::{module_children, native_item_kind, primitive_owner, primitive_types, resolve};
 pub(crate) use headers::{

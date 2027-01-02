@@ -1,0 +1,52 @@
+"""Protect compared indexes from physical repacking while allowing ordinary publications to change a view."""
+
+from rust::std::mem import drop
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store.collection_names import CollectionDirectory
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure
+from loaf.store.path import StorePath
+from loaf.store.reader_leases import ReaderLease, ReaderStatus, acquire_reader, probe_reader
+from loaf.store.work_budget import WorkBudget
+
+
+pub def hold_comparison(root: StorePath, view: str) -> Result[ReaderLease, StoreError]:
+    """Register a comparison of `view`'s own index. Unlike a reader lease it retains no generation or parent."""
+    path = comparison_directory(root).joinpath(comparison_name(view))
+    ensure_directory(path.parent())?
+    lifecycle = root.joinpath("locks/lifecycle")
+    gate = lifecycle.store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    return acquire_reader(path, lifecycle).map_err((error) => io_failure(path, error))
+
+
+pub def comparison_directory(root: StorePath) -> StorePath:
+    """Where open compared transactions register the view each one writes."""
+    return root.joinpath("comparisons")
+
+
+pub def comparison_name(view: str) -> str:
+    """The registration name shared by every open comparison of one view."""
+    return hexlify(sha256.digest(view.encode("utf-8")))
+
+
+pub def live_comparisons(root: StorePath, work: WorkBudget) -> Result[set[str], StoreError]:
+    """Collect live view registration names and retire abandoned locks while the caller owns the lifecycle gate."""
+    directory = comparison_directory(root)
+    mut live: set[str] = set()
+    if not directory.is_dir():
+        return Ok(live)
+    mut children = CollectionDirectory.open(directory, work)?
+    while let Some(path) = children.next()?:
+        name = path.name()
+        if len(name) != 76 or not name.startswith(".") or not name.endswith(".incan.lock") or path.is_symlink():
+            return Err(failure(StoreFailure.Integrity, path.value, "unexpected comparison registration"))
+        view = name[1:len(name) - 11]
+        logical = directory.joinpath(view)
+        match probe_reader(logical).map_err((error) => io_failure(logical, error))?:
+            ReaderStatus.Absent => continue
+            ReaderStatus.Live => live.add(view)
+            ReaderStatus.Ended(free) =>
+                path.store_unlink().map_err((error) => io_failure(path, error))?
+                drop(free)
+    return Ok(live)

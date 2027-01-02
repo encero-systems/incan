@@ -27,9 +27,9 @@ from engine_programs import (
 from selection_owners import capture_owner
 pub from graph_publication import GraphAttempts
 from graph_publication import observe_release_maintenance, published_program
-from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
+from graph_read_demands import GraphDemand, begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, admit_compiler_inputs, after_projection, initial_program_epoch
-from compiler_observations import begin_compiler_observations, finish_compiler_observations
+from compiler_observations import CompilerObservations, begin_compiler_observations, finish_compiler_observations
 from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain
@@ -46,6 +46,9 @@ from trace_adapter import collect_reasons, collected_reasons, count_frozen_work,
 from toolchain import toolchain_directory
 from home import standard_library_dir
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.publication_receipt import Publication
+from pub::incan_platform.store.request_reads import FrameRead
+from pub::incan_platform.trace.schema import Clock
 
 pub model Pending:
     """One transient captured request; its input observations are released when this activation settles."""
@@ -498,7 +501,11 @@ pub def settled_library(
     views its Fact and retains its Bakery identities, as it does when it reused a sealed one. It returns nothing, to
     run again, when a record it read changed in the shared view.
     """
-    mut captured = after_projection(pending.capture, source_view=produced_source_view(produced))?
+    # A program's library leaves the capture to its program: publishing it here would move the view the program
+    # commits to.
+    mut captured = match pending.root == RootUnit.ProgramLibrary:
+        true => pending.capture.clone()
+        false => after_projection(pending.capture, source_view=produced_source_view(produced))?
     mut snapshot = captured.snapshot.digest.clone()
     mut group, graph = request_group(captured, produced)
     mut warning_claim: Option[LockGuard] = None

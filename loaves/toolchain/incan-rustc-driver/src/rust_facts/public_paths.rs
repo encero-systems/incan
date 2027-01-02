@@ -2,12 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use incan_frontend::rust_abi_cache::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
 use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{CrateNum, DefId, DefPathHash, StableCrateId};
+use rustc_hir::def_id::{CrateNum, DefId, DefPathHash, LOCAL_CRATE, StableCrateId};
 use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_session::cstore::ExternCrateSource;
 
 thread_local! {
     /// Public paths by stable definition identity, filled one crate at a time. Stable identities stay valid across
@@ -26,6 +28,16 @@ struct LocalPaths {
     ambiguous: HashSet<String>,
     duplicate_crate_names: HashSet<u64>,
     distinct: BTreeMap<RustTypeIdentity, String>,
+    /// The standard crates this crate imports by name, read once for the extraction's fixed bindings.
+    standard: Option<Rc<[StandardImport]>>,
+}
+
+/// A standard crate imported by an authored `extern crate` item.
+struct StandardImport {
+    /// Where the item sits in the importing crate, as rustc prints it: `producer::std`.
+    bound: String,
+    /// The crate's own name: `std`.
+    name: String,
 }
 
 /// Scope the producer's public re-exports to its extraction. Session-local definition IDs cannot escape this pass.
@@ -348,6 +360,55 @@ fn indirect_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
         .map(|(_, linked)| *linked)
         .collect();
     !direct.contains(&krate)
+}
+
+/// Name the standard crates' items in `printed` by their own crates.
+///
+/// rustc prints an item reached through an authored `extern crate std;` as a member of the importing crate
+/// (`producer::std::io::Read`). That item is private to its crate, so a dependent knows the trait only as
+/// `std::io::Read`, the name rustc prints when it supplies the import itself.
+pub(super) fn standard_names(tcx: TyCtxt<'_>, printed: String) -> String {
+    standard_imports(tcx).iter().fold(printed, |printed, import| {
+        incan_frontend::rust_type_display::replace_rust_display_parent(&printed, &import.bound, &import.name)
+    })
+}
+
+/// The standard crates whose items rustc prints below an item of this crate. The bindings are fixed once the crate is
+/// expanded, so the active extraction reads them once.
+fn standard_imports(tcx: TyCtxt<'_>) -> Rc<[StandardImport]> {
+    let known = LOCAL_EXPORT_PATHS.with_borrow(|active| active.as_ref().and_then(|paths| paths.standard.clone()));
+    if let Some(known) = known {
+        return known;
+    }
+    let imports = tcx
+        .crates(())
+        .iter()
+        .filter_map(|&krate| {
+            let name = tcx.crate_name(krate);
+            if !matches!(name.as_str(), "std" | "core" | "alloc" | "proc_macro" | "test") {
+                return None;
+            }
+            let import = tcx.extern_crate(krate)?;
+            let ExternCrateSource::Extern(item) = import.src else {
+                return None;
+            };
+            // rustc gives its own injected import no source position and prints that crate by its name.
+            if import.dependency_of != LOCAL_CRATE || import.span.is_dummy() {
+                return None;
+            }
+            let bound = ty::print::with_no_visible_paths!(ty::print::with_no_trimmed_paths!(tcx.def_path_str(item)));
+            (bound != name.as_str()).then(|| StandardImport {
+                bound,
+                name: name.to_string(),
+            })
+        })
+        .collect::<Rc<[_]>>();
+    LOCAL_EXPORT_PATHS.with_borrow_mut(|active| {
+        if let Some(paths) = active {
+            paths.standard = Some(Rc::clone(&imports));
+        }
+    });
+    imports
 }
 
 /// Show each indirect crate's type or trait in `printed`, rustc's display of `ty`, by its public path.

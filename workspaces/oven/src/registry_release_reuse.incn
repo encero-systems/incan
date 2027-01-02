@@ -6,6 +6,7 @@ from closure_sources import locked_source
 from lock_format import OvenLock
 from registry_units import RegistryUnit, RegistryUnits, ReusedRegistryUnit
 from registry_profile_selection import matches_profile
+from registry_reuse_choices import ReuseChoice, choose_reuse
 from json_fields import required_text
 from target_selection import build_host
 
@@ -121,24 +122,36 @@ class SeedProducers:
         entries = self.reachable(unit.dependencies)?
         return Ok(sorted(list(set([self.by_entry[entry].directory for entry in entries]))))
 
-    pub def choose(mut self, key: str, exact: str = "") -> Result[None, str]:
-        """Keep exact child entries pinned by a reused parent, or independently select inputs for a new parent."""
-        if key in self.selected:
-            if exact != "" and self.selected[key].unit.entry != exact:
+    pub def choose(mut self, roots: list[str]) -> Result[None, str]:
+        """
+        Choose coherent reuse across the carrier without copying admitted native payloads into the search.
+
+        1. Cache admission once per reachable binding, retaining its original producer and native search evidence.
+        2. Project only identities, preferences and exact child pins for the transactional maximum-reuse solver.
+        3. Map its selected identities back to the admitted cached producers; omitted bindings need source production.
+        """
+        # 1. Candidate construction retains all existing source and native admission checks.
+        for root in roots:
+            _ = self.candidates(root)?
+        # 2. Branches inspect compact control facts, never native rows or decoded payloads.
+        mut dependencies: Dict[str, list[str]] = {}
+        mut choices: Dict[str, list[ReuseChoice]] = {}
+        for key in sorted(list(self.matches.keys())):
+            edges = self.demands[key].edges
+            dependencies[key] = [edge.binding.key() for edge in edges]
+            choices[key] = [ReuseChoice(
+                entry=candidate.unit.entry, preference=self.preference(candidate.unit),
+                pins=[(edge.binding.key(), candidate.edges[edge.alias]) for edge in edges],
+            ) for candidate in self.matches[key]]
+        selected = choose_reuse(roots, dependencies, choices)?
+        # 3. The solver names only original admitted candidates, preserving their exact edges and search evidence.
+        for key in selected.keys():
+            for candidate in self.matches[key]:
+                if candidate.unit.entry == selected[key]:
+                    self.selected[key] = candidate
+                    break
+            if key not in self.selected:
                 return Err(f"{self.demands[key].binding.source.loaf}: conflicting reusable registry producers")
-            return Ok(None)
-        mut available = self.candidates(key)?
-        if exact != "":
-            available = [candidate for candidate in available if candidate.unit.entry == exact]
-        if len(available) == 0:
-            for edge in self.demands[key].edges:
-                self.choose(edge.binding.key())?
-            return Ok(None)
-        ranked = {self.preference(candidate.unit): candidate for candidate in available}
-        candidate = ranked[sorted(list(ranked.keys()))[0]]
-        self.selected[key] = candidate
-        for edge in self.demands[key].edges:
-            self.choose(edge.binding.key(), candidate.edges[edge.alias])?
         return Ok(None)
 
     def preference(self, unit: RegistryUnit) -> str:
@@ -183,6 +196,5 @@ pub def release_registry_reuse(
         registry=registry, upstream=upstream, profile=profile, demands=demands, by_entry=by_entry,
         by_coordinate=by_coordinate,
     )
-    for root in roots:
-        seed.choose(root)?
+    seed.choose(roots)?
     return Ok(ReleaseRegistryReuse(roots=roots, selected=seed.selected))

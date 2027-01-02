@@ -8,6 +8,11 @@ from pub::incan_platform.names import folder_name
 from bakery import find, lookup
 from bakery_unit_fixtures import bake, digest_of
 from engine_capture import admitted_home
+from engine_epochs import CapturedRequest, capture_submit, probe_submit
+from engine_messages import Submit
+from engine_programs import program_handle
+from pub::incan_platform.store import SnapshotAdmission
+from store_path_conversion import store_path
 from features import FeatureRequest
 from files import make_directory, write
 from home_paths import written_installation_catalog
@@ -16,7 +21,7 @@ from intake import ManifestReader, read_digests
 from project_lock import LockCommand, ensure_project_lock, lock_project
 from registry_observation import retain_audit
 from registry_revocation_record import revocations_in
-from scratch import scratch_directory
+from scratch import scratch_directory, wait_past_ticks
 from std.hash import sha256
 from std.encoding.hex import hexlify
 from test_registry_feed_fixtures import FeedFixture, REVOKED_ARTIFACT
@@ -76,9 +81,9 @@ pub def test_a_revocation_removes_its_units_and_the_units_that_link_them() -> Re
 
 pub def test_a_new_revocation_or_a_stated_bound_ends_a_settled_lock(mut env: TestEnv) -> Result[None, str]:
     """
-    1. A lock that needs no change is not resolved again, and a home that has verified no revocation adds no input.
-    2. After the home verifies a revocation, the lock is resolved once more and every build has one more input.
-    3. While an operator states a bound on a registry's age, no lock is taken as settled: age passes with no edit.
+    1. An unchanged lock and repeated build keep their selection before the home knows a revocation.
+    2. A new revocation changes the unchanged build's native handle before either shortcut can serve it.
+    3. The next repeat reuses that selection, and a stated registry age bound still forces lock resolution.
     """
     scratch = scratch_directory()?
     home = own_home(scratch.path().joinpath("home"))?
@@ -93,10 +98,41 @@ pub def test_a_new_revocation_or_a_stated_bound_ends_a_settled_lock(mut env: Tes
     _ = resolves(root)?
     assert not resolves(root)?, "an unchanged lock was resolved again"
     assert len(revocation_inputs()?) == 0
-    # 2. No unit of this installation is revoked, so the lock resolves to what it was.
+    wait_past_ticks([root, root.joinpath("src"), root.joinpath("src/main.incn"),
+        root.joinpath("loaf.toml"), root.joinpath("oven.lock")])?
+    store = home.joinpath("bakery")
+    submit = Submit(
+        command="build", view="repeated-app", input_selection="debug", requested_roots=root.joinpath("src/main.incn").0,
+        options="", observation_policy="",
+    )
+    before = capture_submit(store, submit)?
+    repeated = capture_submit(store, submit)?
+    assert repeated.identity == before.identity and repeated.encodings == 0
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    local: CapturedRequest = match probe_submit(admission, submit)?:
+        Some(current) => current
+        None => return Err("an unchanged build missed its local capture")
+    assert local.identity == before.identity and local.counters.in_reach.reads == 0
+    # 2. Even an unrelated revocation must end the earlier native handle before registry selection runs.
     fixture = FeedFixture.create(scratch.path().joinpath("feed"))?
     _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, fixture.now)?
     assert len(revocation_inputs()?) == 1
+    assert probe_submit(admission, submit)?.is_none(), "a changed revocation kept the local shortcut"
+    after = capture_submit(store, submit)?
+    assert after.identity != before.identity, "a repeated unchanged build hid a known revocation"
+    assert program_handle(after.identity, "compiler", submit.view)? != program_handle(
+        before.identity, "compiler", submit.view,
+    )?, "the engine could restore the program selected before a revoked version was known"
+    mut reordered = after.epoch.clone()
+    reordered.admitted = [after.epoch.admitted[index] for index in range(len(after.epoch.admitted) - 1, -1, -1)]
+    assert reordered.identity()? == after.identity, "admitted identities depended on their order"
+    local_after: CapturedRequest = match probe_submit(admission, submit)?:
+        Some(current) => current
+        None => return Err("a compared revocation was captured again")
+    assert local_after.identity == after.identity and local_after.counters.in_reach.reads == 0
+    again = capture_submit(store, submit)?
+    assert again.identity == after.identity and again.identity_encodings == 0
+    assert again.counters.in_reach.reads == repeated.counters.in_reach.reads
     assert resolves(root)?, "a settled lock hid a new revocation"
     assert not resolves(root)?, "a revocation already compared was compared again"
     # 3. The bound is for another registry than any this project uses, so nothing is refused.

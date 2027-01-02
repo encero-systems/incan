@@ -14,7 +14,7 @@ from loaf.store.index import (
     Entry, Page, pack_path, packed_page, page_directory, page_working_bytes,
 )
 from loaf.store.packed_index import PackedPages
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.segment_relocation import SegmentRelocation
 from loaf.store.relocation_selections import RelocationSelections, STREAMED
 from loaf.store.work_budget import WorkBudget
@@ -46,8 +46,8 @@ pub class Repacking:
     and charged pack aliases until the roots are resolved.
     """
 
-    root: Path
-    scratch: Path
+    root: StorePath
+    scratch: StorePath
     walk: WorkBudget
     seen: CollectionNames
     usage: CollectionNames
@@ -63,7 +63,7 @@ pub class Repacking:
 
     @staticmethod
     pub def open(
-        root: Path, scratch: Path, working_bytes: int, pages: VerifiedPages = VerifiedPages(),
+        root: StorePath, scratch: StorePath, working_bytes: int, pages: VerifiedPages = VerifiedPages(),
         protected: Option[CollectionNames] = None,
     ) -> Result[Self, StoreError]:
         """
@@ -314,7 +314,7 @@ pub model Repacked:
 
 
 pub def compacted_packs(
-    root: Path, latest: Snapshot, working_bytes: int, verified: VerifiedPages, protected: CollectionNames,
+    root: StorePath, latest: Snapshot, working_bytes: int, verified: VerifiedPages, protected: CollectionNames,
 ) -> Result[Repacked, StoreError]:
     """
     Rewrite the live pages of mostly-dead index packs into bounded packs and switch every view to the roots that name
@@ -336,7 +336,8 @@ pub def compacted_packs(
 
 
 def repack_views(
-    root: Path, latest: Snapshot, staged: Path, working_bytes: int, verified: VerifiedPages, protected: CollectionNames,
+    root: StorePath, latest: Snapshot, staged: StorePath, working_bytes: int, verified: VerifiedPages,
+    protected: CollectionNames,
 ) -> Result[Repacked, StoreError]:
     """1. Count pages once across views. 2. Rewrite in bounded packs. 3. Switch all roots after installation."""
     # 1. Count shared physical pages once, hashing only those the previous collection did not check.

@@ -17,7 +17,7 @@ from workspace_version import (
 from files import read, write
 from semver_req import Version, parse_version
 from unit import project_root_of
-from workspace import ONE_MEMBER, Selection, find_workspace, find_workspace_with, root_scope
+from workspace import ONE_MEMBER, Member, ScopeOrigin, Selection, find_workspace, find_workspace_with, root_scope
 
 pub const VERSION_USAGE: str = "oven version [BUMP | --set VERSION] [--dry-run] [--keep-prerelease] [--project PATH | --member NAME_OR_PATH | --workspace]"
 

@@ -87,7 +87,7 @@ pub class SourceRegistry:
             assert dependency is None, "the fixture's Clove is the transitive leaf"
             manifest += ('\n[c]\nlibrary = "counter"\npublic-headers = ["include/counter.h"]\n'
                 + 'include = ["include"]\n\n[[c.compile]]\nsources = ["csrc/counter.c"]\n')
-            body = clove_facade()
+            body = clove_facade(name)
             make_directory(author.joinpath("include"))?
             make_directory(author.joinpath("csrc"))?
             write(author.joinpath("include/counter.h"), "int counter_next(int value);\n")?
@@ -191,11 +191,11 @@ pub class SourceRegistry:
         return command.output().map_err((error) => str(error))
 
 
-def clove_facade() -> str:
-    """Use the existing Clove fixture's checked binding shape to expose a C-computed value as an Incan integer."""
+def clove_facade(loaf: str) -> str:
+    """A binding to the C facet of `loaf` itself, whose C-computed value it exposes as an Incan integer."""
     return (
         'from std.interop import c\n\n\nbinding Counter:\n    header = "include/counter.h"\n'
-        + '    link = c.loaf_library("counter")\n\n    symbol next(value: c.i32) -> c.i32:\n'
+        + f'    link = c.loaf_library("{loaf}")\n\n    symbol next(value: c.i32) -> c.i32:\n'
         + '        native = "counter_next"\n\n\npub def value() -> int:\n'
         + '    """The published value computed by the C facet."""\n    unsafe:\n'
         + '        return int(Counter.next(20))\n'

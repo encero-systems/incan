@@ -24,6 +24,7 @@ from native_jobs import governed_jobs
 from rust_target import decoded
 from toolchain_types import Toolchain
 from target_selection import host_program
+from rust::std::fs import File
 
 
 pub model CarrierAdmission:

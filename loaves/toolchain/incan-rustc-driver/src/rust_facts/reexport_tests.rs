@@ -290,3 +290,39 @@ fn a_crates_own_set_describes_no_foreign_item_but_a_trait_it_implements_for_a_fo
     );
     Ok(())
 }
+
+/// A library without the injected standard library that imports `std` and a renamed `alloc` itself, beside a public
+/// module that shares a standard crate's name.
+const AUTHORED_STANDARD: &str = "#![no_std]\nextern crate std;\nextern crate alloc as heap;\npub mod alloc { pub struct Pool; }\npub struct Source(pub alloc::Pool);\nimpl std::io::Read for Source { fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Ok(0) } }\npub struct Wrapped<R: std::io::Read>(pub R);\npub trait Shared {}\nimpl<R: std::io::Read> Shared for Wrapped<R> where for<'a> &'a R: std::io::Read {}\npub fn buffered() -> heap::vec::Vec<u8> { heap::vec::Vec::new() }\n";
+
+/// A crate's own import of a standard crate is private to it: its published facts name the standard items the way
+/// every dependent does, or a method of an implemented standard trait is never found on its types.
+#[test]
+fn a_crate_that_imports_the_standard_library_itself_publishes_standard_names() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let set = export_graph(&sysroot, root.path(), "authored_standard", AUTHORED_STANDARD, &[])?;
+    let items = RustAbiCache::open(&set)?.into_items(&NoAdmittedSets)?;
+    let RustItemKind::Type(source) = &items
+        .get("authored_standard::Source")
+        .ok_or("missing the crate's own type")?
+        .kind
+    else {
+        return Err("Source is not a type".into());
+    };
+    assert!(
+        source
+            .implemented_traits
+            .iter()
+            .any(|implemented| implemented.path == "std::io::Read"),
+        "{:?}",
+        source.implemented_traits
+    );
+    let published = format!("{items:?}");
+    for private in ["authored_standard::std::", "authored_standard::heap::"] {
+        assert!(!published.contains(private), "{private} was published: {published}");
+    }
+    // The crate's own module keeps its name, though a standard crate has the same one.
+    assert!(published.contains("authored_standard::alloc::Pool"), "{published}");
+    Ok(())
+}

@@ -50,6 +50,7 @@ pub from manifest_models import (
     ProviderRequirement,
     RustInputRequest,
 )
+from pub::incan_platform.trace.schema import Clock
 
 # The manifest's tables.
 const ROOT_TABLES: FrozenList[str] = [

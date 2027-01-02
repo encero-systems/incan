@@ -8,7 +8,9 @@ from std.tempfile import TemporaryDirectory
 from std.toml import TomlValue
 from check_support import io_result, make_directory, read, toml_result, write
 from release_git import command_text
-from native_build import NativeContext
+from native_build import BOOTSTRAP_OMITTED_STANDARD, NativeContext
+from check_seed_registry import source_entries
+from release_support import STANDARD_PACKAGES
 from relink_seed_dependencies import match_seed_dependencies
 from relink_seed_standard import carry_working_changes, clone_relink_source, seed_standard_context
 from relink_tree_standard import TREE_STANDARD, require_tree_standard, tree_standard_changed
@@ -172,19 +174,34 @@ def test_a_listed_loaf_comes_from_this_tree_and_any_other_from_the_seed() -> Res
     1. The projection gives a listed Loaf this tree's modules, a new one among them, and its manifest.
     2. An unlisted Loaf has the seed's modules alone.
     3. The installed library stands in for a listed Loaf only while its modules are the installed ones.
+    4. The seed source check follows shared and cyclic package edges once, including candidate Platform sources.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     repository = root.joinpath("repository")
     make_directory(repository)?
     _ = git(repository, ["init", "-q"])?
-    loaves = [loaf for loaf in TREE_STANDARD] + ["loaves/stdlib/primitives"]
+    loaves = [
+        f"loaves/stdlib/{package}" for package in STANDARD_PACKAGES if package not in BOOTSTRAP_OMITTED_STANDARD
+    ]
     installed = root.joinpath("installed")
     for loaf in loaves:
         name = loaf.split("/")[2]
         for place in [repository.joinpath(loaf), installed.joinpath("stdlib").joinpath(name)]:
             put(place, "loaf.toml", f'[project]\nname = "std/{name}"\nversion = "0.1.0"\n')?
             put(place, "src/lib.incn", "def seed() -> None:\n    pass\n")?
+    for project in ["loaves/toolchain/incan-rustc-driver", "workspaces/oven", "loaves/compiler/binding"]:
+        edge = match project:
+            "workspaces/oven" => "../../loaves/compiler/binding"
+            "loaves/compiler/binding" => "../../platform"
+            _ => "../../compiler/binding"
+        put(repository, f"{project}/loaf.toml",
+            f'[project]\nname = "fixture"\n\n[dependencies]\nnext = {{ path = "{edge}" }}\n')?
+    put(repository, "loaves/platform/loaf.toml",
+        '[project]\nname = "incan_platform"\n\n[dependencies]\nbinding = { path = "../compiler/binding" }\n')?
+    put(repository, "loaves/platform/src/lib.incn", "def seed_platform() -> None:\n    pass\n")?
+    put(repository, "loaves/compiler/binding/src/lib.incn", "pub from pub::incan_platform import platform\n")?
+    put(repository, "workspaces/oven/src/main.incn", "def main() -> None:\n    pass\n")?
     commit_all(repository, "seed")?
     seed = git(repository, ["rev-parse", "HEAD"])?.strip()
     assert not tree_standard_changed(repository, installed)?
@@ -193,6 +210,7 @@ def test_a_listed_loaf_comes_from_this_tree_and_any_other_from_the_seed() -> Res
         put(repository, f"{loaf}/loaf.toml", f'[project]\nname = "std/{name}"\nversion = "0.2.0"\n')?
         put(repository, f"{loaf}/src/lib.incn", "def tree() -> None:\n    pass\n")?
         put(repository, f"{loaf}/src/records.incn", "def record() -> None:\n    pass\n")?
+    put(repository, "loaves/platform/src/lib.incn", "def tree_platform() -> None:\n    pass\n")?
     commit_all(repository, "tree")?
     context = NativeContext(
         repo=repository, lane=root.joinpath("lane"), home=root.joinpath("home"), builder="",
@@ -210,6 +228,13 @@ def test_a_listed_loaf_comes_from_this_tree_and_any_other_from_the_seed() -> Res
     assert not projected.joinpath("loaves/stdlib/primitives/src/records.incn").exists()
     # 3. The change asks for a rebuilt library.
     assert tree_standard_changed(repository, installed)?
+    # 4. Two callers and a cycle still select each library once, using the exact projection checked by the relink.
+    entries = source_entries(projected)?
+    expected = [f"{loaf}/src/lib.incn" for loaf in loaves] + [
+        "loaves/compiler/binding/src/lib.incn", "loaves/platform/src/lib.incn", "workspaces/oven/src/main.incn",
+    ]
+    assert entries == sorted(expected), str(entries)
+    assert "def tree_platform()" in read(projected.joinpath("loaves/platform/src/lib.incn"))?
     return Ok(None)
 
 

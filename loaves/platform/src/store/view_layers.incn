@@ -6,11 +6,12 @@ from loaf.store import Snapshot, begin, commit, put, snapshot, switch
 from loaf.store.codec import KIND_VALUE, Write, value_length
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
+from loaf.store.frame_location import Location
 from loaf.store.index import (
-    Entry, IndexCursor, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key,
+    Entry, IndexCursor, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key,
 )
 from loaf.store.manifest import check_view_key
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 
 const LAYER_SEPARATOR: str = ":overlay:"
 const LAYER_REGISTRATION: str = "incan.store.layer/1"
@@ -32,7 +33,7 @@ pub def layer_name(view: str) -> str:
     return view
 
 
-pub def register_layer(root: Path, name: str) -> Result[None, StoreError]:
+pub def register_layer(root: StorePath, name: str) -> Result[None, StoreError]:
     """Make an empty layer visible without copying or pinning a previous parent generation."""
     selected = snapshot(root, name)?
     if selected.index == "":
@@ -51,7 +52,7 @@ pub def validate_layer_writes(view: Snapshot, writes: list[Rc[Write]]) -> Result
     return Err(failure(StoreFailure.Conflict, view.view, "cannot publish to an unregistered layer"))
 
 
-pub def drop_views(root: Path, names: set[str]) -> Result[None, StoreError]:
+pub def drop_views(root: StorePath, names: set[str]) -> Result[None, StoreError]:
     """Unregister transient views, leaving earlier selections intact and refusing any view with history."""
     if len(names) == 0:
         return Ok(None)
@@ -63,7 +64,7 @@ pub def drop_views(root: Path, names: set[str]) -> Result[None, StoreError]:
     return Ok(None)
 
 
-pub def drop_compared_views(root: Path, expected: dict[str, str]) -> Result[int, StoreError]:
+pub def drop_compared_views(root: StorePath, expected: dict[str, str]) -> Result[int, StoreError]:
     """Unregister only the exact roots observed by external lifetime policy."""
     if len(expected) == 0:
         return Ok(0)

@@ -10,7 +10,7 @@ from pub::incan_platform.path_components import place_below
 from pub::internal_models import TestModuleCensus, decode_test_census
 from compiler_refusals import completed
 from compiler_worker import Completion, TestWorker, open_test_worker, show_compiler_warnings
-from program_authority import program_policy
+from program_authority import ProgramPolicy, program_policy
 from engine_channel import Channel
 from engine_client import settle_tested_library, test_collection_interest
 from engine_unit_options import unit_options_text
@@ -36,6 +36,7 @@ from unit_rust import toolchain_for
 from library_preparation import PreparedLibrary, prepare_sealed_library
 from prepared_library_results import PreparedLibraryResults
 from unit_transport import descriptor_path, publish_unit_document
+from incan_units import Made
 
 
 pub model Collected:

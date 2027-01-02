@@ -9,13 +9,13 @@ from loaf.store.history_index import advance_history, history_due
 from loaf.store.index import installed_reference
 from loaf.store.index_packs import PageWriter
 pub from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 
 const NANOS_PER_SECOND: int = 1000000000
 const MAX_STAMP: int = 9223372036854775807
 
 
-pub def history_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
+pub def history_clock(root: StorePath, checkpoint: bool = false) -> Result[int, StoreError]:
     """Measure retention on the placement's elapsed timeline shared by history and records."""
     return age_clock(root, checkpoint)
 
@@ -39,7 +39,7 @@ pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
 
 pub def with_commits(
     known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
-    generation: int, digest: str, root: Path, pages: PageWriter, held: list[str],
+    generation: int, digest: str, root: StorePath, pages: PageWriter, held: list[str],
 ) -> Result[dict[str, ViewHistory], StoreError]:
     """
     Replace only changed view heads and release newly unprotected history in the next manifest. New index pages join

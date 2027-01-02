@@ -27,7 +27,7 @@ from unit_publication import published_identity
 from rust_target import compiler_version, deployment_target
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, record_key, selected_value
 from graph_read_demands import note_graph_demand
-from pub::incan_platform.store import ReaderLease, Snapshot, begin, commit, delete, get, lease, put
+from pub::incan_platform.store import Transaction, ReaderLease, Snapshot, begin, commit, delete, get, lease, put
 from pub::incan_platform.store import FORMAT_GENERATION, UNSUFFIXED_GENERATION
 from pub::incan_platform.store.reader_leases import DiskReader
 from store_path_conversion import claim, snapshot
@@ -43,10 +43,11 @@ from installation_capability import (
 )
 from installation_documents import capture as capture_documents
 from installation_runtime import installed_runtime, rebind_install_runtime, runtime_document
-from frozen_inputs import clear as clear_documents, select as select_documents
+from frozen_inputs import Document, clear as clear_documents, select as select_documents
 from error_text import intake_result
 from pub::incan_platform.error_text import store_result
 from target_selection import host_program
+from std.primitives.views import MappedView
 
 # How many times admission reads an installation that first use may still be settling, and the pause between reads.
 const ADMISSION_ATTEMPTS: int = 5

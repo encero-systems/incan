@@ -8,7 +8,7 @@ from loaf.store.index import view_digest
 from loaf.store.collection_names import CollectionNames
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, io_failure, place_synced
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.reader_leases import ReaderLease, ReaderStatus, acquire_reader_with_record, lock_entry, probe_reader
 from loaf.store.record_rows import StoreRow
 from loaf.store.work_budget import WorkBudget
@@ -36,7 +36,7 @@ pub def canonical_digest(digest: str) -> bool:
     return true
 
 
-pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result[ReaderLease, StoreError]:
+pub def acquire_group(directory: StorePath, gate: StorePath, digests: list[str]) -> Result[ReaderLease, StoreError]:
     """Enroll one content set under the caller's gate; every returned payload handle shares this owned lease."""
     name = place_group(directory, digests)?
     record = group_record(directory, name)
@@ -44,7 +44,7 @@ pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result
     return acquire_reader_with_record(logical, gate, record).map_err((error) => io_failure(logical, error))
 
 
-pub def place_group(directory: Path, digests: list[str]) -> Result[str, StoreError]:
+pub def place_group(directory: StorePath, digests: list[str]) -> Result[str, StoreError]:
     """Place one authenticated immutable member page; its caller supplies the owning lease and registration gate."""
     names = sorted([digest for digest in set(digests)])
     if len(names) == 0 or len(names) > GROUP_LIMIT:
@@ -64,7 +64,7 @@ pub def place_group(directory: Path, digests: list[str]) -> Result[str, StoreErr
 
 
 pub def retain_payload_groups(
-    directory: Path, marked: CollectionNames, work: WorkBudget, retire: bool = true,
+    directory: StorePath, marked: CollectionNames, work: WorkBudget, retire: bool = true,
 ) -> Result[None, StoreError]:
     """
     1. Visit each group lease once while the caller excludes enrollment and retirement.
@@ -93,7 +93,7 @@ pub def retain_payload_groups(
 
 
 def retain_group(
-    directory: Path, name: str, marked: CollectionNames, work: WorkBudget, retire: bool,
+    directory: StorePath, name: str, marked: CollectionNames, work: WorkBudget, retire: bool,
 ) -> Result[None, StoreError]:
     """Probe one group without waiting on a producer, retaining only its member names within the work budget."""
     logical = directory.joinpath(name)
@@ -117,7 +117,7 @@ def retain_group(
 
 
 pub def retain_group_page(
-    record: Path, name: str, marked: CollectionNames, work: WorkBudget,
+    record: StorePath, name: str, marked: CollectionNames, work: WorkBudget,
 ) -> Result[None, StoreError]:
     """Admit an immutable bounded page once; its content marker never represents changing membership."""
     if marked.contains(name):
@@ -134,7 +134,7 @@ pub def retain_group_page(
     return Ok(None)
 
 
-def open_group(record: Path) -> Result[MappedView, StoreError]:
+def open_group(record: StorePath) -> Result[MappedView, StoreError]:
     """Map one bounded group once, before reserving its decoding capacity."""
     mapped = record.store_map_read().map_err((error) => io_failure(record, error))?
     if mapped.len() > GROUP_RECORD_BYTES:
@@ -144,7 +144,7 @@ def open_group(record: Path) -> Result[MappedView, StoreError]:
     return Err(invalid(record, "payload group has no complete image"))
 
 
-def decode_group(record: Path, name: str, image: MappedView) -> Result[list[str], StoreError]:
+def decode_group(record: StorePath, name: str, image: MappedView) -> Result[list[str], StoreError]:
     """Authenticate the exact content name and refuse malformed, duplicate or unbounded member sets."""
     if GROUP_PREFIX + hexlify(view_digest(image)) != name:
         return Err(invalid(record, "payload group does not match its content name"))
@@ -170,7 +170,7 @@ def group_shape() -> StoreRow:
     return StoreRow.define(b"paygr1\x00", "incan.store.payload-group/1", [("digests", "list<string>")])
 
 
-def group_record(directory: Path, name: str) -> Path:
+def group_record(directory: StorePath, name: str) -> StorePath:
     """Keep the typed group beside the exact lease whose last owner retires it."""
     return directory.joinpath(name + GROUP_SUFFIX)
 
@@ -180,6 +180,6 @@ pub def group_name(name: str) -> bool:
     return name.startswith(GROUP_PREFIX) and canonical_digest(name[len(GROUP_PREFIX):])
 
 
-def invalid(path: Path, detail: str) -> StoreError:
+def invalid(path: StorePath, detail: str) -> StoreError:
     """Refuse invalid preparation evidence before any payload can be reclaimed."""
     return failure(StoreFailure.Integrity, path.value, detail)

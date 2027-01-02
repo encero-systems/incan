@@ -2,8 +2,9 @@
 
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.path_components import place_below, same_place
+from pub::incan_platform.path_components import path_within, place_below, same_place
 from pub::incan_platform.path_places import is_absolute_path, joined_place, place_parts
+from generation_folders import folder_generation
 from home_paths import bakery
 
 pub const EDITOR_VIEW_PREFIX: str = "editor-"
@@ -45,6 +46,59 @@ pub def mirrors_entry(name: str) -> bool:
 pub def editor_directory(store: Path) -> Path:
     """The editor trees beside this work Bakery, outside the store's captured payloads."""
     return store.parent().joinpath(EDITOR_DIRECTORY)
+
+
+pub model MirrorExclusions:
+    """The Bakery's physical folders and their project-relative names, including links seen in this walk."""
+
+    pub places: set[str] = set()
+    pub folders: list[str] = []
+
+    pub def covers(self, path: str) -> bool:
+        """Whether the buffer would put an excluded folder or one of its contents back into the mirror."""
+        for place in self.places:
+            if path_within(path, place):
+                return true
+        return false
+
+    pub def linked_directory(mut self, entry: Path, relative: str) -> Result[bool, str]:
+        """
+        Stop a directory link into the Bakery or back to an ancestor before descending. When a link leads to a
+        parent of the Bakery, exclude only the nested Bakery and keep the parent's ordinary source folders.
+        """
+        if len(self.folders) == 0 or not entry.is_symlink():
+            return Ok(false)
+        target = io_result(entry.resolve())?
+        if path_within(io_result(entry.parent().resolve())?.0, target.0):
+            self.places.add(relative)
+            return Ok(true)
+        for folder in self.folders:
+            if path_within(target.0, folder):
+                self.places.add(relative)
+                return Ok(true)
+            if let Some(place) = place_below(folder, target.0):
+                self.places.add(f"{relative}/{place}")
+        return Ok(false)
+
+
+pub def bakery_places(store: Path, program: Path) -> Result[MirrorExclusions, str]:
+    """
+    The places below `program` that belong to its Bakery: the location that holds `store`, the store itself and its
+    editor trees. A project folder can hold its own Bakery, and mirroring one would copy the mirror into itself.
+    """
+    root = io_result(program.resolve())?
+    mut folders = [store, editor_directory(store)]
+    if folder_generation(store.name()) is not None:
+        folders.append(store.parent())
+    mut excluded = MirrorExclusions()
+    for folder in folders:
+        # The store selection has resolved links. A location containing the project cannot exclude the project itself.
+        if not path_within(root.0, folder.0):
+            excluded.folders.append(folder.0)
+        for spelling in [root.0, program.0]:
+            if let Some(place) = place_below(folder.0, spelling):
+                excluded.places.add(place)
+    return Ok(excluded)
 
 
 pub def origin_record(root: Path) -> Path:

@@ -18,6 +18,7 @@ incan_platform = { path = "../../loaves/platform" }
 incan_registry_contract = { path = "../../loaves/toolchain/incan_registry_contract" }
 incan_worker_host = { path = "../../loaves/compiler/incan_worker_host" }
 internal_models = { path = "../../loaves/compiler/internal_models" }
+internal_models_native = { loaf = "internal_models_native", path = "../../loaves/compiler/internal_models_native" }
 internal_models_bindings = { path = "../../loaves/compiler/internal_models_bindings" }
 incan_mir_plan = { path = "../../loaves/compiler/incan_mir_plan" }
 

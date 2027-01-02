@@ -18,7 +18,7 @@ from pub::internal_models.graph_crumb_fields import (
     tuple_items,
 )
 from engine_capture import (
-    INPUT_DIGEST_PART,
+    InputRole, INPUT_DIGEST_PART,
     INPUT_METADATA_PART,
     INPUT_PATH_PART,
     INPUT_ROLE_PART,
@@ -46,7 +46,7 @@ from engine_capture import (
     role_of,
 )
 from observation import FileMetadata
-from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, lane_name, read_page_lanes
+from record_pages import PageEnvelope, PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, lane_name, read_page_lanes
 
 const EPOCH: bytes = b"bldepo\x00"
 const EPOCH_PAGE: bytes = b"bldepg\x00"

@@ -63,6 +63,7 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 from trace_adapter import worker_retired, worker_waited
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.trace.schema import Clock
 
 # The engine's working budget takes three of the four shares of effective memory.
 const MEMORY_SHARES: int = 4

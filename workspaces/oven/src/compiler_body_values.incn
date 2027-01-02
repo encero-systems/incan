@@ -26,7 +26,7 @@ from compiler_owner_records import read_body_frame
 from compiler_plan_reads import PlanReads
 from compiler_namespace_certificates import CertificateHealing
 from compiler_graph_records import (
-    EditCutoff,
+    ReusableEvaluation, EditCutoff,
     InputReaders,
     NamespaceRecord,
     NamespaceRecordSelection,

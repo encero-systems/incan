@@ -15,7 +15,7 @@ from bakery_records import FactFile
 from clove_units import CloveUnit, clove_unit
 from c_interop import LinkedArchive, linked_archives
 from c_interop_target import CAbiTargetSelection, select_interop_target, selected_abi_clang
-from features import ActiveGraph, FeatureRequest, registry_intake_edges, resolve_features, select_facets
+from features import ActiveGraph, FacetSelection, FeatureRequest, registry_intake_edges, resolve_features, select_facets
 from frozen_inputs import observation as frozen_observation
 from git_store import GitStore
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
@@ -39,6 +39,8 @@ from pub::incan_platform.path_components import names_current_directory
 from jec import begin, record
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
+from intake import RegistryIntakeEdge
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model UnitLoaf:
@@ -570,10 +572,11 @@ def described(
         None => return Ok(single_file_unit(entry, profile, standard_loaves("", profile, reader, selected_standard)?))
         Some(found) =>
             root = found.resolve().map_err((error) => f"{found.0}: {error.message()}")?
-            toolchain, facets = select_facets(root.0, request, reader, selected_toolchain, selected_facets, purpose)?
-            registry_edges = registry_intake_edges(facets, reader)?
+            selection: FacetSelection = select_facets(root.0, request, reader, selected_toolchain, selected_facets, purpose)?
+            registry_edges = registry_intake_edges(selection.facets, reader)?
             graph = intake_result(intake(root, reader, purpose, registry_edges))?
-            active = resolve_features(graph, root.0, request, reader, Some(toolchain), facets, purpose)?
+            selected_generation: Option[Toolchain] = Some(selection.toolchain)
+            active = resolve_features(graph, root.0, request, reader, selected_generation, selection.facets, purpose)?
             projects = projects_by_root(graph.projects)
             return project_unit(
                 entry, projects[root.0], profile, root.0, active, projects, reader, selected_standard, preparation,
@@ -710,7 +713,8 @@ def project_loaves(
         None => standard_packages(reader)?
     ambient = set([package.name for package in packages])
     facets = {
-        facet.key(): index for index, facet in enumerate(active.facets) if facet.domain == DependencyDomain.Target
+        active.facets[index].key(): index for index in range(len(active.facets))
+        if active.facets[index].domain == DependencyDomain.Target
     }
     root = LocalDemand(
         project=own.root, domain=DependencyDomain.Target, features=[], defaults=false,

@@ -9,7 +9,7 @@ from std.primitives.reflection import ShapeInfo
 from std.toml import TomlValue
 from pub::incan_platform.path_components import names_no_entry
 from pub::incan_registry_contract import IndexVersion, PackageIndex, RecordTypeReader
-from pub::incan_registry_contract.statement import StatementKind as FileKind
+from pub::incan_registry_contract.statement import StatementKind
 from authored_index_lines import AUTHORED_REVISION, AuthoredVersion, require_authored
 from files import read
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
@@ -98,7 +98,7 @@ pub model SourceIndex:
                 return (f"{source.loaf} {source.version}: {reason} (registry {self.issuer}); "
                     + f"lock another version of {source.loaf}")
 
-    pub def verified(self, parts: list[str], kind: FileKind, limit: int) -> Result[bytes, str]:
+    pub def verified(self, parts: list[str], kind: StatementKind, limit: int) -> Result[bytes, str]:
         """
         Read one projection file and the statement beside it; return the bytes only when that statement verifies them.
 
@@ -371,7 +371,7 @@ def admitted_packages(index: SourceIndex, names: list[str]) -> Result[Dict[str, 
     mut admitted: Dict[str, IndexPackage] = {}
     reader = RecordTypeReader.create([ShapeInfo.of[IndexVersion]()])?
     for loaf in names:
-        page = index.verified(["index"] + loaf.split("/"), FileKind.Index, INDEX_PAGE_BYTES)?
+        page = index.verified(["index"] + loaf.split("/"), StatementKind.Index, INDEX_PAGE_BYTES)?
         package = PackageIndex.from_records(reader.read[IndexVersion](page)?, Some(loaf))?
         rows = [IndexRow.from_typed(package.records[key]) for key in sorted(package.records.keys())]
         admitted[loaf] = IndexPackage(records=rows)
@@ -437,7 +437,7 @@ def selected_manifest(index: SourceIndex, line: IndexRow, source: LockedSource) 
     for part in parts:
         if not safe_component(part):
             return Err(f"{source.loaf} {source.version}: invalid manifest locator component")
-    raw = index.verified(parts, FileKind.Manifest, MANIFEST_BYTES)?
+    raw = index.verified(parts, StatementKind.Manifest, MANIFEST_BYTES)?
     manifest_identity(source, raw)?
     return Ok((input_file(index.root, parts)?, raw))
 

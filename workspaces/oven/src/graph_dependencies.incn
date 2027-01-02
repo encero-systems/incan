@@ -28,7 +28,7 @@ from intake import ManifestReader, library_source, read_project
 from library_publication import read_library_header
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import file_metadata, note_variable, settle_watched_publication, trace
-from rust_activation import DependencyDomain
+from rust_activation import ActivationPurpose, TargetConfiguration, DependencyDomain
 from rust_bakery import stored_library
 from rust_units import build_dependencies, compile_library, compile_rust_library
 from rust_metadata_admission import (
@@ -39,7 +39,7 @@ from native_receipt_records import selected_units
 from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output, support_producers
 from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
-from rust_manifest import rust_facet
+from rust_manifest import RustFacet, rust_facet
 from library_crate import incan_library_crate
 from rust_library_item_paths import mixed_rust_graph
 from registry_units import RegistryUnits
@@ -49,9 +49,12 @@ from toolchain import NativeCrate, Toolchain, rust_compiler
 from unit import UnitDescription, UnitLoaf
 from unit_rust import compile_incan_library, prepare_linked_inputs, selected_dependencies
 from unit_freshness import artifact_identity, compiler_fingerprint, fingerprint, native_identities
-from compile_time_trust import combine as combine_trust, decide, decide_registry
+from compile_time_trust import TrustDecision, combine as combine_trust, decide, decide_registry
 from error_text import intake_result
 from json_fields import array_value, string_value
+from native_unit_records import NativeBinding
+from search_index import indexed_directories
+from pub::incan_registry_contract.registry_request import RegistryRequest
 
 # The version of the key native preparation is cached under; changing it discards every cached preparation.
 const NATIVE_DOMAIN: str = "incan.graph.native/3"
@@ -216,7 +219,7 @@ pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Re
         registry=registry,
         features=unit.active_features,
         default_features=false,
-        toolchain_search=toolchain.search,
+        toolchain_search=indexed_directories(toolchain)?,
         toolchain=Some(toolchain),
         manifests=unit.manifests,
         source_pass=unit.source_pass,
@@ -314,7 +317,7 @@ def prepare_project_graph(
         default_features=features.default_features,
         all_features=features.all_features,
         substitutes=substitutes,
-        toolchain_search=toolchain.search,
+        toolchain_search=indexed_directories(toolchain)?,
         toolchain=Some(toolchain),
         compiler=compiler_fingerprint(toolchain)?,
         incan_compiler=Some(compile_incan_library),

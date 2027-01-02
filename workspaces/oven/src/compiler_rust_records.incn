@@ -42,6 +42,7 @@ from unit_sources import SourceGraph
 from json_fields import required_text
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
+from observation import Ledger
 
 
 # The marker of an extraction's fact set; its records and receipt are members beside it.
@@ -420,7 +421,8 @@ pub def extractor_option_grant(options: list[str]) -> tuple[list[str], list[str]
     """The files a record extraction's options name for reading, and the output directories they add."""
     mut files: list[str] = []
     mut outputs: list[str] = []
-    for index, option in enumerate(options):
+    for index in range(len(options)):
+        let option: Borrowed[str] = options[index]
         if option == "--rust-lookup-replay":
             files.append(options[index + 1])
             outputs.extend(["--out-dir", Path(options[index + 2]).parent().0])

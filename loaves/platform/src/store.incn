@@ -53,7 +53,7 @@ from std.primitives.views import MappedView
 from loaf.trace.schema import Clock, Operation
 from loaf.entropy import fresh_identity
 from loaf.store.files import file_digest
-from loaf.store.index import Location
+from loaf.store.frame_location import Location
 from loaf.store.index import read_page as index_page, search as index_search
 from loaf.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
 from loaf.store.index import installed_reference
@@ -88,7 +88,8 @@ from loaf.store.manifest import (
     ManifestProof, check_view_key, checked_manifest, manifest_document,
 )
 pub from loaf.store.manifest import manifest_path
-from loaf.store.path import StorePath as Path
+# The seed needs declaration spellings in signatures and direct imports of cyclic store types.
+from loaf.store.path import StorePath
 from loaf.store.payloads import PayloadInput, store_ordered_payloads
 from loaf.store.pending import PendingWrites, ViewComparison, pending_writes
 from loaf.store.record_journal import RecordObservation, RecordObservations
@@ -120,6 +121,8 @@ pub from loaf.store.payload_owner import PreparedPayload
 from loaf.store.publication_payloads import PublicationPayloads
 pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
+from loaf.store.comparison_leases import hold_comparison
+pub from loaf.store.comparison_leases import comparison_directory, comparison_name
 from loaf.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
@@ -195,7 +198,7 @@ pub model Snapshot:
     through the descriptor's lifetime. It holds no decoded records.
     """
 
-    pub root: Path
+    pub root: StorePath
     pub generation: int
     pub digest: str
     pub view: str
@@ -208,7 +211,7 @@ pub model Snapshot:
 
 
     @staticmethod
-    pub def read_checked(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+    pub def read_checked(root: StorePath, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
         """Authenticate a manifest and retain its immutable root inventory."""
         clock = begin_work()
         selected = checked_manifest(root, generation, digest, view)
@@ -292,7 +295,7 @@ pub from loaf.store.writes import put, delete, stage_put, stage_delete
 pub model Transaction:
     """Unpublished writes shared by reconciliation and publication, with leases over any prepared payloads."""
 
-    pub root: Path
+    pub root: StorePath
     pub base: int
     pub view: str
     pub fork: str
@@ -316,6 +319,8 @@ pub model Transaction:
     pub observations: list[RecordObservation] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
+    # While this is held, collection leaves the compared index in place, so only another writer's change can move it.
+    pub comparison: Option[ReaderLease] = None
     pub logical_base: Option[int] = None
     pub history_default: Option[HistoryPolicy] = None
 
@@ -349,7 +354,7 @@ pub model ReadCounts:
 static counted: dict[str, int] = {}
 
 
-pub def store_identity(root: Path) -> Result[str, StoreError]:
+pub def store_identity(root: StorePath) -> Result[str, StoreError]:
     """Return the physical store's persistent identity, provisioning it once under the store lifecycle lock."""
     ensure_directory(root)?
     ensure_directory(root.joinpath("locks"))?
@@ -367,7 +372,7 @@ pub def store_identity(root: Path) -> Result[str, StoreError]:
     return Ok(generated)
 
 
-pub def read_store_identity(root: Path) -> Result[str, StoreError]:
+pub def read_store_identity(root: StorePath) -> Result[str, StoreError]:
     """Read an already-provisioned physical store identity without creating or selecting another store."""
     identity = root.joinpath("STORE_ID")
     if not identity.is_file():
@@ -399,7 +404,7 @@ pub def read_counts() -> ReadCounts:
     )
 
 
-pub def snapshot(root: Path, view: str = HOME_VIEW) -> Result[Snapshot, StoreError]:
+pub def snapshot(root: StorePath, view: str = HOME_VIEW) -> Result[Snapshot, StoreError]:
     """
     The committed generation `CURRENT` selects, seen through `view`, validated.
 
@@ -412,15 +417,15 @@ pub def snapshot(root: Path, view: str = HOME_VIEW) -> Result[Snapshot, StoreErr
 pub class SnapshotAdmission:
     """One request's authenticated manifest for a single store, without holding any of its view leases."""
 
-    root: Path
+    root: StorePath
     manifest: Option[Snapshot] = None
 
     @staticmethod
-    pub def for_store(root: Path) -> SnapshotAdmission:
+    pub def for_store(root: StorePath) -> SnapshotAdmission:
         """Start without an authenticated generation or any selected views."""
         return SnapshotAdmission(root=root)
 
-    pub def store_root(self) -> Path:
+    pub def store_root(self) -> StorePath:
         """Return the store this admission can authenticate and publish."""
         return self.root
 
@@ -433,7 +438,7 @@ pub class SnapshotAdmission:
         return Ok(selected)
 
 
-def open_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Result[Snapshot, StoreError]:
+def open_snapshot(root: StorePath, view: str, manifest: Option[Snapshot]) -> Result[Snapshot, StoreError]:
     """Hold the lifecycle gate across current-generation admission and registration of the chosen view."""
     check_view_key(view)?
     if not root.joinpath("FORMAT").exists() and not root.joinpath("CURRENT").exists() and not root.is_symlink():
@@ -443,12 +448,12 @@ def open_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Result[S
     return registered_snapshot(root, view, manifest)
 
 
-def empty_snapshot(root: Path, view: str) -> Snapshot:
+def empty_snapshot(root: StorePath, view: str) -> Snapshot:
     """An absent selection owns no stored objects and needs neither a lease nor a placement mutation."""
     return Snapshot(root=root, generation=0, digest="", view=view, index="", views=Rc.new([]))
 
 
-def registered_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Result[Snapshot, StoreError]:
+def registered_snapshot(root: StorePath, view: str, manifest: Option[Snapshot]) -> Result[Snapshot, StoreError]:
     """Read CURRENT and acquire its live root under the lifecycle gate, so collection cannot expire it in between."""
     check_format(root)?
     pointer = root.joinpath("CURRENT")
@@ -472,7 +477,7 @@ def registered_snapshot(root: Path, view: str, manifest: Option[Snapshot]) -> Re
 
 
 pub def admit_manifest(
-    root: Path, generation: int, digest: str, view: str, manifest: Option[Snapshot],
+    root: StorePath, generation: int, digest: str, view: str, manifest: Option[Snapshot],
 ) -> Result[Snapshot, StoreError]:
     """Select from this request's immutable inventory only when CURRENT proves it is still the selected manifest."""
     if let Some(known) = manifest:
@@ -522,7 +527,7 @@ pub def current(view: Snapshot) -> Result[Snapshot, StoreError]:
     return snapshot(view.root, view.view)
 
 
-pub def check_format(root: Path) -> Result[None, StoreError]:
+pub def check_format(root: StorePath) -> Result[None, StoreError]:
     """Refuse a store written in another format; a store without `FORMAT` has never committed."""
     marker = root.joinpath("FORMAT")
     if not marker.is_file():
@@ -538,7 +543,7 @@ pub def check_format(root: Path) -> Result[None, StoreError]:
     return Ok(None)
 
 
-pub def marked_current(root: Path) -> Result[bool, StoreError]:
+pub def marked_current(root: StorePath) -> Result[bool, StoreError]:
     """Whether the store's `FORMAT` marker already names this version's format."""
     marker = root.joinpath("FORMAT")
     if not marker.is_file():
@@ -547,7 +552,7 @@ pub def marked_current(root: Path) -> Result[bool, StoreError]:
     return Ok(text.strip() == store_format(root))
 
 
-pub def store_format(root: Path) -> str:
+pub def store_format(root: StorePath) -> str:
     """Return the layout profile selected for this placement."""
     if root.managed_layouts:
         return MANAGED_FORMAT
@@ -564,7 +569,7 @@ pub def view_descriptor(generation: int) -> str:
     return f"bakery-g{generation}.view"
 
 
-pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+pub def read_manifest(root: StorePath, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """One committed generation, after checking its manifest's digest, seen through `view`; traced as one read."""
     return Snapshot.read_checked(root, generation, digest, view)
 
@@ -813,9 +818,15 @@ pub def begin_compared(view: Snapshot) -> Transaction:
     """
     A transaction on `view` that compares the writable index it read. An inherited parent may advance independently.
     When the writable index moves, writes that would still change it conflict; writes it already holds publish nothing.
+
+    An open transaction tries to register a nonempty index until publication or drop. A collector that observes
+    the registration leaves that index in place. If registration fails, a rewrite conflicts like any other move.
     """
     mut transaction = begin(view)
     transaction.compared = Some(view.index)
+    if view.index != "":
+        if let Ok(held) = hold_comparison(view.root, view.view):
+            transaction.comparison = Some(held)
     return transaction
 
 
@@ -852,7 +863,7 @@ pub def commit_strict_receipt(transaction: Transaction) -> Result[Publication, S
 pub class PublicationOrder:
     """One store's publication lock, for reconciling and committing against the same current revision."""
 
-    root: Path
+    root: StorePath
     held: Option[LockGuard]
     admission: SnapshotAdmission
     acquired: Option[Clock]
@@ -888,7 +899,7 @@ pub class PublicationOrder:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
         return store_ordered_payloads(self.root, sources)
 
-    pub def readmit_payload(self, source: Path, expected: str) -> Result[None, StoreError]:
+    pub def readmit_payload(self, source: StorePath, expected: str) -> Result[None, StoreError]:
         """Restore a frozen payload while this publication excludes collection."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
@@ -1018,8 +1029,8 @@ pub class PublicationOrder:
 
 
 def stage_and_switch(
-    root: Path, latest: Snapshot, mut changed: Dict[str, tuple[Snapshot, PendingWrites]],
-    observations: Dict[str, RecordObservations], defaults: dict[str, HistoryPolicy], staged: Path,
+    root: StorePath, latest: Snapshot, mut changed: Dict[str, tuple[Snapshot, PendingWrites]],
+    observations: Dict[str, RecordObservations], defaults: dict[str, HistoryPolicy], staged: StorePath,
     transaction_id: str, execution_view: str,
 ) -> Result[Publication, StoreError]:
     """Install the staged group under the writer lock and switch its complete selection."""
@@ -1112,7 +1123,7 @@ def with_views(views: Borrowed[list[ViewRoot]], replacements: Dict[str, str]) ->
     return [ViewRoot(view=name, root=by_name[name]) for name in sorted([name for name in by_name.keys()])]
 
 
-pub def install_segment(root: Path, source: Path, data: SegmentData) -> Result[str, StoreError]:
+pub def install_segment(root: StorePath, source: StorePath, data: SegmentData) -> Result[str, StoreError]:
     """Write, synchronize and install a segment by its content name, verifying an existing object before reuse."""
     name = place_segment(source, data)?
     target = root.joinpath("segments").joinpath(f"{name}.seg")
@@ -1128,7 +1139,7 @@ pub def install_segment(root: Path, source: Path, data: SegmentData) -> Result[s
     return Ok(name)
 
 
-pub def sync_pages(root: Path) -> Result[None, StoreError]:
+pub def sync_pages(root: StorePath) -> Result[None, StoreError]:
     """Order the names of the index pages a commit installed; a store that has written no page has none to order."""
     directory = page_directory(root)
     if not directory.is_dir():
@@ -1137,7 +1148,7 @@ pub def sync_pages(root: Path) -> Result[None, StoreError]:
 
 
 pub def switch(
-    root: Path,
+    root: StorePath,
     latest: Snapshot,
     views: list[ViewRoot],
     transaction: str,
@@ -1153,7 +1164,7 @@ pub def switch_history(
     return latest.publish_views(views, transaction, "", histories).map((value) => value.snapshot)
 
 
-pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
+pub def claim(root: StorePath, key: str) -> Result[LockGuard, StoreError]:
     """
     Claim the full `key` for computing its value; waits while another process holds it, and lasts as long as the lock.
 
@@ -1206,7 +1217,7 @@ pub def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
     return acquire_reader(path, gate).map_err((error) => io_failure(path, error))
 
 
-def lease_path(view: Snapshot) -> Path:
+def lease_path(view: Snapshot) -> StorePath:
     """The lock file naming one generation, manifest digest and view."""
     return exact_reader_path(view)
 
@@ -1216,7 +1227,7 @@ def lease_path(view: Snapshot) -> Path:
 
 
 
-pub def quarantine_path(root: Path, object: str) -> Result[Path, StoreError]:
+pub def quarantine_path(root: StorePath, object: str) -> Result[StorePath, StoreError]:
     """A private evidence name, never a selectable record or a replacement canonical object."""
     serial = counted.get("quarantines", 0) + 1
     counted["quarantines"] = serial
@@ -1225,7 +1236,7 @@ pub def quarantine_path(root: Path, object: str) -> Result[Path, StoreError]:
     return Ok(directory.joinpath(f"{object}.{id()}.{serial}"))
 
 
-pub def sync_durable(path: Path) -> Result[None, StoreError]:
+pub def sync_durable(path: StorePath) -> Result[None, StoreError]:
     """Flush the ordered graph or selected pointer to durable storage; Apple uses F_FULLFSYNC through Rust."""
     clock = begin_work()
     path.store_sync().map_err((error) => io_failure(path, error))?
@@ -1239,7 +1250,7 @@ pub def durable_syncs() -> int:
     return counted.get("durable_syncs", 0)
 
 
-pub def sync_graph(path: Path) -> Result[None, StoreError]:
+pub def sync_graph(path: StorePath) -> Result[None, StoreError]:
     """
     Order a published graph ahead of the selection that will name it: the placement's barrier, with no drive-cache
     flush. The selection's own `sync_durable` then makes both durable before the request is answered.

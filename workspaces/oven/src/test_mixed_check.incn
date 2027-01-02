@@ -10,10 +10,12 @@ from engine_capture import CaptureRequest, InputSelection, capture, selected_hom
 from engine_endpoint import stop_engines
 from features import FeatureRequest
 from files import make_directory, read, write
+from generation_folders import generation_folder
 from mixed_macro_compiler import capture_mixed_compiler, dependency_path
 from mixed_rust_inputs import mixed_rust_arguments
 from rust_freshness import dependency_inputs
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import FORMAT_GENERATION
 from rust_target import decoded
 from scratch import scratch_directory
 from unit import describe
@@ -88,7 +90,7 @@ pub def test_a_check_reads_the_signatures_of_the_loafs_own_rust_crate(mut env: T
     write(project.joinpath("rust/src/lib.rs"), RUST)?
     write(project.joinpath("rust/value.txt"), "seven")?
     write(project.joinpath("rust/unused.txt"), "unread")?
-    store = project.joinpath("bakery")
+    store = generation_folder(project.joinpath("bakery"), FORMAT_GENERATION)
     env.set("INCAN_BAKERY", store.0)
     # 2. Keep the outcome so cleanup also runs after a refused command.
     result = checks(project, store)
@@ -98,6 +100,14 @@ pub def test_a_check_reads_the_signatures_of_the_loafs_own_rust_crate(mut env: T
     return result
 
 
+def names_file(paths: list[str], suffix: str) -> Result[bool, str]:
+    """Whether one recorded path leads to the named file. rustc records an include as written, `src/../value.txt`."""
+    for path in paths:
+        if io_result(Path(path).resolve())?.0.endswith(suffix):
+            return Ok(true)
+    return Ok(false)
+
+
 def checks(project: Path, store: Path) -> Result[None, str]:
     """Prove the mixed read inventory, included and unread file edits, both language refusals and restored sources."""
     first = check(project, store, "first")?
@@ -105,10 +115,10 @@ def checks(project: Path, store: Path) -> Result[None, str]:
     assert "check: checked" in first.trace, first.trace
     evidence = mixed_evidence(project)?
     paths, _ = dependency_inputs(evidence)?
-    assert any([path.endswith("rust/src/lib.rs") for path in paths]), evidence
-    assert any([path.endswith("rust/value.txt") for path in paths]), evidence
-    assert not any([path.endswith("rust/unused.txt") for path in paths]), evidence
-    compiled_paths, _ = dependency_inputs(compilation_evidence(project)?)?
+    assert names_file(paths, "rust/src/lib.rs")?, evidence
+    assert names_file(paths, "rust/value.txt")?, evidence
+    assert not names_file(paths, "rust/unused.txt")?, evidence
+    compiled_paths = dependency_inputs(compilation_evidence(project)?)?.0
     assert sorted(compiled_paths) == sorted(paths), "mixed compilation and discovery read different Rust files"
     unchanged = check(project, store, "unchanged")?
     assert unchanged.passed, unchanged.report
@@ -121,7 +131,7 @@ def checks(project: Path, store: Path) -> Result[None, str]:
     write(project.joinpath("rust/value.txt"), "changed")?
     included = check(project, store, "included")?
     assert included.passed and "check: checked" in included.trace, included.report + included.trace
-    changed_paths, _ = dependency_inputs(mixed_evidence(project)?)?
+    changed_paths = dependency_inputs(mixed_evidence(project)?)?.0
     assert sorted(changed_paths) == sorted(paths), "an include edit changed the inventory's file reach"
 
     write(project.joinpath("src/main.incn"), INCAN.replace("from_rust(2)", 'from_rust("two")'))?

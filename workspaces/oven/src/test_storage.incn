@@ -12,6 +12,7 @@ from bakery_records import staging_root
 from bakery_registration import registration_index, registration_lock
 from bakery_roots import register_root
 from files import make_directory, parse_json, read, read_bytes, write as write_file
+from generation_folders import generation_folder
 from scratch import scratch_directory
 from storage_admission import (
     DECISION_SCHEMA,
@@ -28,6 +29,7 @@ from home_paths import BakeryLocation, select_bakery
 from storage_policy import StoragePolicy, read_policy
 from store_status import STATUS_SCHEMA, status_document, status_text, store_status
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import FORMAT_GENERATION
 
 const RESERVE: int = 6442450944
 const DAY: int = 86400
@@ -490,54 +492,61 @@ pub def test_the_storage_policy_reads_only_the_storage_table() -> Result[None, s
     return Ok(None)
 
 
+def store_in(location: Path) -> str:
+    """The folder of this toolchain's store inside the Bakery `location`."""
+    return generation_folder(location, FORMAT_GENERATION).0
+
+
 pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it() -> Result[None, str]:
     """
     `[storage] root` selects the bakery, relative to the configuration file's directory or absolute, and names its
     file as the source; without it the bakery is `bakery` in the home. `INCAN_BAKERY` overrides it for one invocation,
     needs no home and leaves the file unchanged, and status names it as the location's source. A link selects the
-    directory it names, whether or not the Bakery exists yet. An empty or non-string root is refused with the file, the
-    key and the accepted form, never replaced by the default.
+    directory it names, whether or not the Bakery exists yet. Each location holds the store in its generation's
+    folder. An empty or non-string root is refused with the file, the key and the accepted form, never replaced by the
+    default.
     """
     scratch = scratch_directory()?
     home = scratch.path().joinpath("home")
     make_directory(home)?
     file = home.joinpath("config.toml")
     implicit = select_bakery("", Ok(home))?
-    assert implicit.path.0 == home.joinpath("bakery").0 and implicit.source == "default", implicit.path.0
+    assert implicit.path.0 == store_in(home.joinpath("bakery")) and implicit.source == "default", implicit.path.0
     # The check is given the location as written, so it sees a link the developer named; every use takes the
     # resolved location.
     home_link = scratch.path().joinpath("home-link")
     folder_name(home.0, home_link.0)?
     through_link = select_bakery("", Ok(home_link))?
     assert through_link.written.0 == home_link.joinpath("bakery").0, through_link.written.0
-    assert through_link.path.0 == home.joinpath("bakery").0, through_link.path.0
+    assert through_link.path.0 == store_in(home.joinpath("bakery")), through_link.path.0
     write(file, "[storage]\nroot = \"work/bakery\"\n")?
     relative = select_bakery("", Ok(home))?
-    assert relative.path.0 == home.joinpath("work").joinpath("bakery").0, relative.path.0
+    assert relative.path.0 == store_in(home.joinpath("work").joinpath("bakery")), relative.path.0
     assert relative.source == file.0, relative.source
     elsewhere = scratch.path().joinpath("elsewhere")
     write(file, f"[storage]\nroot = \"{elsewhere.0}\"\n")?
     absolute = select_bakery("", Ok(home))?
-    assert absolute.path.0 == elsewhere.0 and absolute.source == file.0, absolute.path.0
+    assert absolute.path.0 == store_in(elsewhere) and absolute.source == file.0, absolute.path.0
     # The override selects its own directory for this invocation; the configuration stays as it was.
     configured = read(file)?
     chosen = scratch.path().joinpath("chosen")
     make_directory(chosen)?
     selected = select_bakery(chosen.0, Ok(home))?
-    assert selected.path.0 == chosen.0 and selected.source == "INCAN_BAKERY", selected.path.0
+    assert selected.path.0 == store_in(chosen) and selected.source == "INCAN_BAKERY", selected.path.0
     assert read(file)? == configured, "the override rewrote the configuration file"
     unhomed = select_bakery(chosen.0, Err("no home directory"))?
-    assert unhomed.path.0 == chosen.0 and unhomed.source == "INCAN_BAKERY"
+    assert unhomed.path.0 == store_in(chosen) and unhomed.source == "INCAN_BAKERY"
     linked = scratch.path().joinpath("chosen-link")
     folder_name(chosen.0, linked.0)?
     linked_selection = select_bakery(linked.0, Ok(home))?
-    assert linked_selection.path.0 == chosen.0 and linked_selection.written.0 == linked.0, linked_selection.written.0
-    assert select_bakery(linked.joinpath("later").0, Ok(home))?.path.0 == chosen.joinpath("later").0
+    assert linked_selection.path.0 == store_in(chosen), linked_selection.path.0
+    assert linked_selection.written.0 == linked.0, linked_selection.written.0
+    assert select_bakery(linked.joinpath("later").0, Ok(home))?.path.0 == store_in(chosen.joinpath("later"))
     status = store_status(selected)?
     document = status_document(status)
-    assert text(document, ["store"]) == chosen.0 and text(document, ["store_source"]) == "INCAN_BAKERY"
+    assert text(document, ["store"]) == store_in(chosen) and text(document, ["store_source"]) == "INCAN_BAKERY"
     readable = status_text(status)
-    assert f"bakery {chosen.0}:" in readable and "location: INCAN_BAKERY" in readable, readable
+    assert f"bakery {store_in(chosen)}:" in readable and "location: INCAN_BAKERY" in readable, readable
     for source in ["[storage]\nroot = \"\"\n", "[storage]\nroot = [\"bakery\"]\n"]:
         write(file, source)?
         match select_bakery("", Ok(home)):

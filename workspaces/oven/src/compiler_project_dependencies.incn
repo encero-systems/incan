@@ -17,6 +17,8 @@ from compiler_source_projection import (
 from compiler_source_staging import hold_selected_source, stage_source_record, stage_source_value
 from compiler_body_projection import dependency_projection_refusal
 from store_selection_records import encode_binding, read_binding
+from compiler_source_projection import SourceProjectionRecord
+from pub::incan_platform.store.files import StoreError
 
 
 pub model ProjectSlots:
@@ -88,7 +90,8 @@ pub def project_slots(
             slots.records[encode_record_key(census)?] = input
             owners = facets.split("\n")
             mut selection = OwnerSelection()
-            for ordinal, facet in enumerate(owners):
+            for ordinal in range(len(owners)):
+                let facet: Borrowed[str] = owners[ordinal]
                 if facet != "":
                     selection.add(facet, ordinal)
             let module_slots: Borrowed[set[str]] = eligible[module]

@@ -62,6 +62,7 @@ from pub::incan_platform.store.backing import disk_generation_stamp
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.store.payloads import PayloadGeneration, PayloadInput
 from pub::incan_platform.store.repair import quarantine_record
+from pub::incan_platform.store.work_budget import sum_counts
 from pub::incan_platform.path_components import is_portable_relative_path, names_no_entry
 from store_path_conversion import (
     claim as claim_key,
@@ -106,6 +107,11 @@ pub from view_directory import view_directory
 from view_directory import admit_view, admit_views, clone, is_record, view_file
 pub from bakery_views import forget_view
 from bakery_views import LayoutScheme, ViewSelection, layout_identity, read_view, write_view
+from observation import FileMetadata
+from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.trace.schema import Clock
+from std.json import JsonValue
 
 pub const VERIFY: int = -2
 const RECORD_SUFFIX: str = ".oven-unit"
@@ -223,7 +229,7 @@ def find_pinned_executable(
     if len(variants) == 1:
         fact = variants[0].fact
         for file in fact.files:
-            if file.path == name and file.program:
+            if file.path == name and file.is_final_output():
                 if file.digest == digest:
                     return Ok(Some(checked_fact(store, fact, demand)?))
                 _ = checked_fact(store, fact)?
@@ -1044,7 +1050,7 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
     retained = collected.staging_retained
     live_staging = len([entry for entry in retained if entry.live])
     ambiguous_staging = len(retained) - live_staging
-    retained_bytes = sum([entry.bytes for entry in retained])
+    retained_bytes = sum_counts([entry.bytes for entry in retained])
     println(
         f"kept {len(retained)} staging directories ({retained_bytes} bytes): "
         + f"{live_staging} live, {ambiguous_staging} ambiguous",

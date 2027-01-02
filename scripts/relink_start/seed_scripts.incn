@@ -68,6 +68,7 @@ pub const LINK_OWNER_ENTRY: str = "scripts/relink_start/release_link_owner.incn"
 # The repository checks, which read this checkout from the working directory. They compile on the seed's Platform as
 # the release scripts do, so a checkout whose Platform differs from the installed one still runs them.
 pub const CHECK_ENTRIES: FrozenList[str] = [
+    "scripts/check_seed_registry.incn",
     "scripts/check_changed_rustdocs.incn",
     "scripts/check_agents_doc_sync.incn",
     "scripts/check_script_inventory.incn",

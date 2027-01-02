@@ -7,11 +7,12 @@ from rust::std::time import Instant
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
-from loaf.store import PreparedPayload, sync_durable
+from loaf.store.payload_owner import PreparedPayload
+from loaf.store import sync_durable
 from loaf.store.files import StoreError, ensure_directory, failure, io_failure, sync_directory, sync_file
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import view_digest
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.reader_leases import ReaderLease, acquire_reader
 from loaf.store.payload_groups import acquire_group, canonical_digest
 pub from loaf.store.payload_work import PayloadWork, payload_work, record_payload_io
@@ -33,7 +34,7 @@ pub model PayloadInput:
     names it once and sets `consumed`: the file moves into the store instead of being copied, and may be gone after.
     """
 
-    pub path: Path
+    pub path: StorePath
     pub prior: Option[PayloadGeneration] = None
     pub expected: Option[str] = None
     pub length: Option[int] = None
@@ -45,9 +46,9 @@ model CaptureBatch:
 
     token: str = ""
     lease: Option[PreparedPayload] = None
-    paths: list[Path] = []
+    paths: list[StorePath] = []
 
-    def reserve(mut self, root: Path, pin: bool) -> Result[Path, StoreError]:
+    def reserve(mut self, root: StorePath, pin: bool) -> Result[StorePath, StoreError]:
         """Name the next private file. The first one takes the lease that the payload sweep reads for all of them."""
         if self.token == "":
             owner = current().id()
@@ -75,16 +76,16 @@ model PayloadCandidate:
     """One content name and the captured object that owns it when a source needed reading."""
 
     digest: str
-    temporary: Option[Path] = None
+    temporary: Option[StorePath] = None
     generation: Option[str] = None
 
 
-pub def payload_path(root: Path, digest: str) -> Path:
+pub def payload_path(root: StorePath, digest: str) -> StorePath:
     """Where the payload of `digest` lives."""
     return root.joinpath("payloads").joinpath(digest[:2]).joinpath(digest)
 
 
-pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreError]:
+pub def pin_payload(root: StorePath, digest: str) -> Result[PreparedPayload, StoreError]:
     """Protect one canonical content name before validating or installing it; dropping the descriptor abandons it."""
     if len(digest) != 64:
         return Err(failure(StoreFailure.Format, digest, "payload digest requires 64 hexadecimal digits"))
@@ -94,29 +95,29 @@ pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreErr
     return Ok(prepared[0])
 
 
-pub def pin_payload_group(root: Path, digests: list[str]) -> Result[list[PreparedPayload], StoreError]:
+pub def pin_payload_group(root: StorePath, digests: list[str]) -> Result[list[PreparedPayload], StoreError]:
     """Protect up to 64 canonical names with one typed group lease shared by every returned owner."""
     return register_payloads(root, digests)
 
 
-pub def payload_lease_directory(root: Path) -> Path:
+pub def payload_lease_directory(root: StorePath) -> StorePath:
     """Name the registry shared by payload preparation and collection."""
     return root.joinpath("payload-leases")
 
 
-pub def payload_registration_gate(directory: Path) -> Path:
+pub def payload_registration_gate(directory: StorePath) -> StorePath:
     """Name the stable gate that protects payload lease creation and retirement."""
     return directory.joinpath("registration")
 
 
-pub def lock_payload_registrations(directory: Path) -> Result[LockGuard, StoreError]:
+pub def lock_payload_registrations(directory: StorePath) -> Result[LockGuard, StoreError]:
     """Serialize a bounded change to the set of named preparation leases."""
     gate = payload_registration_gate(directory)
     return gate.store_lock_exclusive().map_err((error) => io_failure(gate, error))
 
 
 def register_payloads(
-    root: Path, digests: list[str], singleton: bool = false,
+    root: StorePath, digests: list[str], singleton: bool = false,
 ) -> Result[list[PreparedPayload], StoreError]:
     """Pin a content batch with one shared lease, preserving direct leases for private capture names."""
     directory = payload_lease_directory(root)
@@ -127,7 +128,7 @@ def register_payloads(
 
 
 def register_payload_batch(
-    directory: Path, digests: list[str], mut prepared: list[PreparedPayload], singleton: bool,
+    directory: StorePath, digests: list[str], mut prepared: list[PreparedPayload], singleton: bool,
 ) -> Result[None, StoreError]:
     """Keep earlier pins in caller-owned storage so an error releases the gate before dropping them."""
     gate = payload_registration_gate(directory)
@@ -143,7 +144,9 @@ def register_payload_batch(
     return Ok(None)
 
 
-def batch_lease(directory: Path, gate: Path, digests: list[str], singleton: bool) -> Result[ReaderLease, StoreError]:
+def batch_lease(
+    directory: StorePath, gate: StorePath, digests: list[str], singleton: bool,
+) -> Result[ReaderLease, StoreError]:
     """Keep private names on their legacy lease and enroll captured content as one typed group."""
     if singleton:
         path = directory.joinpath(digests[0])
@@ -151,13 +154,13 @@ def batch_lease(directory: Path, gate: Path, digests: list[str], singleton: bool
     return acquire_group(directory, gate, digests)
 
 
-pub def put_payload(root: Path, source: Path) -> Result[PreparedPayload, StoreError]:
+pub def put_payload(root: StorePath, source: StorePath) -> Result[PreparedPayload, StoreError]:
     """Store immutable, synced content and return its live preparation guard; retain it until a record owns the digest."""
     digests = put_payloads(root, [source])?
     return Ok(digests[0])
 
 
-pub def put_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPayload], StoreError]:
+pub def put_payloads(root: StorePath, sources: list[StorePath]) -> Result[list[PreparedPayload], StoreError]:
     """
     Store each source under its content digest, read-only, in order; an existing payload must hold those bytes.
 
@@ -169,20 +172,20 @@ pub def put_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPay
     return Ok(prepared)
 
 
-pub def prepare_payloads(root: Path, sources: list[PayloadInput]) -> Result[list[PreparedPayload], StoreError]:
+pub def prepare_payloads(root: StorePath, sources: list[PayloadInput]) -> Result[list[PreparedPayload], StoreError]:
     """Stage ordered immutable payloads for a transaction that flushes their complete graph before publication."""
     _, prepared = store_payloads(root, sources, false, true)?
     return Ok(prepared)
 
 
-pub def store_ordered_payloads(root: Path, sources: list[PayloadInput]) -> Result[list[str], StoreError]:
+pub def store_ordered_payloads(root: StorePath, sources: list[PayloadInput]) -> Result[list[str], StoreError]:
     """Install under the caller's publication lock, which protects the whole batch against collection."""
     digests, _ = store_payloads(root, sources, true, false)?
     return Ok(digests)
 
 
 def store_payloads(
-    root: Path, sources: list[PayloadInput], durable: bool, pin: bool,
+    root: StorePath, sources: list[PayloadInput], durable: bool, pin: bool,
 ) -> Result[tuple[list[str], list[PreparedPayload]], StoreError]:
     """Install each immutable payload once; optionally finish an independent durable insertion."""
     mut digests: list[str] = []
@@ -210,7 +213,7 @@ def store_payloads(
 
 
 def install_chunk(
-    root: Path, sources: list[PayloadInput], mut captures: CaptureBatch, mut touched: set[str], pin: bool,
+    root: StorePath, sources: list[PayloadInput], mut captures: CaptureBatch, mut touched: set[str], pin: bool,
 ) -> Result[tuple[list[str], list[PreparedPayload]], StoreError]:
     """Resolve candidate content names, pin them as one batch, then validate or install each in order."""
     mut candidates: list[PayloadCandidate] = []
@@ -272,7 +275,7 @@ def verify_payload_name(source: PayloadInput, digest: str) -> Result[None, Store
 
 
 def capture_source(
-    root: Path, source: PayloadInput, mut captures: CaptureBatch, pin: bool,
+    root: StorePath, source: PayloadInput, mut captures: CaptureBatch, pin: bool,
 ) -> Result[PayloadCandidate, StoreError]:
     """Take the source's bytes into the chunk's next private file and name the content they hold there."""
     temporary = captures.reserve(root, pin)?
@@ -284,7 +287,7 @@ def capture_source(
     return Ok(PayloadCandidate(digest=captured.digest, temporary=Some(temporary), generation=captured.generation))
 
 
-def install_capture(root: Path, digest: str, temporary: Path, target: Path) -> Result[None, StoreError]:
+def install_capture(root: StorePath, digest: str, temporary: StorePath, target: StorePath) -> Result[None, StoreError]:
     """
     Sync and atomically install exactly the bytes that produced the candidate digest. Two writers can capture the same
     content at once: Unix renames the second over the first, while Windows refuses a rename over the first's read-only
@@ -303,7 +306,7 @@ def install_capture(root: Path, digest: str, temporary: Path, target: Path) -> R
     return Ok(None)
 
 
-pub def payload_intact(root: Path, digest: str) -> bool:
+pub def payload_intact(root: StorePath, digest: str) -> bool:
     """
     Whether the stored payload of `digest` still has exactly that content, hashed in place. A payload that cannot be
     read is not intact; `checked_payload` says why.
@@ -314,7 +317,7 @@ pub def payload_intact(root: Path, digest: str) -> bool:
         Err(_) => return false
 
 
-pub def checked_payload(root: Path, digest: str) -> Result[bool, StoreError]:
+pub def checked_payload(root: StorePath, digest: str) -> Result[bool, StoreError]:
     """Whether the stored payload of `digest` still has exactly that content, or why it cannot be read."""
     target = payload_path(root, digest)
     if not target.is_file():

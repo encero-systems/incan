@@ -16,6 +16,7 @@ from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import Snapshot, Transaction
 from pub::incan_platform.store.codec import KIND_VALUE, Write
 from pub::incan_platform.store.index import Entry
+from pub::incan_platform.store.frame_location import Location
 from pub::incan_platform.store.view_layers import binding_location, layer_parent, visible_entries_for_prefixes
 
 

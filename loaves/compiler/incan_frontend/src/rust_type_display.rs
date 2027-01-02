@@ -469,10 +469,29 @@ fn collect_path_root(path: &syn::Path, type_params: &[String], roots: &mut BTree
 /// A path token is a run of identifier characters and `::`; a longer path that merely contains `from` names another
 /// item and stays as written.
 pub fn replace_rust_display_path(display: &str, from: &str, to: &str) -> String {
+    rewrite_rust_display_paths(display, |path| (path == from).then(|| to.to_owned()))
+}
+
+/// Move every item path below `from` in a Rust type display below `to`, generic arguments included.
+///
+/// `from` matches whole leading path segments, so neither `from` itself nor a sibling such as `from_other::Item`
+/// changes.
+pub fn replace_rust_display_parent(display: &str, from: &str, to: &str) -> String {
+    rewrite_rust_display_paths(display, |path| {
+        let member = path.strip_prefix(from)?.strip_prefix("::")?;
+        (!member.is_empty()).then(|| format!("{to}::{member}"))
+    })
+}
+
+/// Rewrite each path token of a Rust type display for which `rewrite` names a replacement.
+fn rewrite_rust_display_paths(display: &str, rewrite: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(display.len());
     let mut token = String::new();
     let flush = |token: &mut String, out: &mut String| {
-        out.push_str(if token == from { to } else { token.as_str() });
+        match rewrite(token) {
+            Some(path) => out.push_str(&path),
+            None => out.push_str(token),
+        }
         token.clear();
     };
     for ch in display.chars() {
@@ -524,8 +543,8 @@ fn is_rust_prelude_type(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Qualification, public_bridge_roots, qualify_for_manifest, replace_rust_display_path, transform_display,
-        validate_emission_display,
+        Qualification, public_bridge_roots, qualify_for_manifest, replace_rust_display_parent,
+        replace_rust_display_path, transform_display, validate_emission_display,
     };
     use crate::symbols::ResolvedType;
 
@@ -637,6 +656,28 @@ mod tests {
 
         validate_emission_display(&manifest)?;
         Ok(())
+    }
+
+    /// Items below an authored standard import move to the standard crate; the crate's own same-named items stay.
+    #[test]
+    fn a_display_parent_moves_only_the_paths_below_it() {
+        let replace = |display: &str| replace_rust_display_parent(display, "producer::std", "std");
+        assert_eq!(
+            replace("producer::Source<'a, producer::std::vec::Vec<producer::std::string::String>>"),
+            "producer::Source<'a, std::vec::Vec<std::string::String>>"
+        );
+        assert_eq!(
+            replace("<R as producer::std::io::Read>::Item"),
+            "<R as std::io::Read>::Item"
+        );
+        for other in [
+            "producer::std",
+            "producer::std_alloc::Pool",
+            "other::producer::std::Item",
+            "producer::alloc::Pool",
+        ] {
+            assert_eq!(replace(other), other);
+        }
     }
 
     /// A display names an item by its public path in every position, and only whole paths are replaced.

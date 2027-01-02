@@ -7,6 +7,7 @@ from std.fs import Path
 from std.json import JsonValue, parse
 from engine_protocol_fixtures import linked_home, owner_stop
 from files import json_text, parse_json, read, write
+from generation_folders import generation_folder
 from lowering_record_fixtures import stop_example_engine
 from json_fields import required_flag, required_int, required_items, required_text
 from rust_target import decoded
@@ -14,7 +15,7 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store import HOME_VIEW, layered_view
+from pub::incan_platform.store import FORMAT_GENERATION, HOME_VIEW, layered_view
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import OutputSlots, decode_record_key, family_outputs, reusable_evaluation
@@ -490,7 +491,7 @@ def clean_module_owners(root: Path, binary: str) -> Result[None, str]:
     """A failed editor check publishes the clean module's reusable owners in its own view."""
     source, helper, original = keystroke_package(root)?
     buffer = root.joinpath("buffer.incn")
-    store = root.joinpath("store")
+    store = generation_folder(root.joinpath("store"), FORMAT_GENERATION)
     write(buffer, "from helper import twice\n\ndef main() -> None:\n    value: int = \"bad\"\n")?
     failed = overlay(binary, source, buffer, store)
     if store.exists():

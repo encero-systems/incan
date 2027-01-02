@@ -6,7 +6,8 @@ from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::std::vec import Vec
 from std.encoding.hex import hexlify
-from std.fs import File as InputFile, MappedView, Path
+import std.fs
+from std.fs import MappedView, Path
 from std.hash import Sha256Hasher, file_digest, sha256
 from std.io import BytesIO, Endian, IoError
 from std.json import JsonValue
@@ -59,6 +60,7 @@ from sealed_set_types import (
     VerifiedSet,
 )
 from sealed_local_records import local_envelope, local_envelope_objects, local_receipt, read_local_receipt
+from pub::incan_platform.store.path import StorePath
 
 const FORMAT: str = "incan.sealed-set/2"
 const SET_PREFIX: str = "sealed/set/"
@@ -593,7 +595,7 @@ class IndexInput:
     """One cursor into the transport index; all I/O failures retain the index integrity diagnostic."""
 
     path: Path
-    file: InputFile
+    file: fs.File
     buffer: bytes = b""
     offset: int = 0
 

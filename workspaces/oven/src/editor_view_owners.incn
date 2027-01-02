@@ -8,6 +8,7 @@ from pub::incan_platform.process_lease import ProcessLease, held, hold_for_owner
 from pub::incan_platform.store.view_layers import drop_views, register_layer
 from engine_overlay import is_editor_view
 from store_path_conversion import claim, snapshot, store_path
+from pub::incan_platform.store.path import StorePath
 
 const OWNER_CLAIM: str = "incan.editor-owners/1"
 const LEGACY_RETIREMENTS: str = "incan.editor-retirements/1"

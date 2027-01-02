@@ -5,6 +5,7 @@ from bakery import VERIFY, bakery_command
 from bakery_generations import retire_orphaned_generations
 from home_paths import bakery_location, home
 from installation_page import admitted_identity
+from home_paths import BakeryLocation
 
 
 pub def gc_command(request: int, installed: list[Path] = []) -> Result[i32, str]:

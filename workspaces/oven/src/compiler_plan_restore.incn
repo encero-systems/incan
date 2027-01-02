@@ -6,6 +6,8 @@ from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 from compiler_plan_summaries import SelectedPlanModule
 from pub::incan_platform.store import Snapshot
 from pub::internal_models.records import RecordRequest, encode_record_key
+from compiler_graph_rows import Evaluation
+from rust::internal_models_native import ReadReceipt, RecordKey
 
 
 pub def module_evaluations_current(

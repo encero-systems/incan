@@ -6,15 +6,15 @@ from loaf.store.files import StoreError, ensure_directory, failure, index_failur
 from loaf.store.index import FANOUT, NAME_BYTES, Entry, Page, installed_reference, page_directory
 from loaf.store.index_page_encoding import encode_page
 from loaf.store.index_packs import PageWriter, install_pack
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.work_budget import WorkBudget, inventory_bytes
 
 
 pub class PackedPages:
     """One bounded output buffer and the operation-owned names of packs its unresolved parents can still reference."""
 
-    root: Path
-    scratch: Path
+    root: StorePath
+    scratch: StorePath
     limit: int
     work: WorkBudget
     writer: PageWriter
@@ -29,7 +29,7 @@ pub class PackedPages:
 
     @staticmethod
     pub def open(
-        root: Path, scratch: Path, limit: int, work: WorkBudget, ordered: bool = true,
+        root: StorePath, scratch: StorePath, limit: int, work: WorkBudget, ordered: bool = true,
     ) -> Result[Self, StoreError]:
         """Charge pack names; disable ordering only for operation-private roots discarded before publication."""
         ensure_directory(page_directory(root))?
@@ -142,7 +142,7 @@ pub class OrderedIndex:
     output_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, limit: int, work: WorkBudget) -> Result[Self, StoreError]:
+    pub def open(root: StorePath, limit: int, work: WorkBudget) -> Result[Self, StoreError]:
         """Reserve encoding and pack buffers first; charge frontier entries and pack names as they arrive."""
         work.reserve(4 * limit, "ordered index output")?
         return Ok(OrderedIndex(
@@ -154,7 +154,7 @@ pub class OrderedIndex:
         ))
 
     @staticmethod
-    pub def publication(root: Path, scratch: Path, limit: int, work: WorkBudget) -> Result[Self, StoreError]:
+    pub def publication(root: StorePath, scratch: StorePath, limit: int, work: WorkBudget) -> Result[Self, StoreError]:
         """Use ordered bounded packs for a published root; reserve output before retaining any frontier."""
         work.reserve(4 * limit, "publication index output")?
         return Ok(OrderedIndex(

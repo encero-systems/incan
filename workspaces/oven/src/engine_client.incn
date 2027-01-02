@@ -28,7 +28,7 @@ from error_text import json_result
 from incan_units import ProgramLaunch
 from program_authority import ProgramPolicy
 from observation import file_metadata, trace
-from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
+from pub::incan_platform.store import Transaction, HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
 from pub::incan_platform.store.failure_kind import StoreFailure
 from loaf.store_path_conversion import ClientStoreAdmission, claim, snapshot, store_path
 from view_directory import clone as clone_view
@@ -43,11 +43,13 @@ from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
 from engine_view_names import PROJECT_PREFIX, linked_project_view, project_view_source
 from home_views import selected_home_view
 from request_directory import working_directory
-from request_environment import caller_temp, oven_environment
+from request_environment import EnvironmentEntry, caller_temp, oven_environment
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from files import parse_json
 from pub::incan_platform.error_text import store_result
+from pub::incan_platform.trace.schema import Clock
+from toolchain_types import Toolchain
 
 # While an overlay request runs, its console is collected here instead of being relayed to the terminal.
 static console_capture: dict[str, str] = {}

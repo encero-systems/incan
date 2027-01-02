@@ -27,7 +27,7 @@ from toolchain_archive import (
 )
 from installed_registry_fixtures import fixture_closure, write_registry
 from toolchain import load_toolchain, load_toolchain_at, prepare_installation
-from unit_publication import record_path, record_payload
+from unit_publication import import_publication, packing_payload, record_path, record_payload, restate_packed_payload
 from pub::incan_platform.error_text import io_result
 
 
@@ -281,6 +281,27 @@ def verify_native_archive_alias(profile: Path, name: str) -> Result[None, str]:
     assert observed_metadata(native)?.inode == observed_metadata(standard)?.inode
     assert read(record_path(native))?.contains(f"native {name}")
     assert read(record_path(standard))?.contains(f"native {name}")
+    return Ok(None)
+
+
+pub def test_a_pack_takes_the_homes_admission_of_a_portable_record() -> Result[None, str]:
+    """A portable record names no file generation: the home's admission of that payload does, until its bytes change."""
+    scratch = scratch_directory()?
+    library = scratch.path().joinpath("entries/one/artifacts/libone.rlib")
+    write(library, "library bytes")?
+    record_payload(library, "one producer")?
+    restate_packed_payload(library, file_digest(library)?)?
+    stamp = observe(library)?.stamp
+    match packing_payload(library, stamp):
+        Ok(_) => return Err("a record without an admission was packed")
+        Err(reason) => assert "packing requires a current payload publication" in reason, reason
+    import_publication(library)?
+    proof = packing_payload(library, stamp)?
+    assert proof.identity == "one producer" and proof.payload == file_digest(library)?
+    write(library, "changed library bytes")?
+    match packing_payload(library, observe(library)?.stamp):
+        Ok(_) => return Err("a changed payload was packed under its former admission")
+        Err(reason) => assert "packing requires a current payload publication" in reason, reason
     return Ok(None)
 
 

@@ -8,10 +8,11 @@ from loaf_local_graph import (
     IssuedSourceCandidate, IssuedSourceResolver, IssuedSourceSelection, LocalDemand, LocalFacet, local_facets,
 )
 from rust_activation import DependencyDomain, TargetConfiguration
-from rust_fact_selection import recorded_facts
+from rust_fact_selection import RecordedRustFact, recorded_facts
 from rust_source import RustDependencyDeclaration, crate_identifier
 from toml_fields import optional_flag, read_manifest
 from error_text import intake_result
+from std.toml import TomlValue
 
 
 pub def activate_locked_units(

@@ -10,7 +10,7 @@ from closure_compile import (
 )
 from closure_native_producer import compile_native_units
 from closure_operator_index import selected_operator_index
-from closure_output import ClosureToolchain
+from pub::incan_registry_contract.oven_closure import ClosureCompiler
 from registry_profile_selection import producer_request
 from registry_route import lock_project as project_lock
 from rust_activation import TargetConfiguration
@@ -23,7 +23,10 @@ from rust_target import compiler_version, target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
 from unix_source_mode import set_unix_source_mode
-from target_source_lock import lock_target_sources, target_sources
+from target_source_lock import TargetSources, lock_target_sources, target_sources
+from closure_sources import SourceIndex
+from registry_units import RegistryUnits
+from toolchain_types import Toolchain
 
 
 pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
@@ -43,7 +46,7 @@ pub def run_compile_closure(options: ClosureOptions) -> Result[i32, str]:
     rustc = rust_compiler(toolchain)
     configuration = target_configuration(rustc)?
     version = compiler_version(rustc)?.split("\n")[0].strip()
-    selected = ClosureToolchain(rustc=version, target=configuration.triple, compiler=compiler_fingerprint(toolchain)?)
+    selected = ClosureCompiler(rustc=version, target=configuration.triple, compiler=compiler_fingerprint(toolchain)?)
     mut admission = ClosureSourceAdmission(index=index, set_source_mode=set_unix_source_mode, installed=installed)
     if let Some(plan) = target_sources()?:
         if plan.upstream is not None and (plan.index.issuer != index.issuer or plan.index.root.0 != index.root.0):

@@ -62,6 +62,7 @@ from rust_build import (
     toolchain_libraries,
 )
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.target_support import TargetSupportRecord
 
 # Codegen units of a Rust test harness: each LLVM job holds a 256th of the crate, not a 16th.
 const TEST_CODEGEN_UNITS: int = 256

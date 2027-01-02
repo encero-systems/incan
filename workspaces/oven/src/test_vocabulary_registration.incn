@@ -7,14 +7,14 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::internal_models.unit_document import read_unit_document_text
-from files import json_text, make_directory, read, write
+from files import json_text, make_directory, read, remove, write
 from library_publication import read_library_header
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.program_name import named_program
-from target_selection import host_program
+from target_selection import COMPILE_ONLY_SELECTION, host_program
 from vocabulary import (
     host_registration, read_prepared_registration, stage_vocabulary, unsupported_registration_schema, view_registration,
 )
@@ -196,7 +196,7 @@ pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_lo
 
 pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, str]:
     """
-    1. Compile a consumer without its final link, retaining the workspace vocabulary's executable desugarer.
+    1. Repeat linked and compile-only builds in both orders, retaining the vocabulary's executable desugarer.
     2. Remove the helper re-export with the provider and consumer still using the same Bakery.
     3. Require a refusal of the removed export exactly once.
     """
@@ -210,12 +210,26 @@ pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, s
         "deps/recipes/src/facade.incn", "deps/recipes/src/implementation.incn",
         "deps/recipes/vocabulary/entry.incn",
     ])?
-    before = build_vocabulary_consumer(project, store, compile_only=true)?
-    assert before.succeeded, before.errors
-    assert "compiled, not linked" in before.output
-    output = project.joinpath(f"target/incan/release/bin/{host_program('main')}.link-plan")
-    assert output.is_file() and Path(output.0 + ".inputs").is_dir()
-    assert not output.parent().joinpath(host_program("main")).exists()
+    # A project with one declared program names its executable after the package, not after the script.
+    binary = project.joinpath(f"target/incan/release/bin/{host_program('helper_consumer')}")
+    output = Path(binary.0 + ".link-plan")
+    for compile_only in [false, true, false, true]:
+        for _repeat in range(2):
+            # Missing projections prove which product this unchanged request restores, even after switching back.
+            for projected in [binary, output]:
+                if projected.exists():
+                    remove(projected)?
+            before = build_vocabulary_consumer(project, store, compile_only)?
+            assert before.succeeded, before.errors
+            if compile_only:
+                assert "compiled, not linked" in before.output
+                assert output.is_file() and Path(output.0 + ".inputs").is_dir()
+                assert not binary.exists(), "compile-only restored the earlier executable"
+            else:
+                assert binary.is_file() and not output.exists(), "a linked build restored the earlier plan"
+                mut command = Command.new(binary.0)
+                executed = run(command, store)?
+                assert executed.succeeded and executed.output == "42\n", executed.errors
     # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
     exports = project.joinpath("deps/recipes/src/lib.incn")
     original = read(exports)?
@@ -235,6 +249,7 @@ def build_vocabulary_consumer(project: Path, store: Path, compile_only: bool = f
     """Build the same executable entry against the same physical store across a provider edit."""
     mut command = Command.new(engine_binary())
     command.current_dir(project.0).args(["build", "src/main.incn", "--profile", "release"])
+    command.env_remove(COMPILE_ONLY_SELECTION)
     if compile_only:
         command.arg("--no-link")
     return run(command, store)

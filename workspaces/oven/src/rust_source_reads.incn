@@ -12,11 +12,12 @@ from rust_source_literals import rust_literal_inputs
 from source_file_names import SourceFileNames
 from rust::std::fs import symlink_metadata
 from rust_fact_out import PreparedOut
-from rust_manifest import read_binaries
+from rust_manifest import RustBinary, read_binaries
 from error_text import toml_result
 from toml_fields import optional_string, optional_strings, read_manifest, required_string
 from pub::incan_platform.path_components import path_below, place_below, same_place
 from pub::incan_platform.path_places import folded_path, is_absolute_path
+from std.toml import TomlValue
 
 
 model RustReadSelection:

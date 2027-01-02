@@ -4,6 +4,7 @@ from registry_demand import RegistryDemand
 from registry_units import RegistryUnit
 from pub::incan_registry_contract.registry_offers import RegistryOffers
 from semver_req import compare_version_order, parse_version
+from pub::incan_registry_contract.semver_req import Version
 
 
 pub model RuntimeRegistryDemand:

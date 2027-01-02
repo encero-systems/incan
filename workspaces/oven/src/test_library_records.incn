@@ -6,7 +6,7 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.primitives.text import copy_frozen_bytes
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store import SnapshotAdmission, Transaction, begin, commit, get, put, stage_put
+from pub::incan_platform.store import HOME_VIEW, SnapshotAdmission, Transaction, begin, commit, get, put, stage_put
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from pub::internal_models.namespace_order import LIBRARY_OWNER_OUTPUT_SUFFIX
 from compiler_body_values import SelectedBodyPage
@@ -202,7 +202,80 @@ pub def test_a_library_that_reuses_its_fact_still_publishes_its_records() -> Res
         assert settled is not None, "a request whose records nothing changed ran again"
         published = store_result(get(store_result(snapshot(store, view))?, "record"))?
         assert published == Some(b"checked"), f"baked={baked}: the request's records were not published"
+    return check_linked_library_leaves_the_capture(scratch.path().joinpath("store-linked"), module)
+
+
+def check_linked_library_leaves_the_capture(store: Path, module: Path) -> Result[None, str]:
+    """A library settled for its program publishes its records alone, so the program's own capture still commits."""
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "home", b"")))?
+    view = "linking-program"
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    captured = tested_capture(admission, module, view)?
+    program_capture = captured.transaction.ok_or("the program staged no capture")?
+    mut library_capture = captured.clone()
+    library_capture.transaction = None
+    library_capture.commits = 0
+    mut produced = ProgramOutcome(
+        code=0, library=true, transaction=Some(put(begin(store_result(snapshot(store))?), "record", b"checked")),
+    )
+    pending = Pending(
+        request=b"run", token="token", capture=library_capture, view=str(HOME_VIEW), proofs=false, producer="",
+        command="run", format="", root=RootUnit.ProgramLibrary,
+    )
+    mut attempts = GraphAttempts()
+    settled = settled_library(store, admission, pending, "run", CaptureCounters(), produced, attempts)?
+    assert settled is not None, "a library whose records nothing changed ran again"
+    assert store_result(get(store_result(snapshot(store))?, "record"))? == Some(b"checked")
+    assert store_result(snapshot(store, view))?.index == "", "the library published its program's capture"
+    _ = store_result(commit(program_capture))?
     return Ok(None)
+
+
+pub def test_a_new_two_script_project_runs_and_follows_every_edit() -> Result[None, str]:
+    """
+    Programs of a project with two scripts link its shared library, which each request settles before the program.
+
+    1. The first build of a new project in a new Bakery succeeds, and so does its second script's first run.
+    2. Every following edit to a shared module runs at once with the edited result.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("project")
+    write_project(root)?
+    manifest = root.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "second = \"src/second.incn\"\n")?
+    write(
+        root.joinpath("src/second.incn"),
+        "from reader import total\n\n\ndef main() -> None:\n    println(total() + 100)\n",
+    )?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    result = run_two_scripts(binary, root, store)
+    stopped = stop_example_engine(binary, store)
+    result?
+    return stopped
+
+
+def run_two_scripts(binary: str, root: Path, store: Path) -> Result[None, str]:
+    """Build and run both scripts of a new project, then run one of them after each of four edits."""
+    # 1. Nothing has used this project or this Bakery before.
+    _ = project_command(binary, root, store, ["build", "src/main.incn"])?
+    assert project_command(binary, root, store, ["run", "src/main.incn"])? == "1\n"
+    assert project_command(binary, root, store, ["run", "src/second.incn"])? == "101\n"
+    # 2. No edit is refused because an earlier step of its own request published first.
+    for value in range(2, 6):
+        write(root.joinpath("src/reader.incn"), f"pub def total() -> int:\n    return {value}\n")?
+        assert project_command(binary, root, store, ["run", "src/main.incn"])? == f"{value}\n", f"edit {value}"
+    return Ok(None)
+
+
+def project_command(binary: str, root: Path, store: Path, arguments: list[str]) -> Result[str, str]:
+    """The standard output of one Oven command in `root` against a private Bakery, or what it refused."""
+    outcome = Command.new(binary).args(arguments).current_dir(root.0).env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_STDLIB").output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        reason = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+        return Err(f"incan {" ".join(arguments)}: {reason}")
+    return Ok(str(from_utf8(outcome.stdout).map_err((error) => str(error))?))
 
 
 def linked_library(module: Path) -> Result[UnitDescription, str]:
@@ -259,10 +332,13 @@ pub def test_only_an_edit_to_the_library_asks_the_engine_for_it() -> Result[None
     make_executable(driver)?
     mut receiving = toolchain.clone()
     receiving.driver = driver.0
+    # The library reflects its own documentation, so a lookup reads it from the authored key, as every build does.
+    documentation = SignatureDocSelection()
+    documentation.bind_library(ready, checked)
     obtained = obtain_recorded_library(
         store, ready, receiving, library_archive(ready), checked,
         LibraryRecords(pages=[], products=root.joinpath("products"), report=root.joinpath("report")),
-        None, PlanReads(), projected.changes_plan_inputs(ready.package, reached)?, SignatureDocSelection(),
+        None, PlanReads(), projected.changes_plan_inputs(ready.package, reached)?, documentation,
     )?
     assert obtained.completion.code == 0 and not obtained.baked
     assert not root.joinpath("arguments").exists(), "an unread declaration started another native compiler"

@@ -108,11 +108,11 @@ model ResidentScope:
             "" => home.joinpath("bakery")
             named => Path(named)
         if path.exists():
-            stores.append(io_result(path.resolve())?.0)
+            stores.extend(bakery_stores(io_result(path.resolve())?)?)
         for bakery in phase_bakeries:
             physical = io_result(bakery.resolve())?.0
             if physical not in stores:
-                stores.append(physical)
+                stores.extend(bakery_stores(Path(physical))?)
                 bakeries.append(physical)
         for bakery in nested_stores(residents, home)?:
             if bakery not in stores:
@@ -147,6 +147,28 @@ model ResidentScope:
             if store in self.stores:
                 return true
         return command.startswith(self.home.joinpath(TOOLCHAINS).0 + "/")
+
+
+pub def bakery_stores(location: Path) -> Result[list[str], str]:
+    """
+    Every store a resident of the Bakery at `location` can name: the location itself, which is the store of the first
+    generations, and the folder `gN` of each later generation in it.
+    """
+    mut stores = [location.0]
+    if location.is_dir():
+        for entry in io_result(location.iterdir())?:
+            number = entry.name()[1:]
+            if entry.name().startswith("g") and number != "" and all_digits(number) and entry.is_dir():
+                stores.append(entry.0)
+    return Ok(stores)
+
+
+def all_digits(text: str) -> bool:
+    """Whether `text` holds only decimal digits."""
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true
 
 
 pub def compiler_worker_of(command: str, home: Path, stores: list[str]) -> bool:

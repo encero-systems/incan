@@ -6,7 +6,7 @@ from std.primitives.hex import hexlify
 from loaf.store import Snapshot, Transaction, begin, commit, get, keys_with_prefix, snapshot, stage_delete, stage_put
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow
 from loaf.store.collection import collect_layouts
 
@@ -113,7 +113,7 @@ pub class RegistrationIndex:
     selected: Snapshot
 
     @staticmethod
-    pub def open(root: Path) -> Result[RegistrationIndex, StoreError]:
+    pub def open(root: StorePath) -> Result[RegistrationIndex, StoreError]:
         """Open the typed registration store; the caller must import legacy slots before making changes."""
         return Ok(RegistrationIndex(selected=snapshot(root)?))
 

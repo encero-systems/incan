@@ -21,7 +21,7 @@ from loaf.store.index import page_checked_bytes, page_mappings, page_reads, page
 from loaf.store.path import StorePath
 from loaf.store.payloads import PayloadInput, payload_path, prepare_payloads
 from loaf.store.retention_roots import retention_marker
-from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes, reserve_decode
+from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes, reserve_decode, sum_counts
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
 static manifests: dict[str, int] = {}
@@ -275,7 +275,13 @@ def pack_names(store: StorePath) -> Result[list[str], str]:
 
 
 def resource_failures_name_the_phase() -> Result[None, str]:
-    """A refused reservation preserves its accounting and gives a phase, byte counts and next action."""
+    """Checked counts refuse intermediate overflow; refused reservations preserve accounting and name their phase."""
+    assert sum_counts([]) == 0
+    assert sum_counts([1, 2, 3]) == 6
+    assert sum_counts([9223372036854775807, -9223372036854775807]) == 0
+    assert sum_counts([-9223372036854775807 - 1, 1]) == -9223372036854775807
+    assert sum_counts([9223372036854775807, 1, -1]) raises ValueError, "integer overflow in builtin `sum`"
+    assert sum_counts([-9223372036854775807 - 1, -1, 1]) raises ValueError, "integer overflow in builtin `sum`"
     work = store_result(WorkBudget.open(1024))?
     match work.reserve(1025, "collection mark page"):
         Ok(_) => return Err("an oversized reservation was accepted")

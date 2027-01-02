@@ -20,6 +20,7 @@ from native_closure_input import NativeClosureInput
 from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
 from rust_build import BuiltUnit, RustBuild, linking, ordered
+from registry_binding import PublishedRegistryBindings, RegistryBindings
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
 from rust_registry import (
     bind_installed_standard_registry,
@@ -40,6 +41,7 @@ from target_selection import TARGET_SELECTION
 from toolchain_target_pack import target_installation
 from unit_publication import record_path
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import INSTALLED_REGISTRY
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import index_offers
 
@@ -492,6 +494,49 @@ pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Resul
     linked = scratch.path().joinpath("linked")
     folder_name(installed.0, linked.0)?
     return qualify_generation(linked, linked, check_installed_registry_binding)
+
+
+pub def test_a_stored_result_of_another_registry_is_out_of_date_and_damage_is_refused() -> Result[None, str]:
+    """
+    A project built with one toolchain and used with another keeps results that name the first one's registry entries.
+
+    1. An entry the selected registry lacks makes the result out of date, at its old place or at the selected one's.
+    2. An entry both registries hold with one payload stays bound.
+    3. Another payload for a shared entry, an unreadable record and a catalog its own record contradicts are refused.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    first = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    second = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    earlier = registry_product(root.joinpath("earlier"), first, "earlier payload")?
+    selected = registry_product(root.joinpath("selected"), second, "selected payload")?
+    # 1. A reference that follows the toolchain names the earlier entry inside the selected store.
+    relocated = selected.artifact.replace(second[7:], first[7:])
+    for recorded in [earlier.artifact, relocated]:
+        mut bindings = RegistryBindings.index([selected.clone()], NativeClosureInput())
+        match bindings.bound_entries([selected.clone()], [recorded])?:
+            PublishedRegistryBindings.Current(_) => return Err(f"kept a result of another registry: {recorded}")
+            PublishedRegistryBindings.Stale(reason) => assert first in reason, reason
+        # A reader that must have the entry still refuses.
+        assert bindings.find([selected.clone()], Path(recorded)).is_err(), recorded
+    # 2. The same producer in both registries is the same entry.
+    shared = registry_product(root.joinpath("shared"), first, "earlier payload")?
+    mut matching = RegistryBindings.index([shared.clone()], NativeClosureInput())
+    match matching.bound_entries([shared.clone()], [earlier.artifact])?:
+        PublishedRegistryBindings.Current(entries) => assert entries == [first]
+        PublishedRegistryBindings.Stale(reason) => return Err(reason)
+    # 3. Damage is never an out-of-date result.
+    changed = registry_product(root.joinpath("changed"), first, "other payload")?
+    mut differing = RegistryBindings.index([changed.clone()], NativeClosureInput())
+    assert differing.bound_entries([changed.clone()], [earlier.artifact]).is_err(), "accepted another payload"
+    mut contradicted = selected.clone()
+    contradicted.entry = first
+    mut inconsistent = RegistryBindings.index([contradicted.clone()], NativeClosureInput())
+    assert inconsistent.bound_entries([contradicted.clone()], [earlier.artifact]).is_err(), "accepted a false catalog"
+    write(root.joinpath("earlier").joinpath(INSTALLED_REGISTRY), "not a registry record")?
+    mut unreadable = RegistryBindings.index([selected.clone()], NativeClosureInput())
+    assert unreadable.bound_entries([selected], [earlier.artifact]).is_err(), "accepted an unreadable record"
+    return Ok(None)
 
 
 def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str]:

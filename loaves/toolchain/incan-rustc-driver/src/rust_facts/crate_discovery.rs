@@ -808,15 +808,21 @@ pub(super) fn resolution_rank(kind: DefKind) -> u8 {
 }
 
 /// The path rustc shows a definition under from outside its crate (`std::fs::File`, not its definition path); a
-/// type or trait of a crate the stub reaches only indirectly gets its public path too.
+/// type or trait of a crate the stub reaches only indirectly gets its public path too, and a standard item keeps its
+/// standard name however the crate imports it.
 pub(super) fn visible_path(tcx: TyCtxt<'_>, def: DefId) -> String {
     super::public_paths::public_path(tcx, def)
-        .unwrap_or_else(|| ty::print::with_no_trimmed_paths!(tcx.def_path_str(def)))
+        .unwrap_or_else(|| printed(tcx, || ty::print::with_no_trimmed_paths!(tcx.def_path_str(def))))
+}
+
+/// What rustc prints, with the standard crates' items under the names a dependent knows them by.
+pub(super) fn printed(tcx: TyCtxt<'_>, print: impl FnOnce() -> String) -> String {
+    super::public_paths::standard_names(tcx, print())
 }
 
 /// A type's display as the checker parses it: full visible paths, no trimming, and public paths for the types and
 /// traits of indirect crates.
 pub(super) fn display<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
-    let printed = ty::print::with_no_trimmed_paths!(ty.to_string());
-    super::public_paths::public_display(tcx, ty, printed)
+    let shown = printed(tcx, || ty::print::with_no_trimmed_paths!(ty.to_string()));
+    super::public_paths::public_display(tcx, ty, shown)
 }

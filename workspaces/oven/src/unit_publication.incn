@@ -316,11 +316,14 @@ pub def publication(path: Path) -> Result[tuple[str, str], str]:
 
 
 pub def packing_payload(path: Path, stamp: str) -> Result[PayloadAdmission, str]:
-    """Select an existing publication proof for this generation without reading or readmitting the payload."""
+    """
+    Select an existing publication proof for this generation without reading or readmitting the payload. An entry this
+    home published into its registry carries a portable record, and its proof is the home's own admission.
+    """
     admitted = frozen_payload(path)?
     if let Some(proof) = admitted:
         return packing_generation(path, stamp, proof)
-    location = record_path(path)
+    location = available_record(path)?
     if not location.is_file():
         return Err(missing_producer(path))
     return packing_generation(path, stamp, read_evidence(location, path)?)

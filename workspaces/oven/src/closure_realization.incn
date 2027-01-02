@@ -6,7 +6,7 @@ from closure_compile import Binding, PreparedUnit, RealizedEdge, RealizedUnit, S
 from closure_products import NativeProducts, borrowed_products, native_products
 from registry_units import ReusedRegistryUnit
 from rust_build import BuiltUnit
-from target_link import shipped_host_units
+from target_link import ShippedHostUnit, shipped_host_units
 from toolchain_types import NativeCrate
 
 

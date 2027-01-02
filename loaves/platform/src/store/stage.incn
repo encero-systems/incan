@@ -7,10 +7,11 @@ from rust::std::mem import drop, take
 from loaf.store import Lookup, Snapshot, install_segment, read_frame
 from loaf.store.codec import KIND_REMOVE, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries
 from loaf.store.files import StoreError, begin_work, failure, index_failure, publication_boundary, record_work
-from loaf.store.index import Entry, Location, sorted_entries
+from loaf.store.frame_location import Location
+from loaf.store.index import Entry, sorted_entries
 from loaf.store.frame_order import FrameOrder
 from loaf.store.collection_page_runs import VisitStream
-from loaf.store.work_budget import WorkBudget, inventory_bytes
+from loaf.store.work_budget import WorkBudget, inventory_bytes, sum_counts
 from loaf.store.publication_index import PUBLICATION_PACK_BYTES, PublicationIndex, removal_location, is_removal
 from std.primitives.hex import hexlify
 from loaf.store.failure_kind import StoreFailure
@@ -19,13 +20,13 @@ from loaf.store.pending_payloads import promote_pending
 from loaf.store.record_journal import RecordObservations
 from loaf.store.segment_data import PENDING_PAYLOAD_CODE, SegmentData, SegmentFrame
 from loaf.store.payload_owner import PreparedPayload
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.trace.schema import Operation
 
 
 pub def stage_view(
-    root: Path, latest: Snapshot, mut pending: PendingWrites, observed: Borrowed[RecordObservations],
-    staged: Path,
+    root: StorePath, latest: Snapshot, mut pending: PendingWrites, observed: Borrowed[RecordObservations],
+    staged: StorePath,
 ) -> Result[str, StoreError]:
     """
     Prepare the view's additions and removals without exposing them.
@@ -116,7 +117,7 @@ class ViewEntries:
     work: WorkBudget
 
     @staticmethod
-    pub def open(staged: Path, observed: RecordObservations, work: WorkBudget) -> Self:
+    pub def open(staged: StorePath, observed: RecordObservations, work: WorkBudget) -> Self:
         """Keep the observation and sorter under their staging owner rather than threading parallel state."""
         return ViewEntries(
             order=FrameOrder.open(staged.joinpath("changes"), 8 * PUBLICATION_PACK_BYTES, work, ordered=true),
@@ -135,12 +136,12 @@ class ViewEntries:
         return VisitStream.open(self.order, work)
 
     pub def place(
-        mut self, root: Path, staged: Path, mut group: list[Rc[Write]], mut direct: list[Entry],
+        mut self, root: StorePath, staged: StorePath, mut group: list[Rc[Write]], mut direct: list[Entry],
     ) -> Result[None, StoreError]:
         """Order one bounded cohort's new frames and payload-free entries together before the monotone stream."""
         mut rows = place_delta(root, staged, group)?
         rows.extend(take(direct))
-        charge = sum([inventory_bytes(entry.key) + 512 for entry in rows])
+        charge = sum_counts([inventory_bytes(entry.key) + 512 for entry in rows])
         self.work.reserve(3 * charge, "publication group key ordering")?
         ordered = sorted_entries(rows)
         for entry in ordered:
@@ -159,7 +160,7 @@ class ViewEntries:
         return self.order.append(entry)
 
     pub def prepared_entry(
-        mut self, root: Path, staged: Path, key: str, location: Location, owner: Option[PreparedPayload],
+        mut self, root: StorePath, staged: StorePath, key: str, location: Location, owner: Option[PreparedPayload],
     ) -> Result[Entry, StoreError]:
         """Promote each prepared group once and return its entry for bounded cohort ordering."""
         checked = match owner:
@@ -182,7 +183,7 @@ class ViewEntries:
         return Ok(Entry(key=key, location=Some(location), child=""))
 
 
-pub def place_delta(root: Path, staged: Path, mut frames: list[Rc[Write]]) -> Result[list[Entry], StoreError]:
+pub def place_delta(root: StorePath, staged: StorePath, mut frames: list[Rc[Write]]) -> Result[list[Entry], StoreError]:
     """Install frames once, drain their owning list, and return only entries before the caller stages index pages."""
     if len(frames) == 0:
         return Ok([])
@@ -197,7 +198,7 @@ pub def place_delta(root: Path, staged: Path, mut frames: list[Rc[Write]]) -> Re
     return Ok(leaf_entries(encoded, segment))
 
 
-def shared_entry(root: Path, staged: Path, write: Borrowed[Rc[Write]]) -> Result[Entry, StoreError]:
+def shared_entry(root: StorePath, staged: StorePath, write: Borrowed[Rc[Write]]) -> Result[Entry, StoreError]:
     """Install one raw payload by full digest and bind it to a distinct logical index key."""
     let value: Borrowed[Write] = write.as_ref()
     if value.kind != KIND_VALUE:

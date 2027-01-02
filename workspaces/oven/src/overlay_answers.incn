@@ -30,13 +30,14 @@ from graph_inspection import GraphOptions, prepare_inspection
 from error_text import json_result
 from json_fields import array_value
 from home_views import selected_home_view
-from overlay_location import editor_directory, mirrors_entry
+from overlay_location import bakery_places, editor_directory, mirrors_entry
 from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits, rust_definition_query
 from overlay_loaves import loaf_index
 from editor_loaf_reports import editor_loaves_report
 from overlay_hover import overlay_hover
 from checked_metadata import caller_for_document, select_model
 from overlay_request import ModelAsk, OverlayDocuments, OverlayRequest, parse_document_changes, parse_served
+from pub::internal_models.query_editor import EditorLoaves
 
 # The schema of the document an overlay request answers with.
 const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/2"
@@ -184,7 +185,7 @@ def answer_overlay(
     siblings = document_siblings(program, absolute, request, documents)?
     # The overlay root lies beside the store, not in it: capture never re-reads a file under the bakery.
     overlay = editor_directory(store).joinpath(layer_name(editor))
-    _ = mirror_into(mirror, program, overlay, document, text, siblings)?
+    _ = mirror_into(mirror, program, overlay, document, text, siblings, bakery_places(store, program)?)?
     place_overlay_project(program, overlay)?
     # A navigation ask reads the overlay's export, as `incan graph` would, and submits nothing to the engine.
     if let Some(ask) = request.graph:

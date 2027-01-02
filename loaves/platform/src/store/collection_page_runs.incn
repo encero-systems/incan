@@ -11,9 +11,10 @@ from loaf.store.files import (
 )
 from loaf.trace.schema import Operation
 from loaf.store.frame_order import FrameOrder, FrameRun
-from loaf.store.index import Entry, IndexCursor, Location
-from loaf.store.path import StorePath as Path
-from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes
+from loaf.store.frame_location import Location
+from loaf.store.index import Entry, IndexCursor
+from loaf.store.path import StorePath
+from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes, sum_counts
 
 
 pub class VisitStream:
@@ -33,7 +34,7 @@ pub class VisitStream:
     pub def open(mut order: FrameOrder, work: WorkBudget) -> Result[Self, StoreError]:
         """Transfer existing reservations for ordered runs/tail, or the general sorter's single merged run."""
         if let Some((runs, run_charge, rows, row_charge)) = order.take_ordered()?:
-            count = len(rows) + sum([run.count for run in runs])
+            count = len(rows) + sum_counts([run.count for run in runs])
             return Ok(VisitStream(
                 work=work, rows=rows, charge=run_charge + row_charge, count=count,
                 pending=VecDeque.from(runs),
@@ -118,7 +119,7 @@ pub model SeenPage:
 pub class VisitLedger:
     """The original bounded memory set, then immutable sorted membership cohorts with binary-rank merging."""
 
-    root: Path
+    root: StorePath
     work: WorkBudget
     limit: int
     allowance: int
@@ -134,7 +135,7 @@ pub class VisitLedger:
     reader_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, work: WorkBudget, limit: int, tables: int) -> Self:
+    pub def open(root: StorePath, work: WorkBudget, limit: int, tables: int) -> Self:
         """Keep the same bounded memory share as the replaced page-name set; no larger cache is introduced."""
         return VisitLedger(
             root=root, work=work, limit=limit,

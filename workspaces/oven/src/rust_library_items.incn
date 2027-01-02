@@ -32,8 +32,9 @@ pub def publish_rust_graph(pending: Path, graph: Path) -> Result[None, str]:
     """Install the graph and its declarations under the library's producer lock before recording its receipt."""
     if declaration_set(pending).is_file():
         placed = declaration_set_files(graph)
-        for index, staged in enumerate(declaration_set_files(pending)):
-            place(staged, placed[index])?
+        staged = declaration_set_files(pending)
+        for index in range(len(staged)):
+            place(staged[index], placed[index])?
     return place(pending, graph)
 
 

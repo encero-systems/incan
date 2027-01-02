@@ -17,6 +17,7 @@ from compiler_source_projection import positioned_source_key
 from compiler_prepared_records import prepared_product_request
 from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 from compiler_graph_records import PreparedEvaluation, output_index_key
+from rust::internal_models_native import RecordRequest
 
 const SUMMARY_PREFIX = "incan.engine.plan-summary/1\t"
 const PLAN_SUMMARY_ROW: bytes = b"plnsm1\x00"

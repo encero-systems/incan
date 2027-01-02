@@ -1,10 +1,10 @@
 """Request-local authentication and independent measurement of immutable store frames."""
 
 from std.primitives.hex import hexlify
-from loaf.store.index import Location
+from loaf.store.frame_location import Location
 from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.codec import binding_revision
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.segment_reads import SegmentValue, begin_segment_reads, end_segment_reads
 
 pub type FrameAddress = str
@@ -134,7 +134,7 @@ pub def finish_frame_reads() -> list[FrameRead]:
     return frame_measurement.finish()
 
 
-pub def frame_address(path: Path, key: str, location: Location) -> Option[FrameAddress]:
+pub def frame_address(path: StorePath, key: str, location: Location) -> Option[FrameAddress]:
     """Bind a frame's complete physical coordinate for request reads and owner-scoped authentication receipts."""
     digest = hexlify(location.digest)
     shared = location.is_shared()

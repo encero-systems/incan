@@ -5,7 +5,7 @@ from pub::incan_platform.path_components import place_below
 from std.json import JsonValue
 from bakery import bakery, fact_file, fact_member, find, library_fact
 from bakery_records import Fact
-from bakery_views import read_view
+from bakery_views import ViewSelection, read_view
 from files import read_bytes, read_json
 from interop_origin_records import InteropOrigin, PROGRAM_ORIGIN
 from json_fields import required_text
@@ -17,7 +17,7 @@ from shared_link import development_link, linkage_key
 from target_selection import selected_target, toolchain_host
 from toolchain import Toolchain
 from unit import UnitDescription
-from unit_freshness import fingerprint, unit_key
+from unit_freshness import Key, fingerprint, unit_key
 from unit_publication import record_path, verified_payload
 
 

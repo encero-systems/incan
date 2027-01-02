@@ -13,7 +13,7 @@ those locations in the requesting project's paths.
 
 from rust::std::io import Write, stderr, stdout
 from rust::std::rc import Rc
-from rust::std::process import Stdio, id
+from rust::std::process import Command, Stdio, id
 from rust::std::string import String as RustString
 from request_environment import get_or
 from std.fs import Path
@@ -47,6 +47,7 @@ from unit_transport import captured_source_arguments
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.path_places import is_absolute_path
 from jec import begin, record, invocation_key
+from pub::incan_platform.trace.schema import Clock
 
 pub const RECORD_SCHEMA: str = "incan.oven.outcome/3"
 # Where each number sits in an outcome record's `code:output:error` header: the exit code and the byte lengths of the

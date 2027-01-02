@@ -20,19 +20,22 @@ from rust_activation import DependencyDomain, TargetConfiguration
 from rust_build import RustBuild, prepared_build, rust_output, rust_library_view
 from rust_fact_inputs import prepare_rust_inputs
 from rust_fact_out import verify_restored_out
-from rust_fact_selection import FactBinding, SelectedFact, bound_facts, recorded_facts, selected_fact
+from rust_fact_selection import RecordedRustFact, FactBinding, SelectedFact, bound_facts, recorded_facts, selected_fact
 from rust_link_materialize import compiles_links
 from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_publisher_inputs import PublisherRustInputs
 from rust_registry import registry_selection
 from rust_target import compiler_version, target_configuration
 from rust_units import compile_rust_library
-from source_archive_codec import archive_digest, encoded_archive_digest, read_archive
+from source_archive_codec import TarEntry, archive_digest, encoded_archive_digest, read_archive
 from toolchain import load_toolchain, rust_compiler
 from toml_fields import optional_flag, read_manifest
 from unit_publication import publication
 from registry_metadata import published_crate_identity
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.registry_request import RegistryRequest
+from std.toml import TomlValue
+from toolchain_types import Toolchain
 
 
 pub def realize_profiles(

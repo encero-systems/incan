@@ -2,7 +2,7 @@
 
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
-from pub::incan_platform.store import Snapshot, begin, commit, put
+from pub::incan_platform.store import Transaction, Snapshot, begin, commit, put
 from pub::internal_models import (
     DEMAND_FAMILY,
     PREPARED_FAMILY,

@@ -13,7 +13,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.history_index import HistoryCursor
 from loaf.store.history_policy import ViewHistory
 from loaf.store.index import REFERENCE_PACK_PART, read_page
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.release_state import Reference, ReleaseState, load_reference, release_directory, settle, tracked
 from loaf.store.release_state import pending_selection, recover_legacy
@@ -32,7 +32,7 @@ static last_steps: int = 0
 
 
 pub def manage_layouts(
-    root: Path, live: Callable[(Path) -> Result[list[Snapshot], StoreError]],
+    root: StorePath, live: Callable[(StorePath) -> Result[list[Snapshot], StoreError]],
 ) -> Result[None, StoreError]:
     """Admit the starting graph once, preserving selections already leased by earlier installations."""
     if tracked(root) and (marked_current(root)? or not root.joinpath("CURRENT").exists()):
@@ -64,7 +64,7 @@ pub def manage_layouts(
     return mark_layout_format(root)
 
 
-def mark_layout_format(root: Path) -> Result[None, StoreError]:
+def mark_layout_format(root: StorePath) -> Result[None, StoreError]:
     """Fence old whole-file readers before a committed store starts evacuating extents."""
     if not root.joinpath("CURRENT").is_file() or marked_current(root)?:
         return Ok(None)
@@ -170,7 +170,9 @@ def inventory_backing(manifest: Snapshot, entry: ViewRoot, mut parents: dict[str
     return backing_with_parent(view, parents.get(parent, ""))
 
 
-def retain_backing(root: Path, mut graph: ReleaseState, backing: Borrowed[BackingRoots]) -> Result[str, StoreError]:
+def retain_backing(
+    root: StorePath, mut graph: ReleaseState, backing: Borrowed[BackingRoots],
+) -> Result[str, StoreError]:
     """Compute a changed group's identity once and share it with its counted reference and manifest owner."""
     if backing.empty():
         return Ok("")
@@ -179,7 +181,9 @@ def retain_backing(root: Path, mut graph: ReleaseState, backing: Borrowed[Backin
     return Ok(identity)
 
 
-def retain_group(root: Path, mut graph: ReleaseState, key: str, backing: Borrowed[BackingRoots]) -> Result[None, StoreError]:
+def retain_group(
+    root: StorePath, mut graph: ReleaseState, key: str, backing: Borrowed[BackingRoots],
+) -> Result[None, StoreError]:
     """Reuse a group's address when its logical selection also records an edge to it."""
     if let Some(item) = graph.reference(key)?:
         graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges, readers=item.readers)))
@@ -301,7 +305,7 @@ pub def release_withdrawn_backing(current: Snapshot, backing: BackingRoots) -> R
 
 
 def retire_node(
-    root: Path, mut graph: ReleaseState, key: str,
+    root: StorePath, mut graph: ReleaseState, key: str,
 ) -> Result[Option[Reference], StoreError]:
     """Remove a dead node only after the group or exact lease it protects has ended."""
     item = match graph.reference(key)?:
@@ -338,7 +342,7 @@ def retire_node(
     return Ok(Some(item))
 
 
-def release_reader_path(root: Path, token: str, item: Borrowed[Reference]) -> Path:
+def release_reader_path(root: StorePath, token: str, item: Borrowed[Reference]) -> StorePath:
     """Resolve the exact reader name of a legacy or grouped logical selection."""
     mut digest = ""
     for edge in item.edges:
@@ -353,7 +357,7 @@ def release_reader_path(root: Path, token: str, item: Borrowed[Reference]) -> Pa
     return root.joinpath("leases").joinpath(token)
 
 
-def manifest_in_use(root: Path, mut graph: ReleaseState, key: str, item: Reference) -> Result[bool, StoreError]:
+def manifest_in_use(root: StorePath, mut graph: ReleaseState, key: str, item: Reference) -> Result[bool, StoreError]:
     """Probe this manifest's exact reader leases in their recorded groups, without reopening its inventory."""
     fields = key[2:].split(".")
     if len(fields) != 2 or len(fields[1]) != 64:
@@ -421,7 +425,7 @@ def retain_manifest(view: Snapshot, mut graph: ReleaseState, supplied: Option[Rc
     return Ok(None)
 
 
-def evacuate(root: Path, mut graph: ReleaseState, job: str, allowance: int) -> Result[int, StoreError]:
+def evacuate(root: StorePath, mut graph: ReleaseState, job: str, allowance: int) -> Result[int, StoreError]:
     """Use the remaining steps to move live extents, persisting the next directory position."""
     segment = job[2:]
     source = "s:" + segment
@@ -575,7 +579,7 @@ def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, Store
     return Ok(None)
 
 
-def retain(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
+def retain(root: StorePath, mut graph: ReleaseState, key: str) -> Result[None, StoreError]:
     """Account for one incoming edge, discovering direct edges once per authenticated page."""
     if let Some(item) = graph.reference(key)?:
         if key.startswith("x:"):
@@ -604,7 +608,7 @@ def retain(root: Path, mut graph: ReleaseState, key: str) -> Result[None, StoreE
     return Ok(None)
 
 
-def admit_reference_selection(root: Path, token: str) -> Result[Snapshot, StoreError]:
+def admit_reference_selection(root: StorePath, token: str) -> Result[Snapshot, StoreError]:
     """Resolve a retaining edge from exact selection evidence when no logical node exists yet."""
     fields = token.split("-")
     if len(fields) == 3 and len(fields[1]) == 64:
@@ -621,7 +625,7 @@ def admit_reference_selection(root: Path, token: str) -> Result[Snapshot, StoreE
     return Err(failure(StoreFailure.Expired, token, "retaining edge needs an exact admitted selection"))
 
 
-def restore_extent(root: Path, mut graph: ReleaseState, key: str, extent: Reference) -> Result[None, StoreError]:
+def restore_extent(root: StorePath, mut graph: ReleaseState, key: str, extent: Reference) -> Result[None, StoreError]:
     """Revisit an extent revived after release, and retire duplicate backing after a reinstall."""
     segment = segment_for_extent(key)
     source = "s:" + segment
@@ -668,7 +672,7 @@ def schedule_evacuation(mut graph: ReleaseState, segment: str, source: str) -> R
     return Ok(None)
 
 
-def page_edges(root: Path, reference: str) -> Result[list[str], StoreError]:
+def page_edges(root: StorePath, reference: str) -> Result[list[str], StoreError]:
     """Derive the pack or file and direct page or segment dependencies from authenticated contents."""
     page = read_page(root, reference).map_err(index_failure)?
     mut edges: set[str] = set()

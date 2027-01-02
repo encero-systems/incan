@@ -31,7 +31,7 @@ from lock_format import lock_path, read_lock_text
 from workspace_inheritance import root_members
 from pub::incan_platform.error_text import io_result
 from manifest_intent import parse_document
-from project_lock import LockCommand, lock_project, locked_report, root_project
+from project_lock import LockResult, LockCommand, lock_project, locked_report, root_project
 from registry_route import RegistryRoute, registry_route
 from registry_units import RegistryUnit
 from rust_registry import installed_catalog, read_registry_units

@@ -23,8 +23,8 @@ from graph_incan import inspect_prepared, interface_directory
 from intake import ManifestReader, entry_source
 from loaf_local_graph import LocalDemand, local_facets
 from registry_inspection import inspect_registry
-from retained_readings import file_reading
-from rust_activation import DependencyDomain
+from retained_readings import FileReading, file_reading
+from rust_activation import TargetConfiguration, DependencyDomain
 from pub::internal_models.caller_eligibility import CallerEligibility
 from caller_readings import recalled_eligibility, retain_eligibility
 from caller_eligibility_report import eligibility_document

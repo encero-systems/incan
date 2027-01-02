@@ -20,6 +20,30 @@ use signature_pack::SignaturePack;
 mod body_report;
 pub(crate) use body_report::report as body_report;
 
+/// Register the linked Incan contributor codec before reading or exporting compiler records. CLI dispatch and
+/// in-process callers share this setup; the frontend retains the first callback pair for the process.
+pub(crate) fn install_contributor_codec() {
+    incan_frontend::library_manifest::capabilities::install_codec(
+        |value| {
+            internal_models::encode_compiler_contributors(&internal_models::CompilerContributors {
+                profile: value.profile,
+                scope: value.scope,
+                vocabulary: value.vocabulary,
+                operations: value.operations,
+            })
+        },
+        |bytes| {
+            let facts = internal_models::decode_compiler_contributors(&bytes.to_vec())?;
+            Ok(incan_frontend::library_manifest::capabilities::Contributors {
+                profile: facts.profile,
+                scope: facts.scope,
+                vocabulary: facts.vocabulary,
+                operations: facts.operations,
+            })
+        },
+    );
+}
+
 /// Report whether every selected library is present in the record forms this driver writes. This is the descriptor
 /// handoff boundary used before a different compiler reads seed-prepared publications. No record payload is decoded;
 /// a form miss asks its caller to prepare the unit with the reading compiler through the normal producer keys.
@@ -324,11 +348,12 @@ fn verbatim_units(absolute: &[u16]) -> Vec<u16> {
 
 #[cfg(test)]
 mod export_tests {
-    use super::{addressable_output, export, fs, io, publish_export, verbatim_units};
+    use super::{addressable_output, export, fs, install_contributor_codec, io, publish_export, verbatim_units};
 
     /// A failed export leaves the requested destination free for a retry, and a publish never replaces a competitor.
     #[test]
     fn compiler_record_export_is_retryable_and_exclusive() -> Result<(), Box<dyn std::error::Error>> {
+        install_contributor_codec();
         let parent = tempfile::tempdir()?;
         let installed = parent.path().join("installed");
         let output = parent.path().join("export");

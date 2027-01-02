@@ -13,6 +13,7 @@ from bakery_records import UnitVariant, name_key, record_key, stored_unit_varian
 from registry_revocation import RevocationKind, VerifiedRevocation
 from store_path_conversion import store_path
 from store_selection_records import read_binding
+from pub::incan_platform.store.path import StorePath
 
 
 pub def revoked_artifacts(revocations: Borrowed[list[VerifiedRevocation]], after: int) -> set[str]:

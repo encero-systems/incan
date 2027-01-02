@@ -5,6 +5,7 @@ from home import owners_dir
 from home_paths import selected_bakery
 from resident_endpoints import withdraw_worker_sockets
 from pub::incan_platform.resident_processes import SNAPSHOT_WORKER_DIRECTORY
+from std.fs.path import Path
 
 
 pub model Stopped:

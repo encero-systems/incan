@@ -12,10 +12,11 @@ from features import FeatureRequest
 from compiler_query_files import read_query_bytes
 from intake import ManifestReader
 from toolchain import Toolchain
-from unit import describe
+from unit import UnitDescription, describe
 from project_library import checked_purpose
 from unit_compiler import crate_name, run_compiler, write_unit
 from unit_rust import prepare_native, toolchain_for
+from rust_activation import ActivationPurpose
 
 
 pub def loaf_index(document: Path, profile: str) -> Result[EditorLoaves, str]:

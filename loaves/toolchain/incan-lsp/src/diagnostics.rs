@@ -21,7 +21,7 @@ use tower_lsp::lsp_types::{
     Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, NumberOrString, Position, Range, Url,
 };
 
-use incan_syntax::diagnostics::{CompileError, DiagnosticPhase, ErrorKind, stable_diagnostic};
+use incan_syntax::diagnostics::{CompileError, DiagnosticPhase, ErrorKind, StableDiagnostic, stable_diagnostic};
 
 /// Source text and URI resolved for one canonical declaration origin.
 #[derive(Debug, Clone)]
@@ -212,13 +212,25 @@ pub fn compile_error_to_diagnostic_with_phase_and_sources(
     related_sources: &RelatedDeclarationSources,
 ) -> Diagnostic {
     let stable = stable_diagnostic(uri.as_str(), source, error, phase);
-    let range = span_to_range(source, stable.primary_span.start.offset, stable.primary_span.end.offset);
     let severity = if error.stable_code() == Some("INCAN-T0134") {
         DiagnosticSeverity::INFORMATION
     } else {
         error_kind_to_severity(error.kind)
     };
 
+    stable_diagnostic_to_diagnostic(&stable, severity, source, uri, related_sources)
+}
+
+/// Borrow the shared fact through presentation, including either catalog or request-owned codes. The fact stays
+/// intact for structured serialization; only the outgoing LSP diagnostic owns a copy of the code.
+fn stable_diagnostic_to_diagnostic(
+    stable: &StableDiagnostic,
+    severity: DiagnosticSeverity,
+    source: &str,
+    uri: &Url,
+    related_sources: &RelatedDeclarationSources,
+) -> Diagnostic {
+    let range = span_to_range(source, stable.primary_span.start.offset, stable.primary_span.end.offset);
     let related_spans = stable
         .related_spans
         .iter()
@@ -232,7 +244,7 @@ pub fn compile_error_to_diagnostic_with_phase_and_sources(
         .collect();
     present_stable_diagnostic(
         StablePresentation {
-            code: stable.code,
+            code: &stable.code,
             severity,
             message: &stable.message,
             primary: Location {
@@ -243,7 +255,7 @@ pub fn compile_error_to_diagnostic_with_phase_and_sources(
             hints: &stable.hints,
             related_spans,
             related_declarations: &stable.related_declarations,
-            data: serde_json::to_value(&stable).ok(),
+            data: serde_json::to_value(stable).ok(),
         },
         related_sources,
     )
@@ -454,7 +466,7 @@ mod tests {
         CompileError, DiagnosticPhase, DiagnosticSeverity, LineIndex, NumberOrString, Position,
         RelatedDeclarationSource, RelatedDeclarationSources, Url, compile_error_to_diagnostic,
         compile_error_to_diagnostic_with_phase, compile_error_to_diagnostic_with_phase_and_sources, offset_to_position,
-        position_to_offset, span_to_range,
+        position_to_offset, span_to_range, stable_diagnostic_to_diagnostic,
     };
 
     #[test]
@@ -579,6 +591,7 @@ mod tests {
         Ok(())
     }
 
+    /// Borrowed catalog codes and owned native codes survive presentation and structured fact serialization.
     #[test]
     fn lsp_diagnostic_projects_the_shared_compiler_fact() -> Result<(), Box<dyn std::error::Error>> {
         let source = "first\nsecond\n";
@@ -587,6 +600,7 @@ mod tests {
             .with_expected_actual("int", "str")
             .with_related_span(incan_syntax::ast::Span::new(0, 5), "First argument named 'value'");
 
+        // ---- Shared compiler facts in the public LSP diagnostic ----
         let diagnostic = compile_error_to_diagnostic_with_phase(&error, source, &uri, DiagnosticPhase::Typecheck);
         let related = diagnostic
             .related_information
@@ -601,6 +615,40 @@ mod tests {
         assert_eq!(data["origin"], serde_json::json!("typechecker"));
         assert_eq!(data["expected"], serde_json::json!("int"));
         assert_eq!(data["actual"], serde_json::json!("str"));
+
+        // ---- Borrowed catalog code ----
+        let stable =
+            incan_syntax::diagnostics::stable_diagnostic(uri.as_str(), source, &error, DiagnosticPhase::Typecheck);
+        assert!(matches!(stable.code, std::borrow::Cow::Borrowed(_)));
+        let projected = stable_diagnostic_to_diagnostic(
+            &stable,
+            DiagnosticSeverity::ERROR,
+            source,
+            &uri,
+            &RelatedDeclarationSources::new(),
+        );
+        assert_eq!(projected.code, diagnostic.code);
+        assert_eq!(projected.code, Some(NumberOrString::String(stable.code.to_string())));
+        assert_eq!(projected.data, Some(data));
+
+        // ---- Request-owned native code ----
+        let native = incan_syntax::diagnostics::StableDiagnostic::from_rust(
+            Some("E0425".to_string()),
+            "error",
+            "missing value".to_string(),
+            stable.primary_span,
+        );
+        assert!(matches!(native.code, std::borrow::Cow::Owned(_)));
+        let projected = stable_diagnostic_to_diagnostic(
+            &native,
+            DiagnosticSeverity::ERROR,
+            source,
+            &uri,
+            &RelatedDeclarationSources::new(),
+        );
+        assert_eq!(projected.code, Some(NumberOrString::String("E0425".to_string())));
+        assert_eq!(projected.data.ok_or("expected native fact data")?["code"], "E0425");
+        assert_eq!(native.code, "E0425");
         Ok(())
     }
 

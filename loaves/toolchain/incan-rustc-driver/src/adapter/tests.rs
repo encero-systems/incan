@@ -4,6 +4,11 @@ use super::{OutputScope, PrivateOutput, UnitKind, debuginfo, native_incremental,
 use crate::native_timing::Timing;
 use std::path::{Path, PathBuf};
 
+const FIXTURE_OVEN_VARIABLE: &str = "INCAN_TEST_OVEN";
+const FIXTURE_HOME_VARIABLE: &str = "INCAN_TEST_HOME";
+const FIXTURE_STDLIB_VARIABLE: &str = "INCAN_TEST_STDLIB";
+const FIXTURE_DESCRIBER_CODE: &str = "INCAN-C0019";
+
 const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: Callable[(int) -> bool]) -> bool:
     if callback(3):
         return callback(5)
@@ -155,6 +160,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
     use incan_frontend::{lexer, parser, typechecker::TypeChecker};
     use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
 
+    verify_fixture_producer_selection()?;
     let source = CALLABLE_LENDING_SOURCE;
     let directory = tempfile::tempdir()?;
     let project = directory.path();
@@ -212,7 +218,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
             .any(|external| external.path == "incan_native_runtime::append_list"),
         "missing the native list append"
     );
-    let output = std::process::Command::new(native_fixture_oven()?)
+    let output = native_fixture_command(&native_fixture_oven()?)?
         .current_dir(project)
         .arg("build")
         .arg(&file)
@@ -427,14 +433,15 @@ fn assert_mixed_callable_drops(
     Ok(())
 }
 
-/// Find the toolchain home of this test independently of its Oven executable.
+/// Find the explicit fixture provider home or the test's existing home without inferring one from its Oven executable.
 pub(super) fn native_fixture_home() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let selected_path = |variable| {
         std::env::var_os(variable)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
     };
-    selected_path("INCAN_HOME")
+    selected_path(FIXTURE_HOME_VARIABLE)
+        .or_else(|| selected_path("INCAN_HOME"))
         .or_else(|| {
             ["HOME", "USERPROFILE"]
                 .into_iter()
@@ -444,18 +451,196 @@ pub(super) fn native_fixture_home() -> Result<PathBuf, Box<dyn std::error::Error
         .ok_or_else(|| "no Incan home for the callable fixture".into())
 }
 
-/// Find the Oven entry that owns the test's selected installed generation.
+/// Choose an exact explicit fixture executable or the existing engine's sibling; an absent selection keeps the home
+/// default.
+fn selected_fixture_oven(explicit: Option<PathBuf>, engine: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.filter(|path| !path.as_os_str().is_empty()).or_else(|| {
+        engine
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| path.with_file_name(format!("oven{}", std::env::consts::EXE_SUFFIX)))
+    })
+}
+
+/// Select the fixture Oven independently of the seed compiler, refusing unavailable explicit producer contexts.
 pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(engine) = std::env::var_os("OVEN_ENGINE_BINARY").filter(|path| !path.is_empty()) {
-        return Ok(PathBuf::from(engine).with_file_name("oven"));
+    let explicit = std::env::var_os(FIXTURE_OVEN_VARIABLE).filter(|path| !path.is_empty());
+    if std::env::var_os(FIXTURE_HOME_VARIABLE).is_some_and(|home| !home.is_empty()) && explicit.is_none() {
+        return Err(format!(
+            "{FIXTURE_DESCRIBER_CODE}: {FIXTURE_HOME_VARIABLE} selects a fixture home without an Oven; \
+             set {FIXTURE_OVEN_VARIABLE} to its qualified current Oven"
+        )
+        .into());
     }
-    Ok(native_fixture_home()?.join("bin/oven"))
+    let oven = match selected_fixture_oven(
+        explicit.map(PathBuf::from),
+        std::env::var_os("OVEN_ENGINE_BINARY").map(PathBuf::from),
+    ) {
+        Some(selected) => selected,
+        None => native_fixture_home()?.join(format!("bin/oven{}", std::env::consts::EXE_SUFFIX)),
+    };
+    let oven = std::path::absolute(oven)?;
+    if !oven.is_file() {
+        return Err(format!(
+            "{FIXTURE_DESCRIBER_CODE}: fixture Oven {} is not a file; set {FIXTURE_OVEN_VARIABLE} to a qualified current Oven",
+            oven.display()
+        )
+        .into());
+    }
+    Ok(oven)
+}
+
+/// Pair fixture-only child commands with an explicitly selected provider home; no home is inferred from an executable.
+fn fixture_oven_command(oven: &Path, home: Option<&Path>, stdlib: Option<&Path>) -> std::process::Command {
+    let mut command = std::process::Command::new(oven);
+    if let Some(home) = home {
+        command
+            .env("INCAN_HOME", home)
+            .env("SELFBUILD_HOME", home)
+            .env("INCAN_BAKERY", home.join("bakery"))
+            .env("SELFBUILD_OVEN", oven)
+            .env("OVEN_ENGINE_BINARY", oven)
+            .env("SELFBUILD_SEED_DRIVER_HOME", "");
+        for name in ["INCAN_STDLIB", "SELFBUILD_STDLIB", "SELFBUILD_HELPER_HOME", "DEV8_LANE"] {
+            command.env_remove(name);
+        }
+        if let Some(stdlib) = stdlib {
+            command.env("INCAN_STDLIB", stdlib).env("SELFBUILD_STDLIB", stdlib);
+        }
+    }
+    command
+}
+
+/// Use one selected fixture context for description, store discovery and builds while retaining the caller's compiler
+/// context.
+fn native_fixture_command(oven: &Path) -> Result<std::process::Command, Box<dyn std::error::Error>> {
+    let home = std::env::var_os(FIXTURE_HOME_VARIABLE)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    if let Some(home) = &home
+        && !home.is_dir()
+    {
+        return Err(format!(
+            "{FIXTURE_DESCRIBER_CODE}: fixture home {} is not a directory; \
+             set {FIXTURE_HOME_VARIABLE} to the selected Oven's qualified provider home",
+            home.display()
+        )
+        .into());
+    }
+    let stdlib = std::env::var_os(FIXTURE_STDLIB_VARIABLE)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    if let Some(stdlib) = &stdlib {
+        if home.is_none() {
+            return Err(format!(
+                "{FIXTURE_DESCRIBER_CODE}: {FIXTURE_STDLIB_VARIABLE} selects {} without a fixture home; \
+                 set {FIXTURE_HOME_VARIABLE} to the selected Oven's qualified provider home",
+                stdlib.display()
+            )
+            .into());
+        }
+        if !stdlib.is_dir() {
+            return Err(format!(
+                "{FIXTURE_DESCRIBER_CODE}: fixture standard library {} is not a directory; \
+                 set {FIXTURE_STDLIB_VARIABLE} to the selected Oven's qualified standard sources",
+                stdlib.display()
+            )
+            .into());
+        }
+    }
+    Ok(fixture_oven_command(oven, home.as_deref(), stdlib.as_deref()))
+}
+
+/// Refuse the seed's older JSON output without decoding it; the ordinary unit reader still validates current records.
+fn refuse_json_fixture_description(oven: &Path, description: &[u8]) -> Result<(), String> {
+    if description.iter().copied().find(|byte| !byte.is_ascii_whitespace()) == Some(b'{') {
+        return Err(format!(
+            "{FIXTURE_DESCRIBER_CODE}: unit-describing Oven {} returned JSON; this compiler requires Crumb bytes or COMIC text; \
+             set {FIXTURE_OVEN_VARIABLE} to a qualified current Oven, {FIXTURE_HOME_VARIABLE} when its provider home differs \
+             and {FIXTURE_STDLIB_VARIABLE} when that home has no installed standard sources",
+            oven.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Extend the callable fixture with race-free producer selection, child-context and obsolete-output controls.
+fn verify_fixture_producer_selection() -> Result<(), Box<dyn std::error::Error>> {
+    // ---- Selection: an explicit name wins and the compatible default remains available. ----
+    assert_eq!(
+        selected_fixture_oven(
+            Some(PathBuf::from("qualified/describer")),
+            Some(PathBuf::from("seed/incan"))
+        ),
+        Some(PathBuf::from("qualified/describer"))
+    );
+    assert_eq!(
+        selected_fixture_oven(None, Some(PathBuf::from("current/incan"))),
+        Some(PathBuf::from("current").join(format!("oven{}", std::env::consts::EXE_SUFFIX)))
+    );
+    assert_eq!(
+        selected_fixture_oven(Some(PathBuf::new()), Some(PathBuf::from("current/incan"))),
+        Some(PathBuf::from("current").join(format!("oven{}", std::env::consts::EXE_SUFFIX)))
+    );
+    assert_eq!(selected_fixture_oven(None, None), None);
+
+    // ---- Context: the explicit home owns every fixture child, without changing the parent environment. ----
+    let oven = Path::new("qualified/describer");
+    let home = Path::new("fixture-home");
+    let command = fixture_oven_command(oven, Some(home), None);
+    assert_eq!(command.get_program(), oven.as_os_str());
+    let environment: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    for name in ["INCAN_HOME", "SELFBUILD_HOME"] {
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new(name)),
+            Some(&Some(home.as_os_str()))
+        );
+    }
+    for name in ["OVEN_ENGINE_BINARY", "SELFBUILD_OVEN"] {
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new(name)),
+            Some(&Some(oven.as_os_str()))
+        );
+    }
+    assert_eq!(
+        environment.get(std::ffi::OsStr::new("INCAN_BAKERY")),
+        Some(&Some(home.join("bakery").as_os_str()))
+    );
+    assert_eq!(
+        environment.get(std::ffi::OsStr::new("SELFBUILD_SEED_DRIVER_HOME")),
+        Some(&Some(std::ffi::OsStr::new("")))
+    );
+    for name in ["INCAN_STDLIB", "SELFBUILD_STDLIB", "SELFBUILD_HELPER_HOME", "DEV8_LANE"] {
+        assert_eq!(environment.get(std::ffi::OsStr::new(name)), Some(&None));
+    }
+    assert!(fixture_oven_command(oven, None, None).get_envs().next().is_none());
+    let stdlib = Path::new("qualified/standard-sources");
+    let sourced = fixture_oven_command(oven, Some(home), Some(stdlib));
+    let environment: std::collections::BTreeMap<_, _> = sourced.get_envs().collect();
+    for name in ["INCAN_STDLIB", "SELFBUILD_STDLIB"] {
+        assert_eq!(
+            environment.get(std::ffi::OsStr::new(name)),
+            Some(&Some(stdlib.as_os_str()))
+        );
+    }
+
+    // ---- Output: JSON is refused early; current prefixes still reach the authoritative unit reader. ----
+    let refusal = refuse_json_fixture_description(oven, b" \n{\"source\":\"old\"}")
+        .err()
+        .ok_or("old JSON description was accepted")?;
+    assert!(
+        refusal.contains(FIXTURE_DESCRIBER_CODE)
+            && refusal.contains("qualified/describer")
+            && refusal.contains(FIXTURE_OVEN_VARIABLE)
+    );
+    refuse_json_fixture_description(oven, b"CRMB")?;
+    refuse_json_fixture_description(oven, b"unit_descriptor << (")?;
+    Ok(())
 }
 
 /// Ask the describing Oven for its store folder, whose layout belongs to that executable's generation.
 pub(super) fn native_fixture_bakery() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let oven = native_fixture_oven()?;
-    let output = std::process::Command::new(&oven)
+    let output = native_fixture_command(&oven)?
         .args(["bakery", "status", "--format", "json"])
         .output()
         .map_err(|error| format!("cannot ask {} for the fixture's store folder: {error}", oven.display()))?;
@@ -473,22 +658,33 @@ pub(super) fn native_fixture_bakery() -> Result<PathBuf, Box<dyn std::error::Err
     Ok(status.store)
 }
 
-/// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
+/// Use the selected Oven's current unit record to admit fixture libraries, refusing older JSON before the authoritative
+/// reader.
 pub(crate) fn describe_native_fixture(source: &Path, profile: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let oven = native_fixture_oven()?;
-    let output = std::process::Command::new(&oven)
+    let output = native_fixture_command(&oven)?
         .arg("describe-unit")
         .arg(source)
         .args(["--unattended", "--profile", profile])
         .output()
-        .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
+        .map_err(|error| {
+            format!(
+                "{FIXTURE_DESCRIBER_CODE}: cannot run unit-describing Oven {}: {error}; \
+             set {FIXTURE_OVEN_VARIABLE} to a qualified current Oven",
+                oven.display()
+            )
+        })?;
     if !output.status.success() {
         return Err(format!(
-            "could not build callable fixture: {}",
+            "{FIXTURE_DESCRIBER_CODE}: unit-describing Oven {} refused the fixture: {}; \
+             select a qualified current pair with {FIXTURE_OVEN_VARIABLE}, {FIXTURE_HOME_VARIABLE} \
+             and {FIXTURE_STDLIB_VARIABLE} when its standard sources are not installed",
+            oven.display(),
             String::from_utf8_lossy(&output.stderr)
         )
         .into());
     }
+    refuse_json_fixture_description(&oven, &output.stdout)?;
     Ok(output.stdout)
 }
 

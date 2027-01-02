@@ -1,8 +1,16 @@
-"""Plan real seed transitions and retained profiles, optionally matching a seed producer graph, without registry builds."""
+"""Check seed registry transitions or the relink's selected sources with an already-prepared provider home."""
 
 from std.fs import Path
 from std.json import JsonValue
-from check_support import command_line_args, required_items, required_text, repository_from_working_directory
+from std.environ import get_or
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from host_programs import program_name
+from native_build import BOOTSTRAP_OMITTED_STANDARD, NativeContext, common_environment
+from release_support import STANDARD_PACKAGES, installed_toolchain
+from relink_seed_standard import seed_standard_context
+from support_closure import local_edges, local_project, read_manifest
+from check_support import command_line_args, io_result, required_items, required_text, repository_from_working_directory
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, seed_registry_pins
 from registry_pin_transition import registry_pin_transition, replacement_supply
 from registry_profiles import require_registry_profiles
@@ -13,15 +21,23 @@ from release_registry_records import seed_release_roots, root_entries
 
 def main() -> Result[None, str]:
     """
-    1. Admit the named pinned seed's complete installed record with its own source pins.
+    1. With --sources, check the relink's exact source view; otherwise admit the named seed's installed registry.
     2. Plan the transition and retained profiles; with a producer handoff, match its actual graph.
-    3. Report the exact row and replacement counts; no artifact is built, selected or written.
+    3. Report exact row/replacement counts or source-check results; source checks write their private projection.
     """
     arguments = command_line_args()?
-    if len(arguments) not in [3, 4]:
-        return Err("INCAN-REGISTRY-PLAN: usage: check_seed_registry.incn -- SEED_CLOSURE SEED_COMMIT [SEED_PRODUCER_CLOSURE]")
-    # 1. The source commit supplies the seed policy, not the current tree's replacement policy.
     repo = repository_from_working_directory()?
+    if len(arguments) in [3, 4] and arguments[1] == "--sources":
+        provider = match len(arguments) == 4:
+            true => arguments[3]
+            false => get_or("INCAN_HOME", "")
+        return check_source_packages(repo, arguments[2], provider)
+    if len(arguments) not in [3, 4]:
+        return Err(
+            "INCAN-REGISTRY-PLAN: usage: check_seed_registry.incn -- SEED_CLOSURE SEED_COMMIT [SEED_PRODUCER_CLOSURE] "
+            + "or --sources SEED_COMMIT [PROVIDER_HOME]",
+        )
+    # 1. The source commit supplies the seed policy, not the current tree's replacement policy.
     source = Path(arguments[1])
     pins = match seed_registry_pins(repo, arguments[2])?:
         Some(recorded) => recorded
@@ -56,4 +72,72 @@ def main() -> Result[None, str]:
     replacements = transition.replacements(available, set(selected))?
     # 3. Count the complete inputs and the exact retained graph the producer actually selected.
     println(f"producer rows {len(produced)}; reused {len(available) - len(produced)}; replacements {len(replacements)}")
+    return Ok(None)
+
+
+pub def source_entries(repo: Path) -> Result[list[str], str]:
+    """The Incan libraries and Oven entry the seed builds, following each local manifest once."""
+    mut pending = ["loaves/toolchain/incan-rustc-driver", "workspaces/oven"]
+    for package in STANDARD_PACKAGES:
+        if package not in BOOTSTRAP_OMITTED_STANDARD:
+            pending.append(f"loaves/stdlib/{package}")
+    mut seen: set[str] = set()
+    mut entries: list[str] = []
+    while len(pending) > 0:
+        project = pending.pop()
+        if project in seen:
+            continue
+        seen.add(project)
+        library = f"{project}/src/lib.incn"
+        if repo.joinpath(library).is_file():
+            entries.append(library)
+        for edge in local_edges(read_manifest(repo.joinpath(project).joinpath("loaf.toml"))?)?:
+            pending.append(local_project(project, edge.path)?)
+    entries.append("workspaces/oven/src/main.incn")
+    return Ok(sorted(entries))
+
+
+def check_source_packages(repo: Path, seed: str, provider_home: str) -> Result[None, str]:
+    """
+    Check the relink's seed-standard view with the selected seed compiler and an already-prepared provider home.
+    The projection shares the build's module overlay and manifest adaptation; `incan check` may compile Incan and Rust
+    library dependencies. Prepare the provider home separately; this command does not rebuild the compiler.
+    """
+    selected = get_or("INCAN_HOME", "")
+    if selected == "":
+        return Err("INCAN-REGISTRY-PLAN: --sources needs INCAN_HOME; select a clone of the seed home")
+    home = io_result(Path(selected).resolve())?
+    providers = io_result(Path(provider_home).resolve())?
+    lane = home.joinpath("relink-work")
+    toolchain = installed_toolchain(home)?
+    context = NativeContext(
+        repo=repo, home=providers, lane=lane, builder=home.joinpath(program_name("bin/incan")).0,
+        stdlib=repo.joinpath("loaves/stdlib").0, evidence=lane, timings=lane.joinpath("source-check.tsv"),
+        jobs=1, memory=0, timeout_seconds=0, seed_driver_home=home.0, private_home=providers.0 != home.0,
+    )
+    sources = seed_standard_context(context, seed, toolchain.joinpath("stdlib"))?
+    return check_source_view(sources)
+
+
+pub def check_source_view(context: NativeContext) -> Result[None, str]:
+    """Check every selected source entry with this context's compiler, native home and exact standard source view."""
+    mut refused = 0
+    entries = source_entries(context.repo)?
+    for entry in entries:
+        mut check = Command.new(context.builder)
+        check.current_dir(context.repo.0).envs(common_environment(context))
+        check.args(["check", context.repo.joinpath(entry).0, "--profile", "release"])
+        output = check.output().map_err((error) => f"cannot check {entry} with the seed: {error}")?
+        if output.status.success():
+            println(f"accepted  {entry}")
+        else:
+            refused += 1
+            println(f"refused   {entry}")
+            println(RustString.from_utf8_lossy(output.stdout).into_owned())
+            println(RustString.from_utf8_lossy(output.stderr).into_owned())
+    println(f"seed source checks {len(entries)}; refused {refused}")
+    if refused != 0:
+        return Err(
+            f"INCAN-REGISTRY-PLAN: the seed refuses {refused} source packages; repair their source or projection",
+        )
     return Ok(None)

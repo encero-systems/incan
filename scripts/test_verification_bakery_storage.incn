@@ -8,7 +8,7 @@ from pub::incan_platform.store import begin, commit, get, put, snapshot
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store.disk import root as disk_root
 from check_support import io_result, make_directory, read, write
-from release_residents import ReleaseResidents
+from release_residents import ReleaseResidents, bakery_stores
 from release_support import Step, require_step, tree_bytes
 from verification_bakery_storage import (
     builder_bakery_retires, collect_retained_verification_bakery, collect_verification_bakery,
@@ -74,8 +74,14 @@ def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, s
         Some(owned) => retire_used_builder_bakery(owned, oven, None)?
     assert not builder.exists()
     assert neighbor.joinpath("artifact").is_file()
-    assert home.joinpath("bakery/CURRENT").is_file()
+    assert used_store(home.joinpath("bakery"))?.joinpath("CURRENT").is_file()
     return Ok(None)
+
+
+def used_store(location: Path) -> Result[Path, str]:
+    """The store the installed Oven filled in this test's own Bakery: its generation's folder when it has one."""
+    stores = bakery_stores(location)?
+    return Ok(Path(stores[len(stores) - 1]))
 
 
 def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[None, str]:
@@ -94,14 +100,16 @@ def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[
         write(project.joinpath("tests/test_probe.incn"), f"def test_{project.name()}() -> None:\n    assert true\n")?
 
     run_probe(residents, shared, root)?
-    store = disk_root(residents.bakery)
+    serving = used_store(Path(residents.bakery))?
+    store = disk_root(serving.0)
     prior = store_result(snapshot(store))?
     held = store_result(commit(put(begin(prior), "verification-test", b"before")))?
     latest = store_result(snapshot(store))?
     _ = store_result(commit(put(begin(latest), "verification-test", b"current")))?
 
     run_probe(residents, finished, root)?
-    payloads = Path(residents.bakery).joinpath("payloads")
+    payloads = serving.joinpath("payloads")
+    assert payloads.is_dir(), f"{payloads.0} holds no payloads"
     before = tree_bytes(payloads)?
     io_result(finished.remove_tree())?
     collect_verification_bakery(residents.home, root, "oven", 120)?

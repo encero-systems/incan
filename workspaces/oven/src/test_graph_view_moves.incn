@@ -5,6 +5,7 @@ is published when every record it read still holds, and a read that no longer ho
 
 from rust::std::env import current_exe
 from rust::std::process import Command
+from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from scratch import scratch_directory
@@ -39,6 +40,11 @@ from compiler_product_requests import prepared_product_request
 from compiler_source_projection import (
     SourceProjectionRecord, compiler_generation_record, owner_source_key, owner_span_key, raw_source_key,
 )
+from compiler_stored_receipts import (
+    RECEIPT_PREFIX, REQUEST_PREFIX, StoredRequests, request_identity,
+)
+from pub::incan_platform.store.pending_payloads import held_pending_bytes, stage_pending
+from pub::incan_platform.store.payload_work import payload_work
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from graph_read_demands import begin_graph_demands, finish_graph_demands
 from pub::incan_platform.error_text import store_result
@@ -118,6 +124,61 @@ pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() 
     other = encode_record_key(key("source", "other"))?
     assert store_result(get(published.snapshot, other))? == Some(b"after"), "the earlier publication was lost"
     return check_carried_publication(scratch.path().joinpath("carried"))
+
+
+pub def test_moved_receipts_read_each_complete_request_once() -> Result[None, str]:
+    """
+    Prove request reuse across receipts without weakening independent settlements.
+
+    1. Stage twelve deferred receipts sharing two complete requests.
+    2. Require one physical read per receipt and distinct request during settlement.
+    3. Refuse changed evidence and mismatched request bytes in later settlements.
+    """
+    # 1. Deferred custody makes repeated reads visible in the platform's byte counter.
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("shared-requests")
+    first = dependency(root, "first", "unchanged")?
+    second = dependency(root, "second", "unchanged")?
+    base = store_result(snapshot(root))?
+    mut transaction = begin_compared(base)
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
+    reads = [first, second, first, second, first, second, first, second]
+    for ordinal in range(12):
+        output = key("body-ir", f"function:{ordinal}")
+        _ = prepare_evaluation(transaction, "claim", rank, b"checked", receipt(base, output, reads)?)?
+    # 2. The byte allowance includes each receipt and each distinct request exactly once.
+    mut expected_bytes = 0
+    for staged in transaction.writes:
+        let write: Borrowed[Write] = staged.as_ref()
+        if write.key.startswith(RECEIPT_PREFIX) or write.key.startswith(REQUEST_PREFIX):
+            expected_bytes += write.payload_length()
+    store_result(stage_pending(transaction))?
+    assert held_pending_bytes(transaction) == 0
+    _ = store_result(write_one(root, "another writer", "moved"))?
+    current = store_result(snapshot(root))?
+    before_bytes = payload_work().read_bytes
+    settled = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
+    read_bytes = payload_work().read_bytes - before_bytes
+    assert read_bytes == expected_bytes, f"receipt pass read {read_bytes} bytes; budget {expected_bytes}"
+    assert held_pending_bytes(transaction) == 0, "settlement retained deferred payload mappings"
+    assert settled.validated == 12 and settled.witnesses == 96
+    assert settled.request_reads == 2, f"shared requests were read {settled.request_reads} times"
+    assert len(settled.stale) == 0
+    # 3. Each new settlement owns a new selection even when request identities are the same.
+    _ = dependency(root, "first", "changed")?
+    changed = store_result(snapshot(root))?
+    mut selection = StoredRequests()
+    refused = settle_on_moved_view(base, changed, transaction, unchanged(), nothing(), [], selection)?
+    assert len(refused.stale) == 12, "a shared request cache concealed changed evidence"
+    assert refused.request_reads == 2
+    assert holding_evaluations(changed, transaction, selection)? is None
+    assert selection.witnesses == 192 and selection.reads == 2, "holding reread authenticated requests"
+    # The next selection must authenticate the content behind each request key again.
+    requests = [staged for staged in transaction.writes if staged.as_ref().key.startswith(REQUEST_PREFIX)]
+    assert len(requests) == 2
+    stage_put(transaction, requests[0].as_ref().key, requests[1].as_ref().copy_payload()?)
+    assert settle_on_moved_view(base, current, transaction, unchanged(), nothing()).is_err()
+    return Ok(None)
 
 
 pub def test_a_moved_view_is_validated_before_the_writer_lock() -> Result[None, str]:
@@ -373,19 +434,20 @@ pub def test_a_record_another_request_changed_after_it_was_read_is_a_conflict() 
 
 pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published() -> Result[None, str]:
     """
-    One of this request's two evaluations read a record another request then changed. The other read only a record
-    nothing changed, so it is published onto the current view, where the request's next run selects it.
+    A changed record invalidates its reader and the dependent reader. Only the independent evaluation and its
+    distinct request rows survive, in first-witness order, for reuse on the next run.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
     changing = dependency(root, "changing", "before")?
     steady = dependency(root, "steady", "before")?
+    other = dependency(root, "also steady", "before")?
     base = store_result(snapshot(root))?
     stale = key("body-ir", "function:main")
     held = key("body-ir", "function:helper")
     mut transaction = evaluated(base, stale, [changing])?
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
-    _ = prepare_evaluation(transaction, "claim", rank, b"helper", receipt(base, held, [steady])?)?
+    _ = prepare_evaluation(transaction, "claim", rank, b"helper", receipt(base, held, [other, steady, other])?)?
     dependent = key("body-ir", "function:dependent")
     scope = ReadScope(snapshot=base.digest, profile=CHECKER_PROFILE)
     mut staged = PreparedBodyRecordSource.open(scope)
@@ -395,16 +457,23 @@ pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published(
     _ = store_result(write_one(root, encode_record_key(changing.key)?, "after"))?
     mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(root))))?
     current = store_result(order.home())?
-    moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
+    mut selection = StoredRequests()
+    moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing(), [], selection)?
     assert moved.stale == [encode_record_key(stale)?], "only the reader of the changed input should run again"
     begin_graph_demands(true)
-    salvaged = holding_evaluations(current, transaction)
+    salvaged = holding_evaluations(current, transaction, selection)
     demands = [demand.key for demand in finish_graph_demands() if demand.role == "witness"]
     steady_key = encode_record_key(steady.key)?
     assert len([key for key in demands if key.endswith("\t" + steady_key)]) == 1, "an independent witness was reread"
     holding = match salvaged?:
         Some(found) => found
         None => return Err("the evaluation that holds on its own was not staged")
+    restored = [write.as_ref().key for write in holding.writes if write.as_ref().key.startswith(REQUEST_PREFIX)]
+    first = REQUEST_PREFIX + hexlify(request_identity(other)?)
+    second = REQUEST_PREFIX + hexlify(request_identity(steady)?)
+    assert restored == [first, second], "holding lost request order or retained a discarded request"
+    assert selection.reads == moved.request_reads, "holding reread authenticated requests"
+    assert selection.witnesses == 2 * moved.witnesses, "holding skipped witness evidence"
     published = store_result(order.commit([holding]))?.snapshot
     held_slot = output_index_key(CHECKER_PROFILE, encode_record_key(held)?)?
     stale_slot = output_index_key(CHECKER_PROFILE, encode_record_key(stale)?)?

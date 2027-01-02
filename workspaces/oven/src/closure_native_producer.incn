@@ -19,6 +19,7 @@ from rust_units import compile_rust_library
 from source_security import validate_native_sources
 from observation import PassReads
 from toolchain import rust_compiler
+from loaf_local_graph import LocalFacet
 
 
 model PreparedNativeFacet:

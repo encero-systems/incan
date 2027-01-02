@@ -11,7 +11,7 @@ from loaf.store import sync_durable
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, decode_text, ensure_directory, failure, io_failure, natural
 from loaf.store.files import place_barriered, read_text, sync_directory
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 
 const SCHEMA: str = "incan.store.age/1"
 const NANOS: int = 1000000000
@@ -41,7 +41,7 @@ pub model AgeCheckpoint:
         elapsed = self.elapsed + min([increment, MAX_STAMP - self.elapsed])
         return AgeCheckpoint(origin=sample, elapsed=elapsed)
 
-    pub def save(self, path: Path) -> Result[None, StoreError]:
+    pub def save(self, path: StorePath) -> Result[None, StoreError]:
         """Install the checkpoint atomically before a caller reports a durable transition."""
         stamp = self.origin.tick
         age = self.elapsed
@@ -53,7 +53,7 @@ pub model AgeCheckpoint:
         return sync_durable(path)
 
     @staticmethod
-    pub def load(path: Path) -> Result[AgeCheckpoint, StoreError]:
+    pub def load(path: StorePath) -> Result[AgeCheckpoint, StoreError]:
         """Verify and restore the clock origin and its proven elapsed time."""
         size = path.store_stat().map_err((error) => io_failure(path, error))?.length
         if size > 256:
@@ -104,7 +104,7 @@ class ClockSource:
 static SOURCE: ClockSource = ClockSource()
 
 
-pub def age_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
+pub def age_clock(root: StorePath, checkpoint: bool = false) -> Result[int, StoreError]:
     """
     Return the proven elapsed age for this store.
 
@@ -124,7 +124,7 @@ pub def age_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreErro
     return checkpoint_age(root, path)
 
 
-def checkpoint_age(root: Path, path: Path) -> Result[int, StoreError]:
+def checkpoint_age(root: StorePath, path: StorePath) -> Result[int, StoreError]:
     """Serialize initialization, a new boot origin or the latest proven age across all publishers."""
     locks = root.joinpath("locks")
     ensure_directory(locks)?
@@ -179,7 +179,7 @@ def valid_session(session: str) -> bool:
     return true
 
 
-def stamp(seconds: str, nanos: str, path: Path) -> Result[int, StoreError]:
+def stamp(seconds: str, nanos: str, path: StorePath) -> Result[int, StoreError]:
     """Decode bounded signed nanoseconds without overflowing while doing arithmetic."""
     if let Some(whole) = natural(seconds):
         if let Some(fraction) = natural(nanos):
@@ -188,6 +188,6 @@ def stamp(seconds: str, nanos: str, path: Path) -> Result[int, StoreError]:
     return Err(bad_clock(path))
 
 
-def bad_clock(path: Path) -> StoreError:
+def bad_clock(path: StorePath) -> StoreError:
     """Refuse torn or malformed checkpoint evidence before aging any record."""
     return failure(StoreFailure.Integrity, path.value, "invalid retention clock checkpoint")

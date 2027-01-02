@@ -12,7 +12,7 @@ from compiler_body_publication import (
     prepare_selected_bodies, source_origin,
 )
 from compiler_body_values import (
-    ReachedBodyOwners, SelectedBodyPage, encode_body_inventory,
+    SelectedBodyRecord, ReachedBodyOwners, SelectedBodyPage, encode_body_inventory,
     reached_namespaces, select_body_inventory_except, select_namespace_inventory_except,
 )
 from compiler_graph_records import EditCutoff, EditReaders, PlanImportReach
@@ -53,6 +53,7 @@ from unit_compiler import (
     plan_record_counts,
 )
 from unit_freshness import Key
+from pub::incan_platform.trace.schema import Clock
 
 
 pub model RecordCheck:

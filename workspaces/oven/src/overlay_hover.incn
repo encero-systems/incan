@@ -1,7 +1,7 @@
 """Hover through an editor view: a declaration's signature from the overlay's buffer or from the view's records."""
 
 from std.fs import Path
-from pub::incan_platform.store import get
+from pub::incan_platform.store import Snapshot, get
 from pub::internal_models.records import encode_record_key
 from pub::internal_models.source_value_records import source_value
 from pub::incan_platform.path_components import names_current_directory
@@ -11,6 +11,7 @@ from store_path_conversion import snapshot
 from overlay_loaves import loaf_signature
 from error_text import intake_result
 from pub::incan_platform.error_text import store_result
+from rust::internal_models_native import RecordKey
 
 
 pub def overlay_hover(

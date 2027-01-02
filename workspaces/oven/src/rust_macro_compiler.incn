@@ -26,6 +26,7 @@ from scratch import scratch_directory
 from target_selection import build_host, host_program, targets_apple
 from toolchain import Toolchain, load_toolchain
 from pub::incan_platform.error_text import io_result
+from rust::std::fs import File
 
 
 pub def capture_rust_compiler(

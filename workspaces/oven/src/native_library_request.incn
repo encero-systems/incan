@@ -12,7 +12,7 @@ from unit import UnitDescription
 from unit_compiler import NativeLibraryReuse
 from unit_freshness import Key, NATIVE_BODY_INPUT, fingerprint
 
-from pub::internal_models.native_compile_requests import NativeLibraryCandidate, NativeLibraryReuseRequest
+from pub::internal_models.native_compile_requests import AuthoredInputReference, NativeLibraryCandidate, NativeLibraryReuseRequest
 
 pub const NATIVE_LIBRARY_INPUTS: str = ".native-library-inputs"
 

@@ -48,6 +48,7 @@ from bakery_registration import (
 )
 from unit_registration import registered_kind
 pub from bakery_registration import lease_unit, register_root, leased_units
+from pub::incan_platform.store.path import StorePath
 
 
 pub model Collected:

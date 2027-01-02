@@ -37,6 +37,11 @@ pub model SelectedHome:
     pub toolchain: Toolchain
     pub standard: list[StandardPackage]
 
+    pub def supports_captured_sources(self) -> bool:
+        """Whether this selected compiler consumes the same source snapshots for checks and native builds."""
+        let toolchain: Borrowed[Toolchain] = self.toolchain
+        return toolchain.captured_source_inputs and toolchain.captured_source_checks
+
 
 pub def admitted_home() -> Result[AdmittedHome, str]:
     """The admitted home this Oven runs with."""

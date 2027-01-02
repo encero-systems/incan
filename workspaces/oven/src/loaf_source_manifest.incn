@@ -9,7 +9,7 @@ from source_file_names import SourceFileNames
 from loaf_sources import LoafSelection, named_documents, source_root_from_names
 from manifest_intent import ManifestSnapshot, document_from_snapshot_with
 from workspace_version import FilesystemVersions, VersionLookup, inherits_version
-from rust_manifest import read_binaries
+from rust_manifest import RustBinary, read_binaries
 
 
 pub def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:

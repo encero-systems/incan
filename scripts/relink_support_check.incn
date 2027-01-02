@@ -24,6 +24,7 @@ writes.
 """
 
 from host_programs import program_name
+from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
@@ -58,7 +59,7 @@ from std.toml import TomlValue
 from registry_checksums import PreparedRegistrySupply
 from registry_supply import offer_coverage
 from release_helpers import host_target, read_json
-from release_support import STANDARD_PACKAGES, installed_toolchain
+from release_support import STANDARD_PACKAGES, Step, installed_toolchain
 from relink_registry import declare_tree_registry
 from relink_seed_standard import seed_standard_context
 from rust_facets import changed_facet_loaves
@@ -66,6 +67,11 @@ from relink_graph_check import check_primitives_graphs
 
 # The option that selects this form, followed by the Loaves whose Rust tests run.
 pub const SUPPORT_OPTION: str = "--support"
+# Explicit fixture producers are independent of the seed that compiles the support tests.
+pub const SUPPORT_FIXTURE_OVEN: str = "INCAN_TEST_OVEN"
+pub const SUPPORT_FIXTURE_HOME: str = "INCAN_TEST_HOME"
+pub const SUPPORT_FIXTURE_STDLIB: str = "INCAN_TEST_STDLIB"
+const SUPPORT_DESCRIBER_CODE: str = "INCAN-C0019"
 # The batch forms, each followed by `--since COMMIT`.
 pub const CHECK_RUST_OPTION: str = "--check-rust"
 pub const CHECK_BEFORE_OPTION: str = "--check-before"
@@ -141,6 +147,10 @@ def check_support(
     standard profiles the requested tests read and run each named Loaf's Rust tests there. Every check and every Loaf
     runs; the refusal names each one that failed, with its log.
     """
+    fixture_oven, fixture_home, fixture_stdlib = support_fixture_producer(
+        get_or(str(SUPPORT_FIXTURE_OVEN), ""), get_or(str(SUPPORT_FIXTURE_HOME), ""),
+        get_or(str(SUPPORT_FIXTURE_STDLIB), ""),
+    )?
     candidate = context.toolchain_directory()
     seed_candidate_toolchain(toolchain, candidate)?
     bind_seed_version(candidate, version)?
@@ -161,15 +171,9 @@ def check_support(
     if check.standard_checks:
         failed += check_loaves(context, standard_loaves(context.repo)?, "check-standard")?
     for loaf in check.loaves:
-        project = context.repo.joinpath(loaf)
-        name = loaf.replace("/", "-")
-        log = context.evidence.joinpath(f"support-test-{name}.log")
-        # The checkout's standard sources name a standard Loaf under test as the toolchain's own.
-        test = step(
-            context, f"support-test-{name}", context.builder, ["test", "--rust-only", project.0],
-            common_environment(context), context.repo, log,
-        )
-        outcome = require_native_step(context, test)
+        test = support_test_step(standards, loaf, fixture_oven, fixture_home, fixture_stdlib)
+        log = test.log
+        outcome = require_native_step(standards, test)
         if log.is_file():
             println(f"{loaf}: {outcome_counts(read(log)?)}; log: {log.0}")
         if outcome.is_err():
@@ -179,6 +183,66 @@ def check_support(
             Ok(_) => println("installed primitives graph origins: passed")
             Err(reason) => failed.append(reason)
     return refused(failed)
+
+
+pub def support_fixture_producer(oven: str, home: str, stdlib: str = "") -> Result[tuple[str, str, str], str]:
+    """Make explicit producer paths absolute, retaining the Oven's launcher name and the caller's qualification duty."""
+    if home != "" and oven == "":
+        return Err(
+            f"{SUPPORT_DESCRIBER_CODE}: {SUPPORT_FIXTURE_HOME} names {home} without a fixture Oven; "
+            + f"set {SUPPORT_FIXTURE_OVEN} to its qualified current Oven",
+        )
+    if stdlib != "" and home == "":
+        return Err(
+            f"{SUPPORT_DESCRIBER_CODE}: {SUPPORT_FIXTURE_STDLIB} names {stdlib} without a fixture home; "
+            + f"set {SUPPORT_FIXTURE_HOME} to the selected Oven's qualified provider home",
+        )
+    mut selected_oven = ""
+    mut selected_home = ""
+    mut selected_stdlib = ""
+    if oven != "":
+        if not Path(oven).is_file():
+            return Err(
+                f"{SUPPORT_DESCRIBER_CODE}: fixture Oven {oven} is not a file; "
+                + f"set {SUPPORT_FIXTURE_OVEN} to a qualified current Oven",
+            )
+        selected_oven = io_result(Path(oven).absolute())?.0
+    if home != "":
+        if not Path(home).is_dir():
+            return Err(
+                f"{SUPPORT_DESCRIBER_CODE}: fixture home {home} is not a directory; "
+                + f"set {SUPPORT_FIXTURE_HOME} to the selected Oven's qualified provider home",
+            )
+        selected_home = io_result(Path(home).resolve())?.0
+    if stdlib != "":
+        if not Path(stdlib).is_dir():
+            return Err(
+                f"{SUPPORT_DESCRIBER_CODE}: fixture standard library {stdlib} is not a directory; "
+                + f"set {SUPPORT_FIXTURE_STDLIB} to the selected Oven's qualified standard sources",
+            )
+        selected_stdlib = io_result(Path(stdlib).resolve())?.0
+    return Ok((selected_oven, selected_home, selected_stdlib))
+
+
+pub def support_test_step(
+    standards: NativeContext, loaf: str, fixture_oven: str = "", fixture_home: str = "",
+    fixture_stdlib: str = "",
+) -> Step:
+    """
+    Describe the checkout's Rust test step in the seed standard projection it links against. The projection preserves
+    this tree's Rust and working edits outside the seed standard modules; its project paths, working directory and
+    standard selection stay together so dependency libraries never ask the seed to compile newer standard Incan sources.
+    Explicit fixture producer settings reach only the test boundary; the support compiler and its context stay selected.
+    """
+    name = f"support-test-{loaf.replace('/', '-')}"
+    mut environment = common_environment(standards)
+    environment[str(SUPPORT_FIXTURE_OVEN)] = fixture_oven
+    environment[str(SUPPORT_FIXTURE_HOME)] = fixture_home
+    environment[str(SUPPORT_FIXTURE_STDLIB)] = fixture_stdlib
+    return step(
+        standards, name, standards.builder, ["test", "--rust-only", standards.repo.joinpath(loaf).0],
+        environment, standards.repo, standards.evidence.joinpath(f"{name}.log"),
+    )
 
 
 def refused(failed: list[str]) -> Result[None, str]:

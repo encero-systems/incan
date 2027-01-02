@@ -5,10 +5,44 @@ from files import read_json
 from apple_sdk import selected_sdk
 from link_policy import DARWIN_UUID_SALT, LINK_ENVIRONMENT_NAMES
 from request_environment import environment_value
+from frozen_inputs import observation as frozen_observation
+from target_link import planned_link
+from target_selection import compile_only, cross_target
+
+
+model NativeLinkSelection:
+    """One immutable installation's local-plan decision, replaced when its admitted selection changes."""
+
+    installation: str = ""
+    local_plan: bool = false
+
+    def selected(mut self) -> Result[bool, str]:
+        """Reuse a cross support decision only under the exact admitted toolchain document observation."""
+        if cross_target() == "":
+            return Ok(true)
+        directory = toolchain_directory()?
+        match frozen_observation(directory.joinpath("toolchain.json")):
+            Some(stamp) =>
+                identity = f"{directory.0}\n{stamp}"
+                if self.installation != identity:
+                    local = planned_link()? is None
+                    self.installation = identity
+                    self.local_plan = local
+                return Ok(self.local_plan)
+            # Synthetic toolchains have no admitted page to vouch for a retained answer.
+            None => return Ok(planned_link()? is None)
+
+
+static NATIVE_LINK: NativeLinkSelection = NativeLinkSelection()
 
 
 pub def local_link_scope() -> Result[list[str], str]:
     """Bind a machine-local command product to its installed generation and inherited linker selections."""
+    return Ok(local_link_paths()? + link_environment()?)
+
+
+pub def local_link_paths() -> Result[list[str], str]:
+    """The installed paths a local plan records, read only when constructing its full native key."""
     directory = toolchain_directory()?
     document = read_json(directory.joinpath("toolchain.json"))?
     mut paths = [directory.0]
@@ -21,7 +55,18 @@ pub def local_link_scope() -> Result[list[str], str]:
     if let Some(platform) = document.get("platform_files"):
         if let Some(root) = platform.get("sysroot"):
             paths.append(root.expect_str().map_err((error) => f"platform_files.sysroot: {error.message()}")?)
-    return Ok(paths + link_environment()?)
+    return Ok(paths)
+
+
+pub def native_environment_selection() -> Result[Option[list[str]], str]:
+    """
+    The inherited linker selections bound by the native key, shared with early request capture. Only a local
+    compile-only plan records these values; a linked product or target-host plan has no such dimension. Host capture
+    reads no installation files; cross support decisions reuse the current admitted document observation.
+    """
+    if not compile_only() or not NATIVE_LINK.selected()?:
+        return Ok(None)
+    return Ok(Some(link_environment()?))
 
 
 pub def link_environment() -> Result[list[str], str]:

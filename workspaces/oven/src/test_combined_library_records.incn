@@ -206,7 +206,7 @@ model CombinedLibrary:
         printed = from_utf8(output.stdout).map_err((error) => str(error))?
         errors = from_utf8(output.stderr).map_err((error) => str(error))?
         assert output.status.success(), f"{phase}: {printed}{errors}"
-        assert "compiler.library.function/5" in printed and "pick" in printed, printed
+        assert "compiler.library.function.v5" in printed and "pick" in printed, printed
         return Ok(None)
 
     def inspect_selected_records(self, store: Path, phase: str) -> Result[None, str]:

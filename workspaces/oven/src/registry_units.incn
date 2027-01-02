@@ -2,15 +2,17 @@
 
 from std.fs import Path
 from rust::std::rc import Rc
-from rust_activation import version_matches
+from registry_version_match import version_matches
 from semver_req import compare_version_order, parse_version
-from error_text import intake_result
 from pub::incan_platform.target_names import is_any_dynamic_library
 pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
+from pub::incan_registry_contract.registry_request import RegistryRequest
 from pub::incan_registry_contract.registry_offers import RegistryOffers
 pub from registry_demand import RegistryDemand
 from registry_runtime_demand import RuntimeRegistryDemand, restrict_demands
 from registry_profile_selection import ProfileClosure, producer_request, source_only
+from registry_selection_search import RegistrySearch
+from pub::incan_registry_contract.semver_req import Version
 
 # The two routes a crate the registry does not publish has, appended to its refusal.
 const UNPUBLISHED_HINT: str = "  = hint: declare it as a local Rust facet, `ALIAS = { loaf = \"NAME\", path = \"DIR\" }`, or publish it to the registry"
@@ -79,11 +81,11 @@ pub model RegistryUnit:
         """Versions may coexist; two producers of the same version in one native domain may not."""
         return f"{domain}:{self.loaf}@{self.version}"
 
-    pub def qualifies(self, selection: RegistrySelection) -> Result[bool, str]:
+    pub def qualifies(self, selection: RegistryRequest) -> Result[bool, str]:
         """Require the authored version and every requested feature without treating feature supersets as identity."""
         if self.loaf != selection.loaf:
             return Ok(false)
-        if not intake_result(version_matches(selection.requirement, self.version, self.loaf))?:
+        if not version_matches(selection.requirement, self.version, self.loaf).map_err((error) => error.message())?:
             return Ok(false)
         return Ok(len([feature for feature in selection.features if feature not in self.features]) == 0)
 
@@ -138,7 +140,7 @@ pub model RegistryUnits:
             installation_bindings=installed,
         )
 
-    pub def artifact_for(self, selection: RegistrySelection, domain: str) -> Result[str, str]:
+    pub def artifact_for(self, selection: RegistryRequest, domain: str) -> Result[str, str]:
         """Bind a root only from the graph's recorded selection, selecting a singleton request when needed."""
         demand = RegistryDemand(selection=selection, domain=domain)
         mut selected = self.clone()
@@ -152,7 +154,7 @@ pub model RegistryUnits:
 
     def artifact(self, loaf: str, requirement: str, domain: str, features: list[str] = []) -> Result[str, str]:
         """Bind the coherent closure of one explicit registry request."""
-        return self.artifact_for(RegistrySelection(loaf=loaf, requirement=requirement, features=features), domain)
+        return self.artifact_for(RegistryRequest(loaf=loaf, requirement=requirement, features=features), domain)
 
     pub def select(self, demands: list[RegistryDemand], profile: str = "") -> Result[RegistryUnits, str]:
         """
@@ -187,10 +189,11 @@ pub model RegistryUnits:
         mut solutions: list[Tuple[ProfileClosure, Dict[str, str]]] = []
         mut refusal = ""
         for allow_source in [false, true]:
-            match resolve(
-                restricted, 0, catalog.as_ref(), pinned.fork(allow_source), {}, self.bindings,
+            mut search = RegistrySearch.create(
+                restricted, pinned.fork(allow_source), self.bindings,
                 self.recorded_bindings, self.installation_bindings, profile, self.resolution_mode,
-            ):
+            )
+            match search.resolve(0):
                 Ok(found) => solutions = found
                 Err(reason) => refusal = reason.reason
             if len(solutions) > 0:
@@ -218,125 +221,23 @@ pub model RegistryUnits:
         )
 
 
-def resolve(
-    roots: list[RuntimeRegistryDemand],
-    index: int,
-    entries: Borrowed[Dict[str, RegistryUnit]],
-    chosen: ProfileClosure,
-    bindings: Dict[str, str],
-    resolved: Dict[str, str],
-    recorded: list[Tuple[str, str]],
-    installation: list[Tuple[str, str]],
-    profile: str,
-    mode: str,
-) -> Result[list[Tuple[ProfileClosure, Dict[str, str]]], Refusal]:
-    """
-    Backtrack exact producer closures, stopping after two distinct solutions prove ambiguity. With no solution, refuse
-    with the refusal of the deepest root reached: a root whose first candidates conflict and whose later ones fail
-    further down is not what stopped the selection.
-    """
-    if index == len(roots):
-        return Ok([(chosen, bindings)])
-    demand: RegistryDemand = roots[index].demand
-    groups = candidate_groups(
-        [unit for unit in entries.values()],
-        roots[index],
-        chosen.chosen,
-        resolved,
-        recorded,
-        installation,
-        profile,
-        mode,
-    ).map_err((reason) => Refusal(depth=index, reason=reason))?
-    mut deepest: Option[Refusal] = None
-    mut phases = [false]
-    if chosen.allow_source and demand.key() not in resolved:
-        phases.append(true)
-    # A source miss elsewhere never displaces a compiled closure at this root.
-    for source_work in phases:
-        for candidates in groups:
-            mut solutions: list[Tuple[ProfileClosure, Dict[str, str]]] = []
-            for unit in candidates:
-                mut next = chosen.fork(source_work)
-                match next.pin(unit.identity(), demand.domain, unit.loaf):
-                    Err(reason) => deepest = Refusal(depth=index, reason=reason).deeper_than(deepest)
-                    Ok(_) =>
-                        next.allow_source = chosen.allow_source
-                        mut linked = bindings.clone()
-                        linked[demand.key()] = unit.identity()
-                        match resolve(
-                            roots,
-                            index + 1,
-                            entries,
-                            next,
-                            linked,
-                            resolved,
-                            recorded,
-                            installation,
-                            profile,
-                            mode,
-                        ):
-                            Err(refusal) => deepest = refusal.deeper_than(deepest)
-                            Ok(found) => solutions = solutions + found
-                        if len(solutions) > 1:
-                            return Ok(solutions)
-            if len(solutions) > 0:
-                return Ok(solutions)
-    match deepest:
-        Some(refusal) => return Err(refusal)
-        None => return Ok([])
-
-
-model Refusal:
-    """Why a selection stopped, and the index of the root that stopped it."""
-
-    depth: int
-    reason: str
-
-    def deeper_than(self, kept: Option[Refusal]) -> Option[Refusal]:
-        """This refusal when `kept` is absent or shallower; the earlier one of equal depth stays."""
-        match kept:
-            Some(other) =>
-                if other.depth >= self.depth:
-                    return Some(other)
-            None => pass
-        return Some(self)
-
-
-def candidate_groups(
-    units: list[RegistryUnit],
-    restricted: RuntimeRegistryDemand,
-    pinned: Dict[str, str],
-    resolved: Dict[str, str],
-    recorded: list[Tuple[str, str]],
-    installation: list[Tuple[str, str]],
+pub def candidate_groups(
+    units: Borrowed[list[RegistryUnit]],
+    restricted: Borrowed[RuntimeRegistryDemand],
+    pinned: Borrowed[Dict[str, str]],
+    resolved: Borrowed[Dict[str, str]],
+    recorded: Borrowed[list[Tuple[str, str]]],
+    installation: Borrowed[list[Tuple[str, str]]],
     profile: str,
     mode: str,
 ) -> Result[list[list[RegistryUnit]], str]:
     """Honor exact producer records, distinguishing an unavailable request from an incompatible recorded choice."""
     demand: RegistryDemand = restricted.demand
     desired = producer_request(demand.domain, profile)
-    if demand.key() in resolved:
-        return Ok([[unit for unit in units if unit.identity() == resolved[demand.key()]]])
+    exact = exact_groups(units, restricted, resolved, recorded, profile)?
+    if let Some(groups) = exact:
+        return Ok(groups)
     loaf = demand.selection.loaf
-    locked = [unit for unit in units if (demand.domain, unit.identity()) in recorded and unit.loaf == loaf]
-    if len(locked) > 0:
-        compatible = [unit for unit in locked if restricted.qualifies(unit)?]
-        for unit in compatible:
-            # Another recorded version is no substitute: only an update or a change of mode moves a withdrawn one.
-            if unit.revoked:
-                return Err(recorded_refusal(unit.refusal))
-        if len(compatible) > 0:
-            # Prefer the required producer profile without overriding exact native producer anchors.
-            matching = [unit for unit in compatible if unit.profile == desired]
-            if desired != "" and len(matching) > 0:
-                return Ok([matching, compatible])
-            return Ok([compatible])
-        # RFC 125: versions coexist, so a requirement no recorded version admits takes a version of its own, as in a
-        # fresh lock. Another producer of a recorded version is refused: the lock's producer of it is exact.
-        versions = [unit.version for unit in locked]
-        if len([unit for unit in units if unit.version in versions and restricted.qualifies(unit)?]) > 0:
-            return Err(f"recorded registry closure does not satisfy {demand.key()}")
     # An entry the unit's selection already pinned in this request's slot (an installed producer the unit links, or
     # the closure of a root selected before it) is the build the unit links; a request it satisfies takes it, whatever
     # version modes the closure qualifies it for, so the unit never links a second build of the same version.
@@ -383,6 +284,37 @@ def candidate_groups(
     if len(preferred) > 0:
         groups = profile_groups(preferred, desired)
     return Ok(groups + profile_groups(candidates, desired))
+
+
+pub def exact_groups(
+    units: Borrowed[list[RegistryUnit]], restricted: Borrowed[RuntimeRegistryDemand],
+    resolved: Borrowed[Dict[str, str]], recorded: Borrowed[list[Tuple[str, str]]], profile: str,
+) -> Result[Option[list[list[RegistryUnit]]], str]:
+    """The authoritative root groups, or None when closure pins may precede ordinary producer preferences."""
+    demand: RegistryDemand = restricted.demand
+    desired = producer_request(demand.domain, profile)
+    if demand.key() in resolved:
+        return Ok(Some([[unit for unit in units if unit.identity() == resolved[demand.key()]]]))
+    loaf = demand.selection.loaf
+    locked = [unit for unit in units if (demand.domain, unit.identity()) in recorded and unit.loaf == loaf]
+    if len(locked) > 0:
+        compatible = [unit for unit in locked if restricted.qualifies(unit)?]
+        for unit in compatible:
+            # Another recorded version is no substitute: only an update or a change of mode moves a withdrawn one.
+            if unit.revoked:
+                return Err(recorded_refusal(unit.refusal))
+        if len(compatible) > 0:
+            # Prefer the required producer profile without overriding exact native producer anchors.
+            matching = [unit for unit in compatible if unit.profile == desired]
+            if desired != "" and len(matching) > 0:
+                return Ok(Some([matching, compatible]))
+            return Ok(Some([compatible]))
+        # RFC 125: versions coexist, so a requirement no recorded version admits takes a version of its own, as in a
+        # fresh lock. Another producer of a recorded version is refused: the lock's producer of it is exact.
+        versions = [unit.version for unit in locked]
+        if len([unit for unit in units if unit.version in versions and restricted.qualifies(unit)?]) > 0:
+            return Err(f"recorded registry closure does not satisfy {demand.key()}")
+    return Ok(None)
 
 
 pub def recorded_refusal(refusal: str) -> str:

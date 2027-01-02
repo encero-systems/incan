@@ -23,6 +23,7 @@ from retained_reading_records import DESUGARER, NATIVE_REVISION, PUBLIC_RUST_SUR
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from frozen_inputs import observation as frozen_observation
+from pub::incan_platform.trace.schema import Clock
 
 # The selection under which an installed file's SHA-256 is retained.
 pub const INSTALLED_DIGEST: str = "sha256"

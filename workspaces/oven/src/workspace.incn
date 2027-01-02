@@ -19,7 +19,7 @@ from std.toml import TomlValue
 from workspace_version import FilesystemVersions, VersionDocument, VersionLookup
 from cli_help import render
 from files import read
-from intake import ManifestReader, read_project, source_root_of
+from intake import LocalProject, ManifestReader, read_project, source_root_of
 from lock_format import LOCK_NAME, read_lock
 from manifest_tables import validate_workspace
 from workspace_shared import member_tables, shared_tables, unused_shared
@@ -29,6 +29,7 @@ from pub::incan_platform.program_name import named_program
 from target_selection import host_program
 from error_text import intake_result, json_result, toml_result
 from exit_status import waited_status
+from rust::std::process import Command
 
 pub const INSPECT_USAGE: str = "oven workspace inspect [--format text|json] [--workspace] [--member NAME_OR_PATH]... [--exclude NAME_OR_PATH]..."
 # 0.5.1's workspace capability report: capabilities still apply per member.

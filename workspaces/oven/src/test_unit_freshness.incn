@@ -30,6 +30,8 @@ from testing import tests_binary
 from standalone_rust import standalone_crates
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
+from rust::incan_std_testing import TestEnv
+from native_selection_fixtures import prove_native_environment_keys
 from shared_link import linkage_key
 from rust_freshness import compilation_observations, inputs_unchanged, library_key, relocate_dependencies
 from rust_build import linking
@@ -63,7 +65,7 @@ def ordinary_digest() -> str:
     return ORDINARY_DIGEST_UNSALTED
 
 
-pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None, str]:
+pub def test_unchanged_unit_is_keyed_without_reading_or_listing(mut env: TestEnv) -> Result[None, str]:
     """A second pass over unchanged inputs yields the same key from metadata alone: nothing hashed or listed."""
     scratch = scratch_directory()?
     setup = fixture(scratch.path())?
@@ -82,6 +84,7 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
     verify_source_move(scratch.path().joinpath("moved-entry"))?
     verify_project_entries(scratch.path().joinpath("project-entries"))?
     verify_invocation_identity(setup)?
+    prove_native_environment_keys(setup, env)?
     verify_declared_access(setup)?
     verify_bounded_unit_names()?
     verify_record_identity()?

@@ -4,7 +4,7 @@ from clove_units import CloveCompileSelection
 from std.fs import Path
 from intake import DependencyEdge, LocalIntake, ManifestReader, RegistryIntakeEdge, library_source, registry_source_of
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets
-from rust_activation import ActivationPurpose, DependencyDomain
+from rust_activation import TargetConfiguration, ActivationPurpose, DependencyDomain
 from rust_target import target_configuration
 from toolchain import Toolchain, load_toolchain, rust_compiler
 
@@ -15,6 +15,13 @@ pub model FeatureRequest:
     pub features: list[str] = []
     pub default_features: bool = true
     pub all_features: bool = false
+
+
+pub model FacetSelection:
+    """The selected compiler generation and its activated facets, reused together through intake and resolution."""
+
+    pub toolchain: Toolchain
+    pub facets: list[LocalFacet]
 
 
 pub model ActiveGraph:
@@ -39,19 +46,19 @@ pub def select_facets(
     root: str, request: FeatureRequest, reader: ManifestReader,
     selected_toolchain: Option[Toolchain] = None, selected_facets: list[LocalFacet] = [],
     purpose: ActivationPurpose = ActivationPurpose.Normal,
-) -> Result[Tuple[Toolchain, list[LocalFacet]], str]:
+) -> Result[FacetSelection, str]:
     """Activate native dependencies once before projecting Incan topology, or retain the caller's exact selection."""
     toolchain = match selected_toolchain:
         Some(known) => known
         None => load_toolchain()?
     if len(selected_facets) > 0:
-        return Ok((toolchain, selected_facets))
+        return Ok(FacetSelection(toolchain=toolchain, facets=selected_facets))
     demand = LocalDemand(
         project=root, domain=DependencyDomain.Target, features=request.features, defaults=request.default_features,
         all_features=request.all_features, purpose=purpose,
     )
     facets = local_facets(demand, target_configuration(rust_compiler(toolchain))?, {}, reader)?
-    return Ok((toolchain, facets))
+    return Ok(FacetSelection(toolchain=toolchain, facets=facets))
 
 
 pub def registry_intake_edges(facets: list[LocalFacet], reader: ManifestReader) -> Result[list[RegistryIntakeEdge], str]:
@@ -90,7 +97,8 @@ pub def resolve_features(
     2. Retain Incan projects and edges from the validated intake, preserving direct aliases.
     """
     # 1. Descriptions and compilation use the same engine and the same target configuration.
-    toolchain, facets = select_facets(root, request, reader, selected_toolchain, selected_facets, purpose)?
+    selection: FacetSelection = select_facets(root, request, reader, selected_toolchain, selected_facets, purpose)?
+    facets = selection.facets
     # 2. Rust facets participate in activation but are not published as Incan Loaves.
     known = [project.root for project in intake.projects]
     mut reached: list[str] = []
@@ -113,11 +121,12 @@ pub def resolve_features(
             for selected in facet.local:
                 if selected.alias == edge.alias and selected.project == edge.dependency_root:
                     edges.append(edge)
+    selected_generation: Option[Toolchain] = Some(selection.toolchain)
     return Ok(ActiveGraph(
         reached=reached,
         active=active,
         edges=edges,
         facets=facets,
         clove_facets=clove_facets,
-        toolchain=Some(toolchain),
+        toolchain=selected_generation,
     ))

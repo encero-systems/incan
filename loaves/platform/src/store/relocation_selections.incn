@@ -6,8 +6,9 @@ from loaf.store.collection_names import CollectionNames
 from loaf.store.collection_verified import VerifiedPages
 from loaf.store.files import StoreError, failure, index_failure
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.index import Entry, Location, page_working_bytes
-from loaf.store.path import StorePath as Path
+from loaf.store.frame_location import Location
+from loaf.store.index import Entry, page_working_bytes
+from loaf.store.path import StorePath
 from loaf.store.relocated_frames import frame_key
 from loaf.store.work_budget import WorkBudget
 
@@ -39,7 +40,7 @@ pub class RelocationSelections:
     counter to each step, never a copy of its pending scalar. No selection is spilled or externally sorted.
     """
 
-    root: Path
+    root: StorePath
     work: WorkBudget
     pages: VerifiedPages
     planned: CollectionNames
@@ -48,7 +49,7 @@ pub class RelocationSelections:
 
     @staticmethod
     pub def open(
-        root: Path, roots: list[str], work: WorkBudget, pages: VerifiedPages, planned: CollectionNames,
+        root: StorePath, roots: list[str], work: WorkBudget, pages: VerifiedPages, planned: CollectionNames,
     ) -> Result[Self, StoreError]:
         """Seed each changed root before traversal; the empty lower bound precedes every logical key."""
         work.reserve(FRONTIER_ROOT_BYTES, "relocation frontier root")?

@@ -11,13 +11,14 @@ from publication import place
 from retained_readings import (
     INSTALLED_DIGEST, file_reading, installed_content, recall, retain_content, retain_placed_digest,
 )
-from pub::internal_models.toolchain_search import decode_search_paths
-from registry_units import RegistryUnits
-from search_index import search_index
+from pub::internal_models.toolchain_search import decode_search_paths, encode_search_paths
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_registry
+from search_index import indexed_directories, search_index
 from toolchain import Toolchain, toolchain_file
 from scratch import scratch_directory
-from files import json_text, parse_json, read_bytes
+from files import json_text, make_directory, parse_json, read_bytes
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import ClosureUnit
 
 from pub::internal_models.caller_protocol import StoredCallerReferences
 from pub::internal_models.caller_eligibility import StoredCallerEligibility
@@ -172,41 +173,68 @@ def reading_path(source: Path) -> Result[Path, str]:
 
 
 def verify_search_generation() -> Result[None, str]:
-    """Discard old retained paths, publish one typed index, then reuse it until the selected generation changes."""
+    """
+    Discard old retained paths, publish one typed index, then reuse it until the selected generation changes. The
+    index names the directory of every installed registry unit, so the first unit that asks never decides it for others.
+    """
     scratch = scratch_directory()?
-    registry = scratch.path().joinpath("registry")
-    io_result(registry.write_bytes(b"caller supplies the decoded registry"))?
-    known = RegistryUnits(units=[], search=["/registry", "/same"])
+    registry, compiled = search_registry(scratch.path().joinpath("first"), ["one", "two"])?
     toolchain = Toolchain(
-        driver="driver", sysroot="sysroot", rust_abi=[], externs=[], search=["/same", "/own"],
+        driver="driver", sysroot="sysroot", rust_abi=[], externs=[], search=[compiled[0], "/own"],
         registry_units=registry.0, registry_units_identity=registry.0,
     )
     description = toolchain_file()?
     old = scratch.path().joinpath("old.json")
     io_result(old.write_bytes(b'{"schema":"incan.search-index/1","search":["/old"]}'))?
     # The current selection also refuses an older retained path: it cannot select a JSON index by accident.
-    selection = "search-index/2 " + registry.0
+    selection = "search-index/2 every-unit " + registry.0
     mut receipt = file_reading(description, selection, ReadingKind.SearchPath)?
     receipt.before_read()
     receipt.retain(JsonValue.string(old.0))
     assert receipt.recalled() is not None, "the fixture did not retain the old path"
-    current = search_index(toolchain, Some(known))?
-    assert current.endswith(".crumb") and current != old.0
+    # A typed index that covers one unit's selection was retained without naming its coverage. It is never recalled.
+    narrower = scratch.path().joinpath("partial.crumb")
+    io_result(narrower.write_bytes(encode_search_paths(["/own"])?))?
+    mut narrow = file_reading(description, "search-index/2 " + registry.0, ReadingKind.SearchPath)?
+    narrow.before_read()
+    narrow.retain(JsonValue.string(narrower.0))
+    current = search_index(toolchain)?
+    assert current.endswith(".crumb") and current != old.0 and current != narrower.0
     encoded = read_bytes(Path(current))?
-    assert decode_search_paths(encoded)? == ["/own", "/registry", "/same"]
+    assert decode_search_paths(encoded)? == sorted(["/own"] + compiled)
+    assert indexed_directories(toolchain)? == sorted(["/own"] + compiled)
     assert Path(current).name() == hexlify(sha256.digest(encoded)) + ".crumb"
     stamp = observe(Path(current))?.stamp
-    # The invalid registry bytes would refuse decoding if this read did not reuse the complete selected generation.
+    # These invalid registry bytes would refuse decoding if this read did not reuse the selected generation.
+    io_result(registry.write_bytes(b"not a registry record"))?
     assert search_index(toolchain)? == current
     assert observe(Path(current))?.stamp == stamp, "the unchanged generation wrote its index again"
     mut changed = toolchain.clone()
-    changed.registry_units_identity = registry.0 + "-next"
-    other = RegistryUnits(units=[], search=["/new-registry"])
-    selected = search_index(changed, Some(other))?
+    replaced, rebuilt = search_registry(scratch.path().joinpath("second"), ["three"])?
+    changed.registry_units = replaced.0
+    changed.registry_units_identity = replaced.0
+    selected = search_index(changed)?
     assert selected != current
-    assert decode_search_paths(read_bytes(Path(selected))?)? == ["/new-registry", "/own", "/same"]
+    assert decode_search_paths(read_bytes(Path(selected))?)? == sorted(["/own", compiled[0]] + rebuilt)
     assert search_index(changed)? == selected
     return Ok(None)
+
+
+def search_registry(directory: Path, entries: list[str]) -> Result[tuple[Path, list[str]], str]:
+    """Write an installed registry of complete native units, and return its record and each unit's library directory."""
+    mut units: list[ClosureUnit] = []
+    mut directories: list[str] = []
+    for entry in entries:
+        artifact = f"entries/{entry}/artifacts/lib{entry}.rlib"
+        library = directory.joinpath(artifact)
+        make_directory(library.parent())?
+        io_result(library.write_bytes(entry.encode("utf-8")))?
+        mut unit = fixture_unit(entry, artifact)
+        unit.kind = "lib"
+        unit.crate_hash = "0123456789abcdef"
+        units.append(unit)
+        directories.append(library.parent().0)
+    return Ok((write_registry(directory, fixture_closure(units, []))?, directories))
 
 
 def prove_old_caller_readings_are_absent_and_replaced_once() -> Result[None, str]:

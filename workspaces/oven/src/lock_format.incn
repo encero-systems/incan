@@ -15,6 +15,7 @@ from git_sources import GIT_ARCHIVE_PROFILE
 
 pub const LOCK_FORMAT: int = 1
 pub from project_files import LOCK_NAME
+from pub::incan_platform.trace.schema import Clock
 pub const DEFAULT_MODE: str = "lowest"
 pub const LOCK_MODES: FrozenList[str] = ["lowest", "lowest-direct", "newest"]
 

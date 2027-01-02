@@ -34,7 +34,7 @@ from loaf_local_graph import (
     local_facets,
 )
 from lock_format import (
-    LockDependency, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
+    LockFeatures, LockDependency, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
 )
 from project_lock import (
     LockCommand, LockResult, keeps_existing, placed_local, reconcile_source_lock, refuse_two_commits, relative_path,
@@ -52,6 +52,7 @@ from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
 from withdrawn_pins import released_pins
 from withdrawn_sources import with_withdrawn
+from toolchain_types import Toolchain
 
 pub const TARGET_SOURCES: str = "INCAN_TARGET_SOURCES"
 const PLAN_SCHEMA: str = "incan.target-sources/1"
