@@ -164,13 +164,15 @@ def check_support(
     mut failed: list[str] = []
     if check.standard_checks:
         failed += uncovered_registry_supply(candidate, supply)?
-    publish_support(context, helper)?
-    require_unique_runtime_root(context)?
-    println(f"support crates compiled: {context.toolchain_directory().0}")
+    # A support-only check exercises the checkout. Standard consumers also need the seed's native carriers.
+    mut standards = context.clone()
+    if len(check.loaves) > 0 or check.standard_checks:
+        standards = seed_standard_context(context, seed, toolchain.joinpath("stdlib"))?
+    publish_support(standards, helper)?
+    require_unique_runtime_root(standards)?
+    println(f"support crates compiled: {standards.toolchain_directory().0}")
     if len(check.loaves) == 0 and not check.standard_checks:
         return refused(failed)
-    # The standard modules a check or a test imports are the seed's, published over the checkout's Rust facets.
-    standards = seed_standard_context(context, seed, toolchain.joinpath("stdlib"))?
     build_standard_packages(standards, helper, "support-check-", support_profiles(check.loaves), bootstrap=true)?
     if check.standard_checks:
         failed += check_loaves(context, standard_loaves(context.repo)?, "check-standard")?

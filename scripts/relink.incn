@@ -94,6 +94,10 @@ pub model Relink:
     pub trace_directory: str = ""
     # A release builds against providers already admitted in its candidate home and Bakery.
     pub use_candidate_home: bool = false
+    # The release's BASE providers may come from the seed projection. NEW always uses repo.
+    pub provider_repo: Option[Path] = None
+    # The script launcher still needs its installed seed after the candidate home switches to the new driver.
+    pub bootstrap_seed: Option[tuple[Path, Path]] = None
     # Re-admit the destination after installing the driver. Release production owns this step through its helper.
     pub readmit: bool = false
     # Rebuild the runtime and standard Loaves with the relinked compiler, as a release does after its relink. A release
@@ -128,24 +132,9 @@ pub model Relink:
 
     pub def built_by(self, builder: Path) -> Relink:
         """This relink with every later step run by `builder`."""
-        return Relink(
-            repo=self.repo,
-            bootstrap=self.bootstrap,
-            toolchain_home=self.toolchain_home,
-            builder=builder.0,
-            stdlib=self.stdlib,
-            profile=self.profile,
-            log=self.log,
-            trace_directory=self.trace_directory,
-            use_candidate_home=self.use_candidate_home,
-            readmit=self.readmit,
-            standard=self.standard,
-            helper_home=self.helper_home,
-            seed_source=self.seed_source,
-            install=self.install,
-            private_home=self.private_home,
-            link_owner=self.link_owner,
-        )
+        mut selected = self.clone()
+        selected.builder = builder.0
+        return selected
 
     pub def in_candidate(self, candidate: Path) -> Relink:
         """This relink building in the candidate home `candidate`, with every later step run by its own Oven."""
@@ -311,7 +300,10 @@ def prepare_relink_build(
 ) -> Result[NativeContext, str]:
     """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
-        if not relink.use_candidate_home:
+        if relink.use_candidate_home:
+            if let Some(selected) = relink.provider_repo:
+                return Ok(context.with_repo(selected))
+        else:
             refresh_compiler_home(
                 context.builder, relink.toolchain_home, relink.compiler_home(), timings=context.timings,
             )?
@@ -415,9 +407,12 @@ def compile_relink(
         mut describing_oven = relink.toolchain_home.joinpath(program_name("bin/oven"))
         if relink.use_candidate_home:
             describing_oven = Path(tools.builder)
+        seed_home, launcher = match relink.bootstrap_seed:
+            Some(selected) => selected
+            None => (relink.toolchain_home, Path(tools.builder))
         compiled.tools = checked_bootstrap(
-            relink.repo, relink.toolchain_home, checking, built.executable, sysroot, compiler,
-            residents, compiled.tools, describing_oven, destination, relink.use_candidate_home,
+            relink.repo, seed_home, checking, built.executable, sysroot, compiler,
+            residents, compiled.tools, describing_oven, destination, relink.use_candidate_home, launcher.0,
         )?
     return Ok(compiled)
 

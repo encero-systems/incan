@@ -42,7 +42,7 @@ test_release_relocation.incn	-	-	-	-
 test_release_seed.incn	tool:git	-	-	-
 test_release_script_tests.incn	tool:/bin/sleep	-	-	-
 test_release_signer.incn	file:scripts/release-signer.json,file:.github/workflows/release.yml,file:workspaces/oven/src/release_stamp.incn	-	-	-
-test_release_source.incn	tool:git,file:scripts/registry-checksums.json	-	-	-
+test_release_source.incn	tool:git,tool:/bin/sh,tool:chmod,file:scripts/registry-checksums.json	-	-	-
 test_release_steps.incn	-	-	-	-
 test_release_storage.incn	-	-	-	-
 test_release_native_admission.incn	-	-	-	-
