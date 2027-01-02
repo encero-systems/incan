@@ -126,6 +126,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 // name written `mut` borrows a scalar part too: its assignments write through to the place (RFC 129).
                 if self.pattern_access == PatternAccess::InPlace
                     && !place.projection.is_empty()
+                    && !matches!(expected_ty, IncanType::Ref(_))
                     && (matches!(pattern.node, ast::Pattern::MutBinding(_))
                         || !expected_ty.abi_v0_facts().ownership.is_trivially_copy())
                 {
@@ -521,6 +522,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         .push(bir::PlaceElem::structural_field(positional_index.to_string()));
                     if let Some(ty) = payload_types.as_ref().and_then(|fields| fields.get(positional_index)) {
                         self.settled_types.insert(pat.span, ty.clone());
+                    }
+                    if let Some(identity) = &variant_identity {
+                        self.bind_viewed_payload(identity, positional_index, pat);
                     }
                     positional_index += 1;
                     let mut lowered = self.lower_match_pattern(

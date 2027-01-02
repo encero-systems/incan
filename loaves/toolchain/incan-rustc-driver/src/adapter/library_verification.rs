@@ -85,6 +85,7 @@ pub(super) fn native_bridge_items(
     )?);
     items.extend(crate::field_metadata::items(
         plan,
+        declarations,
         &requirements.field_metadata,
         &requirements.shape_metadata,
         span,

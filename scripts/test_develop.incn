@@ -29,6 +29,14 @@ def test_repository_discovery_preserves_files_facets_and_check_order() -> Result
     ]]
     assert len(positions) == 1 and len(reference) == 1 and positions[0] < reference[0]
     assert checks[-1] == ["run", "scripts/check_seed_facets.incn"]
+    # One launcher owns the projection for the entire gate, including tests and the byte check.
+    projected = pre_commit_commands("seed scripts")
+    assert len(projected) == len(checks)
+    for index in range(len(checks)):
+        assert projected[index][1] == "seed scripts/" + checks[index][1][len("scripts/"):]
+        assert projected[index][0] == checks[index][0]
+        assert projected[index][2:] == checks[index][2:]
+    assert ["run", "seed scripts/generate_executable_projection.incn", "--", "--check"] in projected
     return Ok(None)
 
 

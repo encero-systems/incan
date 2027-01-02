@@ -92,28 +92,27 @@ fn fields(
     shape: &mut NamespaceShape,
     mut work: Option<&mut CompilerRecordWork>,
 ) -> Result<Vec<ValueField>, String> {
-    values
-        .iter()
-        .map(|field| {
-            let key = selector(field.identity)?;
-            let canonical = namespace_field_is_canonical(&key);
-            let mut projected = field_value(&key, logical_with_shape(&field.value, shape)?, canonical);
-            if let Some(work) = work.as_deref_mut() {
-                record_work_field(work, &shape.take_work()?)?;
-            }
-            if field.identity == METHOD_READ_DECORATORS {
-                shape.method_reads = true;
-                projected.absent = AbsentPolicy::Empty;
-            } else if field.identity == CALLABLE_RESULT_DEPENDENCY {
-                shape.result_dependencies = true;
-                projected.absent = AbsentPolicy::Empty;
-            } else if field.identity == REGISTRY_SUBJECTS {
-                shape.registries = true;
-                projected.absent = AbsentPolicy::Empty;
-            }
-            Ok(projected)
-        })
-        .collect()
+    let mut fields = Vec::with_capacity(values.len());
+    for field in values {
+        let key = selector(field.identity)?;
+        let canonical = namespace_field_is_canonical(&key);
+        let mut projected = field_value(&key, logical_with_shape(&field.value, shape)?, canonical);
+        if let Some(work) = work.as_deref_mut() {
+            record_work_field(work, &shape.take_work()?)?;
+        }
+        if field.identity == METHOD_READ_DECORATORS {
+            shape.method_reads = true;
+            projected.absent = AbsentPolicy::Empty;
+        } else if field.identity == CALLABLE_RESULT_DEPENDENCY {
+            shape.result_dependencies = true;
+            projected.absent = AbsentPolicy::Empty;
+        } else if field.identity == REGISTRY_SUBJECTS {
+            shape.registries = true;
+            projected.absent = AbsentPolicy::Empty;
+        }
+        fields.push(projected);
+    }
+    Ok(fields)
 }
 
 /// Convert compiler cells into the logical values required by the declared Crumb shape.
@@ -230,16 +229,14 @@ fn project_items(
     shape: &mut NamespaceShape,
     work: &mut Option<CompilerRecordWork>,
 ) -> Result<Vec<Value>, String> {
-    items
-        .iter()
-        .map(|item| {
-            let value = logical_with_shape(item, shape)?;
-            if let Some(work) = work.as_mut() {
-                record_work_child(work, &shape.take_work()?)?;
-            }
-            Ok(value)
-        })
-        .collect()
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        values.push(logical_with_shape(item, shape)?);
+        if let Some(work) = work.as_mut() {
+            record_work_child(work, &shape.take_work()?)?;
+        }
+    }
+    Ok(values)
 }
 
 /// Reconstruct compiler fields from admitted value fields, decoding each six-byte identity.

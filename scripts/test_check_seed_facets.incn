@@ -60,6 +60,15 @@ def test_a_type_s_interface_is_its_declaration_and_its_own_public_methods() -> N
 def test_a_changed_signature_the_seed_calls_is_named_and_an_addition_is_not() -> None:
     """Changing a called method's error type is refused; adding a method beside it is not."""
     changed = BEFORE.replace("-> Result<Self, String> {", "-> io::Result<Self> {")
+    # A private tuple representation can grow without exposing its constructor to the seed.
+    opaque = item_interface("pub struct File(Handle);", "File")
+    assert opaque == item_interface("pub struct File(Handle, Option<Buffer>);", "File")
+    assert opaque != item_interface("pub struct File(pub Handle);", "File")
+    assert opaque != item_interface("pub struct File(Handle, pub Buffer);", "File")
+    assert opaque != item_interface("pub struct File();", "File")
+    constant = BEFORE.replace("pub fn open_read", "pub const fn open_read")
+    assert item_interface(constant, "File") == item_interface(BEFORE, "File")
+    assert missing(item_interface(constant, "File"), item_interface(changed, "File")) != []
     assert missing(item_interface(BEFORE, "File"), item_interface(changed, "File")) == [
         "pub fn open_read(path: &str) -> Result<Self, String>",
     ]

@@ -80,7 +80,8 @@ fn shape() -> crate::shape_metadata::StoredShape {
                 issue: Some("issue".into()),
             }),
             selector: Some("root".into()),
-            spelling: Some("Root".into()),
+            spelling: Some(0),
+            reaches: Vec::new(),
             fields: vec![crate::FieldMetadata {
                 name: "value".into(),
                 record_identity: vec![6, 5, 4, 3, 2, 1],
@@ -100,6 +101,10 @@ fn shape() -> crate::shape_metadata::StoredShape {
             identity_absence: None,
         },
         declarations: Vec::new(),
+        spelling_graph: vec![crate::ShapeTextNode {
+            key: "Root".into(),
+            value: crate::ShapeText::Text("Root".into()),
+        }],
     }
 }
 
@@ -250,27 +255,42 @@ pub(super) fn qualify(base: &Function) -> Result<(), String> {
     }];
 
     // ---- Admission: exact facts and source sharing survive, while retired or damaged products do not. ----
-    let bytes = encode_staged_native_product(&function, &externals)?;
+    let mut shapes = crate::shape_authority::ShapeAuthorityBuilder::default();
+    let bytes = encode_staged_native_product(&function, &externals, &mut shapes)?;
     let prepared = crate::records::native_handoff_fields::staged_dictionary_preparations();
     assert_eq!(prepared, 1);
     assert!(!bytes.starts_with(b"CRMB"));
     assert!(crate::staged_native_product_schema()?.starts_with(b"CRMB"));
-    let (restored, restored_externals) = decode_staged_native_product(bytes.clone())?;
+    let authority = shapes.authority()?;
+    assert_eq!(
+        (
+            authority.nodes().len(),
+            authority.declarations().len(),
+            authority.selections().len()
+        ),
+        (1, 1, 1)
+    );
+    assert!(decode_staged_native_product(bytes.clone(), &crate::shape_authority::ShapeAuthority::default()).is_err());
+    let (restored, restored_externals) = decode_staged_native_product(bytes.clone(), authority)?;
     assert!(
         restored == function && restored_externals == externals,
         "staged native facts changed on admission"
     );
     assert!(restored.span.file.shares(&restored.locals[0].span.file));
-    assert_eq!(encode_staged_native_product(&restored, &restored_externals)?, bytes);
-    let (placed, empty) = decode_staged_native_product(encode_staged_native_product(&function, &[])?)?;
+    assert_eq!(
+        encode_staged_native_product(&restored, &restored_externals, &mut shapes)?,
+        bytes
+    );
+    let placed_bytes = encode_staged_native_product(&function, &[], &mut shapes)?;
+    let (placed, empty) = decode_staged_native_product(placed_bytes, shapes.authority()?)?;
     assert!(placed == function && empty.is_empty());
     let earlier = postcard::to_allocvec(&(&function, &externals)).map_err(|why| why.to_string())?;
-    assert!(decode_staged_native_product(earlier).is_err());
-    assert!(decode_staged_native_product(bytes[..bytes.len() - 1].to_vec()).is_err());
+    assert!(decode_staged_native_product(earlier, shapes.authority()?).is_err());
+    assert!(decode_staged_native_product(bytes[..bytes.len() - 1].to_vec(), shapes.authority()?).is_err());
     let mut trailing = bytes.clone();
     trailing.push(0);
-    assert!(decode_staged_native_product(trailing).is_err());
-    assert!(decode_staged_native_product(crate::staged_native_product_schema()?).is_err());
+    assert!(decode_staged_native_product(trailing, shapes.authority()?).is_err());
+    assert!(decode_staged_native_product(crate::staged_native_product_schema()?, shapes.authority()?).is_err());
     assert_eq!(
         crate::records::native_handoff_fields::staged_dictionary_preparations(),
         prepared

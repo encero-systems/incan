@@ -94,6 +94,25 @@ pub(crate) fn function_name_with_overloads(
     }
 }
 
+/// The native name [`function_name`] gives a plain function of another module than the unit's entry, from its written
+/// signature alone: a Rust crate that shares the unit declares the function before its body is checked.
+pub fn written_function_name(
+    identity: &CanonicalSymbolId,
+    parameters: &[IncanType],
+    result: &IncanType,
+) -> Option<String> {
+    let owner = canonical_module_identity(identity)?;
+    let name = identity.declaration_name.as_str();
+    free_frame_name(
+        name,
+        identity,
+        false,
+        &module_prefix(&owner),
+        |_| false,
+        || signature_parts(name, identity, (parameters.len(), parameters.iter()), result),
+    )
+}
+
 /// Lend a callable's symbol component even when its visible entry keeps an unqualified source name.
 pub(crate) fn callable_binding_component(body: &Body, identity: &CanonicalSymbolId) -> String {
     match identity.kind {

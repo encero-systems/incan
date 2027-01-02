@@ -1,0 +1,404 @@
+"""Request-owned canonical text fragments; expansion belongs only to a cursor or an explicit render."""
+
+from rust::std::mem import size_of
+from rust::std::primitive import usize
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.hash import sha256
+from loaf.primitives.hex import hexlify
+from loaf.primitives.text import encode_utf8
+
+
+model SpellingPart:
+    """One ASCII literal or concatenation of earlier parts, with its checked expanded octet count."""
+
+    text: str
+    children: list[int]
+    length: int
+
+
+pub class SpellingCursor:
+    """A traversal stack borrows the plan during each call; it owns no expanded text or copied graph."""
+
+    pending: list[int]
+    visits: int = 0
+
+    @staticmethod
+    pub def create(root: int) -> Self:
+        """Start at an already validated fragment index without exposing mutable graph storage."""
+        return SpellingCursor(pending=[root])
+
+    pub def push(mut self, index: int, mut budget: Budget) -> Result[None, CrumbError]:
+        """Retain one pending graph edge after charging its stack storage."""
+        budget.charge_bytes(8)?
+        self.pending.append(index)
+        return Ok(None)
+
+    pub def visit_count(self) -> int:
+        """Return this cursor's actual traversed fragment count without exposing its mutable work queue."""
+        return self.visits
+
+    pub def next(mut self, plan: Borrowed[SpellingPlan], mut budget: Budget) -> Result[Option[str], CrumbError]:
+        """Return one bounded ASCII literal, charging every visited edge before extending the stack."""
+        while len(self.pending) > 0:
+            budget.charge_elements(1)?
+            self.visits += 1
+            # Copy the scalar index before removing its borrowed stack slot.
+            index = self.pending[len(self.pending) - 1] + 0
+            self.pending.pop()
+            if let Some(text) = plan.expand(index, self, budget)?:
+                return Ok(Some(text))
+        return Ok(None)
+
+
+pub class SpellingPlan:
+    """Intern exact literal and child-index sequences within one request, never by untrusted nominal keys."""
+
+    parts: list[SpellingPart]
+    interned: dict[str, int]
+    digests: dict[int, str]
+    hex_parts: dict[int, int]
+    root: int = 0
+    node_visits: int = 0
+    digest_computations: int = 0
+    digest_visits: int = 0
+    digest_bytes: int = 0
+
+    @staticmethod
+    pub def create() -> Self:
+        """Start a plan whose root is assigned only after complete validation succeeds."""
+        return SpellingPlan(parts=[], interned={}, digests={}, hex_parts={})
+
+    @staticmethod
+    pub def from_literal(text: str, mut budget: Budget) -> Result[Self, CrumbError]:
+        """Retain one fixed ASCII discriminator in the same comparison carrier as a selector."""
+        mut plan = SpellingPlan.create()
+        root = plan.literal(text, budget)?
+        plan.select_root(root)
+        return Ok(plan)
+
+    pub def select_root(mut self, root: int) -> None:
+        """Publish the root only after the canonical grammar traversal completes successfully."""
+        self.root = root
+
+    pub def part_length(self, root: int) -> int:
+        """Read an admitted component's exact expanded octet count without changing the selected root."""
+        return self.parts[root].length
+
+    pub def text(mut self, value: str, mut budget: Budget) -> Result[int, CrumbError]:
+        """Split an already-owned fixed-size key or token into the cursor's at-most-32-byte literals."""
+        mut count = len(value) // 32
+        if len(value) % 32 != 0:
+            count += 1
+        charge_scratch(count, int(size_of[int]()), budget)?
+        mut children: list[int] = []
+        mut offset = 0
+        while offset < len(value):
+            end = min([offset + 32, len(value)])
+            children.append(self.literal(value[offset:end], budget)?)
+            offset = end
+        return self.group(children, budget)
+
+    pub def hexadecimal(mut self, root: int, mut budget: Budget) -> Result[int, CrumbError]:
+        """Map each reachable fragment to hex once, preserving shared edges and retaining no expanded K or N."""
+        charge_scratch(1, int(size_of[int]()), budget)?
+        mut pending: list[int] = [root]
+        while len(pending) > 0:
+            budget.charge_elements(1)?
+            index = pending[len(pending) - 1] + 0
+            if index in self.hex_parts:
+                pending.pop()
+                continue
+            mut ready = true
+            for child in self.parts[index].children:
+                if child not in self.hex_parts:
+                    budget.charge_bytes(8)?
+                    pending.append(child)
+                    ready = false
+            if not ready:
+                continue
+            charge_scratch(len(self.parts[index].children), int(size_of[int]()), budget)?
+            mut children: list[int] = []
+            for child in self.parts[index].children:
+                children.append(self.hex_parts[child])
+            converted = match len(children) == 0:
+                true => self.hex_literal(index, budget)?
+                false => self.group(children, budget)?
+            self.hex_parts[index] = converted
+            pending.pop()
+        return Ok(self.hex_parts[root])
+
+    def hex_literal(mut self, index: int, mut budget: Budget) -> Result[int, CrumbError]:
+        """Charge the bounded token copies before constructing its ASCII hexadecimal fragments."""
+        budget.charge_bytes(len(self.parts[index].text) * 4)?
+        token = self.parts[index].text.clone()
+        return self.text(hexlify(encode_utf8(token)), budget)
+
+    pub def matches(self, other: Borrowed[SpellingPlan], mut budget: Budget) -> Result[bool, CrumbError]:
+        """Use byte equality rather than digest equality as evidence for selector compatibility."""
+        if self.length() != other.length():
+            return Ok(false)
+        return Ok(self.compare_to(other, budget)? == 0)
+
+    pub def compare_to(self, other: Borrowed[SpellingPlan], mut budget: Budget) -> Result[int, CrumbError]:
+        """Compare independently admitted roots without constructing either complete spelling."""
+        return compare_parts(self, self.root, other, other.root, budget)
+
+    pub def compare_hex_bytes(self, value: bytes, mut budget: Budget) -> Result[int, CrumbError]:
+        """Compare a hex K plan to already-stored raw K bytes, encoding only one bounded input slice at a time."""
+        mut cursor = self.cursor()
+        mut offset = 0
+        loop:
+            chunk = match cursor.next(self, budget)?:
+                Some(text) => text
+                None => break
+            if len(chunk) % 2 != 0:
+                return Err(CrumbError.invalid_input("hex selector fragment width"))
+            width = len(chunk) // 2
+            end = min([offset + width, len(value)])
+            budget.charge_bytes((end - offset) * 3)?
+            budget.charge_elements(width)?
+            actual = hexlify(value[offset:end])
+            if chunk < actual:
+                return Ok(-1)
+            if chunk > actual:
+                return Ok(1)
+            offset = end
+        if offset < len(value):
+            return Ok(-1)
+        return Ok(0)
+
+    pub def root_digest(mut self, mut budget: Budget) -> Result[str, CrumbError]:
+        """Return a bounded index key; callers must still compare bytes when keys match."""
+        return self.digest(self.root, budget)
+
+    pub def length(self) -> int:
+        """Return the already-checked expanded byte length; canonical fragments contain only ASCII."""
+        return self.parts[self.root].length
+
+    pub def fragment_count(self) -> int:
+        """Expose retained graph size for bounded-work controls without expanding its text."""
+        return len(self.parts)
+
+    pub def work_counts(self) -> tuple[int, int, int, int]:
+        """Report input visits, actual completed digests, digest-cursor visits and hashed bytes without conflating them."""
+        return (self.node_visits, self.digest_computations, self.digest_visits, self.digest_bytes)
+
+    pub def record_node(mut self) -> None:
+        """Count one actual grammar input dispatch, independently of exact fragment interning and digest reuse."""
+        self.node_visits += 1
+
+    pub def cursor(self) -> SpellingCursor:
+        """Start an independent traversal while retaining this request's immutable fragment graph."""
+        return SpellingCursor.create(self.root)
+
+    pub def expand(
+        self, index: int, mut cursor: SpellingCursor, mut budget: Budget,
+    ) -> Result[Option[str], CrumbError]:
+        """Lend one private node to a cursor, copying at most one charged 32-byte token and no child lists."""
+        part: Borrowed[SpellingPart] = self.parts[index]
+        if len(part.children) == 0:
+            if part.text != "":
+                budget.charge_bytes(len(part.text))?
+                return Ok(Some(part.text.clone()))
+        else:
+            budget.charge_elements(len(part.children))?
+            for offset in range(len(part.children)):
+                cursor.push(part.children[len(part.children) - 1 - offset], budget)?
+        return Ok(None)
+
+    pub def literal(mut self, text: str, mut budget: Budget) -> Result[int, CrumbError]:
+        """Intern a printable ASCII grammar token, enforcing the byte-length and zero-free cursor invariant."""
+        if len(text) > 32:
+            return Err(CrumbError.invalid_input("spelling fragment length"))
+        budget.charge_bytes(len(text) + 1)?
+        for index in range(len(text)):
+            budget.charge_elements(1)?
+            if text[index] < " " or text[index] > "~":
+                return Err(CrumbError.invalid_input("non-ASCII spelling fragment"))
+        key = "t" + text
+        if key in self.interned:
+            return Ok(self.interned[key])
+        budget.charge_elements(1)?
+        budget.charge_bytes(len(text))?
+        index = len(self.parts)
+        self.parts.append(SpellingPart(text=text, children=[], length=len(text)))
+        self.interned[key] = index
+        return Ok(index)
+
+    pub def compose(
+        mut self, prefix: str, parts: list[int], separator: str, suffix: str, mut budget: Budget,
+    ) -> Result[int, CrumbError]:
+        """Admit every child-index slot before materializing composition scratch, then check its expanded length."""
+        mut count = len(parts)
+        if separator != "" and count > 0:
+            if count - 1 > 9223372036854775807 - count:
+                return Err(CrumbError.limit("bytes"))
+            count += count - 1
+        mut extra = 0
+        if prefix != "":
+            extra += 1
+        if suffix != "":
+            extra += 1
+        if extra > 9223372036854775807 - count:
+            return Err(CrumbError.limit("bytes"))
+        charge_scratch(count + extra, int(size_of[int]()), budget)?
+        mut children: list[int] = []
+        if prefix != "":
+            children.append(self.literal(prefix, budget)?)
+        for index in range(len(parts)):
+            budget.charge_elements(1)?
+            if index > 0 and separator != "":
+                children.append(self.literal(separator, budget)?)
+            children.append(parts[index])
+        if suffix != "":
+            children.append(self.literal(suffix, budget)?)
+        return self.group(children, budget)
+
+    def group(mut self, children: list[int], mut budget: Budget) -> Result[int, CrumbError]:
+        """Equal child identities are exact equality evidence, independent of any digest collision."""
+        if len(children) == 1:
+            return Ok(children[0])
+        if len(children) == 0:
+            return self.literal("", budget)
+        charge_scratch(len(children), int(size_of[str]()), budget)?
+        mut length = 0
+        mut key_size = len(children)
+        mut identities: list[str] = []
+        for child in children:
+            budget.charge_bytes(21)?
+            size = self.parts[child].length
+            if size > 9223372036854775807 - length:
+                return Err(CrumbError.limit("spelling length"))
+            length += size
+            identity = str(child)
+            if len(identity) > 9223372036854775807 - key_size:
+                return Err(CrumbError.limit("bytes"))
+            key_size += len(identity)
+            identities.append(identity)
+        # Joining identities and adding the grammar prefix own separate bounded key buffers.
+        charge_scratch(key_size, 2, budget)?
+        key = "g" + ",".join(identities)
+        if key in self.interned:
+            return Ok(self.interned[key])
+        budget.charge_elements(1)?
+        index = len(self.parts)
+        self.parts.append(SpellingPart(text="", children=children, length=length))
+        self.interned[key] = index
+        return Ok(index)
+
+    pub def digest(mut self, root: int, mut budget: Budget) -> Result[str, CrumbError]:
+        """Hash the required expanded octets incrementally, returning the existing lowercase union sort key."""
+        budget.charge_elements(1)?
+        if root in self.digests:
+            return Ok(self.digests[root])
+        mut hasher = sha256.new()
+        mut cursor = SpellingCursor.create(root)
+        mut streamed = 0
+        loop:
+            chunk = match cursor.next(self, budget)?:
+                Some(text) => text
+                None => break
+            budget.charge_bytes(len(chunk))?
+            streamed += len(chunk)
+            hasher.update(encode_utf8(chunk))
+        budget.charge_bytes(96)?
+        digest = hexlify(hasher.finalize_bytes())
+        self.digests[root] = digest
+        self.digest_computations += 1
+        self.digest_visits += cursor.visit_count()
+        self.digest_bytes += streamed
+        return Ok(digest)
+
+    pub def compare(self, left: int, right: int, mut budget: Budget) -> Result[int, CrumbError]:
+        """Compare exact expanded ASCII bytes only when digests tie; no member spelling is retained."""
+        if left == right:
+            return Ok(0)
+        return compare_parts(self, left, self, right, budget)
+
+    pub def ordered_union(mut self, parts: list[int], nominal: bool, mut budget: Budget) -> Result[list[int], CrumbError]:
+        """Admit key, sorted-view, ordered-key and result slots before ordering admitted union members."""
+        # Admit two owned digest-key vectors, the sorted pointer view and its sort scratch, then result indices.
+        pair_width = int(size_of[tuple[str, int]]()) + 64
+        charge_scratch(len(parts), pair_width * 2 + int(size_of[usize]()) * 2 + int(size_of[int]()), budget)?
+        mut keyed: list[tuple[str, int]] = []
+        for part in parts:
+            budget.charge_elements(1)?
+            keyed.append((self.digest(part, budget)?, part))
+        mut ordered: list[tuple[str, int]] = []
+        for pair in sorted(keyed):
+            mut at = len(ordered)
+            while at > 0 and ordered[at - 1][0] == pair[0]:
+                order = self.compare(ordered[at - 1][1], pair[1], budget)?
+                if nominal and order == 0:
+                    return Err(CrumbError.invalid_input("ambiguous union selector"))
+                if order <= 0:
+                    break
+                at -= 1
+            ordered.append(pair)
+            mut end = len(ordered) - 1
+            while end > at:
+                ordered[end] = ordered[end - 1]
+                end -= 1
+            ordered[at] = pair
+        return Ok([pair[1] for pair in ordered])
+
+    pub def render(self, mut budget: Budget) -> Result[str, CrumbError]:
+        """Only a caller explicitly requesting spelling allocates its complete expanded text."""
+        budget.charge_bytes(self.length())?
+        mut cursor = self.cursor()
+        mut chunks: list[str] = []
+        loop:
+            chunk = match cursor.next(self, budget)?:
+                Some(text) => text
+                None => break
+            budget.charge_bytes(len(chunk))?
+            charge_scratch(1, int(size_of[str]()), budget)?
+            chunks.append(chunk)
+        return Ok("".join(chunks))
+
+
+pub def compare_parts(
+    left: Borrowed[SpellingPlan], left_root: int, right: Borrowed[SpellingPlan], right_root: int, mut budget: Budget,
+) -> Result[int, CrumbError]:
+    """Compare two validated plans across fragment boundaries, charging work before every byte comparison."""
+    mut left_cursor = SpellingCursor.create(left_root)
+    mut right_cursor = SpellingCursor.create(right_root)
+    mut left_text = ""
+    mut right_text = ""
+    mut left_at = 0
+    mut right_at = 0
+    loop:
+        if left_at == len(left_text):
+            left_text = match left_cursor.next(left, budget)?:
+                Some(text) => text
+                None => ""
+            left_at = 0
+        if right_at == len(right_text):
+            right_text = match right_cursor.next(right, budget)?:
+                Some(text) => text
+                None => ""
+            right_at = 0
+        if left_text == "" or right_text == "":
+            if left_text == right_text:
+                return Ok(0)
+            if left_text == "":
+                return Ok(-1)
+            return Ok(1)
+        count = min([len(left_text) - left_at, len(right_text) - right_at])
+        budget.charge_bytes(count)?
+        left_piece = left_text[left_at:left_at + count]
+        right_piece = right_text[right_at:right_at + count]
+        if left_piece < right_piece:
+            return Ok(-1)
+        if left_piece > right_piece:
+            return Ok(1)
+        left_at += count
+        right_at += count
+
+
+def charge_scratch(count: int, width: int, mut budget: Budget) -> Result[None, CrumbError]:
+    """Admit an owned scratch collection's slots before allocation, with checked native-size multiplication."""
+    if count < 0 or width <= 0 or count > 9223372036854775807 // width:
+        return Err(CrumbError.limit("bytes"))
+    return budget.charge_bytes(count * width)

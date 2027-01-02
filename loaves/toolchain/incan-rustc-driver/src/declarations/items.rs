@@ -255,14 +255,15 @@ fn generated_module(span: Span) -> Box<ast::Item> {
     module
 }
 
-/// Project the written Incan declarations before Rust expansion. The mixed continuation adds lifted callables after
-/// checking bodies.
+/// Project the written Incan declarations before Rust expansion, each at the crate root under its source name. The
+/// mixed continuation adds lifted callables after checking bodies.
 pub(crate) fn mixed_items(
     krate: &mut ast::Crate,
-    plan: &crate::plan::Plan,
+    written: &crate::rust_imports::MixedWrittenDeclarations,
     attributes: &ast::attr::AttrIdGenerator,
     declaration_spans: Option<&std::collections::BTreeMap<String, Span>>,
 ) -> Result<(), crate::error::PlanError> {
+    let plan = &written.plan;
     let span = krate.spans.inner_span;
     let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
     let declarations = DeclarationInputs::from_plan(plan, &indexes);
@@ -277,6 +278,13 @@ pub(crate) fn mixed_items(
             None,
             owner,
         )?);
+    }
+    for (source, native) in &written.source_names {
+        krate.items.push(crate::library_exports::public_use(
+            source,
+            &format!("crate::{native}"),
+            span,
+        ));
     }
     for model in &plan.models {
         krate.items.extend(model_items(plan, model, attributes, span)?);

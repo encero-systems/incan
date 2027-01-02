@@ -17,67 +17,114 @@
 //! ```
 
 use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::fmt;
+use core::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 
 use incan_frozen_index::{Fingerprint, FrozenKey, candidates};
 
-/// Represent an immutable string baked into the binary.
+/// Represent immutable text over baked data or a deferred program-lifetime allocation.
 ///
-/// The carrier borrows a program-lifetime string and is suitable for module-level constant initializers.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FrozenStr(&'static str);
+/// Copying this handle never evaluates or copies its text. A deferred cell is forced only when an operation observes
+/// the text, and owns its resulting string for the rest of the program. The native MIR adapters implement this
+/// concrete const carrier boundary; text producers and canonical spelling remain Incan-authored.
+#[derive(Clone, Copy)]
+pub struct FrozenStr(&'static str, Option<&'static LazyLock<String>>);
 
 impl FrozenStr {
     /// Construct a frozen string from a program-lifetime string slice.
     pub const fn new(value: &'static str) -> Self {
-        Self(value)
+        Self(value, None)
     }
 
-    /// Return the underlying string slice.
-    pub const fn as_str(&self) -> &'static str {
-        self.0
+    /// Retain a deferred producer without forcing it. The shared cell owns its text for the program's lifetime.
+    pub const fn deferred(value: &'static LazyLock<String>) -> Self {
+        Self("", Some(value))
+    }
+
+    /// Lend the immutable text, initializing a deferred cell at most once across all copies and threads.
+    pub fn as_str(&self) -> &'static str {
+        match self.1 {
+            Some(value) => LazyLock::force(value).as_str(),
+            None => self.0,
+        }
     }
 
     /// Return the string length in bytes.
-    pub const fn len(&self) -> usize {
-        self.0.len()
+    pub fn len(&self) -> usize {
+        self.as_str().len()
     }
 
     /// Return whether the string is empty.
-    pub const fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+}
+
+impl PartialEq for FrozenStr {
+    /// Compare text contents independently of their eager or deferred storage.
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for FrozenStr {}
+
+impl Hash for FrozenStr {
+    /// Hash the observed text with the same encoding as an ordinary string slice.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialOrd for FrozenStr {
+    /// Order immutable text by contents, including when either handle starts deferred.
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FrozenStr {
+    /// Preserve the ordinary lexicographic string order across both storage forms.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
     }
 }
 
 impl fmt::Debug for FrozenStr {
+    /// Format text with the escaping and quotation of a string slice.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, formatter)
+        fmt::Debug::fmt(self.as_str(), formatter)
     }
 }
 
 impl fmt::Display for FrozenStr {
+    /// Display the text contents, evaluating a deferred producer when needed.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
 impl AsRef<str> for FrozenStr {
+    /// Lend the immutable text through Rust's shared-string boundary.
     fn as_ref(&self) -> &str {
-        self.0
+        self.as_str()
     }
 }
 
 /// Let a frozen-text key answer a lookup through a borrowed text probe.
 impl Borrow<str> for FrozenStr {
+    /// Preserve content-based lookup when a frozen-text key is queried through a borrowed string.
     fn borrow(&self) -> &str {
-        self.0
+        self.as_str()
     }
 }
 
 impl FrozenKey for FrozenStr {
     /// Match the fingerprint of the baked UTF-8 bytes.
     fn fingerprint_into(&self, state: &mut Fingerprint) {
-        self.0.fingerprint_into(state);
+        self.as_str().fingerprint_into(state);
     }
 }
 
@@ -122,12 +169,14 @@ impl FrozenBytes {
 }
 
 impl fmt::Debug for FrozenBytes {
+    /// Retain the carrier name and exact byte slice in diagnostic formatting.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("FrozenBytes").field(&self.0).finish()
     }
 }
 
 impl fmt::Display for FrozenBytes {
+    /// Render a byte literal with explicit escapes for delimiters and non-graphic octets.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("b\"")?;
         for byte in self.0 {
@@ -144,6 +193,7 @@ impl fmt::Display for FrozenBytes {
 }
 
 impl AsRef<[u8]> for FrozenBytes {
+    /// Borrow the immutable backing bytes without copying their payload.
     fn as_ref(&self) -> &[u8] {
         self.0
     }
@@ -152,6 +202,7 @@ impl AsRef<[u8]> for FrozenBytes {
 impl core::ops::Index<usize> for FrozenBytes {
     type Output = u8;
 
+    /// Borrow one octet; indexing outside the backing slice panics.
     fn index(&self, index: usize) -> &Self::Output {
         &self.0[index]
     }
@@ -267,14 +318,13 @@ impl<T: 'static> core::ops::Index<usize> for FrozenList<T> {
     }
 }
 
-// Clippy can suggest eliding `'a` here, but this `IntoIterator` impl needs a named lifetime because it is referenced
-// in the associated types (`Item` / `IntoIter`). Keeping `'a` explicit makes the relationship between
-// `&FrozenList<T>` and the yielded `&T` clear.
+// The named lifetime relates the borrowed FrozenList handle to yielded element references in the associated types.
 #[allow(clippy::needless_lifetimes)]
 impl<'a, T: 'static> IntoIterator for &'a FrozenList<T> {
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
 
+    /// Lend each element for the wrapper borrow without copying the backing payload.
     fn into_iter(self) -> Self::IntoIter {
         self.data.iter()
     }
@@ -287,6 +337,7 @@ impl<T: 'static> IntoIterator for FrozenList<T> {
     type Item = &'static T;
     type IntoIter = core::slice::Iter<'static, T>;
 
+    /// Consume the handle while retaining program-lifetime references to its shared elements.
     fn into_iter(self) -> Self::IntoIter {
         self.data.iter()
     }
@@ -306,6 +357,7 @@ mod tests {
     static FLOATS: [f64; 1] = [100.0];
     static ENTRIES: [(FrozenStr, f64); 1] = [(FrozenStr::new("n"), 100.0)];
 
+    /// Frozen slices preserve the collection helper contract without allocating a mutable list.
     #[test]
     fn frozen_list_coerces_to_slice_for_runtime_helpers() {
         let numbers = FrozenList::new(&NUMS);
@@ -395,10 +447,36 @@ mod tests {
         assert_eq!(needle.hashes.get(), 2);
     }
 
+    /// Preserve display shapes and content-based observations while a copied deferred handle initializes only once.
     #[test]
     fn frozen_values_match_mutable_display_shapes_issue1838() {
+        use core::hash::{Hash, Hasher};
+        use std::collections::hash_map::DefaultHasher;
+        use std::sync::LazyLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static INITIALIZATIONS: AtomicUsize = AtomicUsize::new(0);
+        static TEXT: LazyLock<String> = LazyLock::new(|| {
+            INITIALIZATIONS.fetch_add(1, Ordering::Relaxed);
+            String::from("x")
+        });
+        let deferred = FrozenStr::deferred(&TEXT);
+        let copied = deferred;
+        assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 0);
         assert_eq!(format!("{:?}", FrozenStr::new("x")), "\"x\"");
         assert_eq!(format!("{:?}", Some(FrozenStr::new("x"))), "Some(\"x\")");
+        assert_eq!(format!("{deferred:?}"), "\"x\"");
+        assert_eq!(format!("{copied}"), "x");
+        assert_eq!(copied, FrozenStr::new("x"));
+        assert!(copied < FrozenStr::new("y"));
+        assert_eq!(copied.len(), 1);
+        assert!(!copied.is_empty());
+        let mut eager_hash = DefaultHasher::new();
+        let mut deferred_hash = DefaultHasher::new();
+        FrozenStr::new("x").hash(&mut eager_hash);
+        copied.hash(&mut deferred_hash);
+        assert_eq!(eager_hash.finish(), deferred_hash.finish());
+        assert_eq!(INITIALIZATIONS.load(Ordering::Relaxed), 1);
         assert_eq!(format!("{}", FrozenList::new(&NAMES)), "[\"a\", \"b\"]");
         assert_eq!(format!("{}", FrozenList::new(&FLOATS)), "[100.0]");
         assert_eq!(format!("{}", FrozenSet::new(&NAMES)), "{\"a\", \"b\"}");

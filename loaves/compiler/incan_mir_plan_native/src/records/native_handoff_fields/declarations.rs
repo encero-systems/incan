@@ -6,9 +6,8 @@ use crate::plan::{
 };
 
 use super::{
-    capture_native_basic_block, capture_native_callee, capture_native_local, capture_native_parameter,
-    capture_native_source_span, restore_native_basic_block, restore_native_callee, restore_native_local,
-    restore_native_parameter, restore_native_source_span,
+    capture_native_callee, capture_native_local, capture_native_parameter, capture_native_source_span,
+    restore_native_callee, restore_native_local, restore_native_parameter, restore_native_source_span,
 };
 
 /// Require the sole recursive referent represented by a declared one-element list.
@@ -20,6 +19,14 @@ fn one<T>(values: Vec<T>) -> Result<T, String> {
 
 /// Borrow each Function fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_function(value: &Function) -> Result<internal_models::NativeFunction, String> {
+    capture_native_function_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub fn capture_native_function_with_callees(
+    value: &Function,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeFunction, String> {
     let Function {
         name,
         parameters,
@@ -46,11 +53,11 @@ pub fn capture_native_function(value: &Function) -> Result<internal_models::Nati
         locals: locals.iter().map(capture_native_local).collect::<Result<_, String>>()?,
         blocks: blocks
             .iter()
-            .map(capture_native_basic_block)
+            .map(|value| super::calls::capture_native_basic_block_with_callees(value, callees))
             .collect::<Result<_, String>>()?,
         span: capture_native_source_span(span)?,
         is_async: *is_async,
-        future_callee: future_callee.as_ref().map(capture_native_callee).transpose()?,
+        future_callee: future_callee.as_ref().map(&mut *callees).transpose()?,
         attributes: attributes
             .iter()
             .map(capture_native_native_attribute)
@@ -71,6 +78,14 @@ pub fn capture_native_function(value: &Function) -> Result<internal_models::Nati
 
 /// Move admitted Function facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_function(value: internal_models::NativeFunction) -> Result<Function, String> {
+    restore_native_function_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub fn restore_native_function_with_callees(
+    value: internal_models::NativeFunction,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<Function, String> {
     Ok(Function {
         name: value.name,
         parameters: value
@@ -87,11 +102,11 @@ pub fn restore_native_function(value: internal_models::NativeFunction) -> Result
         blocks: value
             .blocks
             .into_iter()
-            .map(restore_native_basic_block)
+            .map(|value| super::calls::restore_native_basic_block_with_callees(value, callees))
             .collect::<Result<_, String>>()?,
         span: restore_native_source_span(value.span)?,
         is_async: value.is_async,
-        future_callee: value.future_callee.map(restore_native_callee).transpose()?,
+        future_callee: value.future_callee.map(&mut *callees).transpose()?,
         attributes: value
             .attributes
             .into_iter()

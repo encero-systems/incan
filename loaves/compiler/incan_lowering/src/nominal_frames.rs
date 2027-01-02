@@ -17,6 +17,7 @@ use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::constructor_fields::ConstructorFields;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::{RecordedLayouts, RecordedNominalFrame};
+use crate::stored_members::{is_reflection_member, reflected_type};
 use crate::type_parameters::{
     UNBOUND_TYPE_PARAMETER, indexed_associated_type_arguments, instantiated_layout_types, substitute,
 };
@@ -115,7 +116,8 @@ impl<'a> NominalFrame<'a> {
         (0..count).map(|index| self.local_type(index))
     }
 
-    /// Visit declaration-owned argument types even when a data-free operand has no local of its own.
+    /// Visit declaration-owned argument types even when a data-free operand has no local of its own, then the types
+    /// this frame asks a generated member to describe.
     /// Retained frames lend the same recorded demands instead of reopening executable statements.
     pub(crate) fn visit_argument_types(
         &self,
@@ -135,12 +137,40 @@ impl<'a> NominalFrame<'a> {
                         visit(ty)?;
                     }
                 }
+                self.visit_reflected_types(visit)
+            }
+            Self::Authored(body) => {
+                visit_carrier_reads(body, constructors, &mut |read| match read {
+                    CarrierRead::Argument(ty) => visit(&ty),
+                    _ => Ok(()),
+                })?;
+                self.visit_reflected_types(visit)
+            }
+        }
+    }
+
+    /// Visit each type whose generated `__shape__`, `__fields__` or `__class_name__` this frame's template calls, as
+    /// the template writes it. No local has to name such a type, so without this its closed instance has no layout.
+    pub(crate) fn visit_reflected_types(
+        &self,
+        visit: &mut impl FnMut(&IncanType) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Projected(_, facts) | Self::Instantiated { facts: Some(facts), .. } => {
+                for member in &facts.demands.members {
+                    if let FrameMemberReceiver::Token(ty) = &member.receiver
+                        && is_reflection_member(&member.target)
+                    {
+                        visit(ty)?;
+                    }
+                }
                 Ok(())
             }
-            Self::Authored(body) => visit_carrier_reads(body, constructors, &mut |read| match read {
-                CarrierRead::Argument(ty) => visit(&ty),
-                _ => Ok(()),
-            }),
+            Self::Authored(body) | Self::Instantiated { template: body, .. } => {
+                visit_nominal_calls(&body.block.stmts, &mut |callee, arguments| {
+                    reflected_type(callee, arguments).map_or(Ok(()), |(_, ty)| visit(ty))
+                })
+            }
         }
     }
 
@@ -233,7 +263,7 @@ pub(crate) fn whole_slot(place: &Place) -> Option<usize> {
 
 /// Capture the same selected receiver input in a form that can be resolved after specialization.
 pub(crate) fn member_read(callee: &Callee, args: &[ArgumentElement]) -> Option<FrameMemberRead> {
-    if let Some((target, receiver)) = crate::stored_members::checked_shape_receiver(callee, args) {
+    if let Some((target, receiver)) = reflected_type(callee, args) {
         return Some(FrameMemberRead {
             target: target.clone(),
             receiver: FrameMemberReceiver::Token(receiver.clone()),

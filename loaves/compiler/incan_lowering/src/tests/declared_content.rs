@@ -665,6 +665,7 @@ fn codecs_validating_constructors_and_shapes_follow_their_content() -> Result<()
             assert_eq!(taken(&edited, |frame| take(frame, &edited.0))?.1 == input, value == 1);
         }
     }
+    compact_shape_graphs_keep_repeated_edges_and_recursive_ancestors()?;
     super::validated_content::constructors_record_only_their_consumed_contract()?;
     Ok(())
 }
@@ -811,4 +812,128 @@ fn every_declared_fact_says_how_its_readers_stay_current() {
                          type_parameters: _,      // the native type
                          type_parameter_count: _, // the native type
                      }| ();
+}
+
+/// A two-child thirty-level graph retains declarations once even though its public text has a billion paths.
+fn compact_shape_graphs_keep_repeated_edges_and_recursive_ancestors() -> Result<(), String> {
+    use crate::stored_shapes::stored_shape;
+    use incan_mir_plan_native::ShapeText;
+
+    let mut module = BodyIrModule::declarations_only("app".into());
+    for level in 0..=30 {
+        let name = format!("Level{level}");
+        let mut declaration = nominal(identity(&name, SemanticSourceTargetKind::Model, level), &name, &[]);
+        let mut metadata = Vec::new();
+        if level < 30 {
+            for (position, name) in ["left", "right"].iter().enumerate() {
+                declaration.fields.push((*name).into());
+                declaration
+                    .field_types
+                    .push(IncanType::Named(format!("Level{}", level + 1)));
+                declaration
+                    .field_identities
+                    .push(identity(name, SemanticSourceTargetKind::Field, position));
+                metadata.push(FieldMetadata {
+                    name: (*name).into(),
+                    record_identity: vec![
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        u8::try_from(position + 1).map_err(|error| error.to_string())?,
+                    ],
+                    record_canonical: true,
+                    renamed_from: Vec::new(),
+                    renamed_from_lifecycle: None,
+                    position,
+                    default_is_empty: false,
+                    alias: None,
+                    description: None,
+                    type_name: format!("Level{}", level + 1),
+                    has_default: false,
+                });
+            }
+        }
+        declaration.reflection_metadata = Some(metadata);
+        module.nominal_declarations.push(declaration);
+    }
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    let shape = stored_shape(&module, &constructors, &IncanType::Named("Level0".into()))?;
+    shape.validate_spelling_graph()?;
+    // Thirty-one nominal/body pairs and sixty field fragments; no field expands its child into stored text.
+    assert_eq!(shape.spelling_graph.len(), 122);
+    let text_bytes = shape
+        .spelling_graph
+        .iter()
+        .map(|node| match &node.value {
+            ShapeText::Text(text) => text.len(),
+            ShapeText::Sequence(prefix, separator, suffix, _) => prefix.len() + separator.len() + suffix.len(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    assert!(text_bytes < 4_000, "expanded text entered the graph: {text_bytes}");
+    assert!(postcard::to_stdvec(&shape).map_err(|error| error.to_string())?.len() < 32_000);
+
+    // Recursive nominal edges are finite and target-width absence propagates through a cycle in linear work.
+    module.nominal_declarations[30].fields = vec!["next".into()];
+    module.nominal_declarations[30].field_types = vec![IncanType::Named("Level0".into())];
+    let mut recursive_field = module.nominal_declarations[0]
+        .reflection_metadata
+        .as_ref()
+        .ok_or("missing fields")?[0]
+        .clone();
+    recursive_field.position = 0;
+    module.nominal_declarations[30].reflection_metadata = Some(vec![recursive_field]);
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    let recursive = stored_shape(&module, &constructors, &IncanType::Named("Level0".into()))?;
+    recursive.validate_spelling_graph()?;
+    assert!(recursive.root.spelling.is_some());
+    assert_eq!(recursive.spelling_graph.len(), 123);
+    mixed_generic_carriers_use_one_spelling_anchor(&module)?;
+    module.nominal_declarations[30].field_types[0] = IncanType::Primitive(IncanPrimitiveType::Numeric(
+        incan_lang::lang::types::numerics::NumericTypeId::ISize,
+    ));
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    let target_width = stored_shape(&module, &constructors, &IncanType::Named("Level0".into()))?;
+    assert!(target_width.root.spelling.is_none());
+    Ok(())
+}
+
+/// Closed carrier names and equivalent template applications must close the same recursive ancestor.
+fn mixed_generic_carriers_use_one_spelling_anchor(module: &BodyIrModule) -> Result<(), String> {
+    use incan_mir_plan_native::ShapeText;
+    use incan_semantics_core::body_ir::nominal_carrier_key;
+
+    let mut module = module.clone();
+    let argument = IncanType::Primitive(IncanPrimitiveType::Int);
+    let declaration = &mut module.nominal_declarations[0];
+    declaration.type_parameters = vec!["T".into()];
+    declaration.type_parameter_count = 1;
+    declaration.native_type_arguments = vec![argument.clone()];
+    let base = nominal_carrier_key(&declaration.canonical).ok_or("missing generic carrier identity")?;
+    let carrier = crate::nominal_instances::nominal_symbol(&base, &declaration.native_type_arguments);
+    // A closed layout is named by its specialization and keeps the checker's binding of its template's carrier.
+    let owner = declaration.canonical.clone();
+    declaration.name = carrier.clone();
+    declaration.named_type_identities = nominal(owner.clone(), &carrier, &[(&base, &owner)]).named_type_identities;
+    let generic = IncanType::Generic {
+        base,
+        args: vec![argument],
+    };
+    module.nominal_declarations[30].field_types[0] = generic.clone();
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    let named = crate::stored_shapes::stored_shape(&module, &constructors, &IncanType::Named(carrier))?;
+    let template = crate::stored_shapes::stored_shape(&module, &constructors, &generic)?;
+    assert_eq!(named.spelling_graph, template.spelling_graph);
+    assert_eq!(named.root.spelling, template.root.spelling);
+    assert_eq!(
+        named
+            .spelling_graph
+            .iter()
+            .filter(|node| matches!(node.value, ShapeText::Nominal(_)))
+            .count(),
+        31
+    );
+    Ok(())
 }

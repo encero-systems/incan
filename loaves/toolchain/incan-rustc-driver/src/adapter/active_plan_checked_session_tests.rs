@@ -381,7 +381,7 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
     )?;
     let products = directory.join("native-products");
     let mut bytes = std::fs::read(&products)?;
-    let magic = b"incan.native-products/2\n";
+    let magic = b"incan.native-products/3\n";
     assert!(bytes.starts_with(magic));
     let schema = incan_mir_plan_native::staged_native_product_schema()?;
     let payload = magic

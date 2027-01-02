@@ -518,18 +518,8 @@ fn a_check_reads_its_own_rust_crate() -> Result<(), Failure> {
         &native,
         "pub fn from_rust(added: i64) -> i64 {\n    crate::from_incan() + added\n}\n",
     )?;
-    let mut request = internal_models::MixedRustRequest {
-        root: root.display().to_string(),
-        source: native.display().to_string(),
-        name: "pair_native".into(),
-        edition: "2024".into(),
-        arguments: Vec::new(),
-        environment: Vec::new(),
-        dependencies: Some(program.directory("private")?.join("analysis.d").display().to_string()),
-        analysis_only: true,
-        graph: None,
-        incan_graph: None,
-    };
+    let dependencies = program.directory("private")?.join("analysis.d");
+    let mut request = own_rust_crate_request(&root, &native, &dependencies);
     let path = root.join("request.crumb");
     fs::write(&path, internal_models::encode_mixed_rust_request(&request)?)?;
     let unit = incan_driver::unit::UnitDescription::read(&program.unit).map_err(|error| error.message)?;
@@ -572,7 +562,113 @@ fn a_check_reads_its_own_rust_crate() -> Result<(), Failure> {
     verify_native_check_diagnostics(&root, &native, run)
 }
 
-/// The same request-local collector keeps Rust codes, multiple authored files, uncoded errors and warning severity.
+/// The analysis-only request of a unit whose own Rust crate is the one file `native`.
+fn own_rust_crate_request(root: &Path, native: &Path, dependencies: &Path) -> internal_models::MixedRustRequest {
+    internal_models::MixedRustRequest {
+        root: root.display().to_string(),
+        source: native.display().to_string(),
+        name: "pair_native".into(),
+        edition: "2024".into(),
+        arguments: Vec::new(),
+        environment: Vec::new(),
+        dependencies: Some(dependencies.display().to_string()),
+        analysis_only: true,
+        graph: None,
+        incan_graph: None,
+    }
+}
+
+/// A library with its own Rust crate is checked without the authored inputs its publication needs, from its root and
+/// from one of its modules, which keeps its own name beside `lib.incn`. Rust calls a function of either module by its
+/// source name.
+#[test]
+fn a_library_check_reads_its_own_rust_crate() -> Result<(), Failure> {
+    let root_source = "from rust::pair_native import from_rust\n\n\npub def from_incan() -> int:\n    return 17\n\n\n\
+                       pub def both() -> int:\n    return from_rust(2)\n";
+    let library = SharedLibrary::create_unit("library", ("lib.incn", root_source), &[])?;
+    let root = fs::canonicalize(library.scratch.path())?;
+    let native = root.join("native.rs");
+    fs::write(
+        &native,
+        "pub fn from_rust(added: i64) -> i64 {\n    crate::from_incan() + added\n}\n",
+    )?;
+    let path = root.join("request.crumb");
+    let options = ["--mixed-rust-request".to_owned(), path.display().to_string()];
+    let private = library.directory("private")?;
+    let run = |name: &str, kind, source: &str, selection| -> Result<_, Failure> {
+        let dependencies = private.join(format!("{name}.d"));
+        let request = own_rust_crate_request(&root, &native, &dependencies);
+        fs::write(&path, internal_models::encode_mixed_rust_request(&request)?)?;
+        let mut unit = incan_driver::unit::UnitDescription::read(&library.unit).map_err(|error| error.message)?;
+        unit.kind = kind;
+        unit.source = root.join(source);
+        let products = super::dependencies_with_check_products(&unit, &options, true)?;
+        let (output, _) = super::check_through_build(
+            unit,
+            products,
+            Path::new(&library.sysroot),
+            false,
+            selection,
+            false,
+            None,
+        )?;
+        assert_eq!(output.exit_code, 0, "{name}: {:?}", output.human_message);
+        assert!(
+            dependencies.is_file(),
+            "{name}: the check never finished its Rust analysis"
+        );
+        Ok(())
+    };
+    run("library", super::UnitKind::Library, "lib.incn", None)?;
+
+    // Oven describes a module that is no library root as a program without a declared entry.
+    fs::write(
+        root.join("helper.incn"),
+        "pub def other(n: int) -> int:\n    return n + 1\n",
+    )?;
+    fs::write(&native, "pub fn from_rust(added: i64) -> i64 {\n    17 + added\n}\n")?;
+    let module = Some(CheckSelection::Module(root.join("helper.incn")));
+    run("module", super::UnitKind::Program, "helper.incn", module)?;
+
+    // Both languages call a function of the second module, from a library root and from a program's source.
+    fs::write(
+        &native,
+        "pub fn from_rust(added: i64) -> i64 {\n    crate::from_incan() + crate::other(added)\n}\n",
+    )?;
+    let both = root_source.replace(
+        "\n\n\npub def from_incan",
+        "\nfrom helper import other\n\n\npub def from_incan",
+    );
+    let both = both.replace("from_rust(2)", "from_rust(2) + other(1)");
+    fs::write(root.join("lib.incn"), &both)?;
+    run("modules", super::UnitKind::Library, "lib.incn", None)?;
+    fs::write(root.join("main.incn"), &both)?;
+    let program = Some(CheckSelection::Module(root.join("main.incn")));
+    run("program-modules", super::UnitKind::Program, "main.incn", program)
+}
+
+/// A library build publishes declaration positions, so it refuses to publish them without Oven's authored inputs.
+#[test]
+fn a_library_build_without_authored_inputs_is_refused() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[])?;
+    let output = library.scratch.path().join("libunproven.rlib");
+    let arguments = [
+        library.unit.to_string_lossy().into_owned(),
+        NAME.to_owned(),
+        output.to_string_lossy().into_owned(),
+        library.sysroot.clone(),
+        "--no-codegraph".to_owned(),
+    ];
+    let refusal = match super::compile_unit(&arguments, false, None) {
+        Ok(_) => return Err("the library was published without its authored inputs".into()),
+        Err(error) => error.to_string(),
+    };
+    assert!(refusal.contains("require Oven's authored source inputs"), "{refusal}");
+    assert!(!output.exists(), "the refused library left its archive");
+    Ok(())
+}
+
+/// The same request-local collector keeps Rust codes, multiple authored files and uncoded errors.
 fn verify_native_check_diagnostics(
     root: &Path,
     native: &Path,
@@ -658,19 +754,17 @@ fn verify_native_check_diagnostics(
         "{report}"
     );
 
-    // An uncoded warning is still a warning, and a later check owns a fresh collection.
+    // The shared crate caps Rust's lints, whose findings would include the written Incan declarations, and a later
+    // check owns a fresh collection.
     fs::write(native, "pub fn from_rust(added: i64) -> i64 { 0 }\n")?;
     let output = run(CheckSelection::Module(root.join("main.incn")))?;
-    let report: serde_json::Value = serde_json::from_str(&output.json.ok_or("Rust warning has no report")?)?;
+    assert_eq!(output.exit_code, 0, "{:?}", output.human_message);
+    let report: serde_json::Value = serde_json::from_str(&output.json.ok_or("the passing check has no report")?)?;
     assert_eq!(report["ok"], true, "{report}");
-    let warnings = report["diagnostics"].as_array().ok_or("missing warnings")?;
-    assert!(
-        warnings.iter().any(|item| item["severity"] == "warning"
-            && item["message"]
-                .as_str()
-                .is_some_and(|text| text.contains("unused variable"))),
-        "{report}"
+    assert_eq!(
+        report["diagnostics"].as_array().map(Vec::len),
+        Some(0),
+        "the check kept an earlier diagnostic or reported a lint: {report}"
     );
-    assert!(warnings.iter().all(|item| item["severity"] != "error"), "{report}");
     Ok(())
 }

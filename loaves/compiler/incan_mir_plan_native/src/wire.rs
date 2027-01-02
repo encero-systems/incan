@@ -11,22 +11,26 @@ use std::sync::OnceLock;
 
 // The standard library's native row codec, by the stable names the compiler bindings publish.
 use internal_models_bindings::{
-    MappedView, RowAdmission, RowRead, RowRequest, RowWriteRequest, binary_list_field_views,
-    binary_message as view_error, codec_allowance, create_budget, crumb_message, view_len, view_request,
+    CompilerRecordWork, MappedView, RowAdmission, RowRead, RowRequest, RowWriteRequest, binary_list_field_views,
+    binary_message as view_error, codec_allowance, create_budget, crumb_message, record_work_child,
+    record_work_container, record_work_field, record_work_finish, record_work_leaf, record_work_wire_budget, view_len,
+    view_request,
 };
 use internal_models_native::record_lengths::record_length;
 
 mod family;
+mod rows;
 pub(crate) use family::SchemaFamily;
 #[cfg(test)]
 pub(crate) use family::take_family_input_copies;
+pub(crate) use rows::{decode_graph_row, encode_graph_row, read_wire, write_wire, write_wire_within};
 
 use crate::SpanFile;
 
 /// The largest encoded plan or graph record, in bytes.
 pub(crate) const MAX_RECORD_BYTES: i64 = 67_108_864;
-/// The byte allowance of one graph record write: four times the record byte limit.
-pub(crate) const GRAPH_RECORD_BYTES: i64 = MAX_RECORD_BYTES * 4;
+/// The byte allowance of one graph record read, and the least a write gets: four times the record byte limit.
+const GRAPH_RECORD_BYTES: i64 = MAX_RECORD_BYTES * 4;
 /// Logical element allowance of one record operation.
 const ELEMENTS: i64 = 4_194_304;
 /// Nesting allowance of one record operation.
@@ -599,6 +603,17 @@ impl Budget {
         }
     }
 
+    /// The bound of one graph record write, sized by the value it writes: the writer copies a value again at every
+    /// level around it, so a fixed bound would refuse a large unit's record well below the record byte limit.
+    fn writing(work: &CompilerRecordWork) -> Result<Self, String> {
+        let (bytes, elements) = codec_allowance(&record_work_wire_budget(work)?);
+        Ok(Self {
+            bytes,
+            elements,
+            depth: DEPTH,
+        })
+    }
+
     /// Spend bytes, refusing a negative count or one past the allowance.
     fn charge_bytes(&mut self, count: i64) -> Result<(), CrumbError> {
         if count < 0 {
@@ -719,17 +734,20 @@ fn settle(budget: &mut Budget, used: (i64, i64), category: &str, offset: i64) ->
 
 // ---- Writing ----
 
-/// Write one row through the native writer under the graph record allowance, as `write_rows` does.
-pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<u8>, String> {
-    write_row_within(schema, key, value, Budget::graph())
-}
-
-/// Write one row under `budget`. A refusal at the allowance names what the writer charged and the allowance.
-fn write_row_within(schema: &Schema, key: &[u8], value: Wire, mut budget: Budget) -> Result<Vec<u8>, String> {
+/// Write one row through the native writer, as `write_rows` does, under an allowance sized by the value or under
+/// `bytes` when the caller sets one. A refusal at the allowance names what the writer charged and the allowance.
+fn write_row(schema: &Schema, key: &[u8], value: Wire, bytes: Option<i64>) -> Result<Vec<u8>, String> {
     let mut request = RowWriteRequest::new(false);
     request.record(key.to_vec());
     let mut revisions = 0;
-    append(&mut request, value, schema, &mut revisions);
+    let work = append(&mut request, value, schema, &mut revisions)?;
+    let mut budget = match bytes {
+        Some(bytes) => Budget {
+            bytes,
+            ..Budget::graph()
+        },
+        None => Budget::writing(&work)?,
+    };
     schema.write_descriptions(&mut request, revisions);
     request.allow(budget.bytes, budget.elements, budget.depth);
     let result = request.write();
@@ -769,50 +787,85 @@ fn node(request: &mut RowWriteRequest, code: i64, count: usize) {
     request.node(code, count, false, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new());
 }
 
-/// Append one complete logical value in pre-order, consuming it so payloads move into the request.
-fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions: &mut usize) {
+/// Append one complete logical value in pre-order, consuming it so payloads move into the request, and measure the work
+/// of writing it on the way.
+fn append(
+    request: &mut RowWriteRequest,
+    value: Wire,
+    schema: &Schema,
+    revisions: &mut usize,
+) -> Result<CompilerRecordWork, String> {
     match value {
-        Wire::NoneValue => node(request, 0, 0),
-        Wire::Some(items) => {
-            node(request, 1, items.len());
-            items
-                .into_iter()
-                .for_each(|item| append(request, item, schema, revisions));
-        }
-        Wire::Boolean(flag) => request.node(2, 0, flag, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new()),
-        Wire::Signed(number) => request.node(3, 0, false, number, 0, 0, 0, Vec::new(), Vec::new(), String::new()),
-        Wire::Unsigned(number) => request.node(4, 0, false, 0, number, 0, 0, Vec::new(), Vec::new(), String::new()),
-        Wire::Float(width, bits) => request.node(5, 0, false, 0, 0, width, 0, bits, Vec::new(), String::new()),
-        Wire::Text(text) => request.node(7, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), text),
-        Wire::SourceFile(file) => append(request, Wire::Text(file.as_str().to_owned()), schema, revisions),
-        Wire::Binary(data) => request.node(8, 0, false, 0, 0, 0, 0, data, Vec::new(), String::new()),
-        Wire::List(items) => {
-            node(request, 10, items.len());
-            items
-                .into_iter()
-                .for_each(|item| append(request, item, schema, revisions));
-        }
-        Wire::Tuple(items) => {
-            node(request, 11, items.len());
-            items
-                .into_iter()
-                .for_each(|item| append(request, item, schema, revisions));
-        }
+        Wire::Some(items) => append_items(request, 1, items, schema, revisions),
+        Wire::List(items) => append_items(request, 10, items, schema, revisions),
+        Wire::Tuple(items) => append_items(request, 11, items, schema, revisions),
         Wire::Record(fields) => {
             node(request, 14, fields.len());
-            append_fields(request, fields, schema, revisions);
+            append_fields(request, 14, fields, schema, revisions)
         }
         Wire::Enum(identity, fields) => {
             *revisions |= schema.revision_mask(&identity);
-            append_alternative(request, identity, fields, schema, revisions);
+            append_alternative(request, identity, fields, schema, revisions)
         }
         Wire::RevisedEnum(identity, selector, fields) => {
             *revisions |= schema.scoped_revision_mask(selector, identity);
-            append_alternative(request, identity.to_vec(), fields, schema, revisions);
+            append_alternative(request, identity.to_vec(), fields, schema, revisions)
         }
         Wire::Shared(value) => append(request, Rc::unwrap_or_clone(value), schema, revisions),
-        Wire::Other => request.node(-1, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new()),
+        Wire::SourceFile(file) => append(request, Wire::Text(file.as_str().to_owned()), schema, revisions),
+        Wire::NoneValue => {
+            node(request, 0, 0);
+            record_work_leaf(0, 0)
+        }
+        Wire::Boolean(flag) => {
+            request.node(2, 0, flag, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new());
+            record_work_leaf(2, 0)
+        }
+        Wire::Signed(number) => {
+            request.node(3, 0, false, number, 0, 0, 0, Vec::new(), Vec::new(), String::new());
+            record_work_leaf(3, 0)
+        }
+        Wire::Unsigned(number) => {
+            request.node(4, 0, false, 0, number, 0, 0, Vec::new(), Vec::new(), String::new());
+            record_work_leaf(4, 0)
+        }
+        Wire::Float(width, bits) => {
+            request.node(5, 0, false, 0, 0, width, 0, bits, Vec::new(), String::new());
+            record_work_leaf(5, 0)
+        }
+        Wire::Text(text) => {
+            let length = record_length(text.len());
+            request.node(7, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), text);
+            record_work_leaf(7, length)
+        }
+        Wire::Binary(data) => {
+            let length = record_length(data.len());
+            request.node(8, 0, false, 0, 0, 0, 0, data, Vec::new(), String::new());
+            record_work_leaf(8, length)
+        }
+        // The writer refuses this node; it has no payload to measure.
+        Wire::Other => {
+            request.node(-1, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new());
+            record_work_leaf(0, 0)
+        }
     }
+}
+
+/// Append an optional, list or tuple node of `code` and its items, and measure them together.
+fn append_items(
+    request: &mut RowWriteRequest,
+    code: i64,
+    items: Vec<Wire>,
+    schema: &Schema,
+    revisions: &mut usize,
+) -> Result<CompilerRecordWork, String> {
+    node(request, code, items.len());
+    let mut work = record_work_container(code)?;
+    for item in items {
+        record_work_child(&mut work, &append(request, item, schema, revisions)?)?;
+    }
+    record_work_finish(&mut work)?;
+    Ok(work)
 }
 
 /// Write the same row node for original and extended alternatives. Only the description selection differs.
@@ -822,14 +875,21 @@ fn append_alternative(
     fields: Vec<WireField>,
     schema: &Schema,
     revisions: &mut usize,
-) {
+) -> Result<CompilerRecordWork, String> {
     let count = i64::try_from(fields.len()).unwrap_or(i64::MAX);
     request.node(15, count, false, 0, 0, 0, 0, identity, Vec::new(), String::new());
-    append_fields(request, fields, schema, revisions);
+    append_fields(request, 15, fields, schema, revisions)
 }
 
-/// Append each field node and its value.
-fn append_fields(request: &mut RowWriteRequest, fields: Vec<WireField>, schema: &Schema, revisions: &mut usize) {
+/// Append each field node and its value, and measure them as the record or enum of `code` that holds them.
+fn append_fields(
+    request: &mut RowWriteRequest,
+    code: i64,
+    fields: Vec<WireField>,
+    schema: &Schema,
+    revisions: &mut usize,
+) -> Result<CompilerRecordWork, String> {
+    let mut work = record_work_container(code)?;
     for field in fields {
         request.node(
             18,
@@ -843,8 +903,10 @@ fn append_fields(request: &mut RowWriteRequest, fields: Vec<WireField>, schema: 
             Vec::new(),
             "required".to_owned(),
         );
-        append(request, field.value, schema, revisions);
+        record_work_field(&mut work, &append(request, field.value, schema, revisions)?)?;
     }
+    record_work_finish(&mut work)?;
+    Ok(work)
 }
 
 // ---- Reading ----
@@ -1187,84 +1249,4 @@ fn build_fields(read: &mut RowRead, count: usize) -> Result<Vec<WireField>, Stri
         });
     }
     Ok(fields)
-}
-
-// ---- Plan wire rows and compiler graph rows ----
-
-/// Write one plan-profile row under its root selector, refusing a row past the record byte limit.
-pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec<u8>, String> {
-    write_wire_within(key, schema, value, GRAPH_RECORD_BYTES)
-}
-
-/// Write one plan-profile row with `bytes` as the writer's byte allowance; a refusal names the sizes it met.
-pub(crate) fn write_wire_within(key: &[u8], schema: &Schema, value: Wire, bytes: i64) -> Result<Vec<u8>, String> {
-    let encoded = write_row_within(
-        schema,
-        key,
-        value,
-        Budget {
-            bytes,
-            ..Budget::graph()
-        },
-    )?;
-    if record_length(encoded.len()) > MAX_RECORD_BYTES {
-        return Err(format!(
-            "native plan wire exceeds its byte limit ({} bytes written, limit {MAX_RECORD_BYTES})",
-            encoded.len()
-        ));
-    }
-    Ok(encoded)
-}
-
-/// Authenticate every reachable schema and the sole root selector before interpreting the native payload.
-pub(crate) fn read_wire(encoded: &[u8], key: &[u8], schema: &Schema) -> Result<Wire, String> {
-    let (row, dictionary) = admit_row(encoded, schema, MAX_RECORD_BYTES)?;
-    if row.records() != 1 || dictionary.entries != schema.len() {
-        return Err("native plan wire requires one row and its exact declaration closure".to_owned());
-    }
-    if dictionary.inline {
-        return Err("native plan wire requires referenced compiler schemas".to_owned());
-    }
-    let (selector, value) = row.read_root()?;
-    if selector != key {
-        return Err("unexpected native plan root selector".to_owned());
-    }
-    Ok(value)
-}
-
-/// Serialize exactly one typed compiler graph record, as `graph_crumb_fields.encode_graph_row` does.
-pub(crate) fn encode_graph_row(key: &[u8], schema: &Schema, fields: Vec<WireField>) -> Result<Vec<u8>, String> {
-    let encoded = write_row(schema, key, Wire::Record(fields))?;
-    if record_length(encoded.len()) > MAX_RECORD_BYTES {
-        return Err(format!(
-            "encoded Crumb rows need {} bytes, limit {MAX_RECORD_BYTES}",
-            encoded.len()
-        ));
-    }
-    Ok(encoded)
-}
-
-/// Require exactly the expected graph row, selector and field count before any domain projection.
-pub(crate) fn decode_graph_row(
-    encoded: &[u8],
-    key: &[u8],
-    schema: &Schema,
-    count: usize,
-) -> Result<Vec<WireField>, String> {
-    let (row, dictionary) = admit_row(encoded, schema, MAX_RECORD_BYTES)?;
-    if row.records() != 1 || dictionary.entries != 1 {
-        return Err("unexpected compiler graph Crumb row".to_owned());
-    }
-    if dictionary.inline {
-        return Err("unexpected inline compiler graph description".to_owned());
-    }
-    let (selector, value) = row.read_root()?;
-    if selector != key {
-        return Err("unexpected compiler graph Crumb row".to_owned());
-    }
-    match value {
-        Wire::Record(fields) if fields.len() == count => Ok(fields),
-        Wire::Record(_) => Err("compiler graph Crumb row has the wrong field count".to_owned()),
-        _ => Err("expected compiler graph Crumb record".to_owned()),
-    }
 }

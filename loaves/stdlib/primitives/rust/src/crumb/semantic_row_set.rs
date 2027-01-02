@@ -131,6 +131,7 @@ pub struct RowRead {
 }
 
 impl std::fmt::Debug for RowRead {
+    /// Describe the inert cursor state without traversing or rendering its stored values.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RowRead")
@@ -578,10 +579,10 @@ fn flatten(node: &Node, value: &Value, dictionary: &[Stored], out: &mut Vec<Item
             out.push(Item::Reference(target.clone(), identity.clone()))
         }
         (Node::Nominal(..), _) => {
-            let key = hash::closed_selector(node).ok_or("invalid_selector")?;
+            let key = hash::closed_key_plan(node).ok_or("invalid_selector")?;
             let entry = dictionary
                 .iter()
-                .find(|entry| entry.key == key)
+                .find(|entry| key.matches(&entry.key))
                 .ok_or("invalid_selector")?;
             flatten_root(entry, value, dictionary, out)?;
         }
@@ -754,12 +755,14 @@ mod tests {
         Ok(admission)
     }
 
+    /// Wrap one scalar item in the record and required-field events expected by the existing controls.
     fn field(value: Item) -> Vec<Item> {
         vec![Item::Record(1), Item::Field(IDENTITY.to_vec(), true, 'r'), value]
     }
 
     const BOOLEAN: &str = "43524d42010100310101071ddb0b3ce6d3001da133a298ed40ff061c1219f095f290c49ba4ed00e4c9dad4afcf37eb2519ae01000401000101";
 
+    /// Preserve typed scalar and union events, including normalization and cursor order, through native row reads.
     #[test]
     fn records_arrive_in_their_incan_carriers_shape() -> Result<(), String> {
         let negative = "43524d42010100310101071ddb0b3ce6d300cdc6d397d5ecca21865e6132d7929c2951a49c6094b85504e67f4f2ff3a09ae1010004010001ff";
@@ -793,6 +796,7 @@ mod tests {
         Ok(())
     }
 
+    /// Select fields by identity and enforce the caller's independent read allowance with positioned refusals.
     #[test]
     fn a_field_is_selected_by_identity_and_a_record_is_read_under_the_callers_allowance() -> Result<(), String> {
         let rows = admitted(BOOLEAN, "boolean")?;

@@ -611,6 +611,11 @@ pub(in crate::frontend) struct CollectedAttempt {
 }
 
 impl CollectedAttempt {
+    /// The resolved path of the unit's entry source, as its collected module names it.
+    pub(in crate::frontend) fn entry(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// Lend the same source modules to the declaration projector and subsequent body checking.
     pub(in crate::frontend) fn modules(&self) -> &[incan_frontend::ParsedModule] {
         &self.modules

@@ -210,7 +210,8 @@ fn a_unit_interface_keeps_a_linked_crate_external() -> Result<(), String> {
 }
 
 /// A runtime table past its writer allowance is refused with the table, its row count, the bytes the writer charged
-/// and the allowance, so a unit whose interface can't be stored says how far over it is.
+/// and the allowance, so a unit whose interface can't be stored says how far over it is. Without a set allowance the
+/// writer's follows the table.
 #[test]
 fn an_oversized_unit_table_names_its_rows_and_bytes() -> Result<(), String> {
     let (_, runtime) = facet_caller();
@@ -228,8 +229,12 @@ fn an_oversized_unit_table_names_its_rows_and_bytes() -> Result<(), String> {
         })
         .collect();
     let mut retained = plan.clone();
-    assert!(UnitTable::Runtime.encode_within(&plan, &mut retained, 1 << 20).is_ok());
-    let refused = UnitTable::Runtime.encode_within(&plan, &mut retained, 4096);
+    assert!(
+        UnitTable::Runtime
+            .encode_within(&plan, &mut retained, Some(1 << 20))
+            .is_ok()
+    );
+    let refused = UnitTable::Runtime.encode_within(&plan, &mut retained, Some(4096));
     let Err(reason) = refused else {
         return Err("a runtime table past its allowance was written".into());
     };
@@ -237,6 +242,15 @@ fn an_oversized_unit_table_names_its_rows_and_bytes() -> Result<(), String> {
         reason.starts_with("unit-runtime of 40 rows: Crumb request limit exceeded: bytes (charged ")
             && reason.ends_with(" of an allowance of 4096 bytes and 4194304 elements)"),
         "{reason}"
+    );
+    // Writing this table charges more than four times the record byte limit, while its bytes stay under that limit.
+    plan.tests = vec!["t".repeat(1 << 20); 48];
+    let encoded = UnitTable::Tests.encode(&plan, &mut retained)?;
+    assert!(encoded.len() > 48 << 20);
+    assert!(
+        UnitTable::Tests
+            .encode_within(&plan, &mut retained, Some(1 << 28))
+            .is_err()
     );
     Ok(())
 }

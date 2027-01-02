@@ -21,6 +21,8 @@ pub mod row_cursor;
 pub mod row_items;
 #[path = "crumb/semantic_row_list.rs"]
 pub mod row_list;
+#[path = "crumb/semantic_row_lookup.rs"]
+mod row_lookup;
 #[path = "crumb/semantic_row_write.rs"]
 pub mod row_write;
 #[path = "crumb/semantic_rows.rs"]

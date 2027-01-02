@@ -10,7 +10,7 @@ from native_build import (
     require_unique_runtime_root, standard_profiles, step,
 )
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from relink_home import RelinkTools, build_relink_tools, prepare_pair_destination
+from relink_home import RelinkTools, build_relink_tools, complete_pair_registry, prepare_pair_destination
 from release_residents import ReleaseResidents
 from release_support import append_timing, log_tail, run_step
 
@@ -90,7 +90,7 @@ def prepare_and_check[Compiler with BootstrapDriver](
 ) -> Result[None, str]:
     """
     1. Bind NEW's executable names, compiler and support reader to the private provider home.
-    2. Publish its support and release-standard inputs once.
+    2. Complete its registry supply, then publish its support and release-standard inputs once.
     3. Describe and check the current bootstrap without borrowing BASE's workers.
     """
     # 1. All later producers select this home's current driver and the same Oven.
@@ -102,6 +102,7 @@ def prepare_and_check[Compiler with BootstrapDriver](
         None => return Err("bootstrap pair has no current support reader")
     # 2. These completed publications remain in place through qualification and installation.
     readmit_build_home(context, helper, "bootstrap-pair-readmit")?
+    complete_pair_registry(context, helper)?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     build_standard_packages(context, helper, "bootstrap-pair-", standard_profiles(StandardGeneration.SourceClosure))?

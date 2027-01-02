@@ -4,6 +4,7 @@
 
 INCAN ?= incan
 INCAN_LSP ?= incan-lsp
+PRE_COMMIT_ENTRY ?= scripts/relink_start/check.incn -- scripts/develop.incn
 CONTRACT_SCRATCH ?= target/contracts
 CONTRACT_JOBS ?= 12
 
@@ -30,10 +31,10 @@ fmt:
 
 .PHONY: docs
 docs:
-	@$(INCAN) run scripts/check_reference_contract.incn -- --all
-	@INCAN_BIN="$${INCAN_BIN:-$(INCAN)}" $(INCAN) run scripts/check_docs_examples.incn
+	@$(INCAN) run scripts/relink_start/check.incn -- scripts/check_reference_contract.incn --all
+	@INCAN_BIN="$${INCAN_BIN:-$(INCAN)}" $(INCAN) run scripts/relink_start/check.incn -- scripts/check_docs_examples.incn
 	@$(MAKE) -C workspaces/docs-site docs-build
 
 .PHONY: pre-commit
 pre-commit:
-	@INCAN_BIN="$${INCAN_BIN:-$(INCAN)}" $(INCAN) run scripts/develop.incn -- pre-commit
+	@INCAN_BIN="$${INCAN_BIN:-$(INCAN)}" $(INCAN) run $(PRE_COMMIT_ENTRY) pre-commit

@@ -5,7 +5,7 @@
 //! native metadata it loaded, including earlier shared libraries and the pinned standard library.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -809,7 +809,9 @@ mod carrier_tests;
 
 #[cfg(test)]
 mod staging_tests {
-    use super::{staging_folder, write_index};
+    use super::staging_folder;
+    #[cfg(windows)]
+    use super::write_index;
     use std::path::PathBuf;
 
     /// A preparation gets a folder of its own beside those that stopped ones with the same process id left.

@@ -1,0 +1,117 @@
+# behavior: an enum variant that stores a view lends its payload, whether the payload is an enum, a list or a class and whether it comes from a parameter or from a list element, a name that binds the view keeps it, and a result that views an element, a field or a path through both comes from the whole input, in debug and release builds (RFC 164)
+# expect-stdout:
+#   leaf,a,leaf,b
+#   leaf,a,leaf,b
+#   3
+#   2
+#   b
+#   7,8
+
+
+enum Shape:
+    Leaf
+    Named(str)
+    Group(list[Shape])
+
+
+class Reader:
+    pub values: list[int]
+
+
+enum Visit:
+    Node(Borrowed[Shape], bool)
+    Parts(Borrowed[list[Shape]])
+    Read(Borrowed[Reader])
+
+
+def spelled(root: Borrowed[Shape]) -> str:
+    """Walk a shape with a list of views of its parts."""
+    mut text = ""
+    mut visits: list[Visit] = []
+    visits.append(Visit.Node(root, true))
+    while len(visits) > 0:
+        match visits.pop():
+            Visit.Node(shape, first) =>
+                if not first:
+                    text += ","
+                match shape:
+                    Shape.Leaf => text += "leaf"
+                    Shape.Named(name) => text += name
+                    Shape.Group(parts) => visits.append(Visit.Parts(parts))
+            Visit.Parts(parts) =>
+                mut at = len(parts)
+                while at > 0:
+                    at -= 1
+                    visits.append(Visit.Node(parts[at], at == 0))
+            Visit.Read(reader) => text += str(len(reader.values))
+    return text
+
+
+def counted(reader: Borrowed[Reader]) -> int:
+    """Read through a stored view of a class."""
+    match Visit.Read(reader):
+        Visit.Read(held) => return len(held.values)
+        _ => return 0
+
+
+def listed(parts: Borrowed[list[Shape]]) -> int:
+    """Keep a view of a list input in a local list, and match single payloads through the views read back."""
+    mut found = 0
+    mut visits: list[Visit] = []
+    visits.append(Visit.Parts(parts))
+    while len(visits) > 0:
+        match visits.pop():
+            Visit.Parts(held) =>
+                for offset in range(len(held)):
+                    visits.append(Visit.Node(held[offset], false))
+            Visit.Node(shape, _) =>
+                match shape:
+                    Shape.Group(nested) => visits.append(Visit.Node(nested[0], true))
+                    Shape.Named(_) => found += 1
+                    Shape.Leaf => pass
+            _ => pass
+    return found
+
+
+class Shelf:
+    pub first: Reader
+    pub readers: list[Reader]
+
+
+def element(parts: Borrowed[list[Shape]], at: int) -> Visit from parts:
+    """View one element of the declared source."""
+    return Visit.Node(parts[at], true)
+
+
+def first(shelf: Borrowed[Shelf]) -> Visit from shelf:
+    """View a field of the declared source."""
+    return Visit.Read(shelf.first)
+
+
+def nested(shelves: Borrowed[list[Shelf]]) -> Visit from shelves:
+    """View a path of elements and fields of the declared source."""
+    return Visit.Read(shelves[0].readers[1])
+
+
+def last_value(visit: Visit) -> int:
+    """Read the last value through a view of a class."""
+    match visit:
+        Visit.Read(reader) => return reader.values[len(reader.values) - 1]
+        _ => return 0
+
+
+def main() -> None:
+    shape = Shape.Group([Shape.Leaf, Shape.Group([Shape.Named("a"), Shape.Leaf]), Shape.Named("b")])
+    println(spelled(shape))
+    println(spelled(shape))
+    println(counted(Reader(values=[1, 2, 3])))
+    println(listed([Shape.Leaf, Shape.Group([Shape.Named("a"), Shape.Leaf]), Shape.Named("b")]))
+    shapes = [Shape.Leaf, Shape.Named("b")]
+    match element(shapes, 1):
+        Visit.Node(held, _) =>
+            match held:
+                Shape.Named(name) => println(name)
+                _ => println("another shape")
+        _ => println("no shape")
+    shelves = [Shelf(first=Reader(values=[7]), readers=[Reader(values=[1]), Reader(values=[2, 8])])]
+    println(str(last_value(first(shelves[0]))) + "," + str(last_value(nested(shelves))))

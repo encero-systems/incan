@@ -134,6 +134,9 @@ pub fn retained_reference_value(
             PlanType::ModelRef(..)
                 | PlanType::EnumRef(..)
                 | PlanType::TupleRef(_)
+                | PlanType::ListRef(..)
+                | PlanType::SetRef(_)
+                | PlanType::DictRef(..)
                 | PlanType::FrozenCollectionRef(..)
                 | PlanType::StringRef
                 | PlanType::ScalarRef(_)

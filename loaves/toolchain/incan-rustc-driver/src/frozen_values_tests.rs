@@ -17,6 +17,10 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const PROVIDER: &str = r#"
 pub mod frozen {
+    pub struct FrozenStr(
+        &'static str,
+        #[cfg(indexed)] Option<&'static std::sync::LazyLock<String>>,
+    );
     pub struct FrozenList<T: 'static> { data: &'static [T] }
     pub struct FrozenBytes(&'static [u8]);
     pub struct FrozenSet<T: 'static> {
@@ -165,7 +169,68 @@ fn check_carriers(tcx: TyCtxt<'_>, indexed: bool) -> TestResult {
         FrozenValue::Bytes(vec![0, 255]),
         &[(bytes, 2)],
     )?;
+    check_frozen_text(tcx, indexed)?;
     check_refusals(tcx, &set, &list)
+}
+
+/// Verify that literals retain the linked eager slice and initialize an added lazy-cell field to None.
+fn check_frozen_text(tcx: TyCtxt<'_>, deferred: bool) -> TestResult {
+    let carrier = native_type(tcx, &PlanType::FrozenStr)?;
+    let storage = super::text_storage(tcx, carrier)?;
+    assert_eq!(storage.deferred.is_some(), deferred);
+    let layout = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(carrier))
+        .map_err(|error| format!("{error:?}"))?;
+    let text = "frozen";
+    let (outer, _) = allocate(tcx, carrier, 1, &[FrozenValue::Scalar(Constant::Text(text.into()))])?;
+    let GlobalAlloc::Memory(memory) = tcx.global_alloc(outer) else {
+        return Err("expected a frozen text allocation".into());
+    };
+    let word = tcx.data_layout.pointer_size();
+    let expected = tcx.allocate_bytes_dedup(text.as_bytes(), mir::interpret::CTFE_ALLOC_SALT);
+    let offset = layout.fields.offset(0);
+    assert_eq!(
+        memory
+            .inner()
+            .read_scalar(&tcx, alloc_range(offset, word), true)
+            .map_err(|error| format!("{error:?}"))?,
+        Scalar::from_pointer(Pointer::new(expected.into(), Size::ZERO), &tcx),
+    );
+    assert_eq!(
+        memory
+            .inner()
+            .read_scalar(&tcx, alloc_range(offset + word, word), false)
+            .map_err(|error| format!("{error:?}"))?,
+        Scalar::from_uint(u128::try_from(text.len())?, word),
+    );
+    if let Some(field) = storage.deferred {
+        let mir::Operand::Constant(value) = super::empty_option_operand(tcx, field)? else {
+            return Err("expected a literal deferred source".into());
+        };
+        let mir::Const::Val(mir::ConstValue::Indirect { alloc_id, offset }, observed) = value.const_ else {
+            return Err("expected an allocation for the deferred source".into());
+        };
+        assert_eq!(observed, field);
+        let GlobalAlloc::Memory(empty) = tcx.global_alloc(alloc_id) else {
+            return Err("expected immutable None storage".into());
+        };
+        let none = Scalar::from_uint(0_u128, word);
+        assert_eq!(
+            empty
+                .inner()
+                .read_scalar(&tcx, alloc_range(offset, word), false)
+                .map_err(|error| format!("{error:?}"))?,
+            none,
+        );
+        assert_eq!(
+            memory
+                .inner()
+                .read_scalar(&tcx, alloc_range(layout.fields.offset(1), word), false)
+                .map_err(|error| format!("{error:?}"))?,
+            none,
+        );
+    }
+    Ok(())
 }
 
 /// Read the typed static slice emitted by the top-level constructor.

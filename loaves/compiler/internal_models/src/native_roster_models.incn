@@ -1,7 +1,8 @@
 """Complete private native roster facts, independent of their addressed file transport."""
 
 from native_declaration_tables import NativeDeclarationTables
-from native_handoff_models import NativeCallableRecord, NativeCallee, NativeForeignFunction, NativeStoredShape
+from native_handoff_models import NativeCallableRecord, NativeCallee, NativeForeignFunction
+from native_shape_authority import NativeShapeAuthority
 from native_receipt_types import NativeReceiptType, NativeReceiptTupleElement
 
 
@@ -57,7 +58,8 @@ pub model NativeRosterRequirements:
     pub injected_bodies: list[tuple[str, NativeRosterInjected]]
     pub formats: list[bool]
     pub field_metadata: list[tuple[int, int]]
-    pub shape_metadata: list[tuple[str, int, NativeStoredShape]]
+    # Each named carrier selects its exact shape through the shared file authority's digest.
+    pub shape_metadata: list[tuple[str, int, bytes]]
     pub future_outputs: list[NativeReceiptType]
     pub zip_shapes: list[tuple[NativeReceiptTupleElement, NativeReceiptTupleElement]]
     pub shared_signatures: list[list[NativeReceiptType]]
@@ -73,3 +75,4 @@ pub model NativeRosterReceipt:
     pub callables: list[NativeCallableRecord]
     pub requirements: NativeRosterRequirements
     pub injected: list[tuple[str, NativeRosterInjected]]
+    pub shape_authority: NativeShapeAuthority

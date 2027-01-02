@@ -4,10 +4,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::columns::Budget;
-use super::hash::Value;
-use super::hash::{Node, closed_selector_charged};
+use super::hash::{Node, Value};
 use super::row_cells::{cell, read_selected, select_field};
 use super::row_cursor::{CellIndexLocation, Place, Positioned, Span, at, read_index};
+use super::row_lookup::named_description;
 use super::rows::{ReadInputs, Stored, read_envelope};
 
 /// One required list nested in a required record field. Opening the directory reads its offsets and schemas.
@@ -106,10 +106,9 @@ fn nested_record(
         budget,
     )?;
     let (cell, origin) = required_cell(&field, identity, outer.range.start)?;
-    let key = closed_selector_charged(&field.field.storage, budget).place(origin)?;
-    let slot = dictionary
-        .iter()
-        .position(|entry| entry.record && entry.key == key)
+    let slot = named_description(&field.field.storage, dictionary, Some(&mut *budget))
+        .place(origin)?
+        .filter(|slot| dictionary[*slot].record)
         .ok_or_else(|| at("invalid_selector", origin).in_field(identity))?;
     Ok(RecordLocation {
         range: origin..origin + cell.len(),
@@ -207,11 +206,9 @@ impl<Backing: AsRef<[u8]> + Clone> IndexedRowList<Backing> {
         budget: &mut Budget,
     ) -> Positioned<(Node, Value, usize)> {
         let (raw, origin) = self.index.within(self.data.as_ref()).selected(position, budget)?;
-        let root = closed_selector_charged(&self.element, budget).place(origin)?;
-        let slot = self
-            .dictionary
-            .iter()
-            .position(|entry| entry.record && entry.key == root)
+        let slot = named_description(&self.element, &self.dictionary, Some(&mut *budget))
+            .place(origin)?
+            .filter(|slot| self.dictionary[*slot].record)
             .ok_or_else(|| at("invalid_selector", origin).in_field(identity))?;
         read_known_field(&self.dictionary, slot, raw, origin, identity, budget)
     }

@@ -14,6 +14,21 @@ pub model ReuseChoice:
 pub def choose_reuse(
     roots: list[str], dependencies: Dict[str, list[str]], candidates: Dict[str, list[ReuseChoice]],
 ) -> Result[Dict[str, str], str]:
+    """Select coherent maximum reuse, retaining the entry-map API for callers that need no search evidence."""
+    selected = choose_reuse_with_evidence(roots, dependencies, candidates)?
+    return Ok(selected.entries)
+
+
+pub model ReuseSelection:
+    """Selected entry identities and the number of entered search states, including terminal and pruned states."""
+
+    pub entries: Dict[str, str]
+    pub visited_states: int
+
+
+pub def choose_reuse_with_evidence(
+    roots: list[str], dependencies: Dict[str, list[str]], candidates: Dict[str, list[ReuseChoice]],
+) -> Result[ReuseSelection, str]:
     """
     Select the most reused reachable binding slots without changing any reused parent's exact child entry.
 
@@ -25,6 +40,7 @@ pub def choose_reuse(
     authentication and native payloads belong to the caller. Search is exponential in the worst case; a suffix reuse
     upper bound prunes branches, and a coherent first solution attaining that bound ends the search. Only small entry
     vectors are snapshotted when the best count improves; immutable candidate facts are shared, never cloned per branch.
+    Evidence counts every entered recursive search state before its upper-bound check, including the empty root.
     """
     # 1. Source dependencies determine reachability even for bindings without a reusable producer.
     keys = reachable_keys(roots, dependencies, candidates)?
@@ -58,6 +74,7 @@ class ReuseSearch:
     trail: list[int] = []
     best: list[str] = []
     best_count: int = -1
+    visited_states: int = 0
 
     @staticmethod
     pub def create(graph: ChoiceGraph, count: int) -> ReuseSearch:
@@ -66,13 +83,17 @@ class ReuseSearch:
             graph=Rc.new(graph), assigned=["" for position in range(count)], required=["" for position in range(count)],
         )
 
-    pub def solve(mut self, keys: list[str]) -> Dict[str, str]:
-        """Complete the carrier search and expose only selected reused entries, keeping source choices private."""
+    pub def solve(mut self, keys: list[str]) -> ReuseSelection:
+        """Expose selected reused entries and search work, keeping assignments and source choices private."""
         self.visit(0, 0)
-        return {keys[position]: self.best[position] for position in range(len(keys)) if self.best[position] != ""}
+        return ReuseSelection(
+            entries={keys[position]: self.best[position] for position in range(len(keys)) if self.best[position] != ""},
+            visited_states=self.visited_states,
+        )
 
     def visit(mut self, slot: int, reused: int) -> None:
         """Visit ranked choices before source, pruning when even the remaining maximum cannot improve reuse."""
+        self.visited_states += 1
         # A shared handle keeps candidate storage independent of the mutable assignment owner during recursion.
         shared = self.graph.clone()
         graph = shared.as_ref()

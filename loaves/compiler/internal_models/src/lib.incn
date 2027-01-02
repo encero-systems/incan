@@ -458,7 +458,7 @@ pub from native_handoff_models import (
     NativeRvalue, NativeRvalueKind, NativeOperand,
     NativeOperandKind, NativeConstant, NativeFrozenValue,
     NativeBinaryOp, NativeUnaryOp, NativeCallee,
-    NativeCalleeKind, NativeForeignFunction, NativeStoredShape,
+    NativeCalleeKind, NativeForeignFunction, NativeStoredShape, NativeShapeTextNode, NativeShapeText,
     NativeShapeDeclaration, NativeFieldLifecycle, NativeFieldMetadata,
     NativeShapeVariant, NativeTerminator, NativeTerminatorKind,
     NativeUnwind, NativeAttributeRecord, NativeAttributeArgument,
@@ -477,9 +477,13 @@ pub from native_staged_codec import (
     decode_prepared_staged_retained_frame,
 )
 
-pub from native_roster_records import (
+pub from native_roster_models import (
     NativeRosterTransfer, NativeRosterGuard, NativeRosterClosure, NativeRosterInjected,
-    NativeRosterRequirements, NativeRosterReceipt, NativeRosterDirectory, NativeRosterRowCodec,
+    NativeRosterRequirements, NativeRosterReceipt,
+)
+
+pub from native_roster_records import (
+    NativeRosterDirectory, NativeRosterRowCodec,
     encode_native_roster_receipt, decode_native_roster_receipt,
     prepare_native_roster_codec, encode_native_roster_rows, open_native_roster_rows,
     read_native_roster_callable,
@@ -501,3 +505,5 @@ pub from native_declaration_tables import (
     NativeTableNativeTraitMethod, NativeTableNativeTraitAdoption, NativeTableModelDeclaration,
     NativeTableEnumDeclaration, NativeTableEnumVariant,
 )
+
+pub from native_shape_authority import NativeShapeAuthority, NativeShapeSelection

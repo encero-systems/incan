@@ -6,7 +6,7 @@ from rust::std::rc import Rc
 from loaf.primitives.crumb.admission import ValuePlan
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.cell_read import cell as read_cell
-from loaf.primitives.crumb.description_dictionary import Dictionary, slot
+from loaf.primitives.crumb.description_dictionary import Dictionary, slot_type
 from loaf.primitives.crumb.descriptions import StoredDescription, StoredField
 from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
 from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
@@ -14,7 +14,6 @@ from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
 from loaf.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
 from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
 from loaf.primitives.crumb.framing import frame
-from loaf.primitives.crumb.identity import closed_selector
 from loaf.primitives.crumb.ordering import compare, order_values
 from loaf.primitives.crumb.reference_fields import ReferenceField, ReferenceInventory, ReferenceKind
 from loaf.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell, scalar_cell, typed_float_cell
@@ -517,8 +516,7 @@ pub class TypedCellWriter with Walker[CrumbError]:
         if let Some(description) = self.description:
             return Ok(description)
         mut budget = self.budget.clone()
-        key = closed_selector(self.node, budget)?
-        index = slot(self.dictionary.as_ref(), key, budget)?
+        index = slot_type(self.dictionary.as_ref(), self.node, budget)?
         return Ok(self.dictionary.as_ref().entries[index])
 
 
@@ -1045,7 +1043,7 @@ pub class TypedCellSource with Source[CrumbError]:
             return known.source_plan(description, shape, variant, budget)
         if let Some(index) = self.description_index:
             return known.source_plan(self.dictionary.as_ref().entries[index], shape, variant, budget)
-        index = slot(self.dictionary.as_ref(), closed_selector(self.node, budget)?, budget)?
+        index = slot_type(self.dictionary.as_ref(), self.node, budget)?
         return known.source_plan(self.dictionary.as_ref().entries[index], shape, variant, budget)
 
 

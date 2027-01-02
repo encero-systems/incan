@@ -84,7 +84,7 @@ pub def test_exact_model_admission() -> Result[None, str]:
     4. Preserve physical collection ordering and empty-presence checks before typed reconstruction.
     5. Preserve every fixed integer domain through the protocol's two integer callbacks.
     6. Keep positioned packet enum payloads inside independently selected declared record roots.
-    7. Preserve every roster shape path and select callables under one authenticated pooled dictionary.
+    7. Preserve every roster shape path and select callables under one authenticated graph dictionary.
     """
     # 1. The declared current model passes exact admission and ordinary reconstruction.
     mut budget = crumb_result(Budget.create(16777216, 1048576, 64))?
@@ -160,8 +160,8 @@ pub def test_exact_model_admission() -> Result[None, str]:
     # 6. The actual packet codec prepares a record closure and reads only the selected source row.
     # behavior: an enum payload cannot replace a record root or force an unselected neighbor to reconstruct.
     positioned_packet_controls()?
-    # 7. Shape pooling changes only transport; every original fact and selected-row boundary survives.
-    # behavior: repeated shapes are encoded once and cannot be paired with another request's callable view.
+    # 7. Compact graph authority preserves every original fact and selected-row boundary.
+    # behavior: graph authority is encoded once and each ordinary callable read uses its directory's view.
     roster_row_controls()?
     return Ok(None)
 

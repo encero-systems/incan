@@ -10,6 +10,7 @@ from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import io_result, json_result, make_directory, required_items, required_text, write
 from registry_resolution_screen import screen_registry
 from registry_supply import qualify_registry_modes
+from registry_supply_products import RegistryProduct, supersede_modes
 from release_helpers import read_json
 from release_registry_supply import installed_links
 from release_registry_index import RegistryIndex
@@ -183,7 +184,8 @@ def test_a_host_build_and_a_target_build_of_one_offer_are_each_qualified() -> Re
     syn link, qualified for no mode beside the target build the installed builds link. Screened again, each domain
     keeps its own build, and a second target build that only repeats the linked one stays unqualified. Two builds of
     cc that link different versions of a dependency with a version choice are left to resolution, which qualifies one
-    for each mode, as before.
+    for each mode, as before. Actual replacement roots supersede only their own product slot, preserving another
+    domain, version, target or producer profile.
     """
     target = "aarch64-apple-darwin"
     rows = [
@@ -216,6 +218,31 @@ def test_a_host_build_and_a_target_build_of_one_offer_are_each_qualified() -> Re
     }
     cross = screen_registry(offers, closure, choices, "another-target", set())?
     assert sorted(list(cross.entries.keys())) == ["host-build"], str(cross.entries)
+    # A missing offer can replace a covered target graph; actual returned roots withdraw its old qualification.
+    loaf = "crates-io/unicode-ident"
+    mut products: Dict[str, RegistryProduct] = {}
+    for entry, version, domain, triple, profile in [
+        ("host-build", "1.0.26", "host", target, "debug"),
+        ("target-linked", "1.0.26", "target", target, "debug"),
+        ("target-lowest", "1.0.26", "target", target, "debug"),
+        ("target-newest", "1.0.26", "target", target, "debug"),
+        ("target-release", "1.0.26", "target", target, "release"),
+        ("other-target", "1.0.26", "target", "x86_64-pc-windows-msvc", "debug"),
+        ("other-version", "1.0.25", "target", target, "debug"),
+    ]:
+        products[entry] = RegistryProduct(loaf=loaf, version=version, domain=domain, target=triple, profile=profile)
+    prior = {entry: set(both_modes) for entry in [
+        "host-build", "target-linked", "target-release", "other-target", "other-version",
+    ]}
+    actual = {"target-lowest": set(["lowest"]), "target-newest": set(["newest"])}
+    replaced = supersede_modes(prior, products, actual)?
+    assert sorted(list(replaced.keys())) == [
+        "host-build", "other-target", "other-version", "target-lowest", "target-newest", "target-release",
+    ]
+    assert replaced["target-lowest"] == set(["lowest"]) and replaced["target-newest"] == set(["newest"])
+    for entry in ["host-build", "target-release", "other-target", "other-version"]:
+        assert replaced[entry] == set(both_modes), entry
+    assert supersede_modes(prior, products, {"unrecorded-root": set(["newest"])}).is_err()
     return Ok(None)
 
 

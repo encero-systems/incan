@@ -247,6 +247,7 @@ pub enum NativeCalleeKind:
     Foreign(NativeForeignFunction)
     LinkedStaticMethod(str, str)
     ShapeMetadata(str, int, NativeStoredShape)
+    ShapeReference(str, int, bytes)
     CallLendingClosure(list[NativeReceiptType])
     CallBorrowingClosureOnce(list[NativeReceiptType])
     CallNativeClosureOnce(list[NativeReceiptType], bool, bool)
@@ -270,6 +271,7 @@ pub model NativeStoredShape:
 
     pub root: NativeShapeDeclaration
     pub declarations: list[NativeShapeDeclaration]
+    pub spelling_graph: list[NativeShapeTextNode]
 
 
 @derive(Eq)
@@ -281,10 +283,28 @@ pub model NativeShapeDeclaration:
     pub renamed_from: list[str]
     pub renamed_from_lifecycle: Option[NativeFieldLifecycle]
     pub selector: Option[str]
-    pub spelling: Option[str]
+    pub spelling: Option[int]
     pub fields: list[NativeFieldMetadata]
     pub variants: list[NativeShapeVariant]
     pub identity_absence: Option[str]
+    pub reaches: list[str]
+
+
+pub model NativeShapeTextNode:
+    """One stable checked text identity and its unexpanded canonical spelling operation."""
+
+    pub key: str
+    pub value: NativeShapeText
+
+
+pub enum NativeShapeText:
+    """Closed graph operations; node references are ordinals of the enclosing immutable graph."""
+
+    Text(str)
+    Sequence(str, str, str, list[int])
+    Nominal(int)
+    Union(list[int])
+    Unavailable
 
 
 @derive(Eq)

@@ -3,14 +3,14 @@
 from loaf.primitives.crumb.admission import allows_absence
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.spelling import spelling_plan
 from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, TypeNode
 from loaf.primitives.crumb.values import Value
 
 
 pub def cell_type(node: TypeNode, absent: AbsentPolicy, mut budget: Budget) -> Result[TypeNode, CrumbError]:
     """Validate the selector/absence pair, then remove exactly one optional wrapper when declared."""
-    selector_spelling(node, budget)?
+    spelling_plan(node, true, budget)?
     if not allows_absence(node, absent):
         return Err(CrumbError.invalid_input("column absence contract"))
     if absent == AbsentPolicy.NoneValue:

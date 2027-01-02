@@ -3,13 +3,13 @@
 #   check src/main.incn
 # expect-exit: 1
 # expect-stderr-contains:
-#   Type mismatch: expected '&std::path::Path', found 'int'
+#   Argument 'path' of 'interop_identity::path_view_matches' has type mismatch: expected '&std::path::Path', found 'int'
 #   The Rust parameter `path` takes `&std::path::Path`, and `int` is not one
-#   Type mismatch: expected '&std::ffi::OsStr', found 'Number'
+#   Argument 'path' of 'interop_identity::os_view_matches' has type mismatch: expected '&std::ffi::OsStr', found 'Number'
 #   The Rust parameter `path` takes `&std::ffi::OsStr`, and `Number` is not one
-#   Type mismatch: expected 'std::path::PathBuf', found 'int'
+#   Argument 'path' of 'interop_identity::path_matches' has type mismatch: expected 'std::path::PathBuf', found 'int'
 #   The Rust parameter `path` takes `std::path::PathBuf`, and `int` is not one
-#   Type mismatch: expected 'std::ffi::OsString', found 'Number'
+#   Argument 'path' of 'interop_identity::os_matches' has type mismatch: expected 'std::ffi::OsString', found 'Number'
 #   The Rust parameter `path` takes `std::ffi::OsString`, and `Number` is not one
 #   Pass text or a text-backed path value; use `str(...)` to make text of another value
 

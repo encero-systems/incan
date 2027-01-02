@@ -394,6 +394,7 @@ impl<'a> UnitIntake<'a> {
     ) -> Result<(crate::adapter::MixedDeclarations, crate::adapter::MixedCompiler), Box<dyn std::error::Error>> {
         let written = crate::rust_imports::mixed_declarations(
             sources.modules(),
+            sources.entry(),
             sources.loaves(),
             &source.name,
             self.unit.source_package(),

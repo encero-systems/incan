@@ -84,6 +84,8 @@ pub struct NominalRemap {
     pub crates: Vec<String>,
     /// Exact call paths this ordinary product will demand from the current runtime resolver before it can finish.
     pub(crate) pending_runtime: Option<Arc<BTreeSet<String>>>,
+    /// One lazily captured or admitted declaration authority shared by this file's shape-bearing targets.
+    pub(crate) shapes: Option<crate::shape_authority::ShapeScope>,
     module_references: Option<ModuleReferences>,
 }
 
@@ -199,6 +201,7 @@ pub fn capture_remap() -> NominalRemap {
         fold: -1,
         crates: Vec::new(),
         pending_runtime: None,
+        shapes: None,
         module_references: None,
     }
 }
@@ -220,6 +223,7 @@ pub fn binding_remap(references: Vec<NominalReference>) -> NominalRemap {
         fold: -1,
         crates: Vec::new(),
         pending_runtime: None,
+        shapes: None,
         module_references: None,
     }
 }
@@ -241,6 +245,7 @@ pub fn preserving_remap() -> NominalRemap {
         fold: -1,
         crates: Vec::new(),
         pending_runtime: None,
+        shapes: None,
         module_references: None,
     }
 }
@@ -254,6 +259,7 @@ pub fn folding_remap(sources: i64) -> NominalRemap {
         fold: sources,
         crates: Vec::new(),
         pending_runtime: None,
+        shapes: None,
         module_references: None,
     }
 }

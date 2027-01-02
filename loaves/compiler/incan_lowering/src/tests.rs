@@ -45,6 +45,7 @@ mod preset_bindings;
 mod range_values;
 mod record_plan_outputs;
 mod record_positions;
+mod reflected_instances;
 mod runtime_denial_models;
 mod rust_runtime_calls;
 mod scalar_reads;

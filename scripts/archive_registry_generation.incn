@@ -228,10 +228,16 @@ pub def select_publisher_view(toolchain: Path, generation: str, retired: set[str
 
 pub def restore_registry_manifest(toolchain: Path, previous: JsonValue, view: str) -> Result[None, str]:
     """Select again the registry `previous` names once the publisher's `view` has served, and remove the view."""
+    restore_registry_selection(toolchain, previous)?
+    return io_result(toolchain.joinpath(view).remove_tree())
+
+
+pub def restore_registry_selection(toolchain: Path, previous: JsonValue) -> Result[None, str]:
+    """Restore the selected catalog while a published native consumer still leases its separate input view."""
     staged = toolchain.joinpath("toolchain.json.registry-next")
     write_json(staged, previous)?
     _ = io_result(staged.move(toolchain.joinpath("toolchain.json")))?
-    return io_result(toolchain.joinpath(view).remove_tree())
+    return Ok(None)
 
 
 pub def select_registry_generation(

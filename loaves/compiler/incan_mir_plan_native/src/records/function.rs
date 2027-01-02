@@ -4,6 +4,10 @@
 //! product-local ordinal. The product names each ordinal's declaration by stable identity, so it never retains a
 //! position in the unit's tables. Places, operands, operations and statements cross [`crate::records::body`].
 
+#[path = "function_targets.rs"]
+mod targets;
+use targets::{restore_target, store_target};
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -17,7 +21,7 @@ use crate::body::{
 };
 use crate::nominal::{
     NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, binding_remap, capture_remap,
-    is_carrier_index, preserving_remap, remap_leaf, resolve_nominals,
+    is_carrier_index, preserving_remap, resolve_nominals,
 };
 use crate::plan::{ExternalFunction, Function, FunctionSlot, GenericLoan};
 use crate::positions::{PositionChange, WirePositions};
@@ -44,7 +48,7 @@ const EXTERNAL_ROOT: &[u8] = b"t\xaa^\x89\x16D\x00";
 /// The root selector of a bare function record that names no model or enum.
 const FUNCTION_ROOT: &[u8] = b"\x03\xa6%\x81$\xed\x00";
 /// The private product schema version.
-pub(crate) const SCHEMA: i64 = 9;
+pub(crate) const SCHEMA: i64 = 10;
 /// Source import prefixes retained by the scalar product.
 const RUST_BINDING: &str = "rust::";
 const PACKAGE_BINDING: &str = "pub::";
@@ -201,6 +205,7 @@ fn restore_noted_frames(
     }
     let mut remap = binding_remap(references.to_vec());
     remap.pending_runtime = pending_runtime;
+    remap.shapes = Some(crate::shape_authority::ShapeScope::Restore(stored.shapes.clone()));
     let frames = stored
         .frames
         .iter()
@@ -252,6 +257,7 @@ fn restore_noted_product(
     }
     let mut remap = binding_remap(references.to_vec());
     remap.pending_runtime = pending_runtime;
+    remap.shapes = Some(crate::shape_authority::ShapeScope::Restore(stored.shapes.clone()));
     // 3. Both parts cross the private product boundary explicitly.
     let function = restore_function(&stored.function, &mut remap)?;
     let mut restored = Vec::with_capacity(stored.runtime.len());
@@ -609,6 +615,47 @@ pub fn place_mapped_product_record(view: &MappedView, positions: &WirePositions)
     })
 }
 
+/// Bind a factored staging envelope to its request's admitted authority; a second inline authority is invalid.
+pub fn place_mapped_product_record_with_shapes(
+    view: &MappedView,
+    positions: &WirePositions,
+    shapes: Arc<crate::shape_authority::ShapeAuthority>,
+) -> Result<PlacedRecord, String> {
+    let product = admit_root_view(view, PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, "native plan wire")?;
+    let (_, value) = product.row.read_root()?;
+    let mut stored = place_stored_product(&value, positions)?;
+    if !stored.shapes.nodes.is_empty() || !stored.shapes.declarations.is_empty() || !stored.shapes.selections.is_empty()
+    {
+        return Err("INCAN-NATIVE-SHAPE-AUTHORITY: factored native product embeds another shape authority; rebuild the native request".into());
+    }
+    stored.shapes = shapes;
+    Ok(PlacedRecord {
+        stored: Arc::new(stored),
+    })
+}
+
+/// Extract a publication's compact authority once and preserve all stored body facts under digest-only references.
+pub(super) fn factor_product_shapes(
+    encoded: &[u8],
+    shapes: &mut crate::shape_authority::ShapeAuthorityBuilder,
+) -> Result<Vec<u8>, String> {
+    let mut stored = decode_product_record(encoded)?;
+    if stored.schema != SCHEMA {
+        return Err(
+            "INCAN-NATIVE-SHAPE-AUTHORITY: native product has another shape authority form; rebuild the native request"
+                .into(),
+        );
+    }
+    for selection in &stored.shapes.selections {
+        let shape = stored.shapes.restore(crate::shape_authority::ShapeReference {
+            digest: selection.digest,
+        })?;
+        shapes.admit(&shape)?;
+    }
+    stored.shapes = Arc::new(crate::shape_authority::ShapeAuthority::default());
+    write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)
+}
+
 /// Resolve the product's root coordinate before applying the same checked placement to all of its frames.
 fn place_stored_product(value: &Wire, positions: &WirePositions) -> Result<StoredProduct, String> {
     let mapping = match &positions.change {
@@ -644,8 +691,8 @@ fn place_stored_product(value: &Wire, positions: &WirePositions) -> Result<Store
 /// Read only the declaration span needed to place a product. The subsequent full read validates every frame.
 fn product_root_span(value: &Wire, positions: &WirePositions) -> Result<StoredSpan, String> {
     if let Wire::Record(product) = value
-        && product.len() == 5
-        && let Wire::Record(function) = &product[2].value
+        && product.len() == 6
+        && let Wire::Record(function) = &product[3].value
         && function.len() == 10
     {
         return read_stored_span(&function[2].value, positions);
@@ -687,6 +734,7 @@ fn stored_product<'a>(
         runtime: externals,
         nominals: Vec::new(),
         frames: stored_frames,
+        shapes: crate::shape_authority::ShapeScope::finish(&mut remap.shapes)?,
     })
 }
 
@@ -1092,163 +1140,6 @@ fn restore_call(
         target,
         restore_unwind(unwind),
     ))
-}
-
-/// Retain direct references, checked instantiations and nominal clones by their owner's product-local ordinal.
-pub(super) fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredTarget, String> {
-    Ok(match target {
-        CalleeKind::Planned(name) => StoredTarget::Planned(name.clone()),
-        CalleeKind::External(path) => StoredTarget::External(store_binding(path)?),
-        CalleeKind::Instantiated(path, arguments) => {
-            StoredTarget::Instantiated(store_binding(path)?, store_types(arguments, remap)?)
-        }
-        CalleeKind::CloneModel(owner, name) => {
-            StoredTarget::CloneModel(remap.slot(NominalKind::Model, *owner, name)?.index)
-        }
-        CalleeKind::CloneEnum(owner, name) => {
-            StoredTarget::CloneEnum(remap.slot(NominalKind::Enum, *owner, name)?.index)
-        }
-        // The formatted carrier names its model or enum by product-local ordinal, like any stored type.
-        CalleeKind::FormatValue(ty, debug) => StoredTarget::FormatValue(store_type(ty, remap)?, *debug),
-        CalleeKind::FieldMetadata(owner, carrier) => StoredTarget::FieldMetadata(
-            remap.slot(NominalKind::Model, *owner, "")?.index,
-            remap.slot(NominalKind::Model, *carrier, "")?.index,
-        ),
-
-        CalleeKind::ShapeMetadata(name, carrier, shape) => StoredTarget::ShapeMetadata(
-            name.clone(),
-            remap.slot(NominalKind::Model, *carrier, "")?.index,
-            shape.clone(),
-        ),
-        // A static cell is named by its declaration, through a product-local ordinal like a model or enum.
-        CalleeKind::StaticLoad(slot) => StoredTarget::StaticLoad(remap.slot(NominalKind::Static, *slot, "")?.index),
-        CalleeKind::StaticStore(slot) => StoredTarget::StaticStore(remap.slot(NominalKind::Static, *slot, "")?.index),
-        CalleeKind::StaticForce(slot) => StoredTarget::StaticForce(remap.slot(NominalKind::Static, *slot, "")?.index),
-        CalleeKind::ModuleInitialized(slot) => {
-            StoredTarget::ModuleInitialized(remap.slot(NominalKind::Static, *slot, "")?.index)
-        }
-        CalleeKind::ModuleComplete(slot) => {
-            StoredTarget::ModuleComplete(remap.slot(NominalKind::Static, *slot, "")?.index)
-        }
-        CalleeKind::InstallPanicHook(signature) => StoredTarget::InstallPanicHook(store_types(signature, remap)?),
-        CalleeKind::StaticMethod(slot, name) => {
-            StoredTarget::StaticMethod(remap.slot(NominalKind::Static, *slot, "")?.index, name.clone())
-        }
-        CalleeKind::LinkedStaticMethod(path, name) => {
-            StoredTarget::LinkedStaticMethod(store_binding(path)?, name.clone())
-        }
-        CalleeKind::SpawnGenerator(name, leaf, depth) => {
-            StoredTarget::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
-        }
-        CalleeKind::YieldGenerator(leaf, depth) => StoredTarget::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
-        CalleeKind::CollectGenerator(leaf, depth) => StoredTarget::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
-        _ => return store_closure_target(target, remap),
-    })
-}
-
-/// Retain calls into lifted closure frames and callable values; the frames travel in the same product.
-fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredTarget, String> {
-    Ok(match target {
-        CalleeKind::ClosureBody(name, captures) => StoredTarget::ClosureBody(name.clone(), *captures),
-        CalleeKind::ClosureBodyOnce(name, captures) => StoredTarget::ClosureBodyOnce(name.clone(), *captures),
-        CalleeKind::CallClosure(signature) => StoredTarget::CallClosure(store_types(signature, remap)?),
-        CalleeKind::CallBorrowingClosureOnce(signature) => {
-            StoredTarget::CallBorrowingClosureOnce(store_types(signature, remap)?)
-        }
-        CalleeKind::CallClosureOnce(signature) => StoredTarget::CallClosureOnce(store_types(signature, remap)?),
-        CalleeKind::CallNativeClosureOnce(signature, send, sync) => {
-            StoredTarget::CallNativeClosureOnce(store_types(signature, remap)?, *send, *sync)
-        }
-        CalleeKind::CallBorrowingClosure(signature) => {
-            StoredTarget::CallBorrowingClosure(store_types(signature, remap)?)
-        }
-        CalleeKind::CallExclusiveClosure(signature) => {
-            StoredTarget::CallExclusiveClosure(store_types(signature, remap)?)
-        }
-        CalleeKind::CallLendingClosure(signature) => StoredTarget::CallLendingClosure(store_types(signature, remap)?),
-        CalleeKind::SharedCallableBody(signature) => StoredTarget::SharedCallableBody(store_types(signature, remap)?),
-        CalleeKind::CloneClosure(signature) => StoredTarget::CloneClosure(store_types(signature, remap)?),
-        CalleeKind::Value(operand) => StoredTarget::Value(store_operand(operand, remap)?),
-        _ => return Err("native products refuse dynamic or owner-dependent callees".to_owned()),
-    })
-}
-
-/// Restore the exact reference kind, selecting its native implementation in this adapter.
-pub(super) fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<CalleeKind, String> {
-    Ok(match target {
-        StoredTarget::Planned(name) => CalleeKind::Planned(name.clone()),
-        StoredTarget::External(identity) => CalleeKind::External(restore_runtime_binding(identity, remap)?),
-        StoredTarget::Instantiated(identity, arguments) => CalleeKind::Instantiated(
-            restore_runtime_binding(identity, remap)?,
-            restore_types(arguments, remap)?,
-        ),
-        StoredTarget::FieldMetadata(owner, carrier) => CalleeKind::FieldMetadata(
-            remap.slot(NominalKind::Model, *owner, "")?.index,
-            remap.slot(NominalKind::Model, *carrier, "")?.index,
-        ),
-
-        StoredTarget::ShapeMetadata(name, carrier, shape) => CalleeKind::ShapeMetadata(
-            name.clone(),
-            remap.slot(NominalKind::Model, *carrier, "")?.index,
-            shape.clone(),
-        ),
-        StoredTarget::CloneModel(ordinal) => {
-            let slot = remap.slot(NominalKind::Model, *ordinal, "")?;
-            CalleeKind::CloneModel(slot.index, slot.name)
-        }
-        StoredTarget::CloneEnum(ordinal) => {
-            let slot = remap.slot(NominalKind::Enum, *ordinal, "")?;
-            CalleeKind::CloneEnum(slot.index, slot.name)
-        }
-        StoredTarget::ClosureBody(name, captures) => CalleeKind::ClosureBody(name.clone(), *captures),
-        StoredTarget::ClosureBodyOnce(name, captures) => CalleeKind::ClosureBodyOnce(name.clone(), *captures),
-        StoredTarget::CallClosure(signature) => CalleeKind::CallClosure(restore_types(signature, remap)?),
-        StoredTarget::CallBorrowingClosureOnce(signature) => {
-            CalleeKind::CallBorrowingClosureOnce(restore_types(signature, remap)?)
-        }
-        StoredTarget::CallClosureOnce(signature) => CalleeKind::CallClosureOnce(restore_types(signature, remap)?),
-        StoredTarget::CallNativeClosureOnce(signature, send, sync) => {
-            CalleeKind::CallNativeClosureOnce(restore_types(signature, remap)?, *send, *sync)
-        }
-        StoredTarget::CallBorrowingClosure(signature) => {
-            CalleeKind::CallBorrowingClosure(restore_types(signature, remap)?)
-        }
-        StoredTarget::CallExclusiveClosure(signature) => {
-            CalleeKind::CallExclusiveClosure(restore_types(signature, remap)?)
-        }
-        StoredTarget::CallLendingClosure(signature) => CalleeKind::CallLendingClosure(restore_types(signature, remap)?),
-        StoredTarget::SharedCallableBody(signature) => CalleeKind::SharedCallableBody(restore_types(signature, remap)?),
-        StoredTarget::CloneClosure(signature) => CalleeKind::CloneClosure(restore_types(signature, remap)?),
-        StoredTarget::Value(operand) => CalleeKind::Value(restore_operand(operand, remap)?),
-        StoredTarget::FormatValue(ty, debug) => CalleeKind::FormatValue(restore_type(ty, remap)?, *debug),
-        StoredTarget::StaticLoad(ordinal) => {
-            CalleeKind::StaticLoad(remap.slot(NominalKind::Static, *ordinal, "")?.index)
-        }
-        StoredTarget::StaticStore(ordinal) => {
-            CalleeKind::StaticStore(remap.slot(NominalKind::Static, *ordinal, "")?.index)
-        }
-        StoredTarget::StaticForce(ordinal) => {
-            CalleeKind::StaticForce(remap.slot(NominalKind::Static, *ordinal, "")?.index)
-        }
-        StoredTarget::ModuleInitialized(ordinal) => {
-            CalleeKind::ModuleInitialized(remap.slot(NominalKind::Static, *ordinal, "")?.index)
-        }
-        StoredTarget::ModuleComplete(ordinal) => {
-            CalleeKind::ModuleComplete(remap.slot(NominalKind::Static, *ordinal, "")?.index)
-        }
-        StoredTarget::InstallPanicHook(signature) => CalleeKind::InstallPanicHook(restore_types(signature, remap)?),
-        StoredTarget::StaticMethod(ordinal, name) => {
-            CalleeKind::StaticMethod(remap.slot(NominalKind::Static, *ordinal, "")?.index, name.clone())
-        }
-        StoredTarget::LinkedStaticMethod(path, name) => {
-            CalleeKind::LinkedStaticMethod(restore_named_binding(path, remap)?, name.clone())
-        }
-        StoredTarget::SpawnGenerator(name, leaf, depth) => {
-            CalleeKind::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
-        }
-        StoredTarget::YieldGenerator(leaf, depth) => CalleeKind::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
-        StoredTarget::CollectGenerator(leaf, depth) => CalleeKind::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
-    })
 }
 
 /// Retain the complete block, including its terminator and both block and exit locations.

@@ -5,7 +5,8 @@ from rust::std::process import Command, exit
 from std.environ import get_or
 from std.fs import Path
 from std.toml import TomlValue
-from check_support import git, read, repository_from_working_directory, write_stderr
+from std.tempfile import TemporaryDirectory
+from check_support import git, io_result, read, repository_from_working_directory, write_stderr
 
 # Leave room for the tool name, quoting and a host's command-line encoding.
 const FORMAT_ARGUMENT_BYTES: int = 24000
@@ -46,8 +47,10 @@ pub def run(root: Path, operation: str, compiler: str) -> Result[i32, str]:
             return Ok(code)
     # 3. A refused check prevents every following check from running.
     if operation == "pre-commit":
-        for arguments in pre_commit_commands():
-            code = invoke(root, compiler, arguments)?
+        for arguments in pre_commit_commands(get_or("INCAN_CHECK_SCRIPTS", "scripts")):
+            code = match arguments[0]:
+                "test" => run_rustdoc_tests(root, compiler, Path(arguments[1]))?
+                _ => invoke(root, compiler, arguments)?
             if code != 0:
                 return Ok(code)
     return Ok(0)
@@ -96,23 +99,35 @@ pub def rust_facets(root: Path) -> Result[list[str], str]:
     ])
 
 
-pub def pre_commit_commands() -> list[list[str]]:
+pub def pre_commit_commands(scripts: str = "scripts") -> list[list[str]]:
     """The local checks in their existing fail-fast order, including the complete reference scan."""
     return [
-        ["run", "scripts/check_us_english.incn"],
-        ["test", "scripts/test_check_changed_rustdocs.incn"],
-        ["run", "scripts/check_changed_rustdocs.incn"],
-        ["run", "scripts/check_agents_doc_sync.incn"],
-        ["run", "scripts/check_doc_paths.incn"],
-        ["run", "scripts/check_reference_contract.incn", "--", "--all"],
-        ["run", "scripts/check_std_reexports.incn"],
-        ["run", "scripts/check_oven_test_list.incn"],
-        ["run", "scripts/check_launcher_copies.incn"],
-        ["run", "scripts/check_tracked_links.incn"],
-        ["run", "scripts/check_script_inventory.incn"],
-        ["run", "scripts/relink_start/check.incn", "--", "scripts/generate_executable_projection.incn", "--check"],
-        ["run", "scripts/check_seed_facets.incn"],
+        ["run", f"{scripts}/check_us_english.incn"],
+        ["test", f"{scripts}/test_check_changed_rustdocs.incn"],
+        ["run", f"{scripts}/check_changed_rustdocs.incn"],
+        ["run", f"{scripts}/check_agents_doc_sync.incn"],
+        ["run", f"{scripts}/check_doc_paths.incn"],
+        ["run", f"{scripts}/check_reference_contract.incn", "--", "--all"],
+        ["run", f"{scripts}/check_std_reexports.incn", "--", "--root", "."],
+        ["run", f"{scripts}/check_oven_test_list.incn"],
+        ["run", f"{scripts}/check_launcher_copies.incn"],
+        ["run", f"{scripts}/check_tracked_links.incn"],
+        ["run", f"{scripts}/check_script_inventory.incn"],
+        ["run", f"{scripts}/generate_executable_projection.incn", "--", "--check"],
+        ["run", f"{scripts}/check_seed_facets.incn"],
     ]
+
+
+def run_rustdoc_tests(root: Path, compiler: str, entry: Path) -> Result[i32, str]:
+    """
+    Run the rustdoc tests with their two local imports. This check uses only the standard library. The scripts
+    workspace would build a shared test library and import the compiler's native bindings before checking any docs.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    for name in [entry.name(), "check_changed_rustdocs.incn", "check_support.incn"]:
+        source = entry.parent().joinpath(name)
+        _ = io_result(source.copy(scratch.path().joinpath(name), true, false))?
+    return invoke(root, compiler, ["test", scratch.path().joinpath(entry.name()).0, "--fail-on-empty"])
 
 
 def invoke(root: Path, executable: str, arguments: list[str]) -> Result[i32, str]:

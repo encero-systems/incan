@@ -264,7 +264,7 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
 
 def run(root: Path, check: bool) -> Result[None, str]:
     """Regenerate the Rust projections or check their complete bytes."""
-    schemas = root.joinpath("loaves/compiler/internal_models/src")
+    schemas = root.joinpath("loaves/kernel/incan_publication_codec/src")
     mut sources: list[str] = []
     for file in SCHEMA_FILES:
         sources.append(read(schemas.joinpath(file))?)

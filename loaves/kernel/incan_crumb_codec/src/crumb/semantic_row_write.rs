@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::columns::{self, Budget};
 use super::hash::{self, Node, Value};
+use super::row_lookup::named_description;
 use super::rows::{Meta, Rows, Stored, StoredField, encode_metadata};
 use crate::crumb::wide_count;
 
@@ -242,8 +243,7 @@ fn write_cell_charged(
         Node::Reference(_) => write_scalar_charged("reference", value, budget),
         Node::Decimal(precision, scale) => write_decimal_charged(*precision, *scale, value, budget),
         Node::Nominal(..) => {
-            let key = hash::closed_selector_charged(node, budget)?;
-            let index = dictionary_slot(dictionary, &key, budget)?;
+            let index = named_description(node, dictionary, Some(&mut *budget))?.ok_or("invalid_cell")?;
             write_root_charged(&dictionary[index], value, dictionary, budget)
         }
         Node::Container(kind, arguments) => write_container_charged(kind, arguments, value, dictionary, budget),
@@ -251,16 +251,6 @@ fn write_cell_charged(
     };
     budget.leave();
     result
-}
-
-/// Find the dictionary entry whose key is `key`, charging the comparison; no match is `invalid_cell`.
-fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Result<usize, Refused> {
-    budget.elements(1)?;
-    budget.bytes(key.len().saturating_mul(2))?;
-    dictionary
-        .iter()
-        .position(|entry| entry.key == key)
-        .ok_or("invalid_cell")
 }
 
 /// Encode one scalar cell by storage kind: fixed integers as key cells, floats, framed text and binary, a withheld
@@ -738,9 +728,8 @@ pub(super) fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> O
             hash::zigzag(&mut output, coefficient.unsigned_abs(), *coefficient < 0)
         }
         (Node::Nominal(..), _) => {
-            let key = hash::closed_selector(node)?;
-            let entry = dictionary.iter().find(|entry| entry.key == key)?;
-            return write_root(entry, value, dictionary);
+            let index = named_description(node, dictionary, None).ok()??;
+            return write_root(&dictionary[index], value, dictionary);
         }
         (Node::Container(kind, _), Value::Absent) if kind == "option" => output.push(0),
         (Node::Container(kind, arguments), Value::Some(inner)) if kind == "option" => {

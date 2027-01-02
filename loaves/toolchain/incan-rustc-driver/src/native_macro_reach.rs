@@ -297,7 +297,6 @@ fn artifact_forms(target: &Target) -> [(&str, &str); 3] {
 mod tests {
     use super::{Metadata, SUMMARIES, artifact_forms};
     use rustc_target::spec::{Target, TargetTuple};
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
 

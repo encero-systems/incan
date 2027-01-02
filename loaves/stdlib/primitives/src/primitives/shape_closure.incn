@@ -1,0 +1,85 @@
+"""Build requested public declaration closures from one immutable direct-edge graph."""
+
+from rust::incan_std_primitives::frozen import FrozenList as NativeFrozenList
+from loaf.primitives.reflection import FieldInfo, ShapeInfo
+
+
+const NO_DECLARATIONS: FrozenList[ShapeInfo] = []
+
+
+pub def shape_field_view(fields: FrozenList[FieldInfo], indices: FrozenList[int]) -> FrozenList[FieldInfo]:
+    """
+    Select a checked public field view from shared shape-owned records, without observing spelling.
+
+    Native emission authenticates every selected field fact and its in-range position. The caller caches this
+    process-lifetime frozen result, so reordered or filtered views copy only immutable metadata handles once.
+    """
+    return NativeFrozenList.leak([copy_field(fields[index]) for index in indices])
+
+
+def copy_field(field: Borrowed[FieldInfo]) -> FieldInfo:
+    """Preserve every metadata fact while sharing its immutable text, byte and collection payloads."""
+    return FieldInfo(
+        name=field.name.clone(),
+        identity=field.identity.clone(),
+        canonical=field.canonical,
+        renamed_from=field.renamed_from.clone(),
+        renamed_from_lifecycle=field.renamed_from_lifecycle.clone(),
+        position=field.position,
+        default_is_empty=field.default_is_empty,
+        stored_type=field.stored_type.clone(),
+        alias=field.alias.clone(),
+        description=field.description.clone(),
+        wire_name=field.wire_name.clone(),
+        type_name=field.type_name.clone(),
+        has_default=field.has_default,
+        extra=field.extra.clone(),
+    )
+
+
+pub def shape_from_graph(
+    headers: FrozenList[ShapeInfo], edges: FrozenList[FrozenList[int]], root: int,
+) -> ShapeInfo:
+    """
+    Materialize one requested descriptor while sharing all immutable metadata payloads.
+
+    1. Visit each directly reachable declaration once, excluding the selected root.
+    2. Order the reached headers by persistent selector and keep their own closures empty.
+    3. Transfer those shallow headers into process-lifetime frozen storage for the caller's lazy cache.
+
+    Native emission verifies every edge and supplies headers with empty declaration lists. No spelling is observed.
+    """
+    mut seen: set[int] = set()
+    seen.add(root)
+    mut pending: list[int] = [child for child in edges[root]]
+    mut ordered: list[tuple[str, int]] = []
+    while len(pending) > 0:
+        index = pending.pop()
+        if index in seen:
+            continue
+        seen.add(index)
+        match headers[index].selector:
+            Some(selector) => ordered.append((str(selector), index))
+            None => continue
+        for child in edges[index]:
+            pending.append(child)
+    mut declarations: list[ShapeInfo] = []
+    for key, index in sorted(ordered):
+        declarations.append(copy_header(headers[index], NO_DECLARATIONS))
+    return copy_header(headers[root], NativeFrozenList.leak(declarations))
+
+
+def copy_header(header: Borrowed[ShapeInfo], declarations: FrozenList[ShapeInfo]) -> ShapeInfo:
+    """Copy only frozen handles and optional small facts; every field and variant payload retains its shared owner."""
+    return ShapeInfo(
+        name=header.name.clone(),
+        identity=header.identity.clone(),
+        renamed_from=header.renamed_from.clone(),
+        renamed_from_lifecycle=header.renamed_from_lifecycle.clone(),
+        selector=header.selector.clone(),
+        spelling=header.spelling.clone(),
+        fields=header.fields.clone(),
+        variants=header.variants.clone(),
+        declarations=declarations,
+        identity_absence=header.identity_absence.clone(),
+    )

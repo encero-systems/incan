@@ -2,9 +2,7 @@
 
 from host_programs import program_name
 from rust::incan_loaf_names import artifact_stem
-from rust::std::process import Command
 from rust::std::time import Instant
-from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
@@ -31,7 +29,9 @@ from relink import (
 )
 from relink_options import relink_arguments
 from relink_home import RelinkCustody, RelinkTools, require_one_generation
-from relink_test_fixture import MANIFEST_HEAD, executable, manifest_path, write_manifest
+from relink_test_fixture import (
+    MANIFEST_HEAD, PreparedBootstrapDriver, executable, fixture_git, manifest_path, write_manifest,
+)
 from relink_timing import relink_timing_lines, relink_timings
 from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
@@ -991,6 +991,19 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
     assert residents.home == Path(read(selected)?), "cleanup lost the failed pair's provider home"
     assert read(root.joinpath("requests"))? == requests, "BASE described a NEW-pair request"
     assert not Path(read(selected)?).exists(), "a failed pair retained its temporary home"
+    # The pair completes its registry supply before it publishes support: nothing may link crates a later step adds.
+    asked = root.joinpath("pair-requests")
+    executable(current, f"#!/bin/sh\necho \"$@\" >> '{asked.0}'\n")?
+    policy = relink.repo.joinpath(REGISTRY_CHECKSUMS)
+    write(policy, "an unreadable supply policy")?
+    mut supplied = ReleaseResidents.build(Path(relink.builder), home)
+    match checked_bootstrap(relink.repo, home, context, current, "sysroot", PreparedBootstrapDriver(), supplied, tools,
+                            Path(relink.builder)):
+        Ok(_) => assert false, "the pair skipped its registry supply"
+        Err(reason) => assert policy.0 in reason, reason
+    first = read(asked)?.split("\n")[0]
+    assert first == "--readmit", first
+    assert "support" not in read(asked)?, "the pair published support before its registry supply"
     # A refused NEW consumer releases BASE only after quiescence; a successful return transfers that lease.
     leased = root.joinpath("leased-base")
     make_directory(leased)?
@@ -1224,22 +1237,6 @@ def test_a_relink_that_installs_its_driver_needs_standard() -> Result[None, str]
         Ok(_) => assert false, "an unknown option was read"
         Err(reason) => assert reason == "unknown option: --lowering", reason
     return Ok(None)
-
-
-def fixture_git(repo: Path, arguments: list[str]) -> Result[str, str]:
-    """Prepare and read the temporary repository's two source generations."""
-    mut command = Command.new("git")
-    command.current_dir(repo.0).arg("-c").arg("core.hooksPath=/dev/null")
-    command.arg("-c").arg("user.name=Incan relink fixture").arg("-c").arg("user.email=relink@localhost")
-    for variable in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]:
-        command.env_remove(variable)
-    for argument in arguments:
-        command.arg(argument)
-    output = command.output().map_err((error) => error.to_string())?
-    if not output.status.success():
-        error = RustString.from_utf8_lossy(output.stderr).into_owned()
-        return Err(f"relink fixture Git command failed: {' '.join(arguments)}: {error}")
-    return Ok(RustString.from_utf8_lossy(output.stdout).into_owned())
 
 
 def seed_runner_selection(root: Path) -> Result[None, str]:

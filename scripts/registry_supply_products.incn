@@ -1,0 +1,42 @@
+"""Replace registry qualification only where actual source-lock roots select the same compiled product slot."""
+
+
+pub model RegistryProduct:
+    """The package and native placement of one exact compiled entry, independent of its enabled features."""
+
+    pub loaf: str
+    pub version: str
+    pub domain: str
+    pub target: str
+    pub profile: str
+
+    pub def key(self) -> tuple[str, str, str, str, str]:
+        """Keep package versions, use domains, target triples and producer profiles in separate product slots."""
+        return (self.loaf, self.version, self.domain, self.target, self.profile)
+
+
+pub def supersede_modes(
+    prior: Dict[str, set[str]], products: Dict[str, RegistryProduct], selected: Dict[str, set[str]],
+) -> Result[Dict[str, set[str]], str]:
+    """
+    Qualify the actual lock roots and retain prior qualification only for product slots no lock root replaced.
+
+    1. Identify replaced slots from selected entry identities and their authenticated product metadata.
+    2. Carry unrelated host, target and profile products, then install the selected roots' exact version modes.
+    """
+    # 1. A version or feature request alone cannot identify the compiled product that replaced a prior root.
+    mut replaced: set[tuple[str, str, str, str, str]] = set()
+    for entry in selected.keys():
+        if entry not in products:
+            return Err(f"INCAN-REGISTRY-PLAN: selected root {entry} has no product metadata; rerun the publisher")
+        replaced.add(products[entry].key())
+    # 2. Another domain, target, version or producer profile keeps its independent qualification.
+    mut modes: Dict[str, set[str]] = {}
+    for entry in prior.keys():
+        if entry not in products:
+            return Err(f"INCAN-REGISTRY-PLAN: prior root {entry} has no product metadata; regenerate the registry")
+        if products[entry].key() not in replaced:
+            modes[entry] = prior[entry]
+    for entry in selected.keys():
+        modes[entry] = selected[entry]
+    return Ok(modes)

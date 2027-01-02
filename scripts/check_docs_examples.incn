@@ -3,7 +3,7 @@
 from rust::std::process import Command, exit
 from std.environ import args, get_or
 from std.fs import Path
-from check_support import filesystem_error, repository_root, write_stderr
+from check_support import filesystem_error, repository_from_working_directory, write_stderr
 
 const SOURCE_VERIFIED_PROJECTS: FrozenList[str] = [
     "examples/advanced/async_worker_pipeline.incn",
@@ -33,9 +33,8 @@ def main() -> None:
     arguments = args().unwrap_or([])
     match parse_options(arguments[1:]):
         Ok(options) =>
-            root = repository_root().unwrap_or(Path("."))
             compiler = get_or("INCAN_BIN", get_or("INCAN", "incan"))
-            match verify(root, compiler, options):
+            match repository_from_working_directory().and_then((root) => verify(root, compiler, options)):
                 Ok(_) => exit(0)
                 Err(message) =>
                     write_stderr(f"docs examples: {message}\n")

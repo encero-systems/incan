@@ -191,6 +191,7 @@ fn register_exit_flush() {
     }
 }
 
+/// Skip the Unix exit callback on hosts without the receipt pipe.
 #[cfg(not(unix))]
 fn register_exit_flush() {}
 

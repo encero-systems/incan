@@ -16,12 +16,51 @@ use std::sync::Arc;
 pub(super) fn qualify(source: &CheckedNativeRoster) -> Result<(), Box<dyn std::error::Error>> {
     let roster = CheckedNativeRoster {
         declarations: Arc::new(declaration_facts(source)),
-        callables: Arc::clone(&source.callables),
+        callables: Arc::from([shape_callable()]),
         requirements: Arc::new(requirement_facts()),
         indexes: Arc::clone(&source.indexes),
         injected: Arc::new(injections("roster")),
     };
     let encoded = encode(&roster)?;
+    let raw = incan_semantics_core::incan_call!(internal_models::decode_native_roster_receipt(
+        encoded[MAGIC.len()..].to_vec()
+    ))?;
+    assert_eq!(
+        raw.shape_authority
+            .nodes
+            .iter()
+            .filter(|node| node.key == "enum")
+            .count(),
+        1
+    );
+    assert_eq!(
+        raw.shape_authority
+            .nodes
+            .iter()
+            .filter(|node| node.key == "record")
+            .count(),
+        1
+    );
+    assert_eq!(
+        raw.shape_authority
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.name == "Record")
+            .count(),
+        1
+    );
+    assert_eq!(
+        raw.shape_authority
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.name == "Enum")
+            .count(),
+        1
+    );
+    assert_eq!(raw.shape_authority.selections.len(), 1);
+    assert!(
+        raw.shape_authority.selections[0].declarations.is_none() && raw.shape_authority.selections[0].nodes.is_none()
+    );
     // Duplicate-key controls below reuse this fixture; production moves its issued buffer into the decoder.
     let restored = decode(encoded.clone())?;
     assert_eq!(
@@ -49,17 +88,36 @@ pub(super) fn qualify(source: &CheckedNativeRoster) -> Result<(), Box<dyn std::e
         restored.declarations.statics.last().map(|value| &value.ty),
         Some(PlanType::Trait(_))
     ));
+    assert_eq!(
+        serde_json::to_value(roster.callables.as_ref())?,
+        serde_json::to_value(&restored.callables)?
+    );
     assert_eq!(restored.requirements.static_guards.len(), 2);
     assert_eq!(restored.requirements.shape_metadata[0].2.declarations.len(), 1);
-    assert_eq!(restored.requirements.injected_bodies.len(), 2);
+    assert_eq!(restored.requirements.injected_bodies.len(), 3);
     let closure = restored
         .injected
         .get("roster-first")
         .and_then(|value| value.closure.as_ref())
         .ok_or("nonempty closure control was lost")?;
     assert_eq!(closure.transfers.len(), 6);
-    assert_eq!(requirements::capture(&restored.requirements)?.foreign.len(), 1);
-    assert_eq!(injected::capture_map(&restored.injected)?.len(), 2);
+    assert_eq!(
+        requirements::capture(
+            &restored.requirements,
+            &mut incan_mir_plan_native::shape_authority::ShapeAuthorityBuilder::default()
+        )?
+        .foreign
+        .len(),
+        1
+    );
+    assert_eq!(
+        injected::capture_map(
+            &restored.injected,
+            &mut incan_mir_plan_native::shape_authority::ShapeAuthorityBuilder::default()
+        )?
+        .len(),
+        3
+    );
 
     refuse_duplicate(
         &encoded,
@@ -145,7 +203,10 @@ fn requirement_facts() -> NativeRequirements {
                 framework: true,
             },
         }],
-        clone_bounds: vec![callee(CalleeKind::CloneModel(4, "native_root::Record".into()))],
+        clone_bounds: vec![
+            callee(CalleeKind::CloneModel(4, "native_root::Record".into())),
+            shape_callee(),
+        ],
         closure_clones: vec![ClosureCloneUse {
             owner: "closure-owner".into(),
             captures: vec![PlanType::String, PlanType::Int],
@@ -176,6 +237,15 @@ fn requirement_facts() -> NativeRequirements {
 /// Populate both named environment maps with generator, closure and open-call alternatives and every transfer mode.
 fn injections(prefix: &str) -> BTreeMap<String, InjectedBody> {
     BTreeMap::from([
+        (
+            format!("{prefix}-shape"),
+            InjectedBody {
+                generator: Some(shape_callee()),
+                closure: None,
+                shared: false,
+                open_callees: vec![shape_callee()],
+            },
+        ),
         (
             format!("{prefix}-first"),
             InjectedBody {
@@ -247,7 +317,8 @@ fn stored_shape() -> StoredShape {
             renamed_from: vec!["OldRecord".into()],
             renamed_from_lifecycle: Some(lifecycle()),
             selector: Some("record".into()),
-            spelling: Some("record".into()),
+            spelling: Some(1),
+            reaches: vec!["enum".into()],
             fields: vec![field.clone()],
             variants: Vec::new(),
             identity_absence: None,
@@ -258,7 +329,8 @@ fn stored_shape() -> StoredShape {
             renamed_from: vec!["OldEnum".into()],
             renamed_from_lifecycle: Some(lifecycle()),
             selector: Some("enum".into()),
-            spelling: Some("enum".into()),
+            spelling: Some(0),
+            reaches: Vec::new(),
             fields: Vec::new(),
             variants: vec![ShapeVariant {
                 name: "Selected".into(),
@@ -269,7 +341,50 @@ fn stored_shape() -> StoredShape {
             }],
             identity_absence: Some("fixture declaration has no package identity".into()),
         }],
+        spelling_graph: vec![
+            incan_mir_plan_native::ShapeTextNode {
+                key: "enum".into(),
+                value: incan_mir_plan_native::ShapeText::Text("enum".into()),
+            },
+            incan_mir_plan_native::ShapeTextNode {
+                key: "record".into(),
+                value: incan_mir_plan_native::ShapeText::Text("record".into()),
+            },
+        ],
     }
+}
+
+/// Exercise every callable callee field without copying a source roster or an executable body.
+fn shape_callable() -> crate::native_declarations::CallableHeader {
+    crate::native_declarations::CallableHeader {
+        abi: crate::native_declarations::CallableHeaderAbi {
+            name: "__shape_authority_control".into(),
+            parameters: Vec::new(),
+            return_type: PlanType::Unit,
+            is_async: false,
+            span: source_span("roster-control.incn", 1, 1),
+            future_callee: Some(shape_callee()),
+            injected_call: Some(shape_callee()),
+            rust_items: Vec::new(),
+            attributes: Vec::new(),
+            signature_lifetimes: Vec::new(),
+            generic_loans: Vec::new(),
+            retained_result_source: -1,
+            open_parameters: Vec::new(),
+            open_owner: None,
+            leading_slots: [None, None],
+        },
+        native_effects: vec![shape_callee()],
+    }
+}
+
+/// The same complete selection travels through every roster callee family and the direct requirements collection.
+fn shape_callee() -> Callee {
+    callee(CalleeKind::ShapeMetadata(
+        "shape-accessor".into(),
+        11,
+        stored_shape().into(),
+    ))
 }
 
 /// Keep every optional lifecycle field present so omission changes the roundtrip comparison.

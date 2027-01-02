@@ -58,9 +58,11 @@ from relink import (
 from std.toml import TomlValue
 from registry_checksums import PreparedRegistrySupply
 from registry_supply import offer_coverage
+from archive_registry_generation import selected_document
 from release_helpers import host_target, read_json
 from release_support import STANDARD_PACKAGES, Step, installed_toolchain
-from relink_registry import declare_tree_registry
+from relink_registry import declare_tree_registry, registry_publication_context
+from release_registry_supply import complete_registry_supply
 from relink_seed_standard import seed_standard_context
 from rust_facets import changed_facet_loaves
 from relink_graph_check import check_primitives_graphs
@@ -143,9 +145,9 @@ def check_support(
     mut context: NativeContext, toolchain: Path, version: str, seed: str, helper: Path, check: SupportCheck,
 ) -> Result[None, str]:
     """
-    Publish the checkout's support closure, check the checkout's standard Loaves against it when asked, then build the
-    standard profiles the requested tests read and run each named Loaf's Rust tests there. Every check and every Loaf
-    runs; the refusal names each one that failed, with its log.
+    Complete the checkout's registry supply before publishing support, check the standard Loaves when asked, then
+    build the standard profiles the requested tests read and run each named Loaf's Rust tests there. Every check and
+    every Loaf runs; the refusal names each one that failed, with its log.
     """
     fixture_oven, fixture_home, fixture_stdlib = support_fixture_producer(
         get_or(str(SUPPORT_FIXTURE_OVEN), ""), get_or(str(SUPPORT_FIXTURE_HOME), ""),
@@ -154,12 +156,14 @@ def check_support(
     candidate = context.toolchain_directory()
     seed_candidate_toolchain(toolchain, candidate)?
     bind_seed_version(candidate, version)?
-    supply, _registry_index, _registry_scratch = declare_tree_registry(context, toolchain, seed)?
+    supply, registry_index, registry_scratch = declare_tree_registry(context, toolchain, seed)?
+    withdraw_seed_providers(context.home)?
+    readmit_build_home(context, helper, "support-check-readmit")?
+    publication = registry_publication_context(context, registry_scratch)
+    complete_registry_supply(publication, helper, host_target()?, supply, registry_index)?
     mut failed: list[str] = []
     if check.standard_checks:
         failed += uncovered_registry_supply(candidate, supply)?
-    withdraw_seed_providers(context.home)?
-    readmit_build_home(context, helper, "support-check-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     println(f"support crates compiled: {context.toolchain_directory().0}")
@@ -252,12 +256,14 @@ def refused(failed: list[str]) -> Result[None, str]:
     return Ok(None)
 
 
-def uncovered_registry_supply(toolchain: Path, supply: PreparedRegistrySupply) -> Result[list[str], str]:
+pub def uncovered_registry_supply(toolchain: Path, supply: PreparedRegistrySupply) -> Result[list[str], str]:
     """
-    The registry crates the checkout declares that the installed home holds no compiled entry for, one line each. A
-    relink compiles those only in its candidate, after its driver is built, so a driver that links one stops there.
+    List declared registry offers absent from the candidate's currently selected compiled closure, one line each.
+    Supply completion may select a generation-specific document; the inherited default closure does not establish
+    what the candidate supplies after that publication.
     """
-    closure = read_json(toolchain.joinpath("registry/closure.json"))?
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    closure = read_json(selected_document(toolchain, manifest, "registry_units")?)?
     _, missing = offer_coverage(supply.offers, closure, host_target()?)?
     if len(missing) == 0:
         println(f"registry supply: the installed home covers all {len(supply.offers)} declared crates")

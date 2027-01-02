@@ -182,7 +182,7 @@ fn an_int_for_a_rust_path_is_refused_naming_the_parameter() -> Result<(), Box<dy
         };
         assert_eq!(
             error.message,
-            format!("Type mismatch: expected '{target}', found 'int'")
+            format!("Argument 'path' of 'demo::{name}' has type mismatch: expected '{target}', found 'int'")
         );
         assert_eq!(
             error.notes(),

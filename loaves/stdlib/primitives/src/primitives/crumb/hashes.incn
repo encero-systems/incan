@@ -5,7 +5,7 @@ from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.hash_stream import HashOutput, OutputMode
 from loaf.primitives.crumb.values import Metadata, Projection, Value
 from loaf.primitives.crumb.types import TypeNode
-from loaf.primitives.crumb.spelling import shape_spelling
+from loaf.primitives.crumb.spelling import spelling_plan
 from loaf.primitives.crumb.value_admission import validate
 from loaf.primitives.crumb.metadata import emit_metadata
 
@@ -35,11 +35,20 @@ pub def value_hash(
 
 
 pub def model_hash(node: TypeNode, mut budget: Budget, capture: bool = false) -> Result[HashResult, CrumbError]:
-    """Hash the framed structural S spelling; this is not nominal authority or a description digest."""
-    spelling = shape_spelling(node, budget)?
+    """
+    Stream the model profile; only explicit capture retains its completed preimage.
+
+    1. Validate the structural spelling into a request-owned fragment graph.
+    2. Write the domain and stream its length-framed canonical bytes.
+    3. Expose a digest or captured preimage only after complete success.
+    """
+    # 1. Equal fragment identities share storage without trusting nominal recursion keys.
+    plan = spelling_plan(node, false, budget)?
+    # 2. The existing output owns hashing and optional capture, never another complete spelling.
     mut output = start(capture)
     output.write(b"crumb1\x00\x03", budget)?
-    output.text(spelling, budget)?
+    output.spelling(plan, budget)?
+    # 3. A refused traversal cannot expose a partial digest.
     return finish(output, budget)
 
 

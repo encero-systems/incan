@@ -139,7 +139,8 @@ def test_doc_path_gate_stops_before_following_work() -> Result[None, str]:
     # Give the real pre-commit Rust source discovery an empty inventory.
     _ = git(root, ["init", "-q"])?
     write(root, "AGENTS.md", "`src/missing.incn`\n")?
-    for source in ["check_doc_paths.incn", "check_support.incn", "release_paths.incn", "develop.incn"]:
+    for source in ["check_doc_paths.incn", "check_support.incn", "release_paths.incn", "develop.incn",
+                   "test_check_changed_rustdocs.incn", "check_changed_rustdocs.incn"]:
         write(root, f"scripts/{source}", read(repository.joinpath(f"scripts/{source}"))?)?
     write(root, "Makefile", read(repository.joinpath("Makefile"))?)?
     write(root, "scripts/doc_path_fixture.incn", fixture_launcher())?
@@ -170,7 +171,10 @@ def run_pre_commit(root: Path) -> Result[Outcome, str]:
     executable: str = var("INCAN").unwrap_or("incan")
     mut command = Command.new("make")
     command.current_dir(root.0).env("DOC_PATH_TEST_INCAN", executable)
+    command.env_remove("INCAN_CHECK_SCRIPTS")
     command.env("INCAN_BIN", root.joinpath(f"fixture-bin/doc_path_fixture{EXE_SUFFIX}").0)
+    # This fixture has no native dependencies or installed seed. Keep the real gate and its check order.
+    command.arg("PRE_COMMIT_ENTRY=scripts/develop.incn --")
     command.arg("-s").arg("pre-commit").arg(f"INCAN={executable}")
     result = command.output().map_err((error) => error.to_string())?
     stdout = RustString.from_utf8(result.stdout).map_err((error) => error.to_string())?
@@ -207,16 +211,19 @@ def run(arguments: list[str]) -> Result[i32, str]:
         sentinel = Path("checks-started")
         sentinel.write_text("reference check reached", "utf-8", "strict", None).map_err(filesystem_error)?
         return Ok(0)
+    if len(arguments) == 3 and arguments[0] == "test" and arguments[2] == "--fail-on-empty":
+        if Path(arguments[1]).name() == "test_check_changed_rustdocs.incn":
+            return Ok(0)
     if arguments in [
         ["run", "scripts/check_us_english.incn"],
-        ["test", "scripts/test_check_changed_rustdocs.incn"],
         ["run", "scripts/check_changed_rustdocs.incn"],
         ["run", "scripts/check_agents_doc_sync.incn"],
-        ["run", "scripts/check_std_reexports.incn"],
+        ["run", "scripts/check_std_reexports.incn", "--", "--root", "."],
         ["run", "scripts/check_oven_test_list.incn"],
         ["run", "scripts/check_launcher_copies.incn"],
         ["run", "scripts/check_tracked_links.incn"],
         ["run", "scripts/check_script_inventory.incn"],
+        ["run", "scripts/generate_executable_projection.incn", "--", "--check"],
         ["run", "scripts/check_seed_facets.incn"],
     ]:
         return Ok(0)

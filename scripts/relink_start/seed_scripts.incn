@@ -70,6 +70,10 @@ pub const LINK_OWNER_ENTRY: str = "scripts/relink_start/release_link_owner.incn"
 pub const CHECK_ENTRIES: FrozenList[str] = [
     "scripts/check_seed_registry.incn",
     "scripts/check_changed_rustdocs.incn",
+    "scripts/develop.incn",
+    "scripts/check_us_english.incn",
+    "scripts/check_reference_contract.incn",
+    "scripts/check_docs_examples.incn",
     "scripts/check_agents_doc_sync.incn",
     "scripts/check_script_inventory.incn",
     "scripts/check_oven_test_list.incn",
@@ -128,6 +132,10 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     # Platform comes from the installation, so no seed commit selects the program's sources.
     command.env(SEED_SOURCE_OPTION, "")
     command.args([action, project.joinpath(program).0]).args(arguments)
+    # The local gate runs every child from this single locked projection. Re-entering the launcher would
+    # wait on the lock we hold here, and using relative paths would select the checkout's native crates.
+    if entry == "scripts/develop.incn":
+        command.env("INCAN_CHECK_SCRIPTS", project.joinpath("scripts").0)
     if entry == RELEASE_ENTRY and action == "run":
         command.env("INCAN_RELEASE_SEED_PROJECTION_NS", str(int(started.elapsed().as_nanos())))
     status = command.status().map_err((error) => f"cannot start {entry} with the seed toolchain: {error}")?

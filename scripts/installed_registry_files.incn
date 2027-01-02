@@ -232,23 +232,6 @@ pub def own_seed_registry(toolchain: Path) -> Result[None, str]:
     return replace_json(manifest, JsonValue.object(selected))
 
 
-pub def select_seed_registry(toolchain: Path, seed: Path) -> Result[None, str]:
-    """
-    Name the registry of `seed` in a toolchain that ran on its own copy of it (`own_seed_registry`), so the ordinary
-    preparation admits that seed's closure and producer choices for this toolchain. The copies stay until then.
-    """
-    manifest = toolchain.joinpath("toolchain.json")
-    inherited = read_json(seed.joinpath("toolchain.json"))?
-    selected = json_result(read_json(manifest)?.expect_object())?
-    # A missing seed selection removes the preceding home's choice, rather than inheriting it.
-    mut fields = {key: selected[key] for key in selected.keys() if key not in ["registry_units", "registry_lock"]}
-    for field in ["registry_units", "registry_lock"]:
-        named = optional_string(inherited, field)?
-        if named != "":
-            fields[field] = JsonValue.string(placed_path(seed, named).0)
-    return replace_json(manifest, JsonValue.object(fields))
-
-
 pub def own_receipt(closure: Path, registry: Path, seed: bool = false) -> Result[None, str]:
     """Copy a selected closure into another home, binding pinned-seed omissions before writing either current file."""
     mut text = read(closure)?

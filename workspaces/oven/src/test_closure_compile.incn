@@ -6,7 +6,7 @@ from std.fs import Path
 from std.toml import TomlValue
 from closure_fixture import archived
 from closure_compile import ProductFile
-from registry_reuse_choices import ReuseChoice, choose_reuse
+from pub::incan_registry_contract.reuse_choices import ReuseChoice, choose_reuse
 from closure_output import copy_published_product
 from closure_operator_index import selected_operator_index
 from rust_registry import read_registry_units
@@ -17,7 +17,7 @@ from files import make_directory, read, read_bytes, read_json, write
 from json_fields import required_text
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from rust_graph_paths import artifact_graph, declaration_set_files
-from unit_publication import record_path, source_provenance, verified_payload
+from unit_publication import import_publication, record_path, source_provenance, verified_payload
 from lock_format import (
     LockDependency,
     LockLoaf,
@@ -103,6 +103,8 @@ def compiler_companion_bytes(library: Path, entry: str) -> Result[Dict[str, byte
     for path in [library, graph] + companions:
         assert path.is_file(), f"{entry}: missing producer companion {path.name()}"
         assert record_path(path).is_file(), f"{entry}: missing producer publication for {path.name()}"
+        # A transported publication names no file generation: this home admits the exported bytes before naming them.
+        import_publication(path)?
         published = verified_payload(path)?
         assert published.identity == entry, f"{entry}: {path.name()} names another producer"
         assert published.payload == file_digest(path)?, f"{entry}: {path.name()} differs from its publication"

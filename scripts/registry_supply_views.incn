@@ -1,0 +1,143 @@
+"""Lease coherent admitted catalogs while the installed publisher confirms and realizes their source locks."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from archive_registry_generation import (
+    PreparedRegistryGeneration, restore_registry_selection, select_publisher_view, select_registry_generation,
+    selected_document,
+)
+from check_support import json_result, required_items, required_text
+from native_build import NativeContext, common_environment, require_native_step, step
+from release_helpers import optional_string, read_json
+from release_support import digest, write_json
+
+
+pub model SourceSupplyPlan:
+    """The unchanged source authority with only its optional compiled-reuse policy separated from it."""
+
+    pub sources: JsonValue
+    pub upstream: JsonValue
+    pub catalog: str = ""
+
+
+pub def split_supply_plan(plan: JsonValue, source: str) -> Result[SourceSupplyPlan, str]:
+    """Copy the bounded control object's fields once, preserving candidates, signed facts and future fields unchanged."""
+    upstream = match plan.get("upstream"):
+        Some(value) => value
+        None =>
+            return Err(f"INCAN-REGISTRY-PLAN: {source}: supply plan has no reuse policy; restage its pinned index")
+    sources = JsonValue.object({key: json_result(plan.require(key))? for key in plan.keys() if key != "upstream"})
+    return Ok(SourceSupplyPlan(sources=sources, upstream=upstream))
+
+
+pub def stage_supply_plan(root: Path, environment: Dict[str, str], toolchain: Path) -> Result[SourceSupplyPlan, str]:
+    """Write one sibling source-discovery plan; the normal plan remains byte-for-byte unchanged."""
+    source = environment.get("INCAN_TARGET_SOURCES", "")
+    if source == "":
+        return Err(f"INCAN-REGISTRY-PLAN: {root.0}: no target-source plan; restage its pinned index")
+    mut plan = split_supply_plan(read_json(Path(source))?, source)?
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    plan.catalog = digest(selected_document(toolchain, manifest, "registry_units")?)?
+    write_json(source_supply_plan(root), plan.sources)?
+    return Ok(plan)
+
+
+pub def supply_view_name(catalog: str, kept: set[str]) -> str:
+    """Share a view only for the same catalog bytes and exact kept identities within their private BASE lifetime."""
+    identity = catalog + "\n" + "\n".join(sorted(list(kept)))
+    return "registry-supply-view-" + hexlify(sha256.digest(identity.encode("utf-8")))
+
+
+pub def source_supply_plan(root: Path) -> Path:
+    """The caller-owned sibling plan used only to discover an active carrier's ordinary source graph."""
+    return root.joinpath("source-only-target-sources.json")
+
+
+pub def installed_supply_entries(toolchain: Path) -> Result[set[str], str]:
+    """Read the selected producer preferences once, preserving their absence in an unconfigured seed."""
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    if optional_string(manifest, "registry_lock")? == "":
+        return Ok(set())
+    selected = selected_document(toolchain, manifest, "registry_lock")?
+    return Ok(set([required_text(row, "entry")? for row in required_items(read_json(selected)?, "units")?]))
+
+
+pub model SupplyView:
+    """Own the original selector while a named immutable view remains leased by locks and native publications."""
+
+    pub toolchain: Path
+    pub previous: JsonValue
+
+    pub def restore(self) -> Result[None, str]:
+        """Restore the full selector without reclaiming paths that BASE's native consumers still lease."""
+        return restore_registry_selection(self.toolchain, self.previous)
+
+
+pub def admit_supply_view(context: NativeContext, phase: str) -> Result[None, str]:
+    """Ask the installed Oven to observe its owner's changed selector through its existing readmission command."""
+    mut child = step(
+        context, phase, context.builder, ["--internal-readmit"], common_environment(context), context.repo,
+        context.evidence.joinpath(f"{phase}.log"),
+    )
+    child.remove_environment = ["INCAN_STDLIB"]
+    return require_native_step(context, child)
+
+
+pub def finish_supply_view[T](
+    context: NativeContext, view: SupplyView, outcome: Result[T, str], phase: str,
+) -> Result[T, str]:
+    """Restore and re-admit the full catalog on success and refusal, retaining both failures when cleanup refuses."""
+    cleanup = view.restore().and_then((_) => admit_supply_view(context, phase))
+    if let Err(reason) = cleanup:
+        match outcome:
+            Ok(_) => return Err(reason)
+            Err(original) => return Err(f"{original}\nCannot restore registry selection: {reason}")
+    return outcome
+
+
+pub def narrow_supply_view(
+    toolchain: Path, closure: JsonValue, kept: set[str], name: str,
+) -> Result[SupplyView, str]:
+    """Select unchanged dependency-closed rows through the ordinary view producer, never editing an offered row."""
+    rows = required_items(closure, "units")?
+    available = set([required_text(row, "entry")? for row in rows])
+    if len([entry for entry in kept if entry not in available]) != 0:
+        return Err(f"INCAN-REGISTRY-PLAN: {toolchain.0}: supply view names an absent entry; rerun source selection")
+    for row in rows:
+        if required_text(row, "entry")? in kept:
+            for edge in required_items(row, "dependencies")?:
+                if required_text(edge, "entry")? not in kept:
+                    return Err(f"INCAN-REGISTRY-PLAN: {toolchain.0}: supply view has an absent child; rerun source selection")
+    root = toolchain.joinpath(name)
+    if root.exists() or root.is_symlink():
+        require_same_view(root, rows, kept)?
+        return select_supply_view(toolchain, name)
+    retired = set([entry for entry in available if entry not in kept])
+    previous = select_publisher_view(toolchain, name, retired)?
+    return Ok(SupplyView(toolchain=toolchain, previous=previous))
+
+
+def require_same_view(root: Path, rows: list[JsonValue], kept: set[str]) -> Result[None, str]:
+    """An existing content-named view must still hold the exact original rows, never a partial or changed projection."""
+    actual = {required_text(row, "entry")?: row for row in required_items(read_json(root.joinpath("closure.json"))?, "units")?}
+    if set(list(actual.keys())) != kept:
+        return Err(f"INCAN-REGISTRY-PLAN: {root.0}: supply view entries changed; recreate the private provider home")
+    for row in rows:
+        entry = required_text(row, "entry")?
+        if entry in kept and json_result(row.to_json())? != json_result(actual[entry].to_json())?:
+            return Err(f"INCAN-REGISTRY-PLAN: {root.0}: supply view row {entry} changed; recreate the private provider home")
+    return Ok(None)
+
+
+pub def select_supply_view(toolchain: Path, name: str) -> Result[SupplyView, str]:
+    """Reselect the exact checked lock-time view for publication, retaining every native locator it leases."""
+    previous = read_json(toolchain.joinpath("toolchain.json"))?
+    root = toolchain.joinpath(name)
+    select_registry_generation(toolchain, name, PreparedRegistryGeneration(
+        manifest_sha256=digest(toolchain.joinpath("toolchain.json"))?,
+        closure_sha256=digest(root.joinpath("closure.json"))?,
+        selected_sha256=digest(root.joinpath("selected.json"))?, issued_entries=[],
+    ))?
+    return Ok(SupplyView(toolchain=toolchain, previous=previous))
